@@ -12,6 +12,7 @@ import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
 import { TOPICS, topicList } from './guides.js';
+import { hubVersion } from './version.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -19,6 +20,7 @@ Guides (start here):
   hub help project                             turn the hub on for a project; your first handoff
   hub help signin                              sign in to each AI app, GitHub and Google
   hub doctor                                   check this computer: what's ready, what to do
+  hub version                                  which version of hub you have (also: hub --version)
 
 Start and stop (what agents run):
   hub start --agent <name>                     show the last handoff and get a task
@@ -64,6 +66,7 @@ const OPTIONS = {
   done: { type: 'boolean' },
   force: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
   details: { type: 'string', short: 'd' },
   priority: { type: 'string' },
   summary: { type: 'string', short: 's' },
@@ -202,6 +205,10 @@ export async function run(argv, ctx) {
     const topic = TOPICS[args[0].toLowerCase()];
     if (!topic) throw new HubError(`No guide called "${args[0]}". Guides:\n${topicList()}`);
     return print(topic.text);
+  }
+  if (values.version || cmd === 'version') {
+    const v = hubVersion();
+    return emit(v, v.text);
   }
   if (values.help || cmd === 'help') return print(HELP);
 

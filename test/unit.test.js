@@ -467,3 +467,11 @@ test('help guides: project and signin exist and mention the key commands', async
   assert.match(out[1], /hub help project/);
   await assert.rejects(run(['help', 'nope'], ctx), /No guide called "nope"/);
 });
+
+test('real command: hub version / --version / -v', () => {
+  for (const args of [['version'], ['--version'], ['-v']]) {
+    const r = hubCmd(args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout.trim(), /^hub \d+\.\d+\.\d+( \(update [0-9a-f]{7,}, \d{4}-\d{2}-\d{2}\))?$/);
+  }
+});

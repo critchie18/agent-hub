@@ -6,6 +6,7 @@ import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, globalInstructionFiles } from './agents.js';
 import { hubDir } from './config.js';
 import { explain } from './explain.js';
+import { hubVersion } from './version.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
 export function which(cmd, env = process.env, platform = process.platform) {
@@ -121,6 +122,7 @@ export async function runDoctor({
   const jobs = [];
 
   // ---- Hub ----
+  jobs.push((async () => ok('Hub', 'Version', hubVersion().text.replace(/^hub /, '')))());
   jobs.push((async () => {
     const G = 'Hub';
     let plan;
