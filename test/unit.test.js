@@ -613,3 +613,14 @@ test('Claude Code hooks: added once, kept alongside your own, invalid settings l
 test("global rules defer to a project's own knowledge base and tracker", () => {
   assert.match(globalProtocolText(), /Projects with their own system:.*use that for the project's facts, tasks and handoffs/);
 });
+
+test('launch: Windows .cmd programs go through cmd.exe with their arguments quoted, others run directly', async () => {
+  const { launch } = await import('../src/doctor.js');
+  assert.deepEqual(launch('/usr/bin/npm', ['install'], 'linux'), ['/usr/bin/npm', ['install'], {}]);
+  assert.deepEqual(launch('C:\\x\\git.exe', ['pull'], 'win32'), ['C:\\x\\git.exe', ['pull'], {}]);
+  const [file, args, opts] = launch('C:\\Program Files\\nodejs\\npm.cmd', ['install', '--omit=dev', 'a b'], 'win32');
+  assert.match(file, /cmd(\.exe)?$/i);
+  assert.deepEqual(args.slice(0, 3), ['/d', '/s', '/c']);
+  assert.equal(args[3], '""C:\\Program Files\\nodejs\\npm.cmd" install --omit=dev "a b""');
+  assert.equal(opts.windowsVerbatimArguments, true);
+});

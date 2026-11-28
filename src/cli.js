@@ -15,7 +15,7 @@ import { runDoctor, formatDoctor } from './doctor.js';
 import { TOPICS, topicList } from './guides.js';
 import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
-import { which } from './doctor.js';
+import { which, launch } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
 import { linkProject, unlinkProject, pushTasks, syncProject } from './sync.js';
@@ -444,8 +444,8 @@ export async function run(argv, ctx) {
       }
       const sh = (cmd, cmdArgs) => {
         const exe = process.platform === 'win32' && cmd === 'npm' ? 'npm.cmd' : cmd;
-        return execFileSync(exe, cmdArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' && exe.endsWith('.cmd'), timeout: 300000 })
-          .toString();
+        const [file, fileArgs, extra] = launch(exe, cmdArgs);
+        return execFileSync(file, fileArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000, ...extra }).toString();
       };
       print('Checking GitHub for a newer hub...');
       // Differences that are only line endings are discarded; real changes are saved in git's stash.

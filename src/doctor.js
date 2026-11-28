@@ -26,13 +26,24 @@ export function which(cmd, env = process.env, platform = process.platform) {
   return null;
 }
 
+/**
+ * How to start a program. Windows .cmd/.bat launchers (npm.cmd, muse.cmd...) can't be started
+ * directly, and Node warns about passing arguments with shell: true, so run them through
+ * cmd.exe with the command line quoted here. Returns [file, args, extraOptions].
+ */
+export function launch(exe, args, platform = process.platform) {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(exe)) return [exe, args, {}];
+  const q = (a) => (/^[\w.:\\/=@+-]+$/.test(a) ? a : `"${String(a).replace(/"/g, '""')}"`);
+  const line = [exe, ...args].map(q).join(' ');
+  return [process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${line}"`], { windowsVerbatimArguments: true }];
+}
+
 /** Runs a program and returns { code, out } (stdout + stderr). Never throws. */
 export function runCmd(cmd, args, { timeout = 30000 } = {}) {
   return new Promise((resolve) => {
     const exe = which(cmd) || cmd;
-    // .cmd/.bat launchers on Windows must go through the shell.
-    const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
-    execFile(exe, args, { timeout, windowsHide: true, shell, env: process.env, encoding: 'utf8', maxBuffer: 4 << 20 }, (err, stdout, stderr) => {
+    const [file, fileArgs, extra] = launch(exe, args);
+    execFile(file, fileArgs, { timeout, windowsHide: true, env: process.env, encoding: 'utf8', maxBuffer: 4 << 20, ...extra }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
       resolve({ code, out: `${stdout || ''}${stderr || ''}`.trim() });
     });

@@ -1,6 +1,6 @@
 {
   "name": "agent-hub",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "A shared Firestore database that lets several AI coding agents (Claude, Gemini, Grok, Muse...) take turns on the same work: tasks, handoffs, research notes and usage limits.",
   "type": "module",
   "bin": {

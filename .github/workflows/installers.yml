@@ -235,6 +235,16 @@ jobs:
           $doc = hub.cmd doctor | Out-String
           if ($doc -notmatch 'Agent Hub doctor') { throw 'hub doctor missing' }
           exit 0
+      - name: hub update when already up to date prints no Node warnings
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          $ErrorActionPreference = 'Continue'
+          $out = (cmd /c "hub.cmd update 2>&1" | Out-String)
+          Write-Host $out
+          if ($out -notmatch 'already up to date') { throw 'hub update did not say it was up to date' }
+          if ($out -match 'Warning') { throw 'hub update printed a warning' }
+          exit 0
 
   docker-linux:
     name: optional tools (--with-docker --with-glab --with-psql) on fresh ${{ matrix.image }}
