@@ -660,9 +660,8 @@ function Invoke-AgentHubInstall {
     foreach ($r in $script:Results) {
         $color = 'Yellow'
         if ($r.Status -eq 'OK') { $color = 'Green' } elseif ($r.Status -eq 'FAILED') { $color = 'Red' }
-        Write-Host ('  {0,-15} ' -f $r.Name) -NoNewline
-        Write-Host ('{0,-8} ' -f $r.Status) -ForegroundColor $color -NoNewline
-        Write-Host $r.Detail
+        # One Write-Host per row: the log file (Start-Transcript) puts each -NoNewline piece on its own line.
+        Write-Host ('  {0,-15} {1,-8} {2}' -f $r.Name, $r.Status, $r.Detail) -ForegroundColor $color
     }
     Write-Host ''
     if ($script:Failed -gt 0) {
