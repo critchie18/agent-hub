@@ -9,9 +9,9 @@
 #                         (remembered for later runs, so updates leave it out too)
 #   --with-<name>         include a tool again after an earlier --no-<name>
 #   --list-skipped        show which tools you've chosen to leave out, then stop
-#   names: system build-tools ripgrep fd gh gcloud docker node uv claude codex grok
+#   names: system build-tools ripgrep fd gh gcloud docker glab psql node uv claude codex grok
 #          antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
-#   off by default (add with --with-<name>): docker
+#   off by default (add with --with-<name>): docker glab psql (PostgreSQL client)
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
@@ -38,10 +38,10 @@ Options:
   --list-skipped    show which tools you've chosen to leave out, then stop
   --help            this help
 
-Names: system build-tools ripgrep fd gh gcloud docker node uv claude codex grok
-       antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
-       ("agy"/"gemini" = antigravity, "rg" = ripgrep)
-Off by default (add with --with-<name>): docker
+Names: system build-tools ripgrep fd gh gcloud docker glab psql node uv claude codex
+       grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
+       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "gitlab" = glab, "postgres" = psql)
+Off by default (add with --with-<name>): docker glab psql
 
 Example: leave out Muse and Grok, using the default project:
   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) --no-muse --no-grok
@@ -49,9 +49,9 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-VALID_NAMES="system build-tools ripgrep fd gh gcloud docker node uv claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
-DEFAULT_OFF="docker" # installed only if you add --with-<name>
-canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; rg) echo ripgrep ;; *) echo "$1" ;; esac; }
+VALID_NAMES="system build-tools ripgrep fd gh gcloud docker glab psql node uv claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
+DEFAULT_OFF="docker glab psql" # installed only if you add --with-<name>
+canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; rg) echo ripgrep ;; gitlab) echo glab ;; postgres | postgresql) echo psql ;; *) echo "$1" ;; esac; }
 check_name() {
   case " $VALID_NAMES " in *" $1 "*) return 0 ;; esac
   echo "Unknown tool name: '$1'." >&2
@@ -324,6 +324,42 @@ t_docker() { # only with --with-docker
   fi
   hash -r
   have docker
+}
+
+t_glab() { # GitLab CLI (only with --with-glab): latest official package from GitLab's releases
+  local arch ext api url tmp
+  case "$(uname -m)" in x86_64 | amd64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; *) warn "No glab package for $(uname -m)."; return 1 ;; esac
+  case "$PM" in apt) ext=deb ;; dnf) ext=rpm ;; *) warn "Install glab from https://gitlab.com/gitlab-org/cli"; return 1 ;; esac
+  have curl && have jq || { pm_update_once && pm_install curl jq ca-certificates; } || return 1
+  api="https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases/permalink/latest"
+  local release latest
+  release="$(curl -fsSL "$api")" || { warn "Couldn't reach GitLab to find the latest glab."; return 1; }
+  latest="$(printf '%s' "$release" | jq -r '.tag_name // empty' | sed 's/^v//')"
+  url="$(printf '%s' "$release" | jq -r --arg re "linux_${arch}\\.${ext}$" '[.assets.links[] | select(.name | test($re; "i")) | .url][0] // empty')"
+  [ -n "$url" ] || { warn "Couldn't find the latest glab package for linux_${arch}.${ext}."; return 1; }
+  if [ -n "$latest" ] && have glab && glab --version 2>/dev/null | grep -qF " $latest"; then
+    note "glab is already the latest version ($latest)."
+    return 0
+  fi
+  tmp="$(mktemp -d)" && curl -fsSL -o "$tmp/glab.$ext" "$url" || return 1
+  case "$ext" in
+    deb) $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$tmp/glab.deb" ;;
+    rpm) $SUDO dnf install -y -q "$tmp/glab.rpm" ;;
+  esac
+  local rc=$?
+  rm -rf "$tmp"
+  hash -r
+  [ $rc -eq 0 ] && have glab
+}
+
+t_psql() { # PostgreSQL command-line tools (psql), not a server (only with --with-psql)
+  case "$PM" in
+    apt) pm_update_once && pm_install postgresql-client ;;
+    dnf) pm_install postgresql ;;
+    *) have psql || { warn "Please install the PostgreSQL client (psql)."; return 1; } ;;
+  esac
+  hash -r
+  have psql
 }
 
 t_gh() {
@@ -601,6 +637,8 @@ run_tool fd t_fd "fd --version"
 run_tool gh t_gh "gh --version"
 run_tool gcloud t_gcloud "gcloud --version"
 run_tool docker t_docker "docker --version"
+run_tool glab t_glab "glab --version"
+run_tool psql t_psql "psql --version"
 # Everything else installs just for you
 run_tool node t_node "node --version"
 run_tool uv t_uv "uv --version"

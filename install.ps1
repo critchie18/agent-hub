@@ -12,10 +12,10 @@
 #   --list-skipped    show which tools you've chosen to leave out, then stop
 #   --help            show this help
 #   <project-id>      Firebase project (default: agent-hub-rsc)
-#   Names: git node jq gh uv python gcloud curl ripgrep fd pwsh github-desktop docker claude-desktop
+#   Names: git node jq gh uv python gcloud curl ripgrep fd pwsh github-desktop docker glab psql claude-desktop
 #          claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
-#          ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh)
-#   Off by default (add with --with-<name>): docker
+#          ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql)
+#   Off by default (add with --with-<name>): docker glab psql (PostgreSQL command-line tools only)
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
@@ -41,10 +41,10 @@ function Invoke-AgentHubInstall {
     if ($env:AGENT_HUB_PROJECT) { $ProjectId = $env:AGENT_HUB_PROJECT.Trim() }
 
     # ---------- options: --no-<name>, --with-<name>, --list-skipped, --help ----------
-    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'ripgrep', 'fd', 'pwsh', 'github-desktop', 'docker',
+    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'ripgrep', 'fd', 'pwsh', 'github-desktop', 'docker', 'glab', 'psql',
         'claude-desktop', 'claude', 'codex', 'grok', 'antigravity', 'muse', 'claude-plugins', 'agy-plugins', 'hub', 'agent-setup',
         'signin', 'github-signin')
-    $defaultOff = @('docker')   # installed only if you add --with-<name>
+    $defaultOff = @('docker', 'glab', 'psql')   # installed only if you add --with-<name>
     $no = @(); $with = @(); $listOnly = $false; $showHelp = $false; $problem = $null
     foreach ($a in $args) {
         $o = "$a".Trim()
@@ -55,7 +55,7 @@ function Invoke-AgentHubInstall {
         elseif ($o -match '^-') { $problem = "Unknown option: $o (try --help)" }
         elseif ($o) { $ProjectId = $o }
     }
-    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude'; 'rg' = 'ripgrep'; 'powershell' = 'pwsh' }
+    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude'; 'rg' = 'ripgrep'; 'powershell' = 'pwsh'; 'gitlab' = 'glab'; 'postgres' = 'psql'; 'postgresql' = 'psql' }
     $no = @($no | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
     $with = @($with | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
     foreach ($n in ($no + $with)) {
@@ -75,7 +75,7 @@ function Invoke-AgentHubInstall {
         Write-Host '  <project-id>      Firebase project (default: agent-hub-rsc)'
         Write-Host ''
         Write-Host "Names: $($validNames -join ' ')"
-        Write-Host '       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh)'
+        Write-Host '       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql)'
         Write-Host "Off by default (add with --with-<name>): $($defaultOff -join ' ')"
         return
     }
@@ -224,8 +224,9 @@ function Invoke-AgentHubInstall {
     }
 
     # winget: install, or upgrade if already installed.
-    function Invoke-Winget($id) {
+    function Invoke-Winget($id, $override) {
         $common = @('--id', $id, '--exact', '--source', 'winget', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+        if ($override) { $common += @('--override', $override) }
         $listed = (& winget list --id $id --exact --source winget --accept-source-agreements --disable-interactivity 2>$null) | Out-String
         if ($listed -match [regex]::Escape($id)) {
             Write-Note "Already installed; checking for an update..."
@@ -345,6 +346,21 @@ function Invoke-AgentHubInstall {
         Write-Note 'and Windows may ask you to restart.'
         Invoke-Winget 'Docker.DockerDesktop'
     } 'docker'
+    Invoke-Tool 'glab' { Invoke-Winget 'GLab.GLab' } 'glab'
+    Invoke-Tool 'psql' {
+        # The official PostgreSQL installer, with only the command-line tools (psql) - no database server.
+        $ok = $false
+        foreach ($ver in @('18', '17')) {
+            if (Invoke-Winget "PostgreSQL.PostgreSQL.$ver" '--mode unattended --unattendedmodeui none --disable-components server,pgAdmin,stackbuilder') { $ok = $true; break }
+            if ($ver -eq '18') { Write-Note 'Trying PostgreSQL 17 instead...' }
+        }
+        if (-not $ok) { return $false }
+        foreach ($ver in @('18', '17')) {
+            $bin = Join-Path $env:ProgramFiles "PostgreSQL\$ver\bin"
+            if (Test-Path (Join-Path $bin 'psql.exe')) { Add-UserPath $bin; break }
+        }
+        Find-Program 'psql'
+    } 'psql'
 
     # ---------- AI apps and coding agents ----------
     Invoke-Tool 'claude-desktop' { Invoke-Winget 'Anthropic.Claude' }

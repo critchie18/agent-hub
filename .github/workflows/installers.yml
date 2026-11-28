@@ -127,7 +127,7 @@ jobs:
         run: |
           set -e
           bash install.sh --help | grep -q -- '--no-<name>'
-          bash install.sh --list-skipped | grep -qx "Off unless you add them: docker (use --with-<name>)"   # docker is off by default
+          bash install.sh --list-skipped | grep -qx "Off unless you add them: docker glab psql (use --with-<name>)"   # off by default
           [ "$(bash install.sh --no-muse --no-gemini --list-skipped | head -1)" = "Left out: muse antigravity" ]
           [ "$(bash install.sh --list-skipped | head -1)" = "Left out: muse antigravity" ]          # remembered
           [ "$(bash install.sh --with-muse --list-skipped | head -1)" = "Left out: antigravity" ]   # --with- undoes it
@@ -218,7 +218,7 @@ jobs:
           exit 0
 
   docker-linux:
-    name: --with-docker on fresh ${{ matrix.image }}
+    name: optional tools (--with-docker --with-glab --with-psql) on fresh ${{ matrix.image }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     container: ${{ matrix.image }}
@@ -231,14 +231,14 @@ jobs:
         run: |
           if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y git; else dnf install -y git; fi
       - uses: actions/checkout@v4
-      - name: Install Docker only
+      - name: Install only the optional tools
         shell: bash
         env:
           AGENT_HUB_ALLOW_ROOT: '1'
           AGENT_HUB_SKIP_LOGIN: '1'
           AGENT_HUB_STRICT: '1'
           AGENT_HUB_SKIP: system,build-tools,ripgrep,fd,gh,gcloud,node,uv,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
-        run: bash install.sh --with-docker && docker --version
+        run: bash install.sh --with-docker --with-glab --with-psql && docker --version && glab --version && psql --version
 
   docker-windows:
     name: --with-docker on Windows (Docker Desktop may refuse Windows Server; informational)
@@ -254,6 +254,28 @@ jobs:
           AGENT_HUB_STRICT: '1'
           AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
         run: powershell -ExecutionPolicy Bypass -File .\install.ps1 --with-docker
+
+  optional-windows:
+    name: optional tools (--with-glab --with-psql) on Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install only glab and psql
+        shell: powershell
+        env:
+          AGENT_HUB_SKIP_LOGIN: '1'
+          AGENT_HUB_STRICT: '1'
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
+        run: powershell -ExecutionPolicy Bypass -File .\install.ps1 --with-glab --with-psql
+      - name: A new window finds glab and psql
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          glab --version
+          psql --version
+          if (Test-Path "$env:ProgramFiles\PostgreSQL\*\bin\postgres.exe") { throw 'a PostgreSQL server was installed; only the command-line tools were wanted' }
+          exit 0
 
   linux-user:
     name: install.sh on Ubuntu (normal user with sudo)
