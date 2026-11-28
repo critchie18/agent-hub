@@ -68,7 +68,7 @@ jobs:
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $doc = hub.cmd doctor | Out-String
           Write-Host $doc
-          foreach ($app in 'Claude Code','OpenAI Codex','Grok Build','Google Antigravity','Meta Muse Code','Cloudflare \(cf\)') {
+          foreach ($app in 'Claude Code','OpenAI Codex','Grok Build','Google Antigravity','Meta Muse Code','Cloudflare (cf)') {
             if ($doc -notmatch ([regex]::Escape($app) + '[^\r\n]*: not signed in')) { throw "doctor didn't report '$app' as not signed in" }
           }
           if ($doc -notmatch 'Hub rules in every folder: 4 of 4') { throw 'doctor: rules check wrong' }
