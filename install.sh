@@ -107,7 +107,10 @@ if [ "$(node_major)" -lt 20 ]; then
   set -eu
   hash -r
 fi
-[ "$(node_major)" -ge 20 ] || die "Node.js 20+ still isn't available. Close this terminal, open a new one, and run the script again."
+if [ "$(node_major)" -lt 20 ]; then
+  note "Details: node is '$(command -v node || echo missing)'; it says: $(node --version 2>&1 | head -3 || true)"
+  die "Node.js 20+ still isn't available. Close this terminal, open a new one, and run the script again."
+fi
 ok "Node.js $(node --version)"
 
 # ---------- 3. Google Cloud CLI ----------
