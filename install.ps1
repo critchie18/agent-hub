@@ -260,7 +260,7 @@ function Invoke-AgentHubInstall {
         if (-not $transcribing) { return }
         Write-Host ''
         Write-Note "A copy of everything above is saved in: $logFile"
-        try { Set-Clipboard -Value $logFile; Write-Note '(That location is on your clipboard: paste it into a file-upload box to find the file.)' } catch { }
+        Write-Note 'To share it, upload that file.'
         try { Stop-Transcript | Out-Null } catch { }
     }
     Write-Host ("Agent Hub installer log: {0:yyyy-MM-dd HH:mm:ss}, Windows {1}, PowerShell {2}, options: {3}" -f (Get-Date), [Environment]::OSVersion.Version, $PSVersionTable.PSVersion, $(if ($args.Count) { $args -join ' ' } else { 'none' }))
