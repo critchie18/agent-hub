@@ -624,3 +624,22 @@ test('launch: Windows .cmd programs go through cmd.exe with their arguments quot
   assert.equal(args[3], '""C:\\Program Files\\nodejs\\npm.cmd" install --omit=dev "a b""');
   assert.equal(opts.windowsVerbatimArguments, true);
 });
+
+test('doctor: an app installed where this window can\'t see it is reported as that, not as "not installed"', async () => {
+  const { findOffPath } = await import('../src/doctor.js');
+  const home = tmp('doc-home-');
+  fs.mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.local', 'bin', 'agy'), '');
+  assert.equal(findOffPath('agy', { home, env: {}, platform: 'linux' }), path.join(home, '.local', 'bin'));
+  assert.equal(findOffPath('muse', { home, env: {}, platform: 'linux' }), null);
+  const local = path.join(home, 'AppData', 'Local');
+  fs.mkdirSync(path.join(local, 'Programs', 'muse'), { recursive: true });
+  fs.writeFileSync(path.join(local, 'Programs', 'muse', 'muse.cmd'), '');
+  assert.equal(findOffPath('muse', { home, env: { LOCALAPPDATA: local }, platform: 'win32' }), path.join(local, 'Programs', 'muse'));
+
+  const checks = await runDoctor({ run: fakeRun([]), has: (c) => !['agy', 'muse'].includes(c), offPath: (c) => (c === 'agy' ? '/home/me/.local/bin' : null),
+    env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p' });
+  const by = (label) => checks.find((c) => c.label.startsWith(label));
+  assert.match(by('Google Antigravity').detail, /installed in \/home\/me\/\.local\/bin, but this window can't find the "agy" command/);
+  assert.equal(by('Meta Muse Code').detail, 'not installed');
+});

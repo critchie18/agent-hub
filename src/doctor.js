@@ -38,6 +38,30 @@ export function launch(exe, args, platform = process.platform) {
   return [process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${line}"`], { windowsVerbatimArguments: true }];
 }
 
+/**
+ * Where vendor installers put their commands when PATH doesn't (yet) include them.
+ * Returns the folder holding `cmd`, or null.
+ */
+export function findOffPath(cmd, { home = os.homedir(), env = process.env, platform = process.platform } = {}) {
+  const win = platform === 'win32';
+  const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const dirs = win
+    ? [path.join(home, '.local', 'bin'), path.join(home, `.${cmd}`, 'bin'), path.join(local, 'Programs', cmd), path.join(local, 'Programs', cmd, 'bin'),
+      path.join(local, cmd, 'bin'), path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'npm')]
+    : [path.join(home, '.local', 'bin'), path.join(home, 'bin'), path.join(home, `.${cmd}`, 'bin'), path.join(home, `.${cmd}`)];
+  const exts = win ? ['.exe', '.cmd', '.bat'] : [''];
+  for (const d of dirs) {
+    for (const e of exts) {
+      try {
+        if (fs.statSync(path.join(d, cmd + e)).isFile()) return d;
+      } catch {
+        // not here
+      }
+    }
+  }
+  return null;
+}
+
 /** Runs a program and returns { code, out } (stdout + stderr). Never throws. */
 export function runCmd(cmd, args, { timeout = 30000 } = {}) {
   return new Promise((resolve) => {
@@ -128,6 +152,7 @@ export async function runDoctor({
   cwd = process.cwd(),
   pingHub = null, // async () => projectId ; throws on failure
   project = path.basename(cwd),
+  offPath = (cmd) => findOffPath(cmd, { home, env }),
 } = {}) {
   const leftOut = leftOutByChoice(env);
   const jobs = [];
@@ -186,9 +211,15 @@ export async function runDoctor({
     jobs.push((async () => {
       const G = 'AI apps';
       if (!has(app.cmd)) {
-        return leftOut.includes(app.key)
-          ? info(G, app.name, 'left out (your choice)')
-          : fix(G, app.name, 'not installed', 'run the Agent Hub installer again');
+        if (leftOut.includes(app.key)) return info(G, app.name, 'left out (your choice)');
+        const dir = offPath(app.cmd);
+        if (dir) {
+          return fix(G, app.name, `installed in ${dir}, but this window can't find the "${app.cmd}" command`,
+            process.platform === 'win32'
+              ? 'close this window and open a new one; if it still happens, run the Agent Hub installer again (it adds the folder to your PATH)'
+              : `open a new terminal; if it still happens, run the Agent Hub installer again, or add this line to ~/.bashrc:  export PATH="${dir}:$PATH"`);
+        }
+        return fix(G, app.name, 'not installed', 'run the Agent Hub installer again');
       }
       const [v, s] = await Promise.all([run(app.cmd, ['--version'], { timeout: 15000 }), app.signedIn(run)]);
       const ver = firstLine(v.out).replace(/^.*?(\d+\.\d+[\w.\-+]*).*$/, '$1');
