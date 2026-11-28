@@ -50,7 +50,11 @@ jobs:
           if ($help -notmatch 'hub start --agent') { throw 'hub help did not work' }
           python --version
           $plugins = claude.exe plugin list --json | Out-String
-          foreach ($id in 'codex@openai-codex','grok-build@xai-grok-build','second-opinion@trailofbits') { if ($plugins -notmatch [regex]::Escape($id)) { throw "Claude Code plugin missing: $id" } else { Write-Host "plugin   $id" } }
+          foreach ($id in 'codex@openai-codex','grok-build@xai-grok-build','second-opinion@trailofbits','conductor@conductor') { if ($plugins -notmatch [regex]::Escape($id)) { throw "Claude Code plugin missing: $id" } else { Write-Host "plugin   $id" } }
+          agy.exe plugins --help
+          $agyList = agy.exe plugins list | Out-String
+          Write-Host $agyList
+          if ($agyList -notmatch 'conductor') { throw 'Antigravity plugin missing: conductor' }
           exit 0
 
   linux-user:
@@ -70,7 +74,7 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done'
+          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor'
 
   linux-fresh:
     name: install.sh on fresh ${{ matrix.image }}
@@ -102,4 +106,4 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done'
+          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor'

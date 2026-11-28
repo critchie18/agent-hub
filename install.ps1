@@ -7,12 +7,13 @@
 #   $env:AGENT_HUB_PROJECT = "agent-hub-rsc"      # Firebase project (this is the default)
 #   $env:AGENT_HUB_SKIP    = "grok,muse"          # leave some tools out. Names:
 #       git node jq gh uv python gcloud claude-desktop claude codex grok antigravity muse
-#       claude-plugins hub signin
+#       claude-plugins agy-plugins hub signin
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
 #        (curl is built into Windows), the hub command, and Claude Code review plugins:
-#        OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion.
+#        OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion, and
+#        Google's Conductor (also installed into Antigravity).
 #
 # Run it again any time to update everything. One tool failing doesn't stop the
 # others; a summary at the end lists what worked. Windows may ask "Do you want to
@@ -226,7 +227,8 @@ function Invoke-AgentHubInstall {
     $ccPlugins = @(
         @{ Source = 'openai/codex-plugin-cc'; Market = 'openai-codex'; Id = 'codex@openai-codex' },             # OpenAI (official): /codex:review
         @{ Source = 'xai-org/grok-build-plugin-cc'; Market = 'xai-grok-build'; Id = 'grok-build@xai-grok-build' }, # xAI (official): /grok-build:review
-        @{ Source = 'trailofbits/skills'; Market = 'trailofbits'; Id = 'second-opinion@trailofbits' }          # Trail of Bits: Codex or Antigravity reviews
+        @{ Source = 'trailofbits/skills'; Market = 'trailofbits'; Id = 'second-opinion@trailofbits' },         # Trail of Bits: Codex or Antigravity reviews
+        @{ Source = 'gemini-cli-extensions/conductor'; Market = 'conductor'; Id = 'conductor@conductor' }      # Google: Conductor spec/plan/implement/review
     )
     Invoke-Tool 'claude-plugins' {
         $claude = Get-Program 'claude'
@@ -240,6 +242,29 @@ function Invoke-AgentHubInstall {
             & $claude plugin install $pl.Id | Out-Host
             if ($LASTEXITCODE -ne 0) { $allOk = $false; continue }
             & $claude plugin update $pl.Id | Out-Host
+        }
+        return $allOk
+    }
+
+    # ---------- Antigravity CLI plugins ----------
+    $agyPlugins = @(
+        @{ Name = 'conductor'; Url = 'https://github.com/gemini-cli-extensions/conductor' }   # Google: Conductor
+    )
+    Invoke-Tool 'agy-plugins' {
+        $agy = Get-Program 'agy'
+        if (-not $agy) { Write-Warn 'Needs the Antigravity CLI first (open a new window and run this again).'; return $false }
+        $allOk = $true
+        foreach ($pl in $agyPlugins) {
+            Write-Note "Antigravity plugin $($pl.Name)"
+            $listed = (& $agy plugins list 2>$null) | Out-String
+            if ($listed -match ('\b' + [regex]::Escape($pl.Name) + '\b')) {
+                # Update: agy's updater if it has one, otherwise reinstall from the latest source.
+                & $agy plugins update $pl.Name | Out-Host
+                if ($LASTEXITCODE -eq 0) { continue }
+                & $agy plugins uninstall $pl.Name 2>$null | Out-Host
+            }
+            & $agy plugins install $pl.Url | Out-Host
+            if ($LASTEXITCODE -ne 0) { $allOk = $false }
         }
         return $allOk
     }
@@ -310,6 +335,7 @@ function Invoke-AgentHubInstall {
     Write-Note 'Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse (and the Claude app).'
     Write-Note 'Reviews in Claude Code: /codex:review (run /codex:setup once first), /grok-build:review,'
     Write-Note 'and /second-opinion:second-opinion for Codex or Antigravity.'
+    Write-Note 'Planning with Conductor (Claude Code or Antigravity): /conductor:conductor-setup once per project.'
     Write-Note 'To turn the hub on for a project, run this in the project''s folder:  hub setup-project'
 
     if ($Strict -and $script:Failed -gt 0) { throw "$($script:Failed) item(s) failed" }

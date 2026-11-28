@@ -7,12 +7,13 @@
 #   [project-id]          Firebase project (default: agent-hub-rsc)
 #   --skip=a,b            leave out some tools, e.g. --skip=grok,muse
 #                         names: system gh gcloud node uv claude codex grok antigravity muse
-#                                claude-plugins hub signin
+#                                claude-plugins agy-plugins hub signin
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
 #        Google Antigravity CLI, Meta Muse Code, the hub command, and Claude Code review
-#        plugins: OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion.
+#        plugins: OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion,
+#        and Google's Conductor (also installed into Antigravity).
 #
 # Run it again any time to update everything. One tool failing doesn't stop
 # the others; a summary at the end lists what worked.
@@ -266,6 +267,7 @@ CC_PLUGINS=(
   "openai/codex-plugin-cc|openai-codex|codex@openai-codex"         # OpenAI (official): /codex:review
   "xai-org/grok-build-plugin-cc|xai-grok-build|grok-build@xai-grok-build" # xAI (official): /grok-build:review
   "trailofbits/skills|trailofbits|second-opinion@trailofbits"      # Trail of Bits: reviews by Codex or Antigravity
+  "gemini-cli-extensions/conductor|conductor|conductor@conductor"  # Google: Conductor spec -> plan -> implement -> review
 )
 t_plugins() {
   have claude || { warn "Needs Claude Code first."; return 1; }
@@ -283,8 +285,29 @@ t_plugins() {
   return $rc
 }
 plugins_installed() {
-  claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="codex@openai-codex" or .id=="grok-build@xai-grok-build" or .id=="second-opinion@trailofbits") | "\(.id | split("@")[0]) \(.version)"] | join(", ")'
+  claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="codex@openai-codex" or .id=="grok-build@xai-grok-build" or .id=="second-opinion@trailofbits" or .id=="conductor@conductor") | "\(.id | split("@")[0]) \(.version)"] | join(", ")'
 }
+
+# Antigravity CLI plugins: name | source
+AGY_PLUGINS=(
+  "conductor|https://github.com/gemini-cli-extensions/conductor" # Google: Conductor
+)
+t_agy_plugins() {
+  have agy || { warn "Needs the Antigravity CLI first."; return 1; }
+  local entry name url rc=0
+  for entry in "${AGY_PLUGINS[@]}"; do
+    IFS='|' read -r name url <<<"$entry"
+    note "Antigravity plugin $name"
+    if agy plugins list </dev/null 2>/dev/null | grep -qiw "$name"; then
+      # Update: use agy's updater if it has one, otherwise reinstall from the latest source.
+      if agy plugins update "$name" </dev/null; then continue; fi
+      agy plugins uninstall "$name" </dev/null >/dev/null 2>&1 || true
+    fi
+    agy plugins install "$url" </dev/null || rc=1
+  done
+  return $rc
+}
+agy_plugins_installed() { agy plugins list </dev/null 2>/dev/null | grep -i conductor | head -1 | tr -s ' '; }
 
 t_hub() {
   have npm || { warn "Needs Node.js first."; return 1; }
@@ -344,6 +367,7 @@ run_tool grok t_grok "grok --version"
 run_tool antigravity t_antigravity "agy --version"
 run_tool muse t_muse "muse --version"
 run_tool claude-plugins t_plugins plugins_installed
+run_tool agy-plugins t_agy_plugins agy_plugins_installed
 run_tool hub t_hub "command -v hub"
 if [ "$SKIP_LOGIN" = 1 ]; then record signin skipped "AGENT_HUB_SKIP_LOGIN=1"; else run_tool signin t_signin; fi
 
@@ -364,6 +388,7 @@ note "Open a NEW terminal so it finds all the new commands."
 note "Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse."
 note "Reviews in Claude Code: /codex:review (run /codex:setup once first), /grok-build:review,"
 note "and /second-opinion:second-opinion for Codex or Antigravity."
+note "Planning with Conductor (Claude Code or Antigravity): /conductor:conductor-setup once per project."
 note "To turn the hub on for a project, run this in the project's folder:  hub setup-project"
 if [ "$STRICT" = 1 ] && [ "$FAILED" -gt 0 ]; then exit 1; fi
 exit 0
