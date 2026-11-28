@@ -168,12 +168,12 @@ test('real command: full help text arrives through a pipe, exit code 0', () => {
   assert.match(r.stdout, /Agent names: claude, antigravity, codex, grok, muse/); // last line: nothing cut off
 });
 
-test('real command: missing key gives a plain message and exit code 1', () => {
+test('real command: not set up gives a plain message and exit code 1', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-home-'));
   const r = hubCmd(['status'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' });
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /No database key found/);
-  assert.match(r.stderr, /hub init --key/);
+  assert.match(r.stderr, /isn't connected to the hub database yet/);
+  assert.match(r.stderr, /hub init <your-firebase-project-id>/);
 });
 
 test('real command: setup-project writes the rule files', () => {
@@ -195,4 +195,95 @@ test('expandHome handles ~, quotes and relative paths', () => {
   assert.equal(expandHome('"~/k.json"'), path.join(os.homedir(), 'k.json'));
   assert.equal(expandHome('k.json', os.tmpdir()), path.join(os.tmpdir(), 'k.json'));
   if (process.platform === 'win32') assert.equal(expandHome('~\\k.json'), path.join(os.homedir(), 'k.json'));
+});
+
+// ---- Connecting: Google sign-in (no key file) or a key file ----
+import { connectionPlan, checkGoogleLogin } from '../src/db.js';
+import { googleLoginPath, writeConfig } from '../src/config.js';
+
+function withEnv(vars, fn) {
+  const saved = {};
+  for (const k of Object.keys(vars)) {
+    saved[k] = process.env[k];
+    if (vars[k] === undefined) delete process.env[k];
+    else process.env[k] = vars[k];
+  }
+  try {
+    return fn();
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+}
+
+const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), name));
+const NO_ENV = { FIRESTORE_EMULATOR_HOST: undefined, HUB_CREDENTIALS: undefined, GOOGLE_APPLICATION_CREDENTIALS: undefined };
+
+test('connectionPlan: not set up -> tells you to run hub init <project-id>', () => {
+  withEnv({ ...NO_ENV, HUB_HOME: tmp('hub-plan-') }, () => {
+    assert.throws(() => connectionPlan(), /hub init <your-firebase-project-id>/);
+  });
+});
+
+test('connectionPlan: google sign-in mode after hub init <project-id>', () => {
+  withEnv({ ...NO_ENV, HUB_HOME: tmp('hub-plan-') }, () => {
+    writeConfig({ auth: 'google-login', projectId: 'agent-hub-rsc' });
+    assert.deepEqual(connectionPlan(), { mode: 'google-login', projectId: 'agent-hub-rsc' });
+  });
+});
+
+test('connectionPlan: key mode when a key was saved', () => {
+  const home = tmp('hub-plan-');
+  withEnv({ ...NO_ENV, HUB_HOME: home }, () => {
+    const key = { type: 'service_account', project_id: 'p1', private_key: 'k', client_email: 'e' };
+    fs.writeFileSync(path.join(home, 'service-account.json'), JSON.stringify(key));
+    const plan = connectionPlan();
+    assert.equal(plan.mode, 'key');
+    assert.equal(plan.projectId, 'p1');
+    // switching to sign-in mode later wins over the old key
+    writeConfig({ auth: 'google-login', projectId: 'agent-hub-rsc' });
+    assert.equal(connectionPlan().mode, 'google-login');
+  });
+});
+
+test('googleLoginPath: gcloud\'s standard location on each system', () => {
+  withEnv({ GOOGLE_APPLICATION_CREDENTIALS: undefined, CLOUDSDK_CONFIG: undefined }, () => {
+    const p = googleLoginPath();
+    if (process.platform === 'win32') assert.match(p, /AppData\\Roaming\\gcloud\\application_default_credentials\.json$/i);
+    else assert.equal(p, path.join(os.homedir(), '.config', 'gcloud', 'application_default_credentials.json'));
+  });
+  withEnv({ GOOGLE_APPLICATION_CREDENTIALS: undefined, CLOUDSDK_CONFIG: '/custom/gcloud' }, () => {
+    assert.equal(googleLoginPath(), path.join('/custom/gcloud', 'application_default_credentials.json'));
+  });
+});
+
+test('checkGoogleLogin: not signed in / no quota project / ready', () => {
+  const dir = tmp('gcloud-');
+  withEnv({ GOOGLE_APPLICATION_CREDENTIALS: undefined, CLOUDSDK_CONFIG: dir }, () => {
+    assert.throws(() => checkGoogleLogin('agent-hub-rsc'), (e) =>
+      /not signed in/.test(e.message) &&
+      e.message.includes('gcloud auth application-default login') &&
+      e.message.includes('set-quota-project agent-hub-rsc'));
+    const file = path.join(dir, 'application_default_credentials.json');
+    fs.writeFileSync(file, JSON.stringify({ type: 'authorized_user', client_id: 'x', client_secret: 'y', refresh_token: 'z' }));
+    assert.throws(() => checkGoogleLogin('agent-hub-rsc'), /set-quota-project agent-hub-rsc/);
+    fs.writeFileSync(file, JSON.stringify({ type: 'authorized_user', client_id: 'x', client_secret: 'y', refresh_token: 'z', quota_project_id: 'agent-hub-rsc' }));
+    assert.equal(checkGoogleLogin('agent-hub-rsc').quotaProject, 'agent-hub-rsc');
+  });
+});
+
+test('real command: hub init <project-id> before signing in explains the gcloud steps', () => {
+  const r = hubCmd(['init', 'agent-hub-rsc'], { HUB_HOME: tmp('hub-home-'), CLOUDSDK_CONFIG: tmp('gcloud-'), GOOGLE_APPLICATION_CREDENTIALS: '' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /gcloud auth application-default login/);
+  assert.match(r.stderr, /set-quota-project agent-hub-rsc/);
+  assert.match(r.stderr, /cloud\.google\.com\/sdk\/docs\/install/);
+});
+
+test('real command: hub init rejects something that is not a project ID', () => {
+  const r = hubCmd(['init', 'My Project!'], { HUB_HOME: tmp('hub-home-') });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /doesn't look like a Firebase project ID/);
 });

@@ -7,8 +7,8 @@ import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject } from './project.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
-import { defaultKeyPath, hubDir, credentialsPath } from './config.js';
-import { readKey } from './db.js';
+import { defaultKeyPath, hubDir, writeConfig } from './config.js';
+import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -37,7 +37,9 @@ Usage limits:
 Overview and setup:
   hub status                                   everything about this project
   hub last                                     recent handoffs here
-  hub init --key <downloaded-key.json>         connect this computer to the database
+  hub init <firebase-project-id>               connect this computer using your Google sign-in
+  hub init --key <downloaded-key.json>         ...or using a downloaded key file
+  hub init                                     test the connection
   hub setup-project                            add the hub rules to this folder for every agent
   hub protocol [--agent <name>]                print the rules agents follow
 
@@ -203,8 +205,10 @@ export async function run(argv, ctx) {
     }
 
     case 'init': {
-      const target = defaultKeyPath();
+      const notes = [];
       if (values.key) {
+        // Key file (for Google accounts that allow downloading keys)
+        const target = defaultKeyPath();
         const src = expandHome(values.key, cwd);
         readKey(src); // validates before copying
         fs.mkdirSync(hubDir(), { recursive: true, mode: 0o700 });
@@ -214,17 +218,33 @@ export async function run(argv, ctx) {
         } catch {
           // Windows: permissions are handled differently
         }
+        writeConfig({ auth: 'key' });
+        notes.push(`Key saved to ${target}. You can delete the downloaded copy.`);
+      } else if (args[0]) {
+        // Your own Google sign-in (no key file)
+        const projectId = String(args[0]).trim();
+        if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(projectId)) {
+          throw new HubError(
+            `"${projectId}" doesn't look like a Firebase project ID. It's shown in the Firebase console ` +
+              'under Project settings (lowercase, e.g. agent-hub-rsc).'
+          );
+        }
+        if (!process.env.FIRESTORE_EMULATOR_HOST) checkGoogleLogin(projectId);
+        writeConfig({ auth: 'google-login', projectId });
+        notes.push('Signed in with your Google account (no key file needed).');
       }
-      const keyFile = values.key ? target : credentialsPath();
-      const projectId = process.env.FIRESTORE_EMULATOR_HOST ? '(local emulator)' : readKey(keyFile).project_id;
+      const plan = connectionPlan();
+      if (plan.mode === 'key' && !values.key) notes.push(`Using key at ${plan.keyFile}.`);
+      if (plan.mode === 'google-login' && !args[0]) notes.push('Using your Google sign-in.');
       await hub().ping();
+      const projectId = plan.mode === 'emulator' ? '(local emulator)' : plan.projectId;
       const lines = [
         `Connected to the database in Firebase project "${projectId}".`,
-        values.key ? `Key saved to ${target}. You can delete the downloaded copy.` : `Using key at ${keyFile}.`,
+        ...notes,
         '',
         'Next: in each project folder, run  hub setup-project',
       ];
-      return emit({ ok: true, projectId, keyFile }, lines.join('\n'));
+      return emit({ ok: true, projectId, mode: plan.mode }, lines.join('\n'));
     }
 
     case 'start': {

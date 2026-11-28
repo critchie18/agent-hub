@@ -15,31 +15,57 @@ They share one database (Google Firestore) through a small command called `hub`.
 
 If an AI gets cut off mid-task without handing off, its task is released automatically after 6 hours and any other AI can take it over.
 
-## One-time setup (about 15 minutes)
+## One-time setup (about 20 minutes)
 
-### 1. Create the database (in your web browser)
+`hub` connects with **your own Google account**, the same way you sign in to Google in a browser. There's no key file to download, store or leak. (This also works for Google Workspace and organization accounts, which block key files.)
+
+### 1. Create the database (once, in your web browser)
 
 1. Go to https://console.firebase.google.com and sign in with your Google account.
 2. Click **Create a project** (or **Add project**), name it `agent-hub`, and click through. You can turn Google Analytics off.
 3. In the left menu, open **Databases & Storage** (in some versions it's under **Build**) > **Firestore Database** > **Create database**.
    - Edition: **Standard**.
    - Location: the one closest to you (for example `nam5` for the US). This can't be changed later.
-   - Rules: **Start in production mode**. This locks the data so only the `hub` command can read it.
-4. Click the gear icon next to **Project overview** > **Project settings** > **Service accounts** > **Generate new private key** > **Generate key**. This downloads a `.json` file to your computer.
-
-> That file is the key to your database. Don't email it, share it or upload it anywhere. The `hub` command keeps its own copy in a private folder on your computer.
+   - Rules: **Start in production mode**. This locks the data so only `hub` (signed in as you) can read it.
+4. Find your **project ID**: click the gear icon next to **Project overview** > **Project settings**. It's on the **General** tab, and looks like `agent-hub-rsc`. You'll type it in step 4 below.
 
 Firestore's free tier covers this easily: 50,000 reads and 20,000 saves a day. Without a payment method on the project, it can't charge you. If you ever went over the limit, it would just pause until the next day.
 
-### 2. Install the `hub` command (on your computer)
+### 2. Install the tools (on each computer)
 
-Works on **Windows, Linux and Mac**. You need:
-- **Node.js 20 or newer.** To check, open a terminal (on Windows: PowerShell) and type `node --version`. If you need to install it, get the LTS version from https://nodejs.org.
-- **Git.** Check with `git --version`. Windows: https://git-scm.com/download/win. Linux: install the `git` package, for example `sudo apt install git`.
+Works on **Windows, Linux and Mac**. You need three programs. To check whether you already have each one, open a terminal (on Windows: PowerShell) and type the command shown:
 
-The easiest route is to have one of your AIs do the install. Open Claude Code, Antigravity CLI, Codex, Grok Build or Muse Code in any folder and paste:
+| Program | Check | Get it |
+|---|---|---|
+| **Node.js** 20 or newer | `node --version` | https://nodejs.org (the LTS version) |
+| **Git** | `git --version` | Windows: https://git-scm.com/download/win. Linux: e.g. `sudo apt install git` |
+| **Google Cloud CLI** | `gcloud --version` | https://cloud.google.com/sdk/docs/install. Windows has a normal installer; Linux and Mac have step-by-step instructions on that page. |
 
-> Install Agent Hub for me: clone the GitHub repository critchie18/agent-hub into my home folder, run `npm install` and then `npm install -g .` inside it, then run `hub init --key <path to the key file I downloaded>` and tell me whether it connected. If anything fails, fix it and explain what you did in plain words.
+After installing, close the terminal and open a new one so it finds the new programs.
+
+### 3. Sign in to Google (on each computer)
+
+Run these one at a time. Use your own project ID in the second one:
+
+```bash
+gcloud auth application-default login
+```
+
+This opens your browser. Sign in with the **same Google account** that owns the Firebase project, and click **Allow**. (On a Linux computer without a browser, add `--no-browser` and follow the instructions it prints.)
+
+```bash
+gcloud auth application-default set-quota-project agent-hub-rsc
+```
+
+This tells Google which project the database usage belongs to. It's still free.
+
+If `hub` ever says Google didn't accept the sign-in (work and school accounts sometimes expire sign-ins), just run the first command again.
+
+### 4. Install the `hub` command and connect (on each computer)
+
+The easiest route is to have one of your AIs do it. Open Claude Code, Antigravity CLI, Codex, Grok Build or Muse Code in any folder and paste (with your project ID):
+
+> Install Agent Hub for me: clone the GitHub repository critchie18/agent-hub into my home folder, run `npm install` and then `npm install -g .` inside it, then run `hub init agent-hub-rsc` and tell me whether it connected. If anything fails, fix it and explain what you did in plain words.
 
 To do it yourself, run these one at a time. They work the same in PowerShell (Windows) and in a Linux or Mac terminal:
 
@@ -59,19 +85,19 @@ npm install
 npm install -g .
 ```
 ```bash
-hub init --key ~/Downloads/agent-hub-firebase-adminsdk-xxxxx.json
+hub init agent-hub-rsc
 ```
 
-(Use the real name of the file you downloaded.) You should see `Connected to the database...`. You can then delete the downloaded file.
+You should see `Connected to the database in Firebase project "agent-hub-rsc"`.
 
 Keep the `agent-hub` folder in your home folder. The `hub` command runs from it, and updating later is just `git pull` inside it.
 
 **If something goes wrong:**
-- **Windows: "running scripts is disabled on this system"** when you type `hub`. Run this once in PowerShell, then try again:
+- **Windows: "running scripts is disabled on this system"** when you type `hub` or `gcloud`. Run this once in PowerShell, then try again:
   ```powershell
   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
   ```
-- **Windows: "hub is not recognized".** Close the terminal and open a new one, so it picks up the newly installed command.
+- **"hub is not recognized" / "command not found".** Close the terminal and open a new one, so it picks up the newly installed command.
 - **Linux: "EACCES: permission denied"** during `npm install -g .`. Your Node.js came from the system package manager. Run these once, open a new terminal, and run `npm install -g .` again:
   ```bash
   npm config set prefix ~/.local
@@ -79,10 +105,11 @@ Keep the `agent-hub` folder in your home folder. The `hub` command runs from it,
   ```bash
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
   ```
+- **"The database refused access".** Make sure you signed in (step 3) with the Google account that owns the Firebase project.
 
-Where things live: the key is copied to `~/.agent-hub/service-account.json` (on Windows `C:\Users\<you>\.agent-hub\service-account.json`). Use the same key on every computer you install on.
+**Using a key file instead.** If your Google account allows downloading keys (Project settings > Service accounts > Generate new private key), you can skip the Google Cloud CLI and step 3, and run `hub init --key <downloaded-file.json>` instead.
 
-### 3. Turn it on for a project
+### 5. Turn it on for a project
 
 In each project folder, run:
 
@@ -142,7 +169,7 @@ Search everyone's research notes.
 - **Projects** are named after the folder you're in, so `~/code/my-app` is the project `my-app`. Use `--project <name>` to pick one explicitly, for example for research that isn't tied to a folder.
 - **Research notes** are shared across all projects, so `hub search` finds a note no matter which project it was saved from.
 - **Running several AIs at once** is safe for tasks, but two AIs shouldn't edit the same files at the same time. Give them different projects or different tasks.
-- **Several computers:** run step 2 on each one, using the same key. Everything is shared through the database.
+- **Several computers:** do steps 2 to 4 on each one, signing in with the same Google account. Everything is shared through the database.
 - **Settings** (optional, set as environment variables): `HUB_AGENT` sets a default agent name. `HUB_STALE_HOURS` changes when abandoned tasks are released (default 6). `HUB_PROJECT` sets a default project.
 
 ## For developers

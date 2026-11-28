@@ -1,5 +1,5 @@
 rules_version = '2';
-// Only the hub command (which uses a private server key) may read or write.
+// Only the hub command, signed in as a project owner (or with a server key), may read or write.
 // Nobody can reach the data from a browser or app.
 service cloud.firestore {
   match /databases/{database}/documents {
