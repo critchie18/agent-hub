@@ -611,3 +611,46 @@ test('knowledge: confidence and evidence, decisions amended or reversed, finding
   assert.match(await cli('show', q.id), /Answer \(user\): Stripe  \[settled by n-/);
   await assert.rejects(cli('note', 'answer', q.id), /What's the answer\?/);
 });
+
+test('Claude Code hooks: memory at session start; one reminder before stopping with a task claimed', { skip }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubhook-'));
+  const prev = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const h = hub();
+    const out = [];
+    const hook = async (kind, input) => {
+      out.length = 0;
+      await run(['hook', kind], { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: JSON.stringify(input) });
+      return out.join('\n');
+    };
+    const dir = path.join(home, 'webapp');
+    fs.mkdirSync(dir);
+    assert.equal(await hook('session-start', { cwd: dir }), '', 'not a hub project: nothing');
+    const t = await h.addTask({ title: 'Checkout page', project: 'webapp' });
+    await h.addNote({ title: 'Prices include VAT', type: 'decision', project: 'webapp' });
+    await h.addNote({ title: 'Who approves refunds?', type: 'question', project: 'webapp' });
+    let text = await hook('session-start', { cwd: dir, source: 'startup' });
+    assert.match(text, /hub project "webapp"; you are the agent `claude`[\s\S]*hub start --agent claude[\s\S]*\[decision\] Prices include VAT[\s\S]*\[open question\] Who approves refunds\?/);
+
+    // Stop: nothing until a task has been claimed for a while; then one reminder per session.
+    await h.claim({ agent: 'claude', project: 'webapp', taskId: t.id });
+    assert.equal(await hook('stop', { cwd: dir, session_id: 's1' }), '');
+    advance(1);
+    const r = JSON.parse(await hook('stop', { cwd: dir, session_id: 's1' }));
+    assert.equal(r.decision, 'block');
+    assert.match(r.reason, new RegExp(`still have ${t.id} claimed[\\s\\S]*hub handoff --agent claude`));
+    assert.equal(await hook('stop', { cwd: dir, session_id: 's1', stop_hook_active: true }), '', 'loop-safe');
+    assert.equal(await hook('stop', { cwd: dir, session_id: 's1' }), '', 'only once per session');
+    assert.notEqual(await hook('stop', { cwd: dir, session_id: 's2' }), '', 'a new session gets its own reminder');
+    await h.done({ taskId: t.id, agent: 'claude' });
+    assert.equal(await hook('stop', { cwd: dir, session_id: 's3' }), '', 'nothing claimed: no reminder');
+    // A broken database never breaks the session.
+    out.length = 0;
+    await run(['hook', 'session-start'], { getHub: () => { throw new Error('not set up'); }, print: (s) => out.push(s), cwd: dir, now, stdin: '' });
+    assert.equal(out.join(''), '');
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prev;
+  }
+});

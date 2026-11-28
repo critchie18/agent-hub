@@ -333,7 +333,8 @@ test('setupAgents: writes every global rules file and Codex config; safe to repe
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(home, '.claude', 'CLAUDE.md'), '# My own rules\nBe brief.\n');
   const first = setupAgents({ home, env });
-  assert.deepEqual(first.map((r) => r.result), ['added', 'created', 'created', 'created', 'added']);
+  assert.deepEqual(first.map((r) => r.result), ['added', 'created', 'created', 'created', 'added', 'added']);
+  assert.match(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'), /"command": "hub hook session-start"/);
   const claudeMd = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8');
   assert.match(claudeMd, /^# My own rules\nBe brief\.\n\n<!-- agent-hub:start -->/);
   for (const f of ['.codex/AGENTS.md', '.gemini/AGENTS.md', '.grok/AGENTS.md']) {
@@ -341,7 +342,7 @@ test('setupAgents: writes every global rules file and Codex config; safe to repe
   }
   assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /\[sandbox_workspace_write\]\nnetwork_access = true/);
   const second = setupAgents({ home, env });
-  assert.deepEqual(second.map((r) => r.result), ['unchanged', 'unchanged', 'unchanged', 'unchanged', 'unchanged']);
+  assert.deepEqual(second.map((r) => r.result), ['unchanged', 'unchanged', 'unchanged', 'unchanged', 'unchanged', 'unchanged']);
   assert.equal(fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8').split('agent-hub:start').length, 2);
 });
 
@@ -352,11 +353,12 @@ test('setupAgents: honours CODEX_HOME and CLAUDE_CONFIG_DIR', () => {
   assert.ok(fs.existsSync(path.join(home, 'cx', 'AGENTS.md')));
   assert.ok(fs.existsSync(path.join(home, 'cx', 'config.toml')));
   assert.ok(fs.existsSync(path.join(home, 'cc', 'CLAUDE.md')));
+  assert.ok(fs.existsSync(path.join(home, 'cc', 'settings.json')));
 });
 
 test('global rules name every agent and the key routines', () => {
   const t = globalProtocolText();
-  for (const s of ['`claude`', '`codex`', '`antigravity`', '`grok`', '`muse`', 'hub search', 'hub note', 'hub start', 'hub handoff']) assert.ok(t.includes(s), s);
+  for (const s of ['`claude`', '`codex`', '`antigravity`', '`grok`', '`muse`', 'hub search', 'hub note', 'hub start', 'hub handoff', 'Agent: <your-name>@']) assert.ok(t.includes(s), s);
 });
 
 // ---- hub doctor and help guides ----
@@ -585,4 +587,25 @@ test('GitHub client: talks to gh with JSON in and out, refuses unreadable answer
   assert.deepEqual(await gh.createIssue('a/b', { title: 't', body: 'b', labels: [] }), { number: 7, url: 'https://github.com/a/b/issues/7' });
   await assert.rejects(gh.api('GET', 'repos/a/bad'), /unreadable/);
   assert.equal(await gh.repoExists('a/bad'), false);
+});
+
+test('Claude Code hooks: added once, kept alongside your own, invalid settings left alone', async () => {
+  const { installClaudeHooks } = await import('../src/agents.js');
+  const mine = JSON.stringify({ model: 'x', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'say done' }] }] } }, null, 2);
+  const a = installClaudeHooks(mine);
+  assert.equal(a.result, 'added');
+  const s = JSON.parse(a.text);
+  assert.equal(s.model, 'x');
+  assert.deepEqual(s.hooks.Stop.map((g) => g.hooks[0].command), ['say done', 'hub hook stop']);
+  assert.equal(s.hooks.SessionStart[0].hooks[0].command, 'hub hook session-start');
+  assert.equal(installClaudeHooks(a.text).result, 'unchanged', 'running again changes nothing');
+  // an older hub hook is updated in place
+  const old = JSON.parse(a.text);
+  old.hooks.Stop[1].hooks[0].timeout = 5;
+  const u = installClaudeHooks(JSON.stringify(old));
+  assert.equal(u.result, 'updated');
+  assert.equal(JSON.parse(u.text).hooks.Stop.length, 2);
+  assert.equal(installClaudeHooks('{ not json').result, 'manual');
+  assert.equal(installClaudeHooks('').result, 'added');
+  assert.match(installClaudeHooks('{}\r\n').text, /\r\n/, 'Windows line endings kept');
 });

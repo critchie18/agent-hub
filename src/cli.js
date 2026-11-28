@@ -105,8 +105,11 @@ Overview and setup:
   hub init                                     test the connection
   hub setup-project                            add the hub rules to this folder for every agent
   hub setup-agents                             set up every AI tool on this computer: hub rules in
-                                               every folder, and internet access for Codex's sandbox
+                                               every folder, internet access for Codex's sandbox, Claude Code hooks
   hub protocol [--agent <name>]                print the rules agents follow
+  hub hook session-start|stop                  run by Claude Code (installed by hub setup-agents): project
+                                               memory when a session starts; a reminder to hand off or finish
+                                               a claimed task before stopping (once per session)
 
 Options: --project <name> (default: this folder's name), --json, --agent (or set HUB_AGENT).
 Agent names: ${KNOWN_AGENTS.join(', ')} (any other lowercase name works too).`;
@@ -293,6 +296,51 @@ function fmtNote(n, now, full = false) {
 }
 
 /** Resolves a user-typed path; handles ~ (which Windows PowerShell may pass through unexpanded) and stray quotes. */
+function parseHookInput(text) {
+  try {
+    const v = JSON.parse(String(text || '').trim() || '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+function readStdin(ms = 2000) {
+  if (process.stdin.isTTY) return Promise.resolve('');
+  return new Promise((resolve) => {
+    const chunks = [];
+    const done = () => { clearTimeout(timer); resolve(Buffer.concat(chunks).toString('utf8')); };
+    const timer = setTimeout(done, ms);
+    timer.unref?.();
+    process.stdin.on('data', (d) => chunks.push(d));
+    process.stdin.on('end', done);
+    process.stdin.on('error', done);
+  });
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ms); timer.unref?.(); })])
+    .finally(() => clearTimeout(timer));
+}
+
+const hookStatePath = () => path.join(hubDir(), 'hook-state.json');
+function readHookState() {
+  try {
+    return JSON.parse(fs.readFileSync(hookStatePath(), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+function writeHookState(state) {
+  try {
+    fs.mkdirSync(path.dirname(hookStatePath()), { recursive: true });
+    fs.writeFileSync(hookStatePath(), JSON.stringify(state));
+  } catch {
+    // not important
+  }
+}
+
 export function expandHome(p, cwd = process.cwd()) {
   let s = String(p).trim().replace(/^(['"])(.*)\1$/, '$2');
   if (s === '~' || s.startsWith('~/') || s.startsWith('~\\')) s = path.join(os.homedir(), s.slice(1));
@@ -506,7 +554,9 @@ export async function run(argv, ctx) {
       const label = { created: 'created', updated: 'updated', added: 'added', unchanged: 'already set' };
       const lines = results.map((r) =>
         r.result === 'manual'
-          ? `${r.what}: please set  network_access = true  under [sandbox_workspace_write] in ${r.file} yourself`
+          ? /hooks/.test(r.what)
+            ? `${r.what}: skipped, because ${r.file} isn't valid JSON. Fix that file, then run  hub setup-agents  again`
+            : `${r.what}: please set  network_access = true  under [sandbox_workspace_write] in ${r.file} yourself`
           : `${r.what}: ${label[r.result] || r.result}  (${r.file})`
       );
       lines.push('', 'Every AI tool now knows about the hub in every folder. Restart any that are open.');
@@ -910,6 +960,57 @@ export async function run(argv, ctx) {
         return emit({ project: p, unlinked: was }, was ? `"${p}" is no longer linked to GitHub. Its tasks and issues are kept as they are.` : `"${p}" wasn't linked to GitHub.`);
       }
       throw new HubError(`Unknown: hub github ${sub}. Use: hub github link | sync | status | unlink`);
+    }
+
+    case 'hook': {
+      // Run by Claude Code (see hub setup-agents). Never fails and never prints errors:
+      // a broken hook must not get in the way of the session.
+      const kind = (args[0] || '').toLowerCase();
+      try {
+        const input = parseHookInput(ctx.stdin !== undefined ? ctx.stdin : await readStdin());
+        const where = input.cwd || cwd;
+        const p = resolveProject(values.project, where);
+        const agent = values.agent || 'claude';
+        const h = hub();
+        const proj = await withTimeout(h.getProject(p), 12000);
+        if (!proj) return; // not a hub project
+        if (kind === 'session-start') {
+          const [st, mem] = await withTimeout(Promise.all([h.status(p), h.memory(p)]), 12000);
+          const mine = st.claimed.filter((t) => t.claimedBy === agent);
+          const lines = [`Agent Hub: this folder is the hub project "${p}"; you are the agent \`${agent}\`.`];
+          if (mine.length) lines.push(`You have claimed: ${mine.map((t) => `${t.id} [${phaseOf(t)}] ${t.title}`).join('; ')}.`);
+          lines.push(`Before starting work, run:  hub start --agent ${agent}   (it gives you the last handoff and a task).`);
+          if (st.lastHandoff) lines.push(`Last handoff (${st.lastHandoff.agent}, ${relTime(st.lastHandoff.at, now)}): ${st.lastHandoff.summary}${st.lastHandoff.next ? ` / next: ${st.lastHandoff.next}` : ''}`);
+          lines.push(`Open tasks: ${st.claimed.length + st.todo.length}.`);
+          const m = fmtMemory(mem);
+          if (m) lines.push('', m);
+          return print(lines.join('\n').slice(0, 9000));
+        }
+        if (kind === 'stop') {
+          if (input.stop_hook_active) return;
+          const st = await withTimeout(h.status(p), 12000);
+          // Only for real work: a task claimed for a while. Once per session and task, so it never nags.
+          const mine = st.claimed.filter((t) => t.claimedBy === agent && now - (t.claimedAt?.getTime?.() ?? now) > 15 * 60e3);
+          if (!mine.length) return;
+          const state = readHookState();
+          const key = `${input.session_id || 'session'}:${mine.map((t) => t.id).join(',')}`;
+          if (state.reminded?.[key]) return;
+          state.reminded = Object.fromEntries(Object.entries(state.reminded || {}).slice(-50));
+          state.reminded[key] = now.toISOString();
+          writeHookState(state);
+          const ids = mine.map((t) => t.id).join(', ');
+          return print(JSON.stringify({
+            decision: 'block',
+            reason: `Agent Hub: you still have ${ids} claimed. If you're only pausing for the user's reply, just stop again. Otherwise, before stopping: ` +
+              `if the work is finished, run  hub done <id> --agent ${agent} --summary "..."  (or move it on with  hub task phase <id> <next phase>); ` +
+              `if not, commit and push, then  hub handoff --agent ${agent} --summary "what you did" --next "the exact next step". ` +
+              'Record anything the other AIs must know with  hub note "title" --type decision|gotcha|finding --body "...".',
+          }));
+        }
+      } catch {
+        // stay quiet
+      }
+      return;
     }
 
     case 'notes': {

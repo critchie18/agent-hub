@@ -194,6 +194,17 @@ This adds the hub rules to `CLAUDE.md` (read by Claude Code) and `AGENTS.md` (re
 network_access = true
 ```
 
+### Claude Code hooks
+
+`hub setup-agents` (run by the installer) also adds two small hooks to Claude Code's settings (`~/.claude/settings.json`; your own settings and hooks are kept):
+
+- **When a session starts** in a hub project, Claude is shown the project's memory (decisions, gotchas, open findings and questions), the last handoff and what it has claimed.
+- **Before it stops** with a task it has had claimed for a while, it's reminded once per session to finish it (`hub done`) or hand it off (`hub handoff`) and to record what it learned.
+
+They never get in the way: outside hub projects, or if the database can't be reached, they do nothing.
+
+The rules also ask every AI to start commit messages with the task ID and end them with a line like `Agent: claude@my-laptop`, so you can see which AI made each change.
+
 ## Help and checking your setup
 
 - `hub help` lists every command. Two plain-language guides are built in:

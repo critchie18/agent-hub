@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
-import { enableCodexNetwork, globalInstructionFiles } from './agents.js';
+import { enableCodexNetwork, globalInstructionFiles, installClaudeHooks } from './agents.js';
 import { hubDir } from './config.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
@@ -199,6 +199,18 @@ export async function runDoctor({
       ? ok(G, 'Hub rules in every folder', `${have.length} of ${files.length} tools`)
       : fix(G, 'Hub rules in every folder', `${have.length} of ${files.length} tools`, 'hub setup-agents');
   })());
+  if (has('claude')) {
+    jobs.push((async () => {
+      const G = 'Setup';
+      const f = path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'settings.json');
+      let text = '';
+      try { text = fs.readFileSync(f, 'utf8'); } catch { /* none yet */ }
+      const r = installClaudeHooks(text);
+      if (r.result === 'unchanged') return ok(G, 'Claude Code hooks', 'project memory at start, reminder before stopping');
+      if (r.result === 'manual') return fix(G, 'Claude Code hooks', `${f} isn't valid JSON`, 'fix that file, then run hub setup-agents');
+      return fix(G, 'Claude Code hooks', 'not installed', 'hub setup-agents');
+    })());
+  }
   if (has('codex')) {
     jobs.push((async () => {
       const G = 'Setup';

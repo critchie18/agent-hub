@@ -17,6 +17,7 @@ You are one of several AI tools that share notes and hand work to each other thr
 - **Tasks:** work is tracked as tasks with IDs like AH-0042 that move through phases (planning, spec, design, dev, review, runbook, deploy, done); your role follows the phase, and a different AI reviews each phase's work (\`hub task review\`). See \`hub task board\` and \`hub help\`.
 - **Picking up work:** if the user says "continue", "pick up where we left off" or similar, run \`hub start --agent <your-name>\` and follow the last handoff.
 - **Projects using the hub:** if the folder's AGENTS.md or CLAUDE.md has a "Shared hub" section, follow it fully (claiming tasks, handoffs).
+- **Commits:** put the task ID in the subject (e.g. \`AH-0042: add reset link\`) and end the message with a line \`Agent: <your-name>@<computer name>\` (the computer name is what \`hostname\` prints), so everyone can see which AI made each change.
 - **Stopping mid-task or near a usage limit:** save your work (commit and push if it's a git repository), then record \`hub handoff --agent <your-name> --summary "what you did" --next "the exact next step"\` so another AI can continue.
 - **PowerShell:** a \`$\` inside double quotes is replaced, so use single quotes for text containing \`$\`.
 - \`hub help\` lists all commands. If \`hub\` isn't installed or can't connect, carry on normally.`;
@@ -74,6 +75,53 @@ export function enableCodexNetwork(toml) {
   };
 }
 
+/** The Claude Code hooks hub installs: project memory at the start of a session, and a reminder before stopping with a task still claimed. */
+export const CLAUDE_HOOKS = {
+  SessionStart: { hooks: [{ type: 'command', command: 'hub hook session-start', timeout: 20 }] },
+  Stop: { hooks: [{ type: 'command', command: 'hub hook stop', timeout: 20 }] },
+};
+const isHubHook = (h) => typeof h?.command === 'string' && /^hub hook /.test(h.command.trim());
+
+/**
+ * Adds (or updates) hub's hooks in Claude Code's settings.json text, keeping everything else.
+ * Returns { text, result }: 'added' | 'updated' | 'unchanged' | 'manual' (the file isn't valid JSON).
+ */
+export function installClaudeHooks(jsonText) {
+  const text = String(jsonText ?? '');
+  let settings;
+  try {
+    settings = text.trim() ? JSON.parse(text) : {};
+  } catch {
+    return { text, result: 'manual' };
+  }
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return { text, result: 'manual' };
+  const hooks = settings.hooks && typeof settings.hooks === 'object' && !Array.isArray(settings.hooks) ? settings.hooks : {};
+  let changed = false;
+  let had = false;
+  for (const [event, group] of Object.entries(CLAUDE_HOOKS)) {
+    const groups = Array.isArray(hooks[event]) ? hooks[event] : [];
+    const idx = groups.findIndex((g) => Array.isArray(g?.hooks) && g.hooks.some(isHubHook));
+    if (idx === -1) {
+      groups.push(structuredClone(group));
+      changed = true;
+    } else {
+      had = true;
+      const g = groups[idx];
+      const others = g.hooks.filter((h) => !isHubHook(h));
+      const want = { ...g, hooks: [...others, ...structuredClone(group.hooks)] };
+      if (JSON.stringify(want) !== JSON.stringify(g)) {
+        groups[idx] = want;
+        changed = true;
+      }
+    }
+    hooks[event] = groups;
+  }
+  if (!changed) return { text, result: 'unchanged' };
+  settings.hooks = hooks;
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  return { text: JSON.stringify(settings, null, 2).replace(/\n/g, eol) + eol, result: had ? 'updated' : 'added' };
+}
+
 /** Where each tool reads its global (every-folder) instructions. */
 export function globalInstructionFiles({ home = os.homedir(), env = process.env } = {}) {
   const codexHome = env.CODEX_HOME || path.join(home, '.codex');
@@ -102,5 +150,13 @@ export function setupAgents({ home = os.homedir(), env = process.env } = {}) {
   const { text, result } = enableCodexNetwork(current);
   if (result === 'added' || result === 'updated') fs.writeFileSync(codexConfig, text);
   results.push({ what: 'OpenAI Codex: internet access for commands (hub)', file: codexConfig, result });
+  const claudeSettings = path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'settings.json');
+  const before = fs.existsSync(claudeSettings) ? fs.readFileSync(claudeSettings, 'utf8') : '';
+  const hooked = installClaudeHooks(before);
+  if (hooked.result === 'added' || hooked.result === 'updated') {
+    fs.mkdirSync(path.dirname(claudeSettings), { recursive: true });
+    fs.writeFileSync(claudeSettings, hooked.text);
+  }
+  results.push({ what: 'Claude Code: hooks (project memory at start, reminder before stopping)', file: claudeSettings, result: hooked.result });
   return results;
 }
