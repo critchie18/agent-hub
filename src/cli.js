@@ -12,7 +12,8 @@ import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
 import { TOPICS, topicList } from './guides.js';
-import { hubVersion } from './version.js';
+import { hubVersion, ROOT } from './version.js';
+import { execFileSync } from 'node:child_process';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -21,6 +22,7 @@ Guides (start here):
   hub help signin                              sign in to each AI app, GitHub and Google
   hub doctor                                   check this computer: what's ready, what to do
   hub version                                  which version of hub you have (also: hub --version)
+  hub update                                   update just hub to the latest version
 
 Start and stop (what agents run):
   hub start --agent <name>                     show the last handoff and get a task
@@ -164,6 +166,8 @@ export function expandHome(p, cwd = process.cwd()) {
   return path.resolve(cwd, s);
 }
 
+const firstLineOf = (s) => String(s || '').split(/\r?\n/).find((l) => l.trim()) || 'unknown error';
+
 function requireAgent(values) {
   const a = values.agent || process.env.HUB_AGENT;
   if (!a) {
@@ -233,6 +237,52 @@ export async function run(argv, ctx) {
       };
       const checks = await runDoctor({ pingHub, cwd, project: project() });
       return emit(checks, formatDoctor(checks));
+    }
+
+    case 'update': {
+      // hub is installed as a link to its own folder, so updating that folder updates hub.
+      const before = hubVersion();
+      if (!before.commit) {
+        throw new HubError('This copy of hub was not installed from GitHub, so it cannot update itself. Run the Agent Hub installer again.');
+      }
+      const sh = (cmd, cmdArgs) => {
+        const exe = process.platform === 'win32' && cmd === 'npm' ? 'npm.cmd' : cmd;
+        return execFileSync(exe, cmdArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' && exe.endsWith('.cmd'), timeout: 300000 })
+          .toString();
+      };
+      print('Checking GitHub for a newer hub...');
+      try {
+        sh('git', ['pull', '--ff-only', '-q']);
+      } catch (e) {
+        const msg = `${e.stderr || ''}${e.message || ''}`;
+        throw new HubError(
+          /local changes|overwritten|diverg|not possible to fast-forward/i.test(msg)
+            ? `The hub folder (${ROOT}) has changes of its own, so it can't be updated automatically. Run the Agent Hub installer again, or ask an AI to sort it out.`
+            : `Couldn't download the update: ${firstLineOf(msg)}\nCheck your internet connection and try again.`
+        );
+      }
+      try {
+        sh('npm', ['install', '--no-audit', '--no-fund', '--no-update-notifier', '--loglevel=error']);
+      } catch (e) {
+        throw new HubError(`Downloaded the update, but installing its parts failed: ${firstLineOf(`${e.stderr || ''}${e.message || ''}`)}\nTry again, or run the Agent Hub installer.`);
+      }
+      // The new hub may come with updated rules for the AI tools.
+      let rules = '';
+      try {
+        const out = execFileSync(process.execPath, [path.join(ROOT, 'bin', 'hub.js'), 'setup-agents'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 }).toString();
+        rules = /updated|added|created/.test(out) ? 'Refreshed the hub rules in your AI tools.' : '';
+      } catch {
+        rules = 'Note: refreshing the hub rules failed; run  hub setup-agents  to try again.';
+      }
+      const after = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'bin', 'hub.js'), 'version', '--json'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString());
+      const lines = [
+        after.commit === before.commit
+          ? `hub is already up to date: ${after.text}`
+          : `Updated: ${before.text.replace(/^hub /, '')}  ->  ${after.text.replace(/^hub /, '')}`,
+      ];
+      if (rules) lines.push(rules);
+      if (after.commit !== before.commit) lines.push('Projects pick up new hub rules when you run  hub setup-project  in them again.');
+      return emit({ before, after }, lines.join('\n'));
     }
 
     case 'setup-agents': {
