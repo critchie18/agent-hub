@@ -15,22 +15,19 @@ jobs:
           curl -fsSL https://x.ai/cli/install.sh | bash || true
           curl -fsSL https://antigravity.google/cli/install.sh | bash || true
           curl -fsSL https://dev.meta.ai/install.sh | bash || true
-      - name: Help screens and status attempts (not signed in)
+      - name: Signed-out behaviour of possible status commands
         shell: bash
         run: |
+          set +e
           export PATH="$HOME/.local/bin:$HOME/.grok/bin:$PATH"
-          for c in grok agy muse; do
-            p=$(command -v $c || find $HOME -maxdepth 5 -type f -name $c -perm -u+x 2>/dev/null | head -1)
-            echo "################ $c at: $p"
-            [ -n "$p" ] || continue
-            timeout 20 "$p" --help </dev/null 2>&1 | head -60; echo "[exit $?]"
-          done
-          echo "################ grok login --help";  timeout 20 grok login --help </dev/null 2>&1 | head -30
-          echo "################ grok models (signed out)"; timeout 30 grok models </dev/null 2>&1 | head -10; echo "[exit ${PIPESTATUS[0]}]"
-          A=$(command -v agy || echo $HOME/.local/bin/agy)
-          echo "################ agy auth --help"; timeout 20 $A auth --help </dev/null 2>&1 | head -30; echo "[exit ${PIPESTATUS[0]}]"
-          echo "################ agy auth status (signed out)"; timeout 20 $A auth status </dev/null 2>&1 | head -10; echo "[exit ${PIPESTATUS[0]}]"
-          M=$(command -v muse || find $HOME -maxdepth 5 -type f -name muse -perm -u+x 2>/dev/null | head -1)
-          echo "################ muse login --help"; timeout 20 $M login --help </dev/null 2>&1 | head -30; echo "[exit ${PIPESTATUS[0]}]"
-          for sub in "auth status" "auth --help" "whoami" "status"; do echo "################ muse $sub"; timeout 20 $M $sub </dev/null 2>&1 | head -10; echo "[exit ${PIPESTATUS[0]}]"; done
-          echo "################ files"; ls -la ~/.grok ~/.config/muse ~/.gemini 2>&1 | head -40
+          try() { echo "################ $*"; timeout 30 "$@" </dev/null 2>&1 | head -15; echo "[exit ${PIPESTATUS[0]}]"; }
+          try agy models
+          try agy help
+          try agy update --help
+          try agy plugin --help
+          try muse usage
+          try muse login --help
+          try muse auth --help
+          try muse logout --help
+          try grok models
+          echo "################ files"; ls -la ~/.grok ~/.config/muse ~/.gemini ~/.gemini/antigravity-cli 2>&1 | head -40
