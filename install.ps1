@@ -222,6 +222,22 @@ function Invoke-AgentHubInstall {
     Invoke-Tool 'claude-desktop' { Invoke-Winget 'Anthropic.Claude' }
     Invoke-Tool 'claude' { (Invoke-VendorInstaller 'https://claude.ai/install.ps1') -and (Find-Program 'claude') } 'claude'
     Invoke-Tool 'codex' {
+        # Codex installed with OpenAI's own Windows installer: keep that one, update it the same way,
+        # and remove any extra npm copy so there's only one Codex.
+        $standalone = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe'
+        if (Test-Path $standalone) {
+            Write-Note "Codex was installed with OpenAI's Windows installer; updating it the same way."
+            if (-not (Invoke-VendorInstaller 'https://chatgpt.com/codex/install.ps1')) { return $false }
+            $npm = Get-Program 'npm'
+            if ($npm) {
+                $npmList = (& $npm ls -g --depth=0 2>$null) | Out-String
+                if ($npmList -match '@openai/codex') {
+                    Write-Note 'Removing the extra npm copy of Codex, so only one copy is left.'
+                    [void](Invoke-Npm uninstall -g '@openai/codex')
+                }
+            }
+            return (Find-Program 'codex')
+        }
         if (-not ((Invoke-Npm install -g '@openai/codex@latest') -and (Find-Program 'codex'))) { return $false }
         $all = @(Get-Command codex -All -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ -notmatch '\.ps1$' })
         $dirs = @($all | ForEach-Object { Split-Path $_ -Parent } | Select-Object -Unique)

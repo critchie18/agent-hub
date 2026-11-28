@@ -57,6 +57,35 @@ jobs:
           if ($agyList -notmatch 'conductor') { throw 'Antigravity plugin missing: conductor' }
           exit 0
 
+  windows-codex-standalone:
+    name: install.ps1 with OpenAI's own Codex install plus an npm copy
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up two copies of Codex, like a PC that used OpenAI's installer before
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+          npm install -g @openai/codex
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          Get-Command codex -All | Select-Object Source
+      - name: Run the installer (Codex only)
+        shell: powershell
+        env:
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,claude-desktop,claude,grok,antigravity,muse,claude-plugins,agy-plugins,hub
+        run: powershell -ExecutionPolicy Bypass -File .\install.ps1
+      - name: Exactly one Codex is left, and it works
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          $copies = @(Get-Command codex -All -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { Split-Path $_.Source -Parent } | Select-Object -Unique)
+          $copies
+          if ($copies.Count -ne 1) { throw "Expected one Codex, found $($copies.Count)" }
+          if ((npm ls -g --depth=0 | Out-String) -match '@openai/codex') { throw 'npm copy of Codex is still there' }
+          codex --version
+          exit 0
+
   linux-user:
     name: install.sh on Ubuntu (normal user with sudo)
     runs-on: ubuntu-latest
