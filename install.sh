@@ -97,6 +97,15 @@ load_nvm
 if [ "$(node_major)" -lt 20 ]; then
   if have node; then note "Your Node.js is $(node --version), which is too old. Installing a newer one just for you (no sudo)."
   else note "Installing Node.js just for you (no sudo)."; fi
+  # Recent Node.js builds need libatomic, which minimal systems may lack.
+  libs="$(ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || true)"
+  if [[ "$libs" != *libatomic.so.1* ]]; then
+    note "Installing libatomic, a small system library Node.js needs."
+    case "$PM" in
+      apt) pkg_install libatomic1 ;;
+      dnf) pkg_install libatomic ;;
+    esac
+  fi
   if [ ! -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" ]; then
     touch "$HOME/.bashrc" # nvm adds itself here so new terminals find Node
     curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/$NVM_VERSION/install.sh" | bash
