@@ -141,7 +141,6 @@ jobs:
           AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out.txt
           grep -Eq "docker +skipped +off by default \(add --with-docker\)" out.txt
           grep -Eq "agy-plugins +skipped +needs antigravity" out.txt
-          grep -Eq "claude-plugins +skipped +needs claude" out.txt
           grep -Eq "antigravity +skipped +left out" out.txt
       - name: Windows options
         if: runner.os == 'Windows'

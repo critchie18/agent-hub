@@ -313,6 +313,7 @@ t_docker() { # only with --with-docker
     fi
   else
     note "Installing Docker with Docker's official installer (get.docker.com)."
+    have curl || { pm_update_once && pm_install curl ca-certificates; } || return 1
     local script
     script="$(curl -fsSL https://get.docker.com)" || { warn "Couldn't download Docker's installer."; return 1; }
     printf '%s' "$script" | $SUDO sh || return 1
