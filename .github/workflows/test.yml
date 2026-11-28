@@ -1,0 +1,71 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [20, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # The Firestore emulator (a local test copy of the database) needs Java.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - run: npm ci
+
+      - name: Logic tests
+        run: npm test
+
+      - name: Database tests (local Firestore emulator)
+        run: npx --yes firebase-tools@15.37.0 emulators:exec --only firestore --project demo-agent-hub "node --test test/unit.test.js test/firestore.test.js"
+
+      - name: Install the hub command like a user would
+        run: npm install -g .
+
+      - name: Try the installed command (default shell)
+        working-directory: ${{ runner.temp }}
+        run: |
+          hub help
+          hub protocol --agent codex
+          mkdir hub-smoke
+          cd hub-smoke
+          hub setup-project
+
+      - name: Try it in Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $out = hub help | Out-String
+          if ($out -notmatch 'Agent names: claude, antigravity, codex') { Write-Error "help output cut off"; exit 1 }
+          hub status
+          if ($LASTEXITCODE -ne 1) { Write-Error "expected exit code 1 without a key, got $LASTEXITCODE"; exit 1 }
+          # ~ must mean the home folder even when the shell passes it through untouched
+          $msg = cmd /c "hub init --key ~/no-such-key.json 2>&1" | Out-String
+          Write-Output $msg
+          if ($msg -notmatch [regex]::Escape("$env:USERPROFILE")) { Write-Error "~ was not expanded to the home folder"; exit 1 }
+          exit 0
+
+      - name: Try it in Command Prompt
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: hub help | findstr /C:"hub start --agent"

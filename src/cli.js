@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { Hub } from './store.js';
@@ -141,6 +142,13 @@ function fmtNote(n, now, full = false) {
   return [head, n.source ? `Source: ${n.source}` : null, '', n.body].filter((x) => x !== null).join('\n');
 }
 
+/** Resolves a user-typed path; handles ~ (which Windows PowerShell may pass through unexpanded) and stray quotes. */
+export function expandHome(p, cwd = process.cwd()) {
+  let s = String(p).trim().replace(/^(['"])(.*)\1$/, '$2');
+  if (s === '~' || s.startsWith('~/') || s.startsWith('~\\')) s = path.join(os.homedir(), s.slice(1));
+  return path.resolve(cwd, s);
+}
+
 function requireAgent(values) {
   const a = values.agent || process.env.HUB_AGENT;
   if (!a) {
@@ -197,7 +205,7 @@ export async function run(argv, ctx) {
     case 'init': {
       const target = defaultKeyPath();
       if (values.key) {
-        const src = path.resolve(cwd, values.key);
+        const src = expandHome(values.key, cwd);
         readKey(src); // validates before copying
         fs.mkdirSync(hubDir(), { recursive: true, mode: 0o700 });
         fs.copyFileSync(src, target);

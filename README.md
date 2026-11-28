@@ -33,19 +33,30 @@ Firestore's free tier covers this easily: 50,000 reads and 20,000 saves a day. W
 
 ### 2. Install the `hub` command (on your computer)
 
-You need Node.js 18 or newer. To check, open a terminal and type `node --version`. If you need to install it, get it from https://nodejs.org.
+Works on **Windows, Linux and Mac**. You need:
+- **Node.js 20 or newer.** To check, open a terminal (on Windows: PowerShell) and type `node --version`. If you need to install it, get the LTS version from https://nodejs.org.
+- **Git.** Check with `git --version`. Windows: https://git-scm.com/download/win. Linux: install the `git` package, for example `sudo apt install git`.
 
 The easiest route is to have one of your AIs do the install. Open Claude Code, Antigravity CLI, Codex, Grok Build or Muse Code in any folder and paste:
 
-> Install Agent Hub for me: clone the GitHub repository critchie18/agent-hub into my home folder, run `npm install` and then `npm install -g .` inside it, then run `hub init --key <path to the key file I downloaded>` and tell me whether it connected.
+> Install Agent Hub for me: clone the GitHub repository critchie18/agent-hub into my home folder, run `npm install` and then `npm install -g .` inside it, then run `hub init --key <path to the key file I downloaded>` and tell me whether it connected. If anything fails, fix it and explain what you did in plain words.
 
-To do it yourself instead:
+To do it yourself, run these one at a time. They work the same in PowerShell (Windows) and in a Linux or Mac terminal:
 
 ```bash
-git clone https://github.com/critchie18/agent-hub.git ~/agent-hub
+cd ~
 ```
 ```bash
-cd ~/agent-hub && npm install && npm install -g .
+git clone https://github.com/critchie18/agent-hub.git
+```
+```bash
+cd agent-hub
+```
+```bash
+npm install
+```
+```bash
+npm install -g .
 ```
 ```bash
 hub init --key ~/Downloads/agent-hub-firebase-adminsdk-xxxxx.json
@@ -53,7 +64,23 @@ hub init --key ~/Downloads/agent-hub-firebase-adminsdk-xxxxx.json
 
 (Use the real name of the file you downloaded.) You should see `Connected to the database...`. You can then delete the downloaded file.
 
-Keep the `~/agent-hub` folder. The `hub` command runs from it, and updating later is just `git pull` inside it.
+Keep the `agent-hub` folder in your home folder. The `hub` command runs from it, and updating later is just `git pull` inside it.
+
+**If something goes wrong:**
+- **Windows: "running scripts is disabled on this system"** when you type `hub`. Run this once in PowerShell, then try again:
+  ```powershell
+  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+  ```
+- **Windows: "hub is not recognized".** Close the terminal and open a new one, so it picks up the newly installed command.
+- **Linux: "EACCES: permission denied"** during `npm install -g .`. Your Node.js came from the system package manager. Run these once, open a new terminal, and run `npm install -g .` again:
+  ```bash
+  npm config set prefix ~/.local
+  ```
+  ```bash
+  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+  ```
+
+Where things live: the key is copied to `~/.agent-hub/service-account.json` (on Windows `C:\Users\<you>\.agent-hub\service-account.json`). Use the same key on every computer you install on.
 
 ### 3. Turn it on for a project
 
@@ -71,7 +98,7 @@ This adds the hub rules to `CLAUDE.md` (read by Claude Code) and `AGENTS.md` (re
 
 (Use `--agent muse` for Muse.)
 
-**Codex:** by default, Codex blocks internet access for the commands it runs, and `hub` needs the internet to reach the database. Add these lines to the file `~/.codex/config.toml` (create it if it doesn't exist), or ask Codex to do it for you:
+**Codex:** by default, Codex blocks internet access for the commands it runs, and `hub` needs the internet to reach the database. Add these lines to Codex's settings file (create it if it doesn't exist), or ask Codex to do it for you. The file is `~/.codex/config.toml` on Linux and Mac, and `C:\Users\<you>\.codex\config.toml` on Windows.
 
 ```toml
 [sandbox_workspace_write]
@@ -122,5 +149,6 @@ Search everyone's research notes.
 
 - `npm test` runs the logic tests.
 - `npm run test:emulator` runs the full suite against a local Firestore emulator. It needs `firebase-tools` and Java.
+- GitHub runs both on Windows, Linux and Mac (Node 20 and 24) for every change; see the Actions tab.
 - Code lives in `src/`: `store.js` (database logic), `cli.js` (commands) and `protocol.js` (the agents' rules).
 - Collections: `tasks`, `handoffs`, `notes`, `agents`, `projects`. No custom indexes are needed.

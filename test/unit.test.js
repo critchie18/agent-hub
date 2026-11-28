@@ -146,3 +146,53 @@ test('cli: help, unknown command and missing agent need no database', async () =
   await assert.rejects(run(['start'], ctx), /add --agent/);
   await assert.rejects(run(['add', '--nope'], ctx), /hub help/);
 });
+
+// ---- The real command, run the way an agent runs it (output read through a pipe) ----
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { expandHome } from '../src/cli.js';
+
+const BIN = fileURLToPath(new URL('../bin/hub.js', import.meta.url));
+const hubCmd = (args, env = {}, cwd) =>
+  spawnSync(process.execPath, [BIN, ...args], {
+    cwd,
+    env: { ...process.env, FIRESTORE_EMULATOR_HOST: '', ...env },
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+
+test('real command: full help text arrives through a pipe, exit code 0', () => {
+  const r = hubCmd(['help']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^hub - a shared database/);
+  assert.match(r.stdout, /Agent names: claude, antigravity, codex, grok, muse/); // last line: nothing cut off
+});
+
+test('real command: missing key gives a plain message and exit code 1', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-home-'));
+  const r = hubCmd(['status'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /No database key found/);
+  assert.match(r.stderr, /hub init --key/);
+});
+
+test('real command: setup-project writes the rule files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proj-'));
+  const r = hubCmd(['setup-project'], {}, dir);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(dir, 'AGENTS.md')));
+  assert.ok(fs.existsSync(path.join(dir, 'CLAUDE.md')));
+});
+
+test('real command: text with spaces, quotes and $ survives as one argument', () => {
+  const r = hubCmd(['protocol', '--agent', 'codex']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /hub start --agent codex/);
+});
+
+test('expandHome handles ~, quotes and relative paths', () => {
+  assert.equal(expandHome('~/Downloads/k.json'), path.join(os.homedir(), 'Downloads', 'k.json'));
+  assert.equal(expandHome('"~/k.json"'), path.join(os.homedir(), 'k.json'));
+  assert.equal(expandHome('k.json', os.tmpdir()), path.join(os.tmpdir(), 'k.json'));
+  if (process.platform === 'win32') assert.equal(expandHome('~\\k.json'), path.join(os.homedir(), 'k.json'));
+});

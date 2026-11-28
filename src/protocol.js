@@ -33,6 +33,10 @@ Several AI tools take turns on this work, because each one has usage limits. The
 - Finished: \`hub done <task-id> --agent ${name} --summary "what you did"\`
 - Not finished: \`hub handoff --agent ${name} --summary "what you did" --next "the exact next step"\`. This hands your task back so the next agent continues it first.
 
+### Typing text into hub commands
+- Wrap text in double quotes: \`--summary "Fixed the login bug"\`.
+- In **PowerShell** (Windows), a \`$\` inside double quotes is replaced, so "$20/month" would be saved as "/month". Use single quotes for text containing \`$\` or backticks: \`--body 'Costs $20/month'\`. To put a single quote inside single quotes in PowerShell, double it: \`'it''s'\`.
+
 ### Other commands
 \`hub status\` (overview), \`hub tasks\`, \`hub show <id>\`, \`hub last\` (recent handoffs), \`hub notes\`, \`hub agents\` (who is out of usage), \`hub help\`.`;
 }
