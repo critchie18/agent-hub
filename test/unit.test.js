@@ -79,12 +79,12 @@ test('pickNext: own task first, then todo, stale claims are fair game', () => {
   const hoursAgo = (h) => new Date(NOW.getTime() - h * 3600e3);
   const tasks = [
     { id: 'a', project: 'p', status: 'todo', priority: 2, createdAt: hoursAgo(10) },
-    { id: 'b', project: 'p', status: 'claimed', claimedBy: 'gemini', claimedAt: hoursAgo(1), priority: 1, createdAt: hoursAgo(20) },
+    { id: 'b', project: 'p', status: 'claimed', claimedBy: 'antigravity', claimedAt: hoursAgo(1), priority: 1, createdAt: hoursAgo(20) },
     { id: 'c', project: 'p', status: 'claimed', claimedBy: 'grok', claimedAt: hoursAgo(8), priority: 1, createdAt: hoursAgo(20) },
     { id: 'd', project: 'other', status: 'todo', priority: 1, createdAt: hoursAgo(30) },
   ];
   assert.equal(hub.pickNext(tasks, 'claude', 'p').id, 'c'); // stale P1 beats fresh P2; b is taken
-  assert.equal(hub.pickNext(tasks, 'gemini', 'p').id, 'b'); // resumes own task
+  assert.equal(hub.pickNext(tasks, 'antigravity', 'p').id, 'b'); // resumes own task
   assert.equal(hub.pickNext(tasks, 'claude', undefined).id, 'd'); // no project: everything
   assert.equal(hub.pickNext(tasks.filter((x) => x.id === 'b'), 'claude', 'p'), null);
 });
@@ -92,10 +92,9 @@ test('pickNext: own task first, then todo, stale claims are fair game', () => {
 test('instruction files: create, update in place, append to existing', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-'));
   const r1 = setupProject(dir);
-  assert.deepEqual(r1.map((r) => r.result), ['created', 'created', 'created']);
+  assert.deepEqual(r1.map((r) => [r.file, r.result]), [['AGENTS.md', 'created'], ['CLAUDE.md', 'created']]);
   assert.match(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), /--agent claude/);
-  assert.match(fs.readFileSync(path.join(dir, 'GEMINI.md'), 'utf8'), /--agent gemini/);
-  assert.match(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8'), /`grok` or `muse`/);
+  assert.match(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8'), /`antigravity` \(Google Antigravity CLI\)/);
 
   const own = path.join(dir, 'CLAUDE.md');
   fs.writeFileSync(own, '# My rules\n\nBe nice.\n\n' + fs.readFileSync(own, 'utf8') + '\nAfter.\n');
@@ -113,6 +112,7 @@ test('instruction files: create, update in place, append to existing', () => {
 
 test('protocol mentions the full start/stop routine', () => {
   const p = protocolText('muse');
+  assert.match(protocolText(null), /`codex` \(OpenAI Codex CLI\)/);
   for (const s of ['hub start --agent muse', 'hub done', 'hub handoff --agent muse', 'hub search', 'hub note']) assert.ok(p.includes(s), s);
 });
 

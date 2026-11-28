@@ -45,7 +45,7 @@ test('add, claim, done', { skip }, async () => {
   assert.equal(again.id, t2.id, 'claiming again resumes the same task');
   assert.equal(again.resumed, true);
 
-  const g = await h.claim({ agent: 'gemini', project: 'app' });
+  const g = await h.claim({ agent: 'antigravity', project: 'app' });
   assert.equal(g.id, t1.id, 'second agent gets the next task');
 
   await assert.rejects(h.claim({ agent: 'grok', project: 'app', taskId: t2.id }), /being worked on by claude/);
@@ -63,7 +63,7 @@ test('add, claim, done', { skip }, async () => {
 test('two agents claiming at the same moment never get the same task', { skip }, async () => {
   const h = hub();
   for (let i = 0; i < 3; i++) await h.addTask({ title: `task ${i}`, project: 'race' });
-  const agents = ['claude', 'gemini', 'grok', 'muse', 'extra'];
+  const agents = ['claude', 'antigravity', 'grok', 'muse', 'extra'];
   const results = await Promise.all(agents.map((agent) => hub().claim({ agent, project: 'race' })));
   const got = results.filter(Boolean).map((t) => t.id);
   assert.equal(got.length, 3, 'three tasks handed out');
@@ -88,7 +88,7 @@ test('handoff returns the task to the queue and the next agent continues it firs
   assert.equal(proj.lastHandoff.next, 'write the tests');
 
   advance(1);
-  const s = await h.start({ agent: 'gemini', project: 'app' });
+  const s = await h.start({ agent: 'antigravity', project: 'app' });
   assert.equal(s.task.id, t.id, 'half-done task is picked before the older untouched one');
   assert.equal(s.task.lastHandoff.next, 'write the tests');
   assert.equal(s.lastHandoff.agent, 'claude');
@@ -115,16 +115,16 @@ test('release and --force', { skip }, async () => {
   const h = hub();
   const t = await h.addTask({ title: 'Thing', project: 'app' });
   await h.claim({ agent: 'claude', project: 'app' });
-  const forced = await h.claim({ agent: 'gemini', project: 'app', taskId: t.id, force: true });
-  assert.equal(forced.claimedBy, 'gemini');
-  const r = await h.release({ taskId: t.id, agent: 'gemini' });
+  const forced = await h.claim({ agent: 'antigravity', project: 'app', taskId: t.id, force: true });
+  assert.equal(forced.claimedBy, 'antigravity');
+  const r = await h.release({ taskId: t.id, agent: 'antigravity' });
   assert.equal(r.status, 'todo');
-  await assert.rejects(h.release({ taskId: t.id, agent: 'gemini' }), /isn't claimed/);
+  await assert.rejects(h.release({ taskId: t.id, agent: 'antigravity' }), /isn't claimed/);
 });
 
 test('notes: save and search across projects', { skip }, async () => {
   const h = hub();
-  await h.addNote({ title: 'Competitor pricing', body: 'Acme charges $20/month for the pro plan.', tags: ['pricing', 'research'], source: 'https://example.com', project: 'app', agent: 'gemini' });
+  await h.addNote({ title: 'Competitor pricing', body: 'Acme charges $20/month for the pro plan.', tags: ['pricing', 'research'], source: 'https://example.com', project: 'app', agent: 'antigravity' });
   advance(1);
   await h.addNote({ title: 'Hosting options', body: 'Cloud Run vs Workers; pricing is similar at low volume.', project: 'site', agent: 'claude' });
   advance(1);
@@ -167,13 +167,13 @@ test('cli end to end', { skip }, async () => {
   const id = started.match(/(t-\w{5}) {2}Write docs/)[1];
 
   assert.match(await cli('handoff', '--agent', 'claude', '--summary', 'outlined it', '--next', 'fill in setup'), /back in the queue/);
-  const s2 = await cli('start', '--agent', 'gemini');
+  const s2 = await cli('start', '--agent', 'antigravity');
   assert.match(s2, /Where it was left \(claude, just now\):\n {2}Did: {2}outlined it\n {2}Next: fill in setup/);
-  assert.match(await cli('done', id, '--agent', 'gemini', '--summary', 'wrote it'), /^Done:/);
-  assert.match(await cli('tasks', '--done'), /done by gemini/);
+  assert.match(await cli('done', id, '--agent', 'antigravity', '--summary', 'wrote it'), /^Done:/);
+  assert.match(await cli('tasks', '--done'), /done by antigravity/);
   assert.match(await cli('start', '--agent', 'grok'), /No open tasks in "demo"/);
 
-  assert.match(await cli('note', 'API', 'limits', '--body', 'Gemini free tier: N requests/day', '--tags', 'limits', '--agent', 'gemini'), /^Saved note n-/);
+  assert.match(await cli('note', 'API', 'limits', '--body', 'Gemini free tier: N requests/day', '--tags', 'limits', '--agent', 'antigravity'), /^Saved note n-/);
   assert.match(await cli('search', 'limits'), /API limits {2}\[limits\]/);
   assert.match(await cli('out', 'claude', '--until', '2h', '--note', 'weekly cap'), /claude marked out of usage until .* \(in 2h\)/);
   assert.match(await cli('agents'), /claude {3}OUT of usage until .* - weekly cap/);

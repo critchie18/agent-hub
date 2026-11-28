@@ -1,6 +1,6 @@
 # Agent Hub
 
-A shared memory for all your AI tools (Claude, Gemini, Grok, Muse, or any other). When one runs out of usage, another picks up exactly where it stopped.
+A shared memory for all your AI tools (Claude, Google Antigravity, OpenAI Codex, Grok, Muse, or any other). When one runs out of usage, another picks up exactly where it stopped.
 
 They share one database (Google Firestore) through a small command called `hub`. No AI is "in charge": each one checks the hub when it starts and updates it before it stops, so any of them can carry on alone.
 
@@ -33,9 +33,9 @@ Firestore's free tier covers this easily: 50,000 reads and 20,000 saves a day. W
 
 ### 2. Install the `hub` command (on your computer)
 
-You need Node.js 18 or newer. If you use Gemini CLI, you already have it. To check, open a terminal and type `node --version`. If you need to install it, get it from https://nodejs.org.
+You need Node.js 18 or newer. To check, open a terminal and type `node --version`. If you need to install it, get it from https://nodejs.org.
 
-The easiest route is to have one of your AIs do the install. Open Claude Code, Gemini CLI, Grok Build or Muse Code in any folder and paste:
+The easiest route is to have one of your AIs do the install. Open Claude Code, Antigravity CLI, Codex, Grok Build or Muse Code in any folder and paste:
 
 > Install Agent Hub for me: clone the GitHub repository critchie18/agent-hub into my home folder, run `npm install` and then `npm install -g .` inside it, then run `hub init --key <path to the key file I downloaded>` and tell me whether it connected.
 
@@ -63,13 +63,20 @@ In each project folder, run:
 hub setup-project
 ```
 
-This adds the hub rules to `CLAUDE.md` (read by Claude Code), `GEMINI.md` (read by Gemini CLI) and `AGENTS.md` (the shared file many other tools read). If those files already exist, your own content is kept and the hub section is added at the end.
+This adds the hub rules to `CLAUDE.md` (read by Claude Code) and `AGENTS.md` (read by Google Antigravity CLI, OpenAI Codex and many other tools). If those files already exist, your own content is kept and the hub section is added at the end.
 
 **Grok Build and Muse Code:** I couldn't confirm which instruction file each one reads. If one of them doesn't seem to follow the rules, start its session with:
 
 > Run `hub protocol --agent grok` and follow it.
 
 (Use `--agent muse` for Muse.)
+
+**Codex:** by default, Codex blocks internet access for the commands it runs, and `hub` needs the internet to reach the database. Add these lines to the file `~/.codex/config.toml` (create it if it doesn't exist), or ask Codex to do it for you:
+
+```toml
+[sandbox_workspace_write]
+network_access = true
+```
 
 ## Everyday use
 

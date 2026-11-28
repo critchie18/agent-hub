@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const KNOWN_AGENTS = ['claude', 'gemini', 'grok', 'muse'];
+export const KNOWN_AGENTS = ['claude', 'antigravity', 'codex', 'grok', 'muse'];
 const START = '<!-- agent-hub:start -->';
 const END = '<!-- agent-hub:end -->';
 
@@ -10,9 +10,10 @@ export function protocolText(agent = null) {
   const name = agent || '<your-name>';
   const who = agent
     ? `Your agent name is \`${agent}\`. Put \`--agent ${agent}\` on every hub command.`
-    : `Your agent name is the tool you are: \`claude\`, \`gemini\`, \`grok\` or \`muse\` (lowercase). ` +
+    : 'Your agent name is the tool you are: `claude` (Claude Code), `antigravity` (Google Antigravity CLI), ' +
+      '`codex` (OpenAI Codex CLI), `grok` (Grok Build) or `muse` (Meta Muse Code). Any other tool: its own short lowercase name. ' +
       'Put `--agent <your-name>` on every hub command.';
-  return `## Shared hub (agent-hub)
+  return `## Shared hub (Agent Hub)
 
 Several AI tools take turns on this work, because each one has usage limits. They share one database through the \`hub\` command, so any of them can pick up where another stopped. ${who}
 
@@ -62,13 +63,12 @@ export function writeInstructionFile(file, agent) {
 
 /**
  * The instruction files each tool reads in a project folder.
- * CLAUDE.md (Claude Code) and GEMINI.md (Gemini CLI) are each tool's default;
- * AGENTS.md is the shared convention many other agents read.
+ * CLAUDE.md is Claude Code's. AGENTS.md is the shared convention read by
+ * OpenAI Codex CLI, Google Antigravity CLI (which prefers it over the legacy GEMINI.md) and many other agents.
  */
 export const INSTRUCTION_FILES = [
   { file: 'AGENTS.md', agent: null },
   { file: 'CLAUDE.md', agent: 'claude' },
-  { file: 'GEMINI.md', agent: 'gemini' },
 ];
 
 export function setupProject(dir) {
