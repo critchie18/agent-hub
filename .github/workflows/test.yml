@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        node: [20, 24]
+        node: [20, 24, 26]
     steps:
       - uses: actions/checkout@v4
 
@@ -69,3 +69,40 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         run: hub help | findstr /C:"hub start --agent"
+
+  linux-installer:
+    name: install.sh on fresh ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'ubuntu:22.04', 'debian:12', 'fedora:latest']
+    steps:
+      # Only git, so the code can be checked out; the script must install everything else itself.
+      - name: Install git
+        run: |
+          if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y git; else dnf install -y git; fi
+
+      - uses: actions/checkout@v4
+
+      - name: Run the installer (stops before the Google sign-in)
+        shell: bash
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+          AGENT_HUB_ALLOW_ROOT: '1'
+          AGENT_HUB_SKIP_LOGIN: '1'
+        run: bash install.sh
+
+      - name: Run it again (must be safe to repeat)
+        shell: bash
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+          AGENT_HUB_ALLOW_ROOT: '1'
+          AGENT_HUB_SKIP_LOGIN: '1'
+        run: bash install.sh
+
+      - name: A new terminal finds node, gcloud and hub
+        shell: bash
+        run: bash -ic 'node --version && gcloud --version | head -1 && hub help | head -1 && hub status 2>&1 | grep -q "hub init" && echo OK'

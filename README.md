@@ -31,6 +31,18 @@ If an AI gets cut off mid-task without handing off, its task is released automat
 
 Firestore's free tier covers this easily: 50,000 reads and 20,000 saves a day. Without a payment method on the project, it can't charge you. If you ever went over the limit, it would just pause until the next day.
 
+### Linux: one command does steps 2 to 4
+
+On Linux (Ubuntu, Debian, Fedora and similar), a script installs everything, signs you in and connects:
+
+1. On the Linux computer, open https://github.com/critchie18/agent-hub/blob/main/install.sh in a browser where you're signed in to GitHub, and click the **Download raw file** button (the down-arrow icon near the top right of the file).
+2. Open a terminal and run (use your own project ID):
+   ```bash
+   bash ~/Downloads/install.sh agent-hub-rsc
+   ```
+
+It asks for your password when it installs system packages. Because the repository is private, it may also ask you to sign in to GitHub once, with a code in your browser. It is safe to run again if anything is interrupted. When it says **Done!**, open a new terminal, then go to step 5.
+
 ### 2. Install the tools (on each computer)
 
 Works on **Windows, Linux and Mac**. You need three programs. To check whether you already have each one, open a terminal (on Windows: PowerShell) and type the command shown:
