@@ -49,6 +49,8 @@ jobs:
           $help = hub.cmd help | Out-String
           if ($help -notmatch 'hub start --agent') { throw 'hub help did not work' }
           python --version
+          $plugins = claude.exe plugin list --json | Out-String
+          foreach ($id in 'codex@openai-codex','second-opinion@trailofbits') { if ($plugins -notmatch [regex]::Escape($id)) { throw "Claude Code plugin missing: $id" } else { Write-Host "plugin   $id" } }
           exit 0
 
   linux-user:
@@ -68,7 +70,7 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1'
+          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex second-opinion@trailofbits; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done'
 
   linux-fresh:
     name: install.sh on fresh ${{ matrix.image }}
@@ -100,4 +102,4 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1'
+          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex second-opinion@trailofbits; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done'

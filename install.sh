@@ -6,11 +6,13 @@
 # Options:
 #   [project-id]          Firebase project (default: agent-hub-rsc)
 #   --skip=a,b            leave out some tools, e.g. --skip=grok,muse
-#                         names: system gh gcloud node uv claude codex grok antigravity muse hub signin
+#                         names: system gh gcloud node uv claude codex grok antigravity muse
+#                                claude-plugins hub signin
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
-#        Google Antigravity CLI, Meta Muse Code, and the hub command.
+#        Google Antigravity CLI, Meta Muse Code, the hub command, and two Claude Code
+#        review plugins: OpenAI's Codex plugin and Trail of Bits' second-opinion.
 #
 # Run it again any time to update everything. One tool failing doesn't stop
 # the others; a summary at the end lists what worked.
@@ -259,6 +261,30 @@ t_grok() { fetch_and_run https://x.ai/cli/install.sh && find_cmd grok; }
 t_antigravity() { fetch_and_run https://antigravity.google/cli/install.sh && find_cmd agy; }
 t_muse() { fetch_and_run https://dev.meta.ai/install.sh && find_cmd muse; }
 
+# Claude Code review plugins (trusted publishers only): source | marketplace | plugin id
+CC_PLUGINS=(
+  "openai/codex-plugin-cc|openai-codex|codex@openai-codex"         # OpenAI (official): /codex:review
+  "trailofbits/skills|trailofbits|second-opinion@trailofbits"      # Trail of Bits: reviews by Codex or Antigravity
+)
+t_plugins() {
+  have claude || { warn "Needs Claude Code first."; return 1; }
+  local entry src mkt id rc=0
+  for entry in "${CC_PLUGINS[@]}"; do
+    IFS='|' read -r src mkt id <<<"$entry"
+    note "Plugin $id"
+    if ! claude plugin marketplace add "$src" </dev/null >/dev/null; then
+      warn "Couldn't add the plugin catalog $src"; rc=1; continue
+    fi
+    claude plugin marketplace update "$mkt" </dev/null >/dev/null || true
+    if ! claude plugin install "$id" </dev/null; then rc=1; continue; fi
+    claude plugin update "$id" </dev/null || true
+  done
+  return $rc
+}
+plugins_installed() {
+  claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="codex@openai-codex" or .id=="second-opinion@trailofbits") | "\(.id | split("@")[0]) \(.version)"] | join(", ")'
+}
+
 t_hub() {
   have npm || { warn "Needs Node.js first."; return 1; }
   if [ -d "$INSTALL_DIR/.git" ]; then
@@ -316,6 +342,7 @@ run_tool codex t_codex "codex --version"
 run_tool grok t_grok "grok --version"
 run_tool antigravity t_antigravity "agy --version"
 run_tool muse t_muse "muse --version"
+run_tool claude-plugins t_plugins plugins_installed
 run_tool hub t_hub "command -v hub"
 if [ "$SKIP_LOGIN" = 1 ]; then record signin skipped "AGENT_HUB_SKIP_LOGIN=1"; else run_tool signin t_signin; fi
 
@@ -324,7 +351,7 @@ section "Summary"
 for r in "${RESULTS[@]}"; do
   IFS='|' read -r name status detail <<<"$r"
   case "$status" in OK) col=$G ;; FAILED) col=$R ;; *) col=$Y ;; esac
-  printf '  %-12s %s%-8s%s %s\n' "$name" "$col" "$status" "$N" "$detail"
+  printf '  %-15s %s%-8s%s %s\n' "$name" "$col" "$status" "$N" "$detail"
 done
 echo
 if [ "$FAILED" -gt 0 ]; then
@@ -334,6 +361,8 @@ else
 fi
 note "Open a NEW terminal so it finds all the new commands."
 note "Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse."
+note "In Claude Code: run /codex:setup once, then /codex:review for a Codex review, or ask for a"
+note "second opinion with /second-opinion:second-opinion (Codex or Antigravity)."
 note "To turn the hub on for a project, run this in the project's folder:  hub setup-project"
 if [ "$STRICT" = 1 ] && [ "$FAILED" -gt 0 ]; then exit 1; fi
 exit 0

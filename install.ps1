@@ -6,11 +6,13 @@
 # Options: set these first, in the same window, if you need them:
 #   $env:AGENT_HUB_PROJECT = "agent-hub-rsc"      # Firebase project (this is the default)
 #   $env:AGENT_HUB_SKIP    = "grok,muse"          # leave some tools out. Names:
-#       git node jq gh uv python gcloud claude-desktop claude codex grok antigravity muse hub signin
+#       git node jq gh uv python gcloud claude-desktop claude codex grok antigravity muse
+#       claude-plugins hub signin
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
-#        (curl is built into Windows), and the hub command.
+#        (curl is built into Windows), the hub command, and two Claude Code review
+#        plugins: OpenAI's Codex plugin and Trail of Bits' second-opinion.
 #
 # Run it again any time to update everything. One tool failing doesn't stop the
 # others; a summary at the end lists what worked. Windows may ask "Do you want to
@@ -220,6 +222,27 @@ function Invoke-AgentHubInstall {
     Invoke-Tool 'antigravity' { (Invoke-VendorInstaller 'https://antigravity.google/cli/install.ps1') -and (Find-Program 'agy') } 'agy'
     Invoke-Tool 'muse' { (Invoke-VendorInstaller 'https://dev.meta.ai/install.ps1') -and (Find-Program 'muse') } 'muse'
 
+    # ---------- Claude Code review plugins (trusted publishers only) ----------
+    $ccPlugins = @(
+        @{ Source = 'openai/codex-plugin-cc'; Market = 'openai-codex'; Id = 'codex@openai-codex' },             # OpenAI (official): /codex:review
+        @{ Source = 'trailofbits/skills'; Market = 'trailofbits'; Id = 'second-opinion@trailofbits' }          # Trail of Bits: Codex or Antigravity reviews
+    )
+    Invoke-Tool 'claude-plugins' {
+        $claude = Get-Program 'claude'
+        if (-not $claude) { Write-Warn 'Needs Claude Code first (open a new window and run this again).'; return $false }
+        $allOk = $true
+        foreach ($pl in $ccPlugins) {
+            Write-Note "Plugin $($pl.Id)"
+            & $claude plugin marketplace add $pl.Source | Out-Host
+            if ($LASTEXITCODE -ne 0) { Write-Warn "Couldn't add the plugin catalog $($pl.Source)"; $allOk = $false; continue }
+            & $claude plugin marketplace update $pl.Market | Out-Host
+            & $claude plugin install $pl.Id | Out-Host
+            if ($LASTEXITCODE -ne 0) { $allOk = $false; continue }
+            & $claude plugin update $pl.Id | Out-Host
+        }
+        return $allOk
+    }
+
     # ---------- Agent Hub ----------
     Invoke-Tool 'hub' {
         $git = Get-Program 'git'
@@ -284,6 +307,8 @@ function Invoke-AgentHubInstall {
     }
     Write-Note 'Close this window and open a NEW one so it finds all the new commands.'
     Write-Note 'Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse (and the Claude app).'
+    Write-Note 'In Claude Code: run /codex:setup once, then /codex:review for a Codex review, or ask for a'
+    Write-Note 'second opinion with /second-opinion:second-opinion (Codex or Antigravity).'
     Write-Note 'To turn the hub on for a project, run this in the project''s folder:  hub setup-project'
 
     if ($Strict -and $script:Failed -gt 0) { throw "$($script:Failed) item(s) failed" }

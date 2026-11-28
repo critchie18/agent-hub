@@ -39,6 +39,7 @@ This installs (or updates, if you already have them) **all** the tools, then sig
 |---|---|---|
 | AI tools | Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI, Meta Muse Code | Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI, Meta Muse Code |
 | Developer tools | Git, Node.js, jq, GitHub CLI, uv, Python, Google Cloud CLI (curl is built in) | Git, curl, jq, Python + pip, GitHub CLI, Node.js, uv, Google Cloud CLI |
+| Claude Code review plugins | OpenAI's official [Codex plugin](https://github.com/openai/codex-plugin-cc) and Trail of Bits' [second-opinion](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion) | same |
 | Agent Hub | the `hub` command, connected to your database | same |
 
 **Windows:** open PowerShell (a normal window, not "as administrator") and paste:
@@ -59,9 +60,11 @@ It asks for your password to install system packages. (If `curl` is missing: `su
 
 **Both:** your browser opens once to sign in to Google: use the account that owns the Firebase project. At the end you get a summary of what's installed. If anything failed, the messages say why; fix it and **run the same command again**: it only redoes what's needed. Run it again any time to **update everything**. Then open a new window and go to step 5.
 
-To leave tools out, Windows: `$env:AGENT_HUB_SKIP = "grok,muse"` before running; Linux: add `--skip=grok,muse`. Names: `claude-desktop` (Windows), `claude`, `codex`, `grok`, `antigravity`, `muse`, `git`/`node`/`jq`/`gh`/`uv`/`python`/`gcloud` (Windows), `system`/`gh`/`gcloud`/`node`/`uv` (Linux), `hub`, `signin`.
+To leave tools out, Windows: `$env:AGENT_HUB_SKIP = "grok,muse"` before running; Linux: add `--skip=grok,muse`. Names: `claude-desktop` (Windows), `claude`, `codex`, `grok`, `antigravity`, `muse`, `claude-plugins`, `git`/`node`/`jq`/`gh`/`uv`/`python`/`gcloud` (Windows), `system`/`gh`/`gcloud`/`node`/`uv` (Linux), `hub`, `signin`.
 
 Each AI tool asks you to sign in to its own account the first time you start it (`claude`, `codex`, `grok`, `agy`, `muse`).
+
+**Reviews by other AIs, inside Claude Code:** run `/codex:setup` once, then `/codex:review` to have Codex review your changes (or `/codex:adversarial-review` for a tougher one). For a second opinion from Codex or Antigravity, ask: `/second-opinion:second-opinion use Antigravity to review my uncommitted changes`. These use your existing Codex/Antigravity sign-ins and count toward their usage limits. (Grok, Muse and other single-author review plugins exist, but are left out on purpose: plugins run with full access to your computer and update automatically, so only well-known publishers are included.)
 
 **Prefer to do it by hand?** Steps 2 to 4 below do the same for just what Agent Hub needs.
 
