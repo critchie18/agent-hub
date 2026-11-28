@@ -11,8 +11,8 @@
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
-#        Google Antigravity CLI, Meta Muse Code, the hub command, and two Claude Code
-#        review plugins: OpenAI's Codex plugin and Trail of Bits' second-opinion.
+#        Google Antigravity CLI, Meta Muse Code, the hub command, and Claude Code review
+#        plugins: OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion.
 #
 # Run it again any time to update everything. One tool failing doesn't stop
 # the others; a summary at the end lists what worked.
@@ -264,6 +264,7 @@ t_muse() { fetch_and_run https://dev.meta.ai/install.sh && find_cmd muse; }
 # Claude Code review plugins (trusted publishers only): source | marketplace | plugin id
 CC_PLUGINS=(
   "openai/codex-plugin-cc|openai-codex|codex@openai-codex"         # OpenAI (official): /codex:review
+  "xai-org/grok-build-plugin-cc|xai-grok-build|grok-build@xai-grok-build" # xAI (official): /grok-build:review
   "trailofbits/skills|trailofbits|second-opinion@trailofbits"      # Trail of Bits: reviews by Codex or Antigravity
 )
 t_plugins() {
@@ -282,7 +283,7 @@ t_plugins() {
   return $rc
 }
 plugins_installed() {
-  claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="codex@openai-codex" or .id=="second-opinion@trailofbits") | "\(.id | split("@")[0]) \(.version)"] | join(", ")'
+  claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="codex@openai-codex" or .id=="grok-build@xai-grok-build" or .id=="second-opinion@trailofbits") | "\(.id | split("@")[0]) \(.version)"] | join(", ")'
 }
 
 t_hub() {
@@ -361,8 +362,8 @@ else
 fi
 note "Open a NEW terminal so it finds all the new commands."
 note "Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse."
-note "In Claude Code: run /codex:setup once, then /codex:review for a Codex review, or ask for a"
-note "second opinion with /second-opinion:second-opinion (Codex or Antigravity)."
+note "Reviews in Claude Code: /codex:review (run /codex:setup once first), /grok-build:review,"
+note "and /second-opinion:second-opinion for Codex or Antigravity."
 note "To turn the hub on for a project, run this in the project's folder:  hub setup-project"
 if [ "$STRICT" = 1 ] && [ "$FAILED" -gt 0 ]; then exit 1; fi
 exit 0

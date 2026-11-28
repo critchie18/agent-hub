@@ -11,8 +11,8 @@
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
-#        (curl is built into Windows), the hub command, and two Claude Code review
-#        plugins: OpenAI's Codex plugin and Trail of Bits' second-opinion.
+#        (curl is built into Windows), the hub command, and Claude Code review plugins:
+#        OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion.
 #
 # Run it again any time to update everything. One tool failing doesn't stop the
 # others; a summary at the end lists what worked. Windows may ask "Do you want to
@@ -225,6 +225,7 @@ function Invoke-AgentHubInstall {
     # ---------- Claude Code review plugins (trusted publishers only) ----------
     $ccPlugins = @(
         @{ Source = 'openai/codex-plugin-cc'; Market = 'openai-codex'; Id = 'codex@openai-codex' },             # OpenAI (official): /codex:review
+        @{ Source = 'xai-org/grok-build-plugin-cc'; Market = 'xai-grok-build'; Id = 'grok-build@xai-grok-build' }, # xAI (official): /grok-build:review
         @{ Source = 'trailofbits/skills'; Market = 'trailofbits'; Id = 'second-opinion@trailofbits' }          # Trail of Bits: Codex or Antigravity reviews
     )
     Invoke-Tool 'claude-plugins' {
@@ -307,8 +308,8 @@ function Invoke-AgentHubInstall {
     }
     Write-Note 'Close this window and open a NEW one so it finds all the new commands.'
     Write-Note 'Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse (and the Claude app).'
-    Write-Note 'In Claude Code: run /codex:setup once, then /codex:review for a Codex review, or ask for a'
-    Write-Note 'second opinion with /second-opinion:second-opinion (Codex or Antigravity).'
+    Write-Note 'Reviews in Claude Code: /codex:review (run /codex:setup once first), /grok-build:review,'
+    Write-Note 'and /second-opinion:second-opinion for Codex or Antigravity.'
     Write-Note 'To turn the hub on for a project, run this in the project''s folder:  hub setup-project'
 
     if ($Strict -and $script:Failed -gt 0) { throw "$($script:Failed) item(s) failed" }
