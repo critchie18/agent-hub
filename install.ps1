@@ -22,6 +22,9 @@
 function Invoke-AgentHubInstall {
     $ErrorActionPreference = 'Continue'
     $ProgressPreference = 'SilentlyContinue'
+    # Show the symbols other programs print (such as ... and check marks) correctly.
+    $oldOutputEncoding = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
@@ -218,7 +221,17 @@ function Invoke-AgentHubInstall {
     # ---------- AI apps and coding agents ----------
     Invoke-Tool 'claude-desktop' { Invoke-Winget 'Anthropic.Claude' }
     Invoke-Tool 'claude' { (Invoke-VendorInstaller 'https://claude.ai/install.ps1') -and (Find-Program 'claude') } 'claude'
-    Invoke-Tool 'codex' { (Invoke-Npm install -g '@openai/codex@latest') -and (Find-Program 'codex') } 'codex'
+    Invoke-Tool 'codex' {
+        if (-not ((Invoke-Npm install -g '@openai/codex@latest') -and (Find-Program 'codex'))) { return $false }
+        $all = @(Get-Command codex -All -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ -notmatch '\.ps1$' })
+        $dirs = @($all | ForEach-Object { Split-Path $_ -Parent } | Select-Object -Unique)
+        if ($dirs.Count -gt 1) {
+            Write-Warn "There is more than one copy of Codex. The one that runs is $($all[0])."
+            Write-Note "The up-to-date copy is the npm one. Other copies: $(($dirs | Select-Object -Skip 1) -join '; ')"
+            Write-Note 'If the version shown below is older than expected, uninstall the other copy (Settings > Apps), or ask me how.'
+        }
+        return $true
+    } 'codex'
     Invoke-Tool 'grok' { (Invoke-VendorInstaller 'https://x.ai/cli/install.ps1') -and (Find-Program 'grok') } 'grok'
     Invoke-Tool 'antigravity' { (Invoke-VendorInstaller 'https://antigravity.google/cli/install.ps1') -and (Find-Program 'agy') } 'agy'
     Invoke-Tool 'muse' { (Invoke-VendorInstaller 'https://dev.meta.ai/install.ps1') -and (Find-Program 'muse') } 'muse'
@@ -230,6 +243,27 @@ function Invoke-AgentHubInstall {
         @{ Source = 'trailofbits/skills'; Market = 'trailofbits'; Id = 'second-opinion@trailofbits' },         # Trail of Bits: Codex or Antigravity reviews
         @{ Source = 'gemini-cli-extensions/conductor'; Market = 'conductor'; Id = 'conductor@conductor' }      # Google: Conductor spec/plan/implement/review
     )
+    # If Claude Code settings (yours or your organization's) already declare a plugin catalog
+    # by this name, returns the source they declare, so it can be added from there.
+    function Get-DeclaredMarketplaceSource($name) {
+        $configDir = Join-Path $HOME '.claude'
+        if ($env:CLAUDE_CONFIG_DIR) { $configDir = $env:CLAUDE_CONFIG_DIR }
+        $files = @((Join-Path $configDir 'settings.json'),
+                   (Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json'),
+                   (Join-Path $env:ProgramData 'ClaudeCode\managed-settings.json'))
+        foreach ($f in $files) {
+            if (-not (Test-Path $f)) { continue }
+            try { $json = Get-Content $f -Raw | ConvertFrom-Json } catch { continue }
+            if (-not $json.extraKnownMarketplaces) { continue }
+            $entry = $json.extraKnownMarketplaces.PSObject.Properties[$name]
+            if (-not $entry) { continue }
+            $src = $entry.Value.source
+            if ($src.source -eq 'github' -and $src.repo) { return $src.repo }
+            if (($src.source -eq 'git' -or $src.source -eq 'url') -and $src.url) { return $src.url }
+            if (($src.source -eq 'directory' -or $src.source -eq 'file') -and $src.path) { return $src.path }
+        }
+        return $null
+    }
     Invoke-Tool 'claude-plugins' {
         $claude = Get-Program 'claude'
         if (-not $claude) { Write-Warn 'Needs Claude Code first (open a new window and run this again).'; return $false }
@@ -237,10 +271,23 @@ function Invoke-AgentHubInstall {
         foreach ($pl in $ccPlugins) {
             Write-Note "Plugin $($pl.Id)"
             & $claude plugin marketplace add $pl.Source | Out-Host
-            if ($LASTEXITCODE -ne 0) { Write-Warn "Couldn't add the plugin catalog $($pl.Source)"; $allOk = $false; continue }
+            if ($LASTEXITCODE -ne 0) {
+                # Your settings (or your organization's) may already declare this catalog from another source.
+                $declared = Get-DeclaredMarketplaceSource $pl.Market
+                if ($declared) {
+                    Write-Note "Your Claude Code settings already list the '$($pl.Market)' catalog at $declared; adding it from there."
+                    & $claude plugin marketplace add $declared | Out-Host
+                    if ($LASTEXITCODE -ne 0) { Write-Warn "Couldn't add it from $declared either." }
+                } else {
+                    Write-Note "Your Claude Code settings may already define '$($pl.Market)'; trying to use that."
+                }
+            }
             & $claude plugin marketplace update $pl.Market | Out-Host
             & $claude plugin install $pl.Id | Out-Host
-            if ($LASTEXITCODE -ne 0) { $allOk = $false; continue }
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warn "Couldn't install $($pl.Id). To see where your settings point the '$($pl.Market)' catalog, run:  claude plugin marketplace list"
+                $allOk = $false; continue
+            }
             & $claude plugin update $pl.Id | Out-Host
         }
         return $allOk
@@ -338,6 +385,7 @@ function Invoke-AgentHubInstall {
     Write-Note 'Planning with Conductor (Claude Code or Antigravity): /conductor:conductor-setup once per project.'
     Write-Note 'To turn the hub on for a project, run this in the project''s folder:  hub setup-project'
 
+    try { [Console]::OutputEncoding = $oldOutputEncoding } catch { }
     if ($Strict -and $script:Failed -gt 0) { throw "$($script:Failed) item(s) failed" }
 }
 

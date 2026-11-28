@@ -257,7 +257,15 @@ t_uv() {
 }
 
 t_claude() { fetch_and_run https://claude.ai/install.sh && find_cmd claude; }
-t_codex() { npm_global @openai/codex@latest && find_cmd codex; }
+t_codex() {
+  npm_global @openai/codex@latest && find_cmd codex || return 1
+  local copies
+  copies="$(type -ap codex | awk '!seen[$0]++')"
+  if [ "$(printf '%s\n' "$copies" | grep -c .)" -gt 1 ]; then
+    warn "There is more than one copy of Codex; the one that runs is $(printf '%s\n' "$copies" | head -1)."
+    note "The up-to-date copy is in $(npm_global_prefix)/bin. If the version shown is older, remove the other copy."
+  fi
+}
 t_grok() { fetch_and_run https://x.ai/cli/install.sh && find_cmd grok; }
 t_antigravity() { fetch_and_run https://antigravity.google/cli/install.sh && find_cmd agy; }
 t_muse() { fetch_and_run https://dev.meta.ai/install.sh && find_cmd muse; }
@@ -269,6 +277,21 @@ CC_PLUGINS=(
   "trailofbits/skills|trailofbits|second-opinion@trailofbits"      # Trail of Bits: reviews by Codex or Antigravity
   "gemini-cli-extensions/conductor|conductor|conductor@conductor"  # Google: Conductor spec -> plan -> implement -> review
 )
+# If Claude Code settings (yours or your organization's) already declare a plugin catalog by
+# this name, print the source they declare, so it can be added from there.
+declared_marketplace_source() { # $1 = catalog name
+  local f src
+  for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" /etc/claude-code/managed-settings.json; do
+    [ -f "$f" ] || continue
+    src="$(jq -r --arg n "$1" '.extraKnownMarketplaces[$n].source // empty
+      | if .source == "github" then .repo
+        elif .source == "git" or .source == "url" then .url
+        elif .source == "directory" or .source == "file" then .path
+        else empty end' "$f" 2>/dev/null)"
+    if [ -n "$src" ]; then printf '%s' "$src"; return 0; fi
+  done
+  return 1
+}
 t_plugins() {
   have claude || { warn "Needs Claude Code first."; return 1; }
   local entry src mkt id rc=0
@@ -276,10 +299,20 @@ t_plugins() {
     IFS='|' read -r src mkt id <<<"$entry"
     note "Plugin $id"
     if ! claude plugin marketplace add "$src" </dev/null >/dev/null; then
-      warn "Couldn't add the plugin catalog $src"; rc=1; continue
+      # Your settings (or your organization's) may already declare this catalog from another source.
+      local declared
+      if declared="$(declared_marketplace_source "$mkt")"; then
+        note "Your Claude Code settings already list the '$mkt' catalog at $declared; adding it from there."
+        claude plugin marketplace add "$declared" </dev/null >/dev/null || warn "Couldn't add it from $declared either."
+      else
+        note "Your Claude Code settings may already define '$mkt'; trying to use that."
+      fi
     fi
     claude plugin marketplace update "$mkt" </dev/null >/dev/null || true
-    if ! claude plugin install "$id" </dev/null; then rc=1; continue; fi
+    if ! claude plugin install "$id" </dev/null; then
+      warn "Couldn't install $id. To see where your settings point the '$mkt' catalog, run:  claude plugin marketplace list"
+      rc=1; continue
+    fi
     claude plugin update "$id" </dev/null || true
   done
   return $rc
