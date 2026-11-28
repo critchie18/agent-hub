@@ -510,8 +510,14 @@ function Invoke-AgentHubInstall {
     } else {
         Write-Host 'All done.' -ForegroundColor Green
     }
+    $hubExe = Get-Program 'hub'
+    if ($hubExe) {
+        Write-Section "What's left to do on this computer (hub doctor)"
+        & $hubExe doctor | Out-Host
+        Write-Host ''
+    }
     Write-Note 'Close this window and open a NEW one so it finds all the new commands.'
-    Write-Note 'Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse (and the Claude app).'
+    Write-Note 'Sign in to each AI app: see  hub help signin.  Check everything any time:  hub doctor'
     Write-Note 'Reviews in Claude Code: /codex:review (run /codex:setup once first), /grok-build:review,'
     Write-Note 'and /second-opinion:second-opinion for Codex or Antigravity.'
     Write-Note 'Planning with Conductor (Claude Code or Antigravity): /conductor:conductor-setup once per project.'

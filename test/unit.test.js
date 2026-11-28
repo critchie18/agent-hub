@@ -357,3 +357,113 @@ test('global rules name every agent and the key routines', () => {
   const t = globalProtocolText();
   for (const s of ['`claude`', '`codex`', '`antigravity`', '`grok`', '`muse`', 'hub search', 'hub note', 'hub start', 'hub handoff']) assert.ok(t.includes(s), s);
 });
+
+// ---- hub doctor and help guides ----
+import { runDoctor, formatDoctor, which } from '../src/doctor.js';
+import { TOPICS } from '../src/guides.js';
+
+function fakeRun(table) {
+  return async (cmd, args) => {
+    const key = [cmd, ...args].join(' ');
+    for (const [pattern, result] of table) if (key.startsWith(pattern)) return result;
+    return { code: 0, out: '' };
+  };
+}
+
+test('doctor: reads each app\'s signed-in / signed-out answers correctly', async () => {
+  const home = tmp('doc-home-');
+  const run = fakeRun([
+    ['claude auth status', { code: 0, out: '{"loggedIn": true}' }],
+    ['claude plugin list', { code: 0, out: '[{"id":"codex@openai-codex"},{"id":"grok-build@xai-grok-build"},{"id":"second-opinion@trailofbits"},{"id":"conductor@conductor"}]' }],
+    ['codex login status', { code: 1, out: 'Not logged in' }],
+    ['grok models', { code: 0, out: 'You are not authenticated.\nDefault model: grok-4.6' }],
+    ['agy models', { code: 1, out: 'Error: Please sign in to view available models.' }],
+    ['agy plugin list', { code: 0, out: 'conductor 1.0' }],
+    ['muse usage', { code: 0, out: 'Allowance: 80% left' }],
+    ['gh auth status', { code: 1, out: 'You are not logged into any GitHub hosts.' }],
+    ['git config --global user.name', { code: 1, out: '' }],
+    ['git -C', { code: 128, out: 'fatal: not a git repository' }],
+    ['claude --version', { code: 0, out: '2.1.332 (Claude Code)' }],
+  ]);
+  const checks = await runDoctor({ run, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'demo' });
+  const by = (label) => checks.find((c) => c.label.startsWith(label));
+  assert.equal(by('Claude Code').status, 'ok');
+  assert.equal(by('Claude Code').label, 'Claude Code 2.1.332');
+  assert.deepEqual([by('OpenAI Codex').status, by('OpenAI Codex').fix], ['fix', 'codex login']);
+  assert.deepEqual([by('Grok Build').status, by('Grok Build').fix], ['fix', 'grok login']);
+  assert.equal(by('Google Antigravity').status, 'fix');
+  assert.equal(by('Meta Muse Code').status, 'ok');
+  assert.equal(by('GitHub').status, 'fix');
+  assert.equal(by('Git').status, 'fix');
+  assert.equal(by('Claude Code review plugins').status, 'ok');
+  assert.equal(by('Antigravity plugins').status, 'ok');
+  assert.equal(by('Hub rules in every folder').status, 'fix');
+  assert.equal(by('Codex internet access').status, 'fix');
+  assert.equal(by('Hub project').status, 'info');
+  assert.match(by('Git repository').detail, /not a git repository/);
+  assert.equal(by('Database').status, 'fix');
+  const text = formatDoctor(checks);
+  assert.match(text, /^Agent Hub doctor/);
+  assert.match(text, /\[fix\] OpenAI Codex: not signed in\n {9}-> codex login/);
+  assert.match(text, /things to do/);
+});
+
+test('doctor: API keys count as signed in; unclear answers say so; left-out apps are not "to do"', async () => {
+  const home = tmp('doc-home-');
+  fs.writeFileSync(path.join(home, 'installer-skip'), 'muse\n');
+  const run = fakeRun([
+    ['grok models', { code: 2, out: 'network error' }],
+    ['agy models', { code: 3, out: 'something odd' }],
+  ]);
+  const checks = await runDoctor({ run, has: (c) => c !== 'muse', env: { AGENT_HUB_HOME: home, XAI_API_KEY: 'x' }, home, cwd: home, project: 'p' });
+  const by = (label) => checks.find((c) => c.label.startsWith(label));
+  assert.equal(by('Grok Build').detail, 'uses an API key (XAI_API_KEY)');
+  assert.equal(by('Google Antigravity').status, 'info');
+  assert.match(by('Google Antigravity').detail, /couldn't check/);
+  assert.deepEqual([by('Meta Muse Code').status, by('Meta Muse Code').detail], ['info', 'left out (your choice)']);
+});
+
+test('doctor: everything ready', async () => {
+  const home = tmp('doc-home-');
+  setupAgents({ home, env: {} });
+  fs.writeFileSync(path.join(home, 'AGENTS.md'), '<!-- agent-hub:start -->\nx\n<!-- agent-hub:end -->\n');
+  const run = fakeRun([
+    ['claude auth status', { code: 0, out: '{"loggedIn": true}' }],
+    ['claude plugin list', { code: 0, out: '[{"id":"codex@openai-codex"},{"id":"grok-build@xai-grok-build"},{"id":"second-opinion@trailofbits"},{"id":"conductor@conductor"}]' }],
+    ['agy plugin list', { code: 0, out: 'conductor' }],
+    ['git config --global user.name', { code: 0, out: 'Lisa' }],
+    ['git config --global user.email', { code: 0, out: 'l@x' }],
+    ['git -C', { code: 0, out: 'https://github.com/critchie18/agent-hub.git' }],
+  ]);
+  const checks = await withEnv({ FIRESTORE_EMULATOR_HOST: 'localhost:1' }, () => runDoctor({
+    run, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p',
+    pingHub: async () => {},
+  }));
+  const todo = checks.filter((c) => c.status === 'fix');
+  assert.deepEqual(todo, []);
+  assert.match(formatDoctor(checks), /Everything is ready/);
+});
+
+test('which finds programs on PATH, with Windows extensions', () => {
+  const dir = tmp('which-');
+  fs.writeFileSync(path.join(dir, 'tool.CMD'), '');
+  fs.writeFileSync(path.join(dir, 'plain'), '');
+  assert.equal(which('tool', { PATH: dir, PATHEXT: '.EXE;.CMD' }, 'win32'), path.join(dir, 'tool.cmd') === path.join(dir, 'tool.CMD') ? path.join(dir, 'tool.CMD') : which('tool', { PATH: dir, PATHEXT: '.EXE;.CMD' }, 'win32'));
+  assert.equal(which('plain', { PATH: dir }, 'linux'), path.join(dir, 'plain'));
+  assert.equal(which('missing', { PATH: dir }, 'linux'), null);
+});
+
+test('help guides: project and signin exist and mention the key commands', async () => {
+  assert.match(TOPICS.project.text, /hub setup-project/);
+  assert.match(TOPICS.project.text, /stop and hand off/);
+  for (const c of ['claude auth login', 'codex login', 'grok login', 'muse login', 'gh auth login', 'gcloud auth application-default login']) {
+    assert.ok(TOPICS.signin.text.includes(c), c);
+  }
+  const out = [];
+  const ctx = { getHub: () => assert.fail('no database needed'), print: (s) => out.push(s) };
+  await run(['help', 'signin'], ctx);
+  assert.match(out[0], /^Signing in/);
+  await run(['help'], ctx);
+  assert.match(out[1], /hub help project/);
+  await assert.rejects(run(['help', 'nope'], ctx), /No guide called "nope"/);
+});

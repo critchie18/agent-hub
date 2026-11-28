@@ -10,8 +10,15 @@ import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents } from './agents.js';
+import { runDoctor, formatDoctor } from './doctor.js';
+import { TOPICS, topicList } from './guides.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
+
+Guides (start here):
+  hub help project                             turn the hub on for a project; your first handoff
+  hub help signin                              sign in to each AI app, GitHub and Google
+  hub doctor                                   check this computer: what's ready, what to do
 
 Start and stop (what agents run):
   hub start --agent <name>                     show the last handoff and get a task
@@ -191,6 +198,11 @@ export async function run(argv, ctx) {
   const hub = () => ctx.getHub();
   const limit = values.limit ? Math.max(1, Number(values.limit) || 10) : undefined;
 
+  if (cmd === 'help' && args[0]) {
+    const topic = TOPICS[args[0].toLowerCase()];
+    if (!topic) throw new HubError(`No guide called "${args[0]}". Guides:\n${topicList()}`);
+    return print(topic.text);
+  }
   if (values.help || cmd === 'help') return print(HELP);
 
   switch (cmd) {
@@ -205,6 +217,15 @@ export async function run(argv, ctx) {
           '\n\nEvery agent that opens this folder will now follow the hub rules.\n' +
           'For a tool that reads none of these files, start its session with: "Run hub protocol and follow it."'
       );
+    }
+
+    case 'doctor': {
+      const pingHub = async () => {
+        const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('ETIMEDOUT')), 25000).unref());
+        await Promise.race([hub().ping(), timeout]);
+      };
+      const checks = await runDoctor({ pingHub, cwd, project: project() });
+      return emit(checks, formatDoctor(checks));
     }
 
     case 'setup-agents': {

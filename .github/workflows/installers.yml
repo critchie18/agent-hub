@@ -61,6 +61,19 @@ jobs:
           if ((Get-Content (Join-Path $HOME '.codex\config.toml') -Raw) -notmatch 'network_access = true') { throw 'Codex network access not set' } else { Write-Host 'codex    network_access = true' }
           exit 0
 
+      - name: hub doctor spots every app as not signed in (nothing is signed in here)
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          $doc = hub.cmd doctor | Out-String
+          Write-Host $doc
+          foreach ($app in 'Claude Code','OpenAI Codex','Grok Build','Google Antigravity','Meta Muse Code') {
+            if ($doc -notmatch ([regex]::Escape($app) + '[^\r\n]*: not signed in')) { throw "doctor didn't report '$app' as not signed in" }
+          }
+          if ($doc -notmatch 'Hub rules in every folder: 4 of 4') { throw 'doctor: rules check wrong' }
+          if ($doc -notmatch 'Codex internet access: on') { throw 'doctor: Codex check wrong' }
+          exit 0
+
   windows-codex-standalone:
     name: install.ps1 with OpenAI's own Codex install plus an npm copy
     runs-on: windows-latest
@@ -157,6 +170,16 @@ jobs:
         shell: bash
         run: |
           bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+      - name: hub doctor spots every app as not signed in (nothing is signed in here)
+        shell: bash
+        run: |
+          bash -ic 'hub doctor' > doctor.txt 2>&1 || true
+          cat doctor.txt
+          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code"; do
+            grep -E "$app[^:]*: not signed in" doctor.txt >/dev/null || { echo "doctor didn't report '$app' as not signed in"; exit 1; }
+          done
+          grep -q "Hub rules in every folder: 4 of 4" doctor.txt
+          grep -q "Codex internet access: on" doctor.txt
 
   linux-fresh:
     name: install.sh on fresh ${{ matrix.image }}
@@ -189,3 +212,13 @@ jobs:
         shell: bash
         run: |
           bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+      - name: hub doctor spots every app as not signed in (nothing is signed in here)
+        shell: bash
+        run: |
+          bash -ic 'hub doctor' > doctor.txt 2>&1 || true
+          cat doctor.txt
+          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code"; do
+            grep -E "$app[^:]*: not signed in" doctor.txt >/dev/null || { echo "doctor didn't report '$app' as not signed in"; exit 1; }
+          done
+          grep -q "Hub rules in every folder: 4 of 4" doctor.txt
+          grep -q "Codex internet access: on" doctor.txt

@@ -1,0 +1,254 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { connectionPlan, checkGoogleLogin } from './db.js';
+import { enableCodexNetwork, globalInstructionFiles } from './agents.js';
+import { hubDir } from './config.js';
+import { explain } from './explain.js';
+
+/** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
+export function which(cmd, env = process.env, platform = process.platform) {
+  const dirs = (env.PATH || env.Path || '').split(path.delimiter).filter(Boolean);
+  const exts = platform === 'win32' ? (env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').map((e) => e.toLowerCase()) : [''];
+  for (const d of dirs) {
+    for (const e of exts) {
+      const p = path.join(d, cmd + e);
+      try {
+        if (fs.statSync(p).isFile()) return p;
+      } catch {
+        // not here
+      }
+    }
+  }
+  return null;
+}
+
+/** Runs a program and returns { code, out } (stdout + stderr). Never throws. */
+export function runCmd(cmd, args, { timeout = 30000 } = {}) {
+  return new Promise((resolve) => {
+    const exe = which(cmd) || cmd;
+    // .cmd/.bat launchers on Windows must go through the shell.
+    const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
+    execFile(exe, args, { timeout, windowsHide: true, shell, env: process.env, encoding: 'utf8', maxBuffer: 4 << 20 }, (err, stdout, stderr) => {
+      const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+      resolve({ code, out: `${stdout || ''}${stderr || ''}`.trim() });
+    });
+  });
+}
+
+const firstLine = (s) => String(s || '').split(/\r?\n/).find((l) => l.trim()) || '';
+
+/**
+ * The AI apps and how to tell whether each is signed in.
+ * signedIn returns true / false / null (null = couldn't tell).
+ */
+export const APPS = [
+  {
+    key: 'claude', name: 'Claude Code', cmd: 'claude', signin: 'claude auth login',
+    async signedIn(run) {
+      const r = await run('claude', ['auth', 'status', '--json']);
+      try { return JSON.parse(r.out).loggedIn === true; } catch { return r.code === 0 ? null : false; }
+    },
+  },
+  {
+    key: 'codex', name: 'OpenAI Codex', cmd: 'codex', signin: 'codex login',
+    async signedIn(run) {
+      const r = await run('codex', ['login', 'status']);
+      if (r.code === 0) return true;
+      return /not logged in/i.test(r.out) ? false : null;
+    },
+  },
+  {
+    key: 'grok', name: 'Grok Build', cmd: 'grok', signin: 'grok login', apiKeyEnv: 'XAI_API_KEY',
+    async signedIn(run) {
+      const r = await run('grok', ['models']);
+      if (/not authenticated/i.test(r.out)) return false;
+      return r.code === 0 ? true : null;
+    },
+  },
+  {
+    key: 'antigravity', name: 'Google Antigravity', cmd: 'agy', signin: 'agy   (then follow the sign-in prompt)', apiKeyEnv: 'GEMINI_API_KEY',
+    async signedIn(run) {
+      const r = await run('agy', ['models']);
+      if (r.code === 0) return true;
+      return /sign in/i.test(r.out) ? false : null;
+    },
+  },
+  {
+    key: 'muse', name: 'Meta Muse Code', cmd: 'muse', signin: 'muse login', apiKeyEnv: 'META_API_KEY',
+    async signedIn(run) {
+      const r = await run('muse', ['usage']);
+      if (r.code === 0) return true;
+      return /not logged in/i.test(r.out) ? false : null;
+    },
+  },
+];
+
+const PLUGINS = ['codex@openai-codex', 'grok-build@xai-grok-build', 'second-opinion@trailofbits', 'conductor@conductor'];
+const MARKER = 'agent-hub:start';
+
+function leftOutByChoice(env = process.env) {
+  const f = path.join(env.AGENT_HUB_HOME || hubDir(), 'installer-skip');
+  try { return fs.readFileSync(f, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean); } catch { return []; }
+}
+
+/** A "to do" line from an error: first line explains, the rest (commands) is what to run. */
+function fromError(group, label, e, fallback) {
+  const lines = explain(e).split('\n').map((l) => l.trim()).filter(Boolean);
+  const cmds = lines.slice(1).filter((l) => !/^\(/.test(l)).map((l) => l.replace(/^Run:\s*/i, ''));
+  return fix(group, label, lines[0].replace(/\s*Run:?$/i, ''), cmds.length ? cmds.join('   then   ') : fallback);
+}
+
+const ok = (group, label, detail = '') => ({ group, status: 'ok', label, detail });
+const fix = (group, label, detail, todo) => ({ group, status: 'fix', label, detail, fix: todo });
+const info = (group, label, detail = '', todo) => ({ group, status: 'info', label, detail, fix: todo });
+
+/**
+ * Checks this computer (and the current folder) and says what's ready and what to do.
+ * deps lets tests replace the outside world.
+ */
+export async function runDoctor({
+  run = runCmd,
+  has = (cmd) => Boolean(which(cmd)),
+  env = process.env,
+  home = os.homedir(),
+  cwd = process.cwd(),
+  pingHub = null, // async () => projectId ; throws on failure
+  project = path.basename(cwd),
+} = {}) {
+  const leftOut = leftOutByChoice(env);
+  const jobs = [];
+
+  // ---- Hub ----
+  jobs.push((async () => {
+    const G = 'Hub';
+    let plan;
+    try { plan = connectionPlan(); } catch (e) { return fromError(G, 'Database', e, 'hub init <your-firebase-project-id>'); }
+    if (plan.mode === 'google-login') {
+      try { checkGoogleLogin(plan.projectId); } catch (e) { return fromError(G, 'Database', e, 'gcloud auth application-default login'); }
+    }
+    if (!pingHub) return ok(G, 'Database', `set up for Firebase project ${plan.projectId}`);
+    try {
+      await pingHub();
+      return ok(G, 'Database', `connected (Firebase project ${plan.projectId}${plan.mode === 'google-login' ? ', your Google sign-in' : plan.mode === 'key' ? ', key file' : ''})`);
+    } catch (e) {
+      return fromError(G, 'Database', e, 'hub init');
+    }
+  })());
+  jobs.push((async () => {
+    const G = 'Hub';
+    if (!has('gh')) return fix(G, 'GitHub', 'the GitHub CLI (gh) is not installed', 'run the Agent Hub installer again');
+    const r = await run('gh', ['auth', 'status']);
+    return r.code === 0
+      ? ok(G, 'GitHub', 'signed in (the AIs can push your work)')
+      : fix(G, 'GitHub', 'not signed in (the AIs can\'t push your work)', 'gh auth login --web   then   gh auth setup-git');
+  })());
+  jobs.push((async () => {
+    const G = 'Hub';
+    if (!has('git')) return fix(G, 'Git', 'not installed', 'run the Agent Hub installer again');
+    const [n, e] = await Promise.all([run('git', ['config', '--global', 'user.name']), run('git', ['config', '--global', 'user.email'])]);
+    if (n.out && e.out) return ok(G, 'Git', `saves work as ${firstLine(n.out)} <${firstLine(e.out)}>`);
+    return fix(G, 'Git', 'doesn\'t know your name/email yet, so it can\'t save work', 'git config --global user.name "Your Name"   and   git config --global user.email "you@example.com"');
+  })());
+
+  // ---- AI apps ----
+  for (const app of APPS) {
+    jobs.push((async () => {
+      const G = 'AI apps';
+      if (!has(app.cmd)) {
+        return leftOut.includes(app.key)
+          ? info(G, app.name, 'left out (your choice)')
+          : fix(G, app.name, 'not installed', 'run the Agent Hub installer again');
+      }
+      const [v, s] = await Promise.all([run(app.cmd, ['--version'], { timeout: 15000 }), app.signedIn(run)]);
+      const ver = firstLine(v.out).replace(/^.*?(\d+\.\d+[\w.\-+]*).*$/, '$1');
+      const label = `${app.name}${ver && /\d/.test(ver) ? ` ${ver}` : ''}`;
+      const viaKey = app.apiKeyEnv && env[app.apiKeyEnv];
+      if (s === true) return ok(G, label, 'signed in');
+      if (viaKey) return ok(G, label, `uses an API key (${app.apiKeyEnv})`);
+      if (s === false) return fix(G, label, 'not signed in', app.signin);
+      return info(G, label, 'couldn\'t check the sign-in; if it asks you to sign in, run:', app.signin);
+    })());
+  }
+
+  // ---- Set-up of the tools ----
+  jobs.push((async () => {
+    const G = 'Setup';
+    const files = globalInstructionFiles({ home, env });
+    const have = files.filter((f) => { try { return fs.readFileSync(f.file, 'utf8').includes(MARKER); } catch { return false; } });
+    return have.length === files.length
+      ? ok(G, 'Hub rules in every folder', `${have.length} of ${files.length} tools`)
+      : fix(G, 'Hub rules in every folder', `${have.length} of ${files.length} tools`, 'hub setup-agents');
+  })());
+  if (has('codex')) {
+    jobs.push((async () => {
+      const G = 'Setup';
+      const f = path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml');
+      let text = '';
+      try { text = fs.readFileSync(f, 'utf8'); } catch { /* none yet */ }
+      return enableCodexNetwork(text).result === 'unchanged'
+        ? ok(G, 'Codex internet access', 'on (Codex can reach the hub)')
+        : fix(G, 'Codex internet access', 'off (Codex can\'t reach the hub)', 'hub setup-agents');
+    })());
+  }
+  if (has('claude')) {
+    jobs.push((async () => {
+      const G = 'Setup';
+      const r = await run('claude', ['plugin', 'list', '--json']);
+      let ids = [];
+      try { ids = JSON.parse(r.out).map((p) => p.id); } catch { /* unknown */ }
+      const missing = PLUGINS.filter((p) => !ids.includes(p));
+      if (!missing.length) return ok(G, 'Claude Code review plugins', PLUGINS.map((p) => p.split('@')[0]).join(', '));
+      if (leftOut.includes('claude-plugins')) return info(G, 'Claude Code review plugins', 'left out (your choice)');
+      return fix(G, 'Claude Code review plugins', `missing: ${missing.map((p) => p.split('@')[0]).join(', ')}`, 'run the Agent Hub installer again');
+    })());
+  }
+  if (has('agy')) {
+    jobs.push((async () => {
+      const G = 'Setup';
+      const r = await run('agy', ['plugin', 'list']);
+      if (/conductor/i.test(r.out)) return ok(G, 'Antigravity plugins', 'conductor');
+      if (leftOut.includes('agy-plugins')) return info(G, 'Antigravity plugins', 'left out (your choice)');
+      return fix(G, 'Antigravity plugins', 'Conductor is missing', 'run the Agent Hub installer again');
+    })());
+  }
+
+  // ---- This folder ----
+  jobs.push((async () => {
+    const G = `This folder (${project})`;
+    const hasRules = ['AGENTS.md', 'CLAUDE.md'].some((f) => { try { return fs.readFileSync(path.join(cwd, f), 'utf8').includes(MARKER); } catch { return false; } });
+    return hasRules
+      ? ok(G, 'Hub project', 'set up (AGENTS.md / CLAUDE.md have the hub rules)')
+      : info(G, 'Hub project', 'not set up here; to use tasks and handoffs in this folder, run:', 'hub setup-project');
+  })());
+  jobs.push((async () => {
+    const G = `This folder (${project})`;
+    if (!has('git')) return info(G, 'Git repository', 'git is not installed');
+    const top = await run('git', ['-C', cwd, 'rev-parse', '--show-toplevel']);
+    if (top.code !== 0) return info(G, 'Git repository', 'not a git repository, so the AIs can\'t pass code to each other through GitHub here');
+    const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin']);
+    if (remote.code !== 0 || !remote.out) return info(G, 'Git repository', 'yes, but not linked to GitHub (no "origin"), so other computers won\'t get the work');
+    return ok(G, 'Git repository', `linked to ${firstLine(remote.out).replace(/^https?:\/\/(www\.)?github\.com\//, 'GitHub: ').replace(/\.git$/, '')}`);
+  })());
+
+  return Promise.all(jobs);
+}
+
+/** Plain-text report. */
+export function formatDoctor(checks) {
+  const out = ['Agent Hub doctor', '================'];
+  let group = null;
+  for (const c of checks) {
+    if (c.group !== group) { group = c.group; out.push('', c.group); }
+    const tag = c.status === 'ok' ? '[ok] ' : c.status === 'fix' ? '[fix]' : '[--] ';
+    out.push(`  ${tag} ${c.label}${c.detail ? `: ${c.detail}` : ''}`);
+    if (c.fix) out.push(`         -> ${c.fix}`);
+  }
+  const fixes = checks.filter((c) => c.status === 'fix').length;
+  out.push('');
+  out.push(fixes
+    ? `${fixes} thing${fixes === 1 ? '' : 's'} to do (the -> lines). Guides: hub help signin, hub help project`
+    : 'Everything is ready. Guides: hub help signin, hub help project');
+  return out.join('\n');
+}

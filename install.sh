@@ -518,8 +518,13 @@ if [ "$FAILED" -gt 0 ]; then
 else
   printf '%sAll done.%s\n' "$G$B" "$N"
 fi
+if have hub; then
+  section "What's left to do on this computer (hub doctor)"
+  hub doctor || true
+  echo
+fi
 note "Open a NEW terminal so it finds all the new commands."
-note "Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse."
+note "Sign in to each AI app: see  hub help signin.  Check everything any time:  hub doctor"
 note "Reviews in Claude Code: /codex:review (run /codex:setup once first), /grok-build:review,"
 note "and /second-opinion:second-opinion for Codex or Antigravity."
 note "Planning with Conductor (Claude Code or Antigravity): /conductor:conductor-setup once per project."
