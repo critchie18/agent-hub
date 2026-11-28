@@ -432,21 +432,21 @@ function Invoke-AgentHubInstall {
     Invoke-Tool 'hub' {
         $git = Get-Program 'git'
         if (-not $git) { Write-Warn 'Needs Git first.'; return $false }
-        if (Test-Path (Join-Path $InstallDir '.git')) {
-            # Changes in the hub folder would block the update. Differences that are only line
-            # endings (Windows vs Linux style) are discarded; real changes are saved in git's stash.
-            function Clear-HubFolderChanges {
-                $dirty = ((& $git -C $InstallDir status --porcelain --untracked-files=no) | Out-String).Trim()
-                if (-not $dirty) { return }
-                & $git -C $InstallDir diff --ignore-cr-at-eol --quiet
-                if ($LASTEXITCODE -eq 0) {
-                    & $git -C $InstallDir checkout -- . | Out-Host
-                } else {
-                    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
-                    & $git -C $InstallDir stash push -m "Changes saved by the Agent Hub installer, $stamp" | Out-Host
-                    Write-Note "Your hub folder had changes of its own; they're saved, not lost (see: git -C `"$InstallDir`" stash list)."
-                }
+        # Changes in the hub folder would block the update. Differences that are only line
+        # endings (Windows vs Linux style) are discarded; real changes are saved in git's stash.
+        function Clear-HubFolderChanges {
+            $dirty = ((& $git -C $InstallDir status --porcelain --untracked-files=no) | Out-String).Trim()
+            if (-not $dirty) { return }
+            & $git -C $InstallDir diff --ignore-cr-at-eol --quiet
+            if ($LASTEXITCODE -eq 0) {
+                & $git -C $InstallDir checkout -- . | Out-Host
+            } else {
+                $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
+                & $git -C $InstallDir stash push -m "Changes saved by the Agent Hub installer, $stamp" | Out-Host
+                Write-Note "Your hub folder had changes of its own; they're saved, not lost (see: git -C `"$InstallDir`" stash list)."
             }
+        }
+        if (Test-Path (Join-Path $InstallDir '.git')) {
             Clear-HubFolderChanges
             & $git -C $InstallDir pull --ff-only -q | Out-Host
             if ($LASTEXITCODE -ne 0) { Write-Note "(Couldn't check for Agent Hub updates; using the copy you have.)" }
@@ -460,6 +460,8 @@ function Invoke-AgentHubInstall {
             if (-not (Invoke-Npm install)) { return $false }
             if (-not (Invoke-Npm install -g .)) { return $false }
         } finally { Pop-Location }
+        # npm rewrites hub.js's line endings when it installs it; don't let that look like a change.
+        if (Test-Path (Join-Path $InstallDir '.git')) { Clear-HubFolderChanges }
         Find-Program 'hub'
     } 'hub' @('help')
 

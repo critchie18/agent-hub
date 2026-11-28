@@ -199,7 +199,8 @@ jobs:
           $latest = git -C "$HOME\agent-hub" rev-parse origin/main
           if ($head -ne $latest) { throw "hub was not updated: $head vs $latest" }
           $st = (git -C "$HOME\agent-hub" status --porcelain --untracked-files=no | Out-String).Trim()
-          if ($st) { throw "folder not clean after update: $st" }
+          git -C "$HOME\agent-hub" ls-files --eol bin/hub.js
+          if ($st) { git -C "$HOME\agent-hub" diff --stat; git -C "$HOME\agent-hub" diff --ignore-cr-at-eol --stat; throw "folder not clean after update: $st" }
           hub.cmd version
           $doc = hub.cmd doctor | Out-String
           if ($doc -notmatch 'Agent Hub doctor') { throw 'hub doctor missing' }

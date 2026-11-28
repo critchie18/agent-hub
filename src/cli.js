@@ -276,6 +276,7 @@ export async function run(argv, ctx) {
       }
       try {
         sh('npm', ['install', '--no-audit', '--no-fund', '--no-update-notifier', '--loglevel=error']);
+        clearChanges();
       } catch (e) {
         throw new HubError(`Downloaded the update, but installing its parts failed: ${firstLineOf(`${e.stderr || ''}${e.message || ''}`)}\nTry again, or run the Agent Hub installer.`);
       }

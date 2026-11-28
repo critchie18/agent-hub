@@ -441,6 +441,8 @@ t_hub() {
   (cd "$INSTALL_DIR" && npm install --no-audit --no-fund --no-update-notifier --loglevel=error) || return 1
   ensure_npm_global_writable || return 1
   (cd "$INSTALL_DIR" && npm install -g . --no-audit --no-fund --no-update-notifier --loglevel=error) || return 1
+  # npm rewrites hub.js's line endings when it installs it; don't let that look like a change.
+  [ -d "$INSTALL_DIR/.git" ] && clear_hub_folder_changes
   npm_bin_on_path
   have hub
 }
