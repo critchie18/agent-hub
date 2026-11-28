@@ -60,17 +60,19 @@ function Invoke-AgentHubInstall {
         $env:Path = ($parts -join ';')
     }
     # Adds a folder to your PATH permanently (for new windows) and right now.
-    function Add-UserPath($dir) {
+    # -Prepend puts it ahead of Windows' "python" Store shortcut.
+    function Add-UserPath($dir, [switch]$Prepend) {
         if (-not (Test-Path $dir)) { return }
         $user = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (-not $user) { $user = '' }
         $already = $false
         foreach ($p in ($user -split ';')) { if ($p.Trim().TrimEnd('\') -ieq $dir.TrimEnd('\')) { $already = $true } }
         if (-not $already) {
-            [Environment]::SetEnvironmentVariable('Path', ($user.TrimEnd(';') + ';' + $dir).TrimStart(';'), 'User')
+            if ($Prepend) { $newPath = ($dir + ';' + $user).TrimEnd(';') } else { $newPath = ($user.TrimEnd(';') + ';' + $dir).TrimStart(';') }
+            [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
         }
         Update-SessionPath
-        if (-not (($env:Path -split ';') -contains $dir)) { $env:Path = $dir + ';' + $env:Path }
+        if ($Prepend -or -not (($env:Path -split ';') -contains $dir)) { $env:Path = $dir + ';' + $env:Path }
     }
     # After a vendor installer, finds its command even if PATH isn't updated yet.
     function Find-Program($name) {
@@ -190,9 +192,22 @@ function Invoke-AgentHubInstall {
     Invoke-Tool 'gh' { Invoke-Winget 'GitHub.cli' } 'gh'
     Invoke-Tool 'uv' { Invoke-Winget 'astral-sh.uv' } 'uv'
     Invoke-Tool 'python' {
-        if (Invoke-Winget 'Python.Python.3.14') { return $true }
-        Write-Note 'Trying Python 3.13 instead...'
-        Invoke-Winget 'Python.Python.3.13'
+        $ok = Invoke-Winget 'Python.Python.3.14'
+        if (-not $ok) { Write-Note 'Trying Python 3.13 instead...'; $ok = Invoke-Winget 'Python.Python.3.13' }
+        if (-not $ok) { return $false }
+        # Make "python" mean this Python (not the Microsoft Store shortcut or an older copy).
+        foreach ($v in @('314', '313')) {
+            foreach ($d in @((Join-Path $env:LOCALAPPDATA "Programs\Python\Python$v"), (Join-Path $env:ProgramFiles "Python$v"))) {
+                if (Test-Path (Join-Path $d 'python.exe')) {
+                    Add-UserPath (Join-Path $d 'Scripts') -Prepend
+                    Add-UserPath $d -Prepend
+                    Write-Note "Python is in $d"
+                    return $true
+                }
+            }
+        }
+        Write-Warn 'Python was installed, but its folder was not where expected; "py" still works.'
+        return $true
     } 'python'
     Invoke-Tool 'gcloud' { Invoke-Winget 'Google.CloudSDK' } 'gcloud'
     Invoke-Tool 'curl' { if (Test-Program 'curl') { $true } else { Invoke-Winget 'cURL.cURL' } } 'curl'

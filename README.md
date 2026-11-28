@@ -15,7 +15,7 @@ They share one database (Google Firestore) through a small command called `hub`.
 
 If an AI gets cut off mid-task without handing off, its task is released automatically after 6 hours and any other AI can take it over.
 
-## One-time setup (about 20 minutes)
+## Setup
 
 `hub` connects with **your own Google account**, the same way you sign in to Google in a browser. There's no key file to download, store or leak. (This also works for Google Workspace and organization accounts, which block key files.)
 
@@ -31,19 +31,41 @@ If an AI gets cut off mid-task without handing off, its task is released automat
 
 Firestore's free tier covers this easily: 50,000 reads and 20,000 saves a day. Without a payment method on the project, it can't charge you. If you ever went over the limit, it would just pause until the next day.
 
-### Linux: one command does steps 2 to 4
+### Each computer: one command installs and updates everything
 
-On Linux (Ubuntu, Debian, Fedora and similar), open a terminal and run this. Use your own project ID at the end:
+This installs (or updates, if you already have them) **all** the tools, then signs you in to Google and connects to the hub:
+
+| | Windows | Linux |
+|---|---|---|
+| AI tools | Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI, Meta Muse Code | Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI, Meta Muse Code |
+| Developer tools | Git, Node.js, jq, GitHub CLI, uv, Python, Google Cloud CLI (curl is built in) | Git, curl, jq, Python + pip, GitHub CLI, Node.js, uv, Google Cloud CLI |
+| Agent Hub | the `hub` command, connected to your database | same |
+
+**Windows:** open PowerShell (a normal window, not "as administrator") and paste:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/critchie18/agent-hub/main/install.ps1 | iex"
+```
+
+Windows asks "Do you want to allow this app to make changes?" a few times; click **Yes**. It uses the project `agent-hub-rsc`; for a different one, first run `$env:AGENT_HUB_PROJECT = "your-project-id"` in the same window.
+
+**Linux** (Ubuntu, Debian, Fedora and similar): open a terminal and run (with your project ID at the end):
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) agent-hub-rsc
 ```
 
-It installs everything that's missing, signs you in to Google (your browser opens) and connects. It asks for your password when it installs system packages. If anything is interrupted, run it again; it skips what's already done. When it says **Done!**, open a new terminal, then go to step 5.
+It asks for your password to install system packages. (If `curl` is missing: `sudo apt install curl`, or `sudo dnf install curl` on Fedora.)
 
-(If `curl` isn't installed: `sudo apt install curl` on Ubuntu/Debian, or `sudo dnf install curl` on Fedora.)
+**Both:** your browser opens once to sign in to Google: use the account that owns the Firebase project. At the end you get a summary of what's installed. If anything failed, the messages say why; fix it and **run the same command again**: it only redoes what's needed. Run it again any time to **update everything**. Then open a new window and go to step 5.
 
-### 2. Install the tools (on each computer)
+To leave tools out, Windows: `$env:AGENT_HUB_SKIP = "grok,muse"` before running; Linux: add `--skip=grok,muse`. Names: `claude-desktop` (Windows), `claude`, `codex`, `grok`, `antigravity`, `muse`, `git`/`node`/`jq`/`gh`/`uv`/`python`/`gcloud` (Windows), `system`/`gh`/`gcloud`/`node`/`uv` (Linux), `hub`, `signin`.
+
+Each AI tool asks you to sign in to its own account the first time you start it (`claude`, `codex`, `grok`, `agy`, `muse`).
+
+**Prefer to do it by hand?** Steps 2 to 4 below do the same for just what Agent Hub needs.
+
+### 2. Install the tools (by hand)
 
 Works on **Windows, Linux and Mac**. You need three programs. To check whether you already have each one, open a terminal (on Windows: PowerShell) and type the command shown:
 
@@ -55,7 +77,7 @@ Works on **Windows, Linux and Mac**. You need three programs. To check whether y
 
 After installing, close the terminal and open a new one so it finds the new programs.
 
-### 3. Sign in to Google (on each computer)
+### 3. Sign in to Google (by hand)
 
 Run these one at a time. Use your own project ID in the second one:
 
@@ -73,7 +95,7 @@ This tells Google which project the database usage belongs to. It's still free.
 
 If `hub` ever says Google didn't accept the sign-in (work and school accounts sometimes expire sign-ins), just run the first command again.
 
-### 4. Install the `hub` command and connect (on each computer)
+### 4. Install the `hub` command and connect (by hand)
 
 The easiest route is to have one of your AIs do it. Open Claude Code, Antigravity CLI, Codex, Grok Build or Muse Code in any folder and paste (with your project ID):
 
@@ -181,13 +203,13 @@ Search everyone's research notes.
 - **Projects** are named after the folder you're in, so `~/code/my-app` is the project `my-app`. Use `--project <name>` to pick one explicitly, for example for research that isn't tied to a folder.
 - **Research notes** are shared across all projects, so `hub search` finds a note no matter which project it was saved from.
 - **Running several AIs at once** is safe for tasks, but two AIs shouldn't edit the same files at the same time. Give them different projects or different tasks.
-- **Several computers:** do steps 2 to 4 on each one, signing in with the same Google account. Everything is shared through the database.
+- **Several computers:** run the one-command installer on each one, signing in with the same Google account. Everything is shared through the database.
 - **Settings** (optional, set as environment variables): `HUB_AGENT` sets a default agent name. `HUB_STALE_HOURS` changes when abandoned tasks are released (default 6). `HUB_PROJECT` sets a default project.
 
 ## For developers
 
 - `npm test` runs the logic tests.
 - `npm run test:emulator` runs the full suite against a local Firestore emulator. It needs `firebase-tools` and Java.
-- GitHub runs both on Windows, Linux and Mac (Node 20 and 24) for every change; see the Actions tab.
+- GitHub runs the tests on Windows, Linux and Mac (Node 20, 24 and 26) for every change, and runs both installers on real Windows and fresh Ubuntu, Debian and Fedora on every installer change and weekly; see the Actions tab.
 - Code lives in `src/`: `store.js` (database logic), `cli.js` (commands) and `protocol.js` (the agents' rules).
 - Collections: `tasks`, `handoffs`, `notes`, `agents`, `projects`. No custom indexes are needed.

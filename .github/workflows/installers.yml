@@ -46,7 +46,10 @@ jobs:
             if ($p) { Write-Host ("{0,-8} {1}" -f $c, $p.Source) } else { Write-Host "$c MISSING" -ForegroundColor Red; $missing += $c }
           }
           if ($missing.Count) { throw "Missing in a new window: $($missing -join ', ')" }
-          hub.cmd help | Select-Object -First 1
+          $help = hub.cmd help | Out-String
+          if ($help -notmatch 'hub start --agent') { throw 'hub help did not work' }
+          python --version
+          exit 0
 
   linux-user:
     name: install.sh on Ubuntu (normal user with sudo)
