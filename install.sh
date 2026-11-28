@@ -38,11 +38,9 @@ Options:
   --list-skipped    show which tools you've chosen to leave out, then stop
   --help            this help
 
-Names: system build-tools ripgrep fd gh gcloud docker glab psql node uv cf claude codex
-       grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
-       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "gitlab" = glab, "postgres" = psql,
-        "cloudflare" = cf)
-Off by default (add with --with-<name>): docker glab psql
+Names: every tool in the tool list. See them, with what's on and off, using  hub tools
+       (or tools.json in the Agent Hub folder). Off by default: docker, glab, psql.
+Your choices are saved in ~/.agent-hub/tools.json (change them any time with  hub tools on/off).
 
 Example: leave out Muse and Grok, using the default project:
   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) --no-muse --no-grok
@@ -50,68 +48,18 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-VALID_NAMES="system build-tools ripgrep fd gh gcloud docker glab psql node uv cf claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
-DEFAULT_OFF="docker glab psql" # installed only if you add --with-<name>
-canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; rg) echo ripgrep ;; gitlab) echo glab ;; postgres | postgresql) echo psql ;; cloudflare) echo cf ;; *) echo "$1" ;; esac; }
-check_name() {
-  case " $VALID_NAMES " in *" $1 "*) return 0 ;; esac
-  echo "Unknown tool name: '$1'." >&2
-  echo "Valid names: $VALID_NAMES" >&2
-  exit 2
-}
-is_default_off() { case " $DEFAULT_OFF " in *" $1 "*) return 0 ;; esac; return 1; }
-in_list() { local x="$1"; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
-# Your choices are remembered here, so later update runs do the same:
-# one name per line = left out; "+name" = an off-by-default tool you added.
-SKIP_FILE="${AGENT_HUB_HOME:-$HOME/.agent-hub}/installer-skip"
 NO=() WITH=() LIST_ONLY=0
 for arg in "$@"; do
   case "$arg" in
-    --no-*) n="$(canon_name "${arg#--no-}")"; check_name "$n"; NO+=("$n") ;;
-    --with-*) n="$(canon_name "${arg#--with-}")"; check_name "$n"; WITH+=("$n") ;;
-    --skip=*) IFS=',' read -ra parts <<<"${arg#--skip=}"; for n in "${parts[@]}"; do n="$(canon_name "$n")"; check_name "$n"; NO+=("$n"); done ;;
+    --no-*) NO+=("${arg#--no-}") ;;
+    --with-*) WITH+=("${arg#--with-}") ;;
+    --skip=*) IFS=',' read -ra parts <<<"${arg#--skip=}"; NO+=("${parts[@]}") ;;
     --list-skipped) LIST_ONLY=1 ;;
     -h | --help) print_help; exit 0 ;;
     -*) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
     *) PROJECT_ID="$arg" ;;
   esac
 done
-REMEMBERED=() ADDED_BEFORE=()
-if [ -f "$SKIP_FILE" ]; then
-  while IFS= read -r n; do
-    case "$n" in "") ;; +*) ADDED_BEFORE+=("${n#+}") ;; *) REMEMBERED+=("$n") ;; esac
-  done <"$SKIP_FILE"
-fi
-# Left out = remembered + this run's --no-..., minus this run's --with-...
-CHOSEN=()
-for n in ${REMEMBERED[@]+"${REMEMBERED[@]}"} ${NO[@]+"${NO[@]}"}; do
-  in_list "$n" ${WITH[@]+"${WITH[@]}"} && continue
-  in_list "$n" ${CHOSEN[@]+"${CHOSEN[@]}"} && continue
-  CHOSEN+=("$n")
-done
-# Added (off-by-default tools) = remembered + this run's --with-..., minus this run's --no-...
-ADDED=()
-for n in ${ADDED_BEFORE[@]+"${ADDED_BEFORE[@]}"} ${WITH[@]+"${WITH[@]}"}; do
-  is_default_off "$n" || continue
-  in_list "$n" ${NO[@]+"${NO[@]}"} && continue
-  in_list "$n" ${ADDED[@]+"${ADDED[@]}"} && continue
-  ADDED+=("$n")
-done
-OFF_NOW=() # off-by-default tools you haven't added
-for n in $DEFAULT_OFF; do
-  in_list "$n" ${ADDED[@]+"${ADDED[@]}"} ${CHOSEN[@]+"${CHOSEN[@]}"} || OFF_NOW+=("$n")
-done
-if [ "${#NO[@]}" -gt 0 ] || [ "${#WITH[@]}" -gt 0 ]; then
-  mkdir -p "$(dirname "$SKIP_FILE")"
-  { printf '%s\n' ${CHOSEN[@]+"${CHOSEN[@]}"}; for n in ${ADDED[@]+"${ADDED[@]}"}; do printf '+%s\n' "$n"; done; } | grep . >"$SKIP_FILE" || : >"$SKIP_FILE"
-fi
-if [ "$LIST_ONLY" = 1 ]; then
-  if [ "${#CHOSEN[@]}" -gt 0 ]; then echo "Left out: ${CHOSEN[*]}"; else echo "Nothing is left out."; fi
-  [ "${#ADDED[@]}" -gt 0 ] && echo "Added (off by default): ${ADDED[*]}"
-  [ "${#OFF_NOW[@]}" -gt 0 ] && echo "Off unless you add them: ${OFF_NOW[*]} (use --with-<name>)"
-  exit 0
-fi
-SKIP=",${AGENT_HUB_SKIP:-},$(IFS=,; echo "${CHOSEN[*]+"${CHOSEN[*]}"},${OFF_NOW[*]+"${OFF_NOW[*]}"}"),"
 REPO_URL="https://github.com/critchie18/agent-hub.git"
 INSTALL_DIR="${AGENT_HUB_DIR:-$HOME/agent-hub}"
 SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = no Google sign-in (automated tests)
@@ -121,22 +69,6 @@ NVM_VERSION="v0.40.3"
 # ---------- output helpers ----------
 if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B=; G=; Y=; R=; N=; fi
 
-# ---------- log file: a copy of everything this run prints (colours removed) ----------
-LOG_DIR="${AGENT_HUB_HOME:-$HOME/.agent-hub}/logs"
-mkdir -p "$LOG_DIR"
-# keep the 9 most recent older logs (plus this one)
-ls -1t "$LOG_DIR"/install-*.log 2>/dev/null | tail -n +10 | while IFS= read -r old; do rm -f "$old"; done
-LOG_FILE="$LOG_DIR/install-$(date +%Y%m%d-%H%M%S).log"
-exec 3>&1 4>&2 # the screen, for sign-in prompts that must talk to you directly
-exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >>"$LOG_FILE")) 2>&1
-echo "Agent Hub installer log: $(date '+%Y-%m-%d %H:%M:%S'), $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr), bash $BASH_VERSION, options: ${*:-none}"
-finish_log() {
-  echo
-  note "A copy of everything above is saved in: $LOG_FILE"
-  note "To share it, upload that file."
-  exec 1>&3 2>&4
-  sleep 0.5 # let the log catch up
-}
 section() { printf '\n%s== %s ==%s\n' "$B" "$1" "$N"; }
 note() { printf '  %s\n' "$1"; }
 warn() { printf '%s  ! %s%s\n' "$Y" "$1" "$N"; }
@@ -150,14 +82,7 @@ record() { RESULTS+=("$1|$2|$3"); } # name | OK/FAILED/skipped | detail
 # Runs one tool's installer function; never stops the whole script.
 run_tool() { # $1 = name, $2 = function, $3 = command that shows the version (optional)
   local name="$1" fn="$2" vcmd="${3:-}" out
-  if skipped "$name"; then
-    if is_default_off "$name" && ! in_list "$name" ${CHOSEN[@]+"${CHOSEN[@]}"}; then
-      record "$name" skipped "off by default (add --with-$name)"
-    else
-      record "$name" skipped "left out"
-    fi
-    return 0
-  fi
+  if skipped "$name"; then record "$name" skipped "${WHY[$name]:-left out}"; return 0; fi
   section "$name"
   if "$fn"; then
     out=""
@@ -171,10 +96,6 @@ run_tool() { # $1 = name, $2 = function, $3 = command that shows the version (op
   fi
 }
 
-if [ "$(id -u)" -eq 0 ] && [ "${AGENT_HUB_ALLOW_ROOT:-0}" != 1 ]; then
-  echo "Run this as yourself, not with sudo. It asks for your password when it needs it." >&2
-  exit 1
-fi
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
@@ -281,15 +202,7 @@ t_system() { # git, curl, jq, tar, unzip, python3 + pip
   pm_update && pm_install "${pkgs[@]}"
 }
 
-t_build_tools() { # compilers some npm and Python packages need while installing
-  case "$PM" in
-    apt) pm_update_once && pm_install build-essential ;;
-    dnf) pm_install gcc gcc-c++ make ;;
-    *) have gcc && have make || { warn "Please install gcc and make."; return 1; } ;;
-  esac
-}
 
-t_ripgrep() { pm_update_once && pm_install ripgrep; }
 
 t_fd() { # fast file finder; Debian/Ubuntu call it fdfind, so add the usual "fd" name
   case "$PM" in
@@ -355,15 +268,6 @@ t_glab() { # GitLab CLI (only with --with-glab): latest official package from Gi
   [ $rc -eq 0 ] && have glab
 }
 
-t_psql() { # PostgreSQL command-line tools (psql), not a server (only with --with-psql)
-  case "$PM" in
-    apt) pm_update_once && pm_install postgresql-client ;;
-    dnf) pm_install postgresql ;;
-    *) have psql || { warn "Please install the PostgreSQL client (psql)."; return 1; } ;;
-  esac
-  hash -r
-  have psql
-}
 
 t_gh() {
   case "$PM" in
@@ -450,7 +354,6 @@ t_uv() {
   find_cmd uv
 }
 
-t_claude() { fetch_and_run https://claude.ai/install.sh && find_cmd claude; }
 t_cf() { # Cloudflare's cf CLI (also installed as "cloudflare", in case another tool is called cf)
   if [ "$(node_new_enough)" != yes ]; then warn "Cloudflare's cf needs Node.js 22.18 or newer."; return 1; fi
   npm_global cf@latest && find_cmd cloudflare
@@ -465,9 +368,6 @@ t_codex() {
     note "The up-to-date copy is in $(npm_global_prefix)/bin. If the version shown is older, remove the other copy."
   fi
 }
-t_grok() { fetch_and_run https://x.ai/cli/install.sh && find_cmd grok; }
-t_antigravity() { fetch_and_run https://antigravity.google/cli/install.sh && find_cmd agy; }
-t_muse() { fetch_and_run https://dev.meta.ai/install.sh && find_cmd muse; }
 
 # Claude Code review plugins (trusted publishers only): source | marketplace | plugin id
 CC_PLUGINS=(
@@ -491,7 +391,7 @@ declared_marketplace_source() { # $1 = catalog name
   done
   return 1
 }
-t_plugins() {
+t_claude_plugins() {
   have claude || { warn "Needs Claude Code first."; return 1; }
   local entry src mkt id rc=0
   for entry in "${CC_PLUGINS[@]}"; do
@@ -516,7 +416,7 @@ t_plugins() {
   done
   return $rc
 }
-plugins_installed() {
+v_claude_plugins() {
   claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="codex@openai-codex" or .id=="grok-build@xai-grok-build" or .id=="second-opinion@trailofbits" or .id=="conductor@conductor") | "\(.id | split("@")[0]) \(.version)"] | join(", ")'
 }
 
@@ -538,7 +438,7 @@ t_agy_plugins() {
   done
   return $rc
 }
-agy_plugins_installed() { agy plugins list </dev/null 2>/dev/null | grep -i conductor | head -1 | tr -s ' '; }
+v_agy_plugins() { agy plugins list </dev/null 2>/dev/null | grep -i conductor | head -1 | tr -s ' '; }
 
 # Changes in the hub folder would block the update. Differences that are only line endings are
 # discarded; real changes are saved in git's stash, not lost.
@@ -575,7 +475,7 @@ t_agent_setup() {
   hub setup-agents
 }
 
-t_github() { # sign in to GitHub once so the AIs can push your work; set git's name/email if missing
+t_github_signin() { # sign in to GitHub once so the AIs can push your work; set git's name/email if missing
   have gh || { warn "Needs the GitHub CLI."; return 1; }
   if gh auth status >/dev/null 2>&1; then
     note "Already signed in to GitHub."
@@ -598,6 +498,8 @@ t_github() { # sign in to GitHub once so the AIs can push your work; set git's n
     fi
   fi
 }
+
+v_github_signin() { gh api user --jq .login 2>/dev/null; }
 
 t_signin() {
   have gcloud || { warn "Needs the Google Cloud CLI."; return 1; }
@@ -622,55 +524,185 @@ t_signin() {
   hub init "$PROJECT_ID"
 }
 
+# Installs a tool from its tool-list entry (apt/dnf packages, npm, uv, or an official script).
+install_generic() { # uses TOOL_JSON
+  local spec apt dnf npm uv script cmd
+  spec="$(jq -c '.linux' <<<"$TOOL_JSON")"
+  cmd="$(jq -r '.command // empty' <<<"$TOOL_JSON")"
+  apt="$(jq -r '(.apt // []) | join(" ")' <<<"$spec")"
+  dnf="$(jq -r '(.dnf // []) | join(" ")' <<<"$spec")"
+  npm="$(jq -r '.npm // empty' <<<"$spec")"
+  uv="$(jq -r '.uv // empty' <<<"$spec")"
+  script="$(jq -r '.script // empty' <<<"$spec")"
+  if [ -n "$apt$dnf" ]; then
+    case "$PM" in
+      apt) [ -n "$apt" ] || { warn "No Debian/Ubuntu package is listed for this tool."; return 1; }
+        # shellcheck disable=SC2086
+        pm_update_once && pm_install $apt || return 1 ;;
+      dnf) [ -n "$dnf" ] || { warn "No Fedora package is listed for this tool."; return 1; }
+        # shellcheck disable=SC2086
+        pm_install $dnf || return 1 ;;
+      *) warn "This tool installs with apt or dnf, which this Linux doesn't have."; return 1 ;;
+    esac
+  elif [ -n "$npm" ]; then
+    npm_global "$npm" || return 1
+  elif [ -n "$uv" ]; then
+    have uv || { warn "Needs uv first."; return 1; }
+    if uv tool list 2>/dev/null | grep -q "^$uv "; then uv tool upgrade "$uv" || return 1; else uv tool install "$uv" || return 1; fi
+    use_dir "$HOME/.local/bin"
+  elif [ -n "$script" ]; then
+    fetch_and_run "$script" || return 1
+  else
+    warn "The tool list doesn't say how to install this on Linux."
+    return 1
+  fi
+  hash -r
+  [ -z "$cmd" ] || find_cmd "$cmd"
+}
+
+# ======================= the tool list and your choices =======================
+
+HUB_HOME="${AGENT_HUB_HOME:-$HOME/.agent-hub}"
+USER_FILE="$HUB_HOME/tools.json"
+CATALOG_URL="https://raw.githubusercontent.com/critchie18/agent-hub/main/tools.json"
+json_list() { if [ "$#" -gt 0 ]; then printf '%s\n' "$@" | jq -R . | jq -cs .; else echo '[]'; fi; }
+# keep order, drop repeats
+JQ_UNIQ='reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end)'
+
+if ! have jq || ! have curl; then
+  note "Installing curl and jq first (they're needed to read the tool list); you may be asked for your password."
+  case "$PM" in
+    apt) pm_update_once && pm_install curl jq ca-certificates ;;
+    dnf) pm_install curl jq ca-certificates ;;
+    *) false ;;
+  esac || { echo "Please install curl and jq, then run this again." >&2; exit 1; }
+fi
+if [ -n "${AGENT_HUB_CATALOG:-}" ]; then
+  CATALOG="$(cat "$AGENT_HUB_CATALOG")"
+elif [ -n "${AGENT_HUB_DIR:-}" ] && [ -f "$AGENT_HUB_DIR/tools.json" ]; then
+  CATALOG="$(cat "$AGENT_HUB_DIR/tools.json")" # a specific Agent Hub folder (used by the automated tests)
+else
+  CATALOG="$(curl -fsSL "$CATALOG_URL" 2>/dev/null)" || CATALOG="$(cat "$INSTALL_DIR/tools.json" 2>/dev/null)"
+fi
+jq -e '.tools | length > 0' >/dev/null 2>&1 <<<"$CATALOG" || { echo "Couldn't download the tool list ($CATALOG_URL). Check your internet connection and try again." >&2; exit 1; }
+
+# Your choices: convert the older "installer-skip" file the first time
+mkdir -p "$HUB_HOME"
+if [ ! -f "$USER_FILE" ] && [ -f "$HUB_HOME/installer-skip" ]; then
+  jq -n --argjson on "$(grep '^+' "$HUB_HOME/installer-skip" | sed 's/^+//' | jq -R . | jq -cs .)" \
+        --argjson off "$(grep -v '^+' "$HUB_HOME/installer-skip" | grep . | jq -R . | jq -cs .)" \
+        '{on: $on, off: $off, tools: []}' >"$USER_FILE" && mv "$HUB_HOME/installer-skip" "$HUB_HOME/installer-skip.migrated"
+fi
+USER_JSON='{"on":[],"off":[],"tools":[]}'
+if [ -f "$USER_FILE" ]; then
+  USER_JSON="$(cat "$USER_FILE")"
+  jq -e . >/dev/null 2>&1 <<<"$USER_JSON" || { echo "Your tool settings file ($USER_FILE) isn't valid JSON. Fix it, or delete it to start over." >&2; exit 1; }
+fi
+
+# Names and nicknames (aliases) -> tool names; unknown names stop with the list of names
+ALL_NAMES="$(jq -r --argjson u "$USER_JSON" '[(.tools + ($u.tools // []))[] | .name] | join(" ")' <<<"$CATALOG")"
+resolve_name() {
+  local n
+  n="$(jq -r --arg n "$(tr 'A-Z' 'a-z' <<<"$1")" --argjson u "$USER_JSON" \
+    '[(.tools + ($u.tools // []))[] | select(.name == $n or ((.aliases // []) | index($n)))][0].name // empty' <<<"$CATALOG")"
+  if [ -z "$n" ]; then echo "Unknown tool name: '$1'." >&2; echo "Names: $ALL_NAMES" >&2; exit 2; fi
+  echo "$n"
+}
+NO_N=() WITH_N=()
+for n in ${NO[@]+"${NO[@]}"}; do NO_N+=("$(resolve_name "$n")") || exit 2; done
+for n in ${WITH[@]+"${WITH[@]}"}; do WITH_N+=("$(resolve_name "$n")") || exit 2; done
+if [ "${#NO_N[@]}" -gt 0 ] || [ "${#WITH_N[@]}" -gt 0 ]; then
+  USER_JSON="$(jq --argjson no "$(json_list ${NO_N[@]+"${NO_N[@]}"})" --argjson with "$(json_list ${WITH_N[@]+"${WITH_N[@]}"})" "
+    .comment = \"Your Agent Hub tool choices on this computer. Change them with: hub tools on <name> / hub tools off <name> / hub tools add / hub tools remove\"
+    | .on = ((((.on // []) - \$no) + \$with) | $JQ_UNIQ)
+    | .off = ((((.off // []) - \$with) + \$no) | $JQ_UNIQ)
+    | .tools = (.tools // [])" <<<"$USER_JSON")"
+  printf '%s\n' "$USER_JSON" >"$USER_FILE"
+fi
+
+# The tools for Linux, in install order (your own tools go before the setup steps), each with on/off
+TOOLS="$(jq -c --argjson u "$USER_JSON" '
+  (.tools | map(select(.linux))) as $c
+  | (($u.tools // []) | map(select(.linux) | . + {custom: true})) as $m
+  | ([$c[] | .stage != null] | index(true)) as $i
+  | (if $i == null then $c + $m else $c[:$i] + $m + $c[$i:] end)
+  | map(. as $t
+      | (($u.off // []) | index([$t.name])) as $isOff
+      | (($u.on // []) | index([$t.name])) as $isOn
+      | . + {on: (if $isOff then false elif $isOn then true else ($t.default != false) end),
+             why: (if $isOff then "left out" elif ($t.default == false and ($isOn | not)) then "off by default (add --with-\($t.name))" else "" end)})
+' <<<"$CATALOG")"
+
+LEFT_OUT="$(jq -r --argjson u "$USER_JSON" '($u.off // []) | join(" ")' <<<"$TOOLS")"
+ADDED="$(jq -r '[.[] | select(.default == false and .on) | .name] | join(" ")' <<<"$TOOLS")"
+OFF_NOW="$(jq -r '[.[] | select(.default == false and (.on | not) and .why != "left out") | .name] | join(" ")' <<<"$TOOLS")"
+if [ "$LIST_ONLY" = 1 ]; then
+  if [ -n "$LEFT_OUT" ]; then echo "Left out: $LEFT_OUT"; else echo "Nothing is left out."; fi
+  [ -z "$ADDED" ] || echo "Added (off by default): $ADDED"
+  [ -z "$OFF_NOW" ] || echo "Off unless you add them: $OFF_NOW (use --with-<name>)"
+  exit 0
+fi
+declare -A WHY
+while IFS=$'\t' read -r n w; do WHY[$n]="$w"; done < <(jq -r '.[] | select(.on | not) | [.name, .why] | @tsv' <<<"$TOOLS")
+SKIP=",${AGENT_HUB_SKIP:-},$(jq -r '[.[] | select(.on | not) | .name] | join(",")' <<<"$TOOLS"),"
+
+# ---------- log file: a copy of everything this run prints (colours removed) ----------
+LOG_DIR="${AGENT_HUB_HOME:-$HOME/.agent-hub}/logs"
+mkdir -p "$LOG_DIR"
+# keep the 9 most recent older logs (plus this one)
+ls -1t "$LOG_DIR"/install-*.log 2>/dev/null | tail -n +10 | while IFS= read -r old; do rm -f "$old"; done
+LOG_FILE="$LOG_DIR/install-$(date +%Y%m%d-%H%M%S).log"
+exec 3>&1 4>&2 # the screen, for sign-in prompts that must talk to you directly
+exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >>"$LOG_FILE")) 2>&1
+echo "Agent Hub installer log: $(date '+%Y-%m-%d %H:%M:%S'), $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr), bash $BASH_VERSION, options: ${*:-none}"
+finish_log() {
+  echo
+  note "A copy of everything above is saved in: $LOG_FILE"
+  note "To share it, upload that file."
+  exec 1>&3 2>&4
+  sleep 0.5 # let the log catch up
+}
 # ======================= run =======================
+
+if [ "$(id -u)" -eq 0 ] && [ "${AGENT_HUB_ALLOW_ROOT:-0}" != 1 ]; then
+  echo "Run this as yourself, not with sudo. It asks for your password when it needs it." >&2
+  exit 1
+fi
 
 printf '%sAgent Hub: install or update everything (Linux)%s\n' "$B" "$N"
 note "Firebase project: $PROJECT_ID    Agent Hub folder: $INSTALL_DIR"
-if [ "${#CHOSEN[@]}" -gt 0 ]; then
-  note "Leaving out (your choice, remembered): ${CHOSEN[*]}. To include one again: --with-<name>"
-fi
-if [ "${#OFF_NOW[@]}" -gt 0 ]; then
-  note "Off unless you add them: ${OFF_NOW[*]} (use --with-<name>)"
-fi
+[ -z "$LEFT_OUT" ] || note "Leaving out (your choice, remembered): $LEFT_OUT. To include one again: --with-<name>"
+[ -z "$OFF_NOW" ] || note "Off unless you add them: $OFF_NOW (use --with-<name>)"
+note "See and change your tools any time:  hub tools"
 if [ -n "$SUDO" ] && [ "$PM" != none ]; then
   note "Some steps install system packages, so you'll be asked for your password."
   sudo -v || { echo "Can't continue without your password for the system packages." >&2; exit 1; }
 fi
 
-# System packages first (these use sudo)
-run_tool system t_system "git --version"
-run_tool build-tools t_build_tools "gcc --version"
-run_tool ripgrep t_ripgrep "rg --version"
-run_tool fd t_fd "fd --version"
-run_tool gh t_gh "gh --version"
-run_tool gcloud t_gcloud "gcloud --version"
-run_tool docker t_docker "docker --version"
-run_tool glab t_glab "glab --version"
-run_tool psql t_psql "psql --version"
-# Everything else installs just for you
-run_tool node t_node "node --version"
-run_tool uv t_uv "uv --version"
-run_tool cf t_cf "cloudflare --version"
-run_tool claude t_claude "claude --version"
-run_tool codex t_codex "codex --version"
-run_tool grok t_grok "grok --version"
-run_tool antigravity t_antigravity "agy --version"
-run_tool muse t_muse "muse --version"
-# Steps that need a tool you left out (and don't have) are skipped rather than failed.
-needs() { # $1 = step, $2 = tool it needs, $3 = command that tool provides
-  if skipped "$2" && ! have "$3"; then record "$1" skipped "needs $2 (left out)"; return 1; fi
-}
-needs claude-plugins claude claude && run_tool claude-plugins t_plugins plugins_installed
-needs agy-plugins antigravity agy && run_tool agy-plugins t_agy_plugins agy_plugins_installed
-run_tool hub t_hub "command -v hub"
-needs agent-setup hub hub && run_tool agent-setup t_agent_setup
-if [ "$SKIP_LOGIN" = 1 ]; then
-  record signin skipped "AGENT_HUB_SKIP_LOGIN=1"
-  record github-signin skipped "AGENT_HUB_SKIP_LOGIN=1"
-else
-  needs signin hub hub && needs signin gcloud gcloud && run_tool signin t_signin
-  needs github-signin gh gh && run_tool github-signin t_github "gh api user --jq .login"
-fi
+# One step per tool, in the tool list's order. (fd 9, so sign-in prompts still read your keyboard.)
+while IFS= read -r -u 9 TOOL_JSON; do
+  name="$(jq -r .name <<<"$TOOL_JSON")"
+  stage="$(jq -r '.stage // empty' <<<"$TOOL_JSON")"
+  if [ "$stage" = signin ] && [ "$SKIP_LOGIN" = 1 ]; then record "$name" skipped "AGENT_HUB_SKIP_LOGIN=1"; continue; fi
+  # Steps that need a tool you left out (and don't have) are skipped rather than failed.
+  missing_need=""
+  while IFS=$'\t' read -r nt nc; do
+    [ -n "$nt" ] || continue
+    if skipped "$nt" && ! have "$nc"; then missing_need="$nt"; break; fi
+  done < <(jq -r '(.needs // [])[] | [.tool, .command] | @tsv' <<<"$TOOL_JSON")
+  if [ -n "$missing_need" ] && ! skipped "$name"; then record "$name" skipped "needs $missing_need (left out)"; continue; fi
+  fn="t_${name//-/_}"
+  if [ "$(jq -r '.linux.builtin // false' <<<"$TOOL_JSON")" = true ] && [ "$(jq -r '.custom // false' <<<"$TOOL_JSON")" != true ]; then
+    declare -F "$fn" >/dev/null || { record "$name" FAILED "this installer has no code for it (update Agent Hub)"; FAILED=$((FAILED + 1)); continue; }
+  else
+    fn=install_generic
+  fi
+  vfn="v_${name//-/_}"
+  cmd="$(jq -r '.command // empty' <<<"$TOOL_JSON")"
+  vargs="$(jq -r '(.versionArgs // ["--version"]) | join(" ")' <<<"$TOOL_JSON")"
+  if declare -F "$vfn" >/dev/null; then vcmd="$vfn"; elif [ -n "$cmd" ]; then vcmd="$cmd $vargs"; else vcmd=""; fi
+  run_tool "$name" "$fn" "$vcmd"
+done 9< <(jq -c '.[]' <<<"$TOOLS")
 
 # ---------- summary ----------
 section "Summary"

@@ -481,3 +481,78 @@ test('real command: hub version / --version / -v', () => {
     assert.match(r.stdout.trim(), /^hub \d+\.\d+\.\d+( \(update [0-9a-f]{7,}, \d{4}-\d{2}-\d{2}\))?$/);
   }
 });
+
+// ---- tool catalog and your choices (hub tools) ----
+import { loadCatalog, readUser, toolList, setOn, setOff, addTool, removeTool, validateCustomTool, resolveName, offNames } from '../src/tools.js';
+
+test('catalog: valid, unique names, every tool installable somewhere, known methods only', () => {
+  const cat = loadCatalog(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools.json'));
+  const names = cat.tools.flatMap((t) => [t.name, ...(t.aliases || [])]);
+  assert.equal(new Set(names).size, names.length, 'names and aliases are unique');
+  const known = { windows: ['winget', 'npm', 'uv', 'script', 'builtin'], linux: ['apt', 'dnf', 'npm', 'uv', 'script', 'builtin'] };
+  for (const t of cat.tools) {
+    assert.ok(t.windows || t.linux, `${t.name} has an install method`);
+    for (const os of ['windows', 'linux']) for (const k of Object.keys(t[os] || {})) assert.ok(known[os].includes(k), `${t.name}.${os}.${k}`);
+    for (const n of t.needs || []) assert.ok(cat.tools.some((x) => x.name === n.tool), `${t.name} needs a known tool (${n.tool})`);
+  }
+  const off = cat.tools.filter((t) => t.default === false).map((t) => t.name);
+  assert.deepEqual(off.sort(), ['docker', 'glab', 'psql']);
+});
+
+test('hub tools: migrate old choices, on/off, add/remove your own, order kept', () => {
+  const home = tmp('tools-home-');
+  const env = { AGENT_HUB_HOME: home };
+  fs.writeFileSync(path.join(home, 'installer-skip'), 'muse\n+docker\n');
+  const u = readUser(env);
+  assert.deepEqual([u.on, u.off], [['docker'], ['muse']]);
+  assert.ok(fs.existsSync(path.join(home, 'installer-skip.migrated')));
+  assert.deepEqual(setOn(['postgres', 'gitlab'], { env }), ['psql', 'glab']);
+  assert.deepEqual(setOff(['agy'], { env }), ['antigravity']);
+  assert.deepEqual(readUser(env).on, ['docker', 'psql', 'glab'], 'order kept');
+  setOn(['muse'], { env });
+  assert.ok(!readUser(env).off.includes('muse'));
+  assert.throws(() => setOff(['nope'], { env }), /Unknown tool name: 'nope'/);
+
+  const t = addTool({ name: 'lazygit', description: 'git UI', windows: { winget: 'JesseDuffield.lazygit' }, linux: { apt: ['lazygit'] }, command: 'lazygit' }, { env });
+  assert.equal(t.default, true);
+  const list = toolList({ user: readUser(env), os: 'linux' });
+  const names = list.map((x) => x.name);
+  assert.ok(names.indexOf('lazygit') < names.indexOf('claude-plugins'), 'your tools install before the setup steps');
+  assert.equal(list.find((x) => x.name === 'lazygit').why, 'your own tool');
+  assert.equal(list.find((x) => x.name === 'antigravity').why, 'left out by you');
+  assert.equal(list.find((x) => x.name === 'psql').why, 'added by you');
+  assert.ok(!toolList({ user: readUser(env), os: 'linux' }).some((x) => x.name === 'github-desktop'), 'Windows-only tools are not listed on Linux');
+  assert.ok(offNames({ env }).includes('antigravity'));
+  assert.equal(resolveName('LazyGit', loadCatalog(), readUser(env)), 'lazygit');
+  assert.throws(() => removeTool('docker', { env }), /built-in tool/);
+  assert.equal(removeTool('lazygit', { env }), 'lazygit');
+  assert.throws(() => removeTool('lazygit', { env }), /haven't added/);
+});
+
+test('hub tools add: catches mistakes before anything installs', () => {
+  const cat = loadCatalog();
+  const bad = (t, re) => assert.throws(() => validateCustomTool(t, cat), re);
+  bad({ name: 'Bad Name', linux: { apt: ['x'] } }, /lowercase letters/);
+  bad({ name: 'ripgrep', linux: { apt: ['ripgrep'] } }, /already a built-in tool/);
+  bad({ name: 'x1' }, /at least one way to install/);
+  bad({ name: 'x2', linux: { brew: 'x' } }, /unknown install method/);
+  bad({ name: 'x3', linux: { apt: ['ok', 'rm -rf /'] } }, /list of package names/);
+  bad({ name: 'x4', windows: { script: 'http://insecure.example/i.ps1' } }, /https/);
+  bad({ name: 'x5', linux: { apt: ['x'] }, command: 'x; rm' }, /program name only/);
+  const ok = validateCustomTool({ name: 'httpie', linux: { uv: 'httpie' }, windows: { uv: 'httpie' }, command: 'http', default: false }, cat);
+  assert.equal(ok.default, false);
+});
+
+test('real command: hub tools lists and changes choices', () => {
+  const home = tmp('tools-cli-');
+  const r1 = hubCmd(['tools'], { AGENT_HUB_HOME: home });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.match(r1.stdout, /docker .*off by default/);
+  const r2 = hubCmd(['tools', 'on', 'docker'], { AGENT_HUB_HOME: home });
+  assert.match(r2.stdout, /^On: docker\. Saved/);
+  const r3 = hubCmd(['tools', 'add', 'my-tool', '--npm', 'cowsay', '--command', 'cowsay', '--off'], { AGENT_HUB_HOME: home });
+  assert.equal(r3.status, 0, r3.stderr);
+  assert.match(r3.stdout, /Added "my-tool" for Windows and Linux \(off: turn it on with  hub tools on my-tool\)/);
+  const r4 = hubCmd(['tools', 'frobnicate'], { AGENT_HUB_HOME: home });
+  assert.equal(r4.status, 1);
+});

@@ -137,11 +137,20 @@ jobs:
           if bash install.sh --no-mues 2>err.txt; then echo "typo was accepted"; exit 1; fi
           grep -q "Unknown tool name: 'mues'" err.txt
           # A full run with almost everything left out: dependent steps are skipped, not failed
-          bash install.sh --with-docker >/dev/null 2>&1 || true; rm -f "$AGENT_HUB_HOME/installer-skip"; bash install.sh --no-gemini --list-skipped
+          rm -f "$AGENT_HUB_HOME/tools.json"; bash install.sh --no-gemini --list-skipped
           AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,cf,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out.txt
           grep -Eq "docker +skipped +off by default \(add --with-docker\)" out.txt
           grep -Eq "agy-plugins +skipped +needs antigravity" out.txt
           grep -Eq "antigravity +skipped +left out" out.txt
+          # hub tools and a tool of your own, end to end
+          npm ci --no-audit --no-fund --loglevel=error
+          node bin/hub.js tools add my-jq --apt jq --dnf jq --command jq --description "jq again, as a test"
+          node bin/hub.js tools off docker
+          node bin/hub.js tools | tee tools.txt
+          grep -Eq "my-jq .*jq again, as a test" tools.txt
+          AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,cf,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out2.txt
+          grep -Eq "my-jq +OK" out2.txt
+          grep -Eq "docker +skipped +left out" out2.txt
       - name: Windows options
         if: runner.os == 'Windows'
         shell: powershell
@@ -166,6 +175,16 @@ jobs:
           if ($out -notmatch 'agy-plugins\s+skipped\s+needs antigravity') { throw 'agy-plugins not skipped' }
           if ($out -notmatch 'claude-plugins\s+skipped\s+needs claude') { throw 'claude-plugins not skipped' }
           if ($out -notmatch 'grok\s+skipped\s+left out') { throw 'grok not left out' }
+          # hub tools and a tool of your own, end to end
+          npm ci --no-audit --no-fund --loglevel=error
+          node bin\hub.js tools add my-jq --winget jqlang.jq --command jq --description "jq again, as a test"
+          $list = node bin\hub.js tools | Out-String
+          Write-Host $list
+          if ($list -notmatch 'my-jq .*jq again, as a test') { throw 'custom tool not listed' }
+          $env:AGENT_HUB_SKIP = 'git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,cf,claude-desktop,claude,codex,muse,hub'
+          $out2 = Run
+          Write-Host $out2
+          if ($out2 -notmatch 'my-jq\s+OK') { throw 'custom tool did not install' }
           exit 0
 
   windows-hub-folder:
@@ -274,7 +293,8 @@ jobs:
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           glab --version
           psql --version
-          if (Test-Path "$env:ProgramFiles\PostgreSQL\*\bin\postgres.exe") { throw 'a PostgreSQL server was installed; only the command-line tools were wanted' }
+          # (GitHub's machines already have a PostgreSQL server; check only the version the installer adds)
+          if (Test-Path "$env:ProgramFiles\PostgreSQL\18\bin\postgres.exe") { throw 'a PostgreSQL 18 server was installed; only the command-line tools were wanted' }
           exit 0
 
   linux-user:

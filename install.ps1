@@ -42,27 +42,16 @@ function Invoke-AgentHubInstall {
     if ($env:AGENT_HUB_PROJECT) { $ProjectId = $env:AGENT_HUB_PROJECT.Trim() }
 
     # ---------- options: --no-<name>, --with-<name>, --list-skipped, --help ----------
-    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'ripgrep', 'fd', 'pwsh', 'github-desktop', 'docker', 'glab', 'psql', 'cf',
-        'claude-desktop', 'claude', 'codex', 'grok', 'antigravity', 'muse', 'claude-plugins', 'agy-plugins', 'hub', 'agent-setup',
-        'signin', 'github-signin')
-    $defaultOff = @('docker', 'glab', 'psql')   # installed only if you add --with-<name>
-    $no = @(); $with = @(); $listOnly = $false; $showHelp = $false; $problem = $null
+    $no = @(); $with = @(); $listOnly = $false; $showHelp = $false
     foreach ($a in $args) {
         $o = "$a".Trim()
         if ($o -match '^--?no-(.+)$') { $no += $Matches[1].ToLower() }
         elseif ($o -match '^--?with-(.+)$') { $with += $Matches[1].ToLower() }
         elseif ($o -match '^--?list-skipped$') { $listOnly = $true }
         elseif ($o -match '^(--?help|-h|/\?)$') { $showHelp = $true }
-        elseif ($o -match '^-') { $problem = "Unknown option: $o (try --help)" }
+        elseif ($o -match '^-') { Write-Host "Unknown option: $o (try --help)" -ForegroundColor Red; return }
         elseif ($o) { $ProjectId = $o }
     }
-    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude'; 'rg' = 'ripgrep'; 'powershell' = 'pwsh'; 'gitlab' = 'glab'; 'postgres' = 'psql'; 'postgresql' = 'psql'; 'cloudflare' = 'cf' }
-    $no = @($no | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
-    $with = @($with | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
-    foreach ($n in ($no + $with)) {
-        if ($validNames -notcontains $n) { $problem = "Unknown tool name: '$n'. Valid names: $($validNames -join ' ')" }
-    }
-    if ($problem) { Write-Host $problem -ForegroundColor Red; return }
     if ($showHelp) {
         Write-Host 'Agent Hub installer for Windows: installs OR updates everything, then connects to the hub.'
         Write-Host ''
@@ -75,52 +64,118 @@ function Invoke-AgentHubInstall {
         Write-Host '  --list-skipped    show which tools you''ve chosen to leave out'
         Write-Host '  <project-id>      Firebase project (default: agent-hub-rsc)'
         Write-Host ''
-        Write-Host "Names: $($validNames -join ' ')"
-        Write-Host '       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql, "cloudflare" = cf)'
-        Write-Host "Off by default (add with --with-<name>): $($defaultOff -join ' ')"
+        Write-Host 'Names: every tool in the tool list. See them, with what''s on and off, using  hub tools'
+        Write-Host '       (or tools.json in the Agent Hub folder). Off by default: docker, glab, psql.'
+        Write-Host 'Your choices are saved in ~\.agent-hub\tools.json (change them any time with  hub tools on/off).'
         return
     }
-    # Your choices are remembered, so later update runs do the same:
-    # one name per line = left out; "+name" = an off-by-default tool you added.
+    $InstallDir = Join-Path $HOME 'agent-hub'
+    if ($env:AGENT_HUB_DIR) { $InstallDir = $env:AGENT_HUB_DIR }
     $hubHome = Join-Path $HOME '.agent-hub'
     if ($env:AGENT_HUB_HOME) { $hubHome = $env:AGENT_HUB_HOME }
-    $skipFile = Join-Path $hubHome 'installer-skip'
-    $remembered = @(); $addedBefore = @()
-    if (Test-Path $skipFile) {
-        foreach ($line in (Get-Content $skipFile | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
-            if ($line.StartsWith('+')) { $addedBefore += $line.Substring(1) } else { $remembered += $line }
+    New-Item -ItemType Directory -Force -Path $hubHome | Out-Null
+
+    # ---------- the tool list (catalog) and your choices ----------
+    $catalog = $null
+    try {
+        if ($env:AGENT_HUB_CATALOG) { $catalog = Get-Content $env:AGENT_HUB_CATALOG -Raw | ConvertFrom-Json }
+        elseif ($env:AGENT_HUB_DIR -and (Test-Path (Join-Path $env:AGENT_HUB_DIR 'tools.json'))) {
+            # a specific Agent Hub folder (used by the automated tests)
+            $catalog = Get-Content (Join-Path $env:AGENT_HUB_DIR 'tools.json') -Raw | ConvertFrom-Json
+        }
+        else {
+            $r = Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/critchie18/agent-hub/main/tools.json'
+            if ($r -is [string]) { $catalog = $r | ConvertFrom-Json } else { $catalog = $r }
+        }
+    } catch { }
+    if ((-not $catalog -or -not $catalog.tools) -and (Test-Path (Join-Path $InstallDir 'tools.json'))) {
+        try { $catalog = Get-Content (Join-Path $InstallDir 'tools.json') -Raw | ConvertFrom-Json } catch { }
+    }
+    if (-not $catalog -or -not $catalog.tools) {
+        Write-Host "Couldn't download the tool list. Check your internet connection and try again." -ForegroundColor Red
+        return
+    }
+    function Get-Uniq($list) {
+        $seen = @{}; $out = New-Object System.Collections.ArrayList
+        foreach ($x in @($list)) { if ($x -and -not $seen.ContainsKey($x)) { $seen[$x] = $true; [void]$out.Add($x) } }
+        return , @($out)
+    }
+    $userFile = Join-Path $hubHome 'tools.json'
+    function Save-UserTools($onList, $offList, $toolsList) {
+        $obj = [ordered]@{
+            comment = 'Your Agent Hub tool choices on this computer. Change them with: hub tools on <name> / hub tools off <name> / hub tools add / hub tools remove'
+            on = @($onList); off = @($offList); tools = @($toolsList)
+        }
+        [IO.File]::WriteAllText($userFile, (ConvertTo-Json -InputObject $obj -Depth 10), (New-Object System.Text.UTF8Encoding $false))
+    }
+    # Convert the older "installer-skip" file the first time
+    $oldSkip = Join-Path $hubHome 'installer-skip'
+    if (-not (Test-Path $userFile) -and (Test-Path $oldSkip)) {
+        $lines = @(Get-Content $oldSkip | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        Save-UserTools @($lines | Where-Object { $_.StartsWith('+') } | ForEach-Object { $_.Substring(1) }) @($lines | Where-Object { -not $_.StartsWith('+') }) @()
+        Move-Item $oldSkip "$oldSkip.migrated" -Force
+    }
+    $userOn = @(); $userOff = @(); $userTools = @()
+    if (Test-Path $userFile) {
+        try { $u = Get-Content $userFile -Raw | ConvertFrom-Json }
+        catch { Write-Host "Your tool settings file ($userFile) isn't valid JSON. Fix it, or delete it to start over." -ForegroundColor Red; return }
+        $userOn = @($u.on | Where-Object { $_ }); $userOff = @($u.off | Where-Object { $_ }); $userTools = @($u.tools | Where-Object { $_ })
+    }
+    # Names and nicknames (aliases) -> tool names
+    $allTools = @($catalog.tools) + @($userTools)
+    function Resolve-ToolName($n) {
+        $n = "$n".ToLower()
+        foreach ($t in $allTools) { if ($t.name -eq $n -or (@($t.aliases) -contains $n)) { return $t.name } }
+        return $null
+    }
+    $noN = @(); $withN = @()
+    foreach ($pair in @(@('no', $no), @('with', $with))) {
+        foreach ($n in @($pair[1])) {
+            if (-not $n) { continue }
+            $r = Resolve-ToolName $n
+            if (-not $r) {
+                Write-Host "Unknown tool name: '$n'." -ForegroundColor Red
+                Write-Host "Names: $(($allTools | ForEach-Object { $_.name }) -join ' ')"
+                return
+            }
+            if ($pair[0] -eq 'no') { $noN += $r } else { $withN += $r }
         }
     }
-    # Left out = remembered + this run's --no-..., minus this run's --with-...
-    $chosen = @(($remembered + $no) | Where-Object { $with -notcontains $_ } | Select-Object -Unique)
-    # Added (off-by-default tools) = remembered + this run's --with-..., minus this run's --no-...
-    $added = @(($addedBefore + $with) | Where-Object { ($defaultOff -contains $_) -and ($no -notcontains $_) } | Select-Object -Unique)
-    $offNow = @($defaultOff | Where-Object { ($added -notcontains $_) -and ($chosen -notcontains $_) })
-    if ($no.Count -or $with.Count) {
-        New-Item -ItemType Directory -Force -Path $hubHome | Out-Null
-        Set-Content -Path $skipFile -Value (@($chosen) + @($added | ForEach-Object { "+$_" })) -Encoding ASCII
+    if ($noN.Count -or $withN.Count) {
+        $userOn = Get-Uniq (@($userOn | Where-Object { $noN -notcontains $_ }) + $withN)
+        $userOff = Get-Uniq (@($userOff | Where-Object { $withN -notcontains $_ }) + $noN)
+        Save-UserTools $userOn $userOff $userTools
     }
+    # The tools for Windows, in install order (your own tools go before the setup steps)
+    $catW = @($catalog.tools | Where-Object { $_.windows })
+    $mine = @($userTools | Where-Object { $_.windows } | ForEach-Object { $_ | Add-Member -NotePropertyName custom -NotePropertyValue $true -Force -PassThru })
+    $firstSetup = -1
+    for ($k = 0; $k -lt $catW.Count; $k++) { if ($catW[$k].stage) { $firstSetup = $k; break } }
+    if ($firstSetup -lt 0) { $tools = @($catW) + @($mine) }
+    elseif ($firstSetup -eq 0) { $tools = @($mine) + @($catW) }
+    else { $tools = @($catW[0..($firstSetup - 1)]) + @($mine) + @($catW[$firstSetup..($catW.Count - 1)]) }
+    $Why = @{}; $offNames = @()
+    foreach ($t in $tools) {
+        $isOff = $userOff -contains $t.name; $isOn = $userOn -contains $t.name
+        if ($isOff) { $on = $false } elseif ($isOn) { $on = $true } else { $on = ($t.default -ne $false) }
+        if (-not $on) {
+            $offNames += $t.name
+            if ($isOff) { $Why[$t.name] = 'left out' } else { $Why[$t.name] = "off by default (add --with-$($t.name))" }
+        }
+    }
+    $leftOut = @($userOff)
+    $added = @($tools | Where-Object { ($_.default -eq $false) -and ($userOn -contains $_.name) -and ($userOff -notcontains $_.name) } | ForEach-Object { $_.name })
+    $offNow = @($tools | Where-Object { ($_.default -eq $false) -and ($userOn -notcontains $_.name) -and ($userOff -notcontains $_.name) } | ForEach-Object { $_.name })
     if ($listOnly) {
-        if ($chosen.Count) { Write-Host "Left out: $($chosen -join ' ')" } else { Write-Host 'Nothing is left out.' }
+        if ($leftOut.Count) { Write-Host "Left out: $($leftOut -join ' ')" } else { Write-Host 'Nothing is left out.' }
         if ($added.Count) { Write-Host "Added (off by default): $($added -join ' ')" }
         if ($offNow.Count) { Write-Host "Off unless you add them: $($offNow -join ' ') (use --with-<name>)" }
         return
     }
-    $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ',' + ($chosen -join ',') + ',' + ($offNow -join ',') + ','
-    $InstallDir = Join-Path $HOME 'agent-hub'
-    if ($env:AGENT_HUB_DIR) { $InstallDir = $env:AGENT_HUB_DIR }
+    $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ',' + ($offNames -join ',') + ','
     $SkipLogin = ($env:AGENT_HUB_SKIP_LOGIN -eq '1')
     $Strict = ($env:AGENT_HUB_STRICT -eq '1')
     $RepoUrl = 'https://github.com/critchie18/agent-hub.git'
-
-    # step -> tools it needs: @(tool name, command it provides)
-    $Needs = @{
-        'claude-plugins' = @(, @('claude', 'claude'))
-        'agy-plugins'    = @(, @('antigravity', 'agy'))
-        'agent-setup'    = @(, @('hub', 'hub'))
-        'signin'         = @(@('hub', 'hub'), @('gcloud', 'gcloud'))
-        'github-signin'  = @(@('gh', 'gh'), @('git', 'git'))
-    }
 
     $script:Results = New-Object System.Collections.ArrayList
     $script:Failed = 0
@@ -189,18 +244,16 @@ function Invoke-AgentHubInstall {
         [void]$script:Results.Add([pscustomobject]@{ Name = $name; Status = $status; Detail = $detail })
     }
     # Runs one tool's installer; a failure never stops the whole script.
-    function Invoke-Tool($name, [scriptblock]$install, $versionProgram, $versionArgs) {
+    function Invoke-Tool($name, [scriptblock]$install, $versionProgram, $versionArgs, $needs) {
         if ($Skip -like "*,$name,*") {
-            if (($defaultOff -contains $name) -and ($chosen -notcontains $name)) { Add-Result $name 'skipped' "off by default (add --with-$name)" }
-            else { Add-Result $name 'skipped' 'left out' }
+            $why = $Why[$name]; if (-not $why) { $why = 'left out' }
+            Add-Result $name 'skipped' $why
             return
         }
         # Steps that need a tool you left out (and don't have) are skipped rather than failed.
-        if ($Needs.ContainsKey($name)) {
-            foreach ($need in $Needs[$name]) {
-                if (($Skip -like "*,$($need[0]),*") -and -not (Test-Program $need[1])) {
-                    Add-Result $name 'skipped' "needs $($need[0]) (left out)"; return
-                }
+        foreach ($need in @($needs | Where-Object { $_ })) {
+            if (($Skip -like "*,$($need.tool),*") -and -not (Test-Program $need.command)) {
+                Add-Result $name 'skipped' "needs $($need.tool) (left out)"; return
             }
         }
         Write-Section $name
@@ -289,8 +342,9 @@ function Invoke-AgentHubInstall {
 
     Write-Host 'Agent Hub: install or update everything (Windows)' -ForegroundColor Cyan
     Write-Note "Firebase project: $ProjectId    Agent Hub folder: $InstallDir"
-    if ($chosen.Count) { Write-Note "Leaving out (your choice, remembered): $($chosen -join ' '). To include one again: --with-<name>" }
+    if ($leftOut.Count) { Write-Note "Leaving out (your choice, remembered): $($leftOut -join ' '). To include one again: --with-<name>" }
     if ($offNow.Count) { Write-Note "Off unless you add them: $($offNow -join ' ') (use --with-<name>)" }
+    Write-Note 'See and change your tools any time:  hub tools'
     Write-Note 'Some installers ask "Do you want to allow this app to make changes?". Click Yes.'
 
     if (-not (Test-Program 'winget')) {
@@ -312,13 +366,10 @@ function Invoke-AgentHubInstall {
         Write-Warn 'Your organization controls PowerShell script settings. If "hub" or "codex" are blocked, type hub.cmd or codex.cmd instead.'
     }
 
-    # ---------- developer tools (winget) ----------
-    Invoke-Tool 'git' { Invoke-Winget 'Git.Git' } 'git'
-    Invoke-Tool 'node' { Invoke-Winget 'OpenJS.NodeJS.LTS' } 'node'
-    Invoke-Tool 'jq' { Invoke-Winget 'jqlang.jq' } 'jq'
-    Invoke-Tool 'gh' { Invoke-Winget 'GitHub.cli' } 'gh'
-    Invoke-Tool 'uv' { Invoke-Winget 'astral-sh.uv' } 'uv'
-    Invoke-Tool 'python' {
+    $Builtins = @{}
+
+    # ---------- tools with their own code (the rest install from the tool list) ----------
+    $Builtins['python'] = {
         $ok = Invoke-Winget 'Python.Python.3.14'
         if (-not $ok) { Write-Note 'Trying Python 3.13 instead...'; $ok = Invoke-Winget 'Python.Python.3.13' }
         if (-not $ok) { return $false }
@@ -335,20 +386,14 @@ function Invoke-AgentHubInstall {
         }
         Write-Warn 'Python was installed, but its folder was not where expected; "py" still works.'
         return $true
-    } 'python'
-    Invoke-Tool 'gcloud' { Invoke-Winget 'Google.CloudSDK' } 'gcloud'
-    Invoke-Tool 'curl' { if (Test-Program 'curl') { $true } else { Invoke-Winget 'cURL.cURL' } } 'curl'
-    Invoke-Tool 'ripgrep' { Invoke-Winget 'BurntSushi.ripgrep.MSVC' } 'rg'
-    Invoke-Tool 'fd' { Invoke-Winget 'sharkdp.fd' } 'fd'
-    Invoke-Tool 'pwsh' { Invoke-Winget 'Microsoft.PowerShell' } 'pwsh'
-    Invoke-Tool 'github-desktop' { Invoke-Winget 'GitHub.GitHubDesktop' }
-    Invoke-Tool 'docker' {
+    }
+    $Builtins['curl'] = { if (Test-Program 'curl') { $true } else { Invoke-Winget 'cURL.cURL' } }
+    $Builtins['docker'] = {
         Write-Note 'Docker Desktop needs Windows Subsystem for Linux (WSL 2); it sets that up the first time you open it,'
         Write-Note 'and Windows may ask you to restart.'
         Invoke-Winget 'Docker.DockerDesktop'
-    } 'docker'
-    Invoke-Tool 'glab' { Invoke-Winget 'GLab.GLab' } 'glab'
-    Invoke-Tool 'psql' {
+    }
+    $Builtins['psql'] = {
         # The official PostgreSQL installer, with only the command-line tools (psql) - no database server.
         $ok = $false
         foreach ($ver in @('18', '17')) {
@@ -361,15 +406,11 @@ function Invoke-AgentHubInstall {
             if (Test-Path (Join-Path $bin 'psql.exe')) { Add-UserPath $bin; break }
         }
         Find-Program 'psql'
-    } 'psql'
+    }
 
-    # Cloudflare's cf CLI (needs Node.js 22.18+; also installed as "cloudflare", in case another tool is called cf)
-    Invoke-Tool 'cf' { (Invoke-Npm install -g 'cf@latest') -and (Find-Program 'cloudflare') } 'cloudflare'
 
     # ---------- AI apps and coding agents ----------
-    Invoke-Tool 'claude-desktop' { Invoke-Winget 'Anthropic.Claude' }
-    Invoke-Tool 'claude' { (Invoke-VendorInstaller 'https://claude.ai/install.ps1') -and (Find-Program 'claude') } 'claude'
-    Invoke-Tool 'codex' {
+    $Builtins['codex'] = {
         # Codex installed with OpenAI's own Windows installer: keep that one, update it the same way,
         # and remove any extra npm copy so there's only one Codex.
         $standalone = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe'
@@ -395,10 +436,7 @@ function Invoke-AgentHubInstall {
             Write-Note 'If the version shown below is older than expected, uninstall the other copy (Settings > Apps), or ask me how.'
         }
         return $true
-    } 'codex'
-    Invoke-Tool 'grok' { (Invoke-VendorInstaller 'https://x.ai/cli/install.ps1') -and (Find-Program 'grok') } 'grok'
-    Invoke-Tool 'antigravity' { (Invoke-VendorInstaller 'https://antigravity.google/cli/install.ps1') -and (Find-Program 'agy') } 'agy'
-    Invoke-Tool 'muse' { (Invoke-VendorInstaller 'https://dev.meta.ai/install.ps1') -and (Find-Program 'muse') } 'muse'
+    }
 
     # ---------- Claude Code review plugins (trusted publishers only) ----------
     $ccPlugins = @(
@@ -428,7 +466,7 @@ function Invoke-AgentHubInstall {
         }
         return $null
     }
-    Invoke-Tool 'claude-plugins' {
+    $Builtins['claude-plugins'] = {
         $claude = Get-Program 'claude'
         if (-not $claude) { Write-Warn 'Needs Claude Code first (open a new window and run this again).'; return $false }
         $allOk = $true
@@ -461,7 +499,7 @@ function Invoke-AgentHubInstall {
     $agyPlugins = @(
         @{ Name = 'conductor'; Url = 'https://github.com/gemini-cli-extensions/conductor' }   # Google: Conductor
     )
-    Invoke-Tool 'agy-plugins' {
+    $Builtins['agy-plugins'] = {
         $agy = Get-Program 'agy'
         if (-not $agy) { Write-Warn 'Needs the Antigravity CLI first (open a new window and run this again).'; return $false }
         $allOk = $true
@@ -479,7 +517,7 @@ function Invoke-AgentHubInstall {
     }
 
     # ---------- Agent Hub ----------
-    Invoke-Tool 'hub' {
+    $Builtins['hub'] = {
         $git = Get-Program 'git'
         if (-not $git) { Write-Warn 'Needs Git first.'; return $false }
         # Changes in the hub folder would block the update. Differences that are only line
@@ -513,74 +551,108 @@ function Invoke-AgentHubInstall {
         # npm rewrites hub.js's line endings when it installs it; don't let that look like a change.
         if (Test-Path (Join-Path $InstallDir '.git')) { Clear-HubFolderChanges }
         Find-Program 'hub'
-    } 'hub' @('help')
+    }
 
     # Hub rules for every AI tool in every folder, and internet access for Codex's sandbox.
-    Invoke-Tool 'agent-setup' {
+    $Builtins['agent-setup'] = {
         $hub = Get-Program 'hub'
         if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
         & $hub setup-agents | Out-Host
         return ($LASTEXITCODE -eq 0)
     }
 
-    if ($SkipLogin) {
-        Add-Result 'signin' 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'
-        Add-Result 'github-signin' 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'
-    } else {
-        Invoke-Tool 'signin' {
-            $gcloud = Get-Program 'gcloud'
-            $hub = Get-Program 'hub'
-            if (-not $gcloud) { Write-Warn 'Needs the Google Cloud CLI (open a new window and run this again).'; return $false }
-            if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
-            $adc = Join-Path $env:APPDATA 'gcloud\application_default_credentials.json'
-            if ($env:GOOGLE_APPLICATION_CREDENTIALS) { $adc = $env:GOOGLE_APPLICATION_CREDENTIALS }
-            if (Test-Path $adc) {
-                Write-Note 'Already signed in to Google.'
-            } else {
-                Write-Note 'Your browser will open: sign in with the SAME Google account that owns the Firebase project, then click Allow.'
-                & $gcloud auth application-default login | Out-Host
-                if ($LASTEXITCODE -ne 0) { return $false }
-            }
-            $content = ''
-            if (Test-Path $adc) { $content = Get-Content $adc -Raw }
-            if ($content -notmatch ('"quota_project_id":\s*"' + [regex]::Escape($ProjectId) + '"')) {
-                & $gcloud auth application-default set-quota-project $ProjectId | Out-Host
-                if ($LASTEXITCODE -ne 0) { return $false }
-            }
-            & $hub init $ProjectId | Out-Host
-            return ($LASTEXITCODE -eq 0)
-        }
-
-        # Sign in to GitHub once so the AIs can push your work; set git's name/email if missing.
-        Invoke-Tool 'github-signin' {
-            $gh = Get-Program 'gh'
-            $git = Get-Program 'git'
-            if (-not $gh -or -not $git) { Write-Warn 'Needs Git and the GitHub CLI (open a new window and run this again).'; return $false }
-            & $gh auth status *> $null
-            if ($LASTEXITCODE -eq 0) {
-                Write-Note 'Already signed in to GitHub.'
-            } else {
-                Write-Note 'Sign in to GitHub, so the AIs can save (push) your work. A code and a link will appear.'
-                & $gh auth login --hostname github.com --git-protocol https --web | Out-Host
-                if ($LASTEXITCODE -ne 0) { return $false }
-            }
-            & $gh auth setup-git | Out-Host
+    $Builtins['signin'] = {
+        $gcloud = Get-Program 'gcloud'
+        $hub = Get-Program 'hub'
+        if (-not $gcloud) { Write-Warn 'Needs the Google Cloud CLI (open a new window and run this again).'; return $false }
+        if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
+        $adc = Join-Path $env:APPDATA 'gcloud\application_default_credentials.json'
+        if ($env:GOOGLE_APPLICATION_CREDENTIALS) { $adc = $env:GOOGLE_APPLICATION_CREDENTIALS }
+        if (Test-Path $adc) {
+            Write-Note 'Already signed in to Google.'
+        } else {
+            Write-Note 'Your browser will open: sign in with the SAME Google account that owns the Firebase project, then click Allow.'
+            & $gcloud auth application-default login | Out-Host
             if ($LASTEXITCODE -ne 0) { return $false }
-            $name = (& $git config --global user.name) -as [string]
-            $email = (& $git config --global user.email) -as [string]
-            if (-not $name -or -not $email) {
-                $login = (& $gh api user --jq .login 2>$null) -as [string]
-                $full = (& $gh api user --jq '.name // empty' 2>$null) -as [string]
-                $id = (& $gh api user --jq .id 2>$null) -as [string]
-                if ($login) {
-                    if (-not $name) { if ($full) { & $git config --global user.name $full } else { & $git config --global user.name $login } }
-                    # GitHub's private no-reply address, so your real email isn't published in commits
-                    if (-not $email) { & $git config --global user.email "$id+$login@users.noreply.github.com" }
-                    Write-Note "Git will record your work as $(& $git config --global user.name) <$(& $git config --global user.email)>."
-                }
+        }
+        $content = ''
+        if (Test-Path $adc) { $content = Get-Content $adc -Raw }
+        if ($content -notmatch ('"quota_project_id":\s*"' + [regex]::Escape($ProjectId) + '"')) {
+            & $gcloud auth application-default set-quota-project $ProjectId | Out-Host
+            if ($LASTEXITCODE -ne 0) { return $false }
+        }
+        & $hub init $ProjectId | Out-Host
+        return ($LASTEXITCODE -eq 0)
+    }
+
+    # Sign in to GitHub once so the AIs can push your work; set git's name/email if missing.
+    $Builtins['github-signin'] = {
+        $gh = Get-Program 'gh'
+        $git = Get-Program 'git'
+        if (-not $gh -or -not $git) { Write-Warn 'Needs Git and the GitHub CLI (open a new window and run this again).'; return $false }
+        & $gh auth status *> $null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Note 'Already signed in to GitHub.'
+        } else {
+            Write-Note 'Sign in to GitHub, so the AIs can save (push) your work. A code and a link will appear.'
+            & $gh auth login --hostname github.com --git-protocol https --web | Out-Host
+            if ($LASTEXITCODE -ne 0) { return $false }
+        }
+        & $gh auth setup-git | Out-Host
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $name = (& $git config --global user.name) -as [string]
+        $email = (& $git config --global user.email) -as [string]
+        if (-not $name -or -not $email) {
+            $login = (& $gh api user --jq .login 2>$null) -as [string]
+            $full = (& $gh api user --jq '.name // empty' 2>$null) -as [string]
+            $id = (& $gh api user --jq .id 2>$null) -as [string]
+            if ($login) {
+                if (-not $name) { if ($full) { & $git config --global user.name $full } else { & $git config --global user.name $login } }
+                # GitHub's private no-reply address, so your real email isn't published in commits
+                if (-not $email) { & $git config --global user.email "$id+$login@users.noreply.github.com" }
+                Write-Note "Git will record your work as $(& $git config --global user.name) <$(& $git config --global user.email)>."
             }
-            return $true
-        } 'gh' @('api', 'user', '--jq', '.login')
+        }
+        return $true
+    }
+
+
+    # Installs a tool from its tool-list entry (winget, npm, uv, or an official script).
+    function Install-Generic($t) {
+        $spec = $t.windows
+        $ok = $false
+        if ($spec.winget) { $ok = Invoke-Winget $spec.winget }
+        elseif ($spec.npm) { $ok = Invoke-Npm install -g $spec.npm }
+        elseif ($spec.uv) {
+            $uv = Get-Program 'uv'
+            if (-not $uv) { Write-Warn 'Needs uv first.'; return $false }
+            $listed = (& $uv tool list 2>$null) | Out-String
+            if ($listed -match ('(?m)^' + [regex]::Escape($spec.uv) + ' ')) { & $uv tool upgrade $spec.uv | Out-Host } else { & $uv tool install $spec.uv | Out-Host }
+            $ok = ($LASTEXITCODE -eq 0)
+            Add-UserPath (Join-Path $HOME '.local\bin')
+        }
+        elseif ($spec.script) { $ok = Invoke-VendorInstaller $spec.script }
+        else { Write-Warn 'The tool list doesn''t say how to install this on Windows.'; return $false }
+        if (-not $ok) { return $false }
+        if ($t.command) { return (Find-Program $t.command) }
+        return $true
+    }
+
+    # One step per tool, in the tool list's order.
+    $VersionOverride = @{ 'github-signin' = @('gh', @('api', 'user', '--jq', '.login')) }
+    foreach ($t in $tools) {
+        if (($t.stage -eq 'signin') -and $SkipLogin) { Add-Result $t.name 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'; continue }
+        $vp = $t.command
+        $va = @($t.versionArgs | Where-Object { $_ })
+        if ($VersionOverride.ContainsKey($t.name)) { $vp = $VersionOverride[$t.name][0]; $va = $VersionOverride[$t.name][1] }
+        if (($t.windows.builtin -eq $true) -and -not $t.custom) {
+            $sb = $Builtins[$t.name]
+            if (-not $sb) { Add-Result $t.name 'FAILED' 'this installer has no code for it (update Agent Hub)'; $script:Failed++; continue }
+        } else {
+            $currentTool = $t
+            $sb = { Install-Generic $currentTool }
+        }
+        Invoke-Tool $t.name $sb $vp $va $t.needs
     }
 
     # ---------- summary ----------

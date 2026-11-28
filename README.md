@@ -65,7 +65,19 @@ It also sets up every AI tool on the computer (you can rerun this part alone wit
 
 **Both:** your browser opens once to sign in to Google: use the account that owns the Firebase project. At the end you get a summary of what's installed. If anything failed, the messages say why; fix it and **run the same command again**: it only redoes what's needed. Run it again any time to **update everything**. Then open a new window and go to step 5.
 
-**Leaving tools out.** Add `--no-<name>` for each tool you don't want, for example `--no-muse --no-grok`. Your choice is **remembered**, so later update runs leave those tools out too; `--with-<name>` brings one back, and `--list-skipped` shows what you've left out. Names: `claude`, `codex`, `grok`, `antigravity` (or `gemini`), `muse`, `claude-plugins`, `agy-plugins`, `ripgrep` (or `rg`), `fd`, `gh`, `gcloud`, `node`, `uv`, `cf` (or `cloudflare`), `docker`, `glab`, `psql`, `hub`, `agent-setup`, `signin`, `github-signin`; Windows also `claude-desktop`, `git`, `jq`, `python`, `curl`, `pwsh`, `github-desktop`; Linux also `system`, `build-tools`. **Off by default:** `docker`, `glab` (or `gitlab`) and `psql` (or `postgres`): add `--with-<name>` once and later runs keep it installed and updated; `--no-<name>` turns it off again. Steps that need a tool you left out are skipped too (for example, `--no-antigravity` also skips the Antigravity plugins).
+**Choosing your tools.** Every tool the installers know is listed in [`tools.json`](tools.json) (the tool catalog), with whether it's on by default. Your own choices for each computer are saved in `~/.agent-hub/tools.json`. You don't need to edit either file:
+
+```bash
+hub tools                      # every tool: on or off, installed or not
+hub tools off muse             # stop installing/updating Muse on this computer
+hub tools on docker glab       # add tools that are off by default
+hub tools add lazygit --winget JesseDuffield.lazygit --apt lazygit --command lazygit --description "Terminal UI for git"
+hub tools remove lazygit       # remove a tool you added
+```
+
+Then run the installer to apply the changes. A tool you add can install with `--winget`, `--apt`/`--dnf`, `--npm`, `--uv` (Python tools) or `--script-windows`/`--script-linux` (an official `https://` install script); `--off` adds it switched off. Entries are checked for mistakes before anything installs.
+
+**Leaving tools out (installer options).** Add `--no-<name>` for each tool you don't want, for example `--no-muse --no-grok`. Your choice is **remembered**, so later update runs leave those tools out too; `--with-<name>` brings one back, and `--list-skipped` shows what you've left out. Names: `claude`, `codex`, `grok`, `antigravity` (or `gemini`), `muse`, `claude-plugins`, `agy-plugins`, `ripgrep` (or `rg`), `fd`, `gh`, `gcloud`, `node`, `uv`, `cf` (or `cloudflare`), `docker`, `glab`, `psql`, `hub`, `agent-setup`, `signin`, `github-signin`; Windows also `claude-desktop`, `git`, `jq`, `python`, `curl`, `pwsh`, `github-desktop`; Linux also `system`, `build-tools`. **Off by default:** `docker`, `glab` (or `gitlab`) and `psql` (or `postgres`): add `--with-<name>` once and later runs keep it installed and updated; `--no-<name>` turns it off again. Steps that need a tool you left out are skipped too (for example, `--no-antigravity` also skips the Antigravity plugins).
 
 - Linux: add the options at the end: `bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) --no-muse`
 - Windows: the one-line command can't take options, so paste this form instead:

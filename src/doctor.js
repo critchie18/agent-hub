@@ -7,6 +7,7 @@ import { enableCodexNetwork, globalInstructionFiles } from './agents.js';
 import { hubDir } from './config.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
+import { offNames } from './tools.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
 export function which(cmd, env = process.env, platform = process.platform) {
@@ -90,8 +91,7 @@ const PLUGINS = ['codex@openai-codex', 'grok-build@xai-grok-build', 'second-opin
 const MARKER = 'agent-hub:start';
 
 function leftOutByChoice(env = process.env) {
-  const f = path.join(env.AGENT_HUB_HOME || hubDir(), 'installer-skip');
-  try { return fs.readFileSync(f, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean); } catch { return []; }
+  return offNames({ env });
 }
 
 /** A "to do" line from an error: first line explains, the rest (commands) is what to run. */

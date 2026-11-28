@@ -13,6 +13,8 @@ import { setupAgents } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
 import { TOPICS, topicList } from './guides.js';
 import { hubVersion, ROOT } from './version.js';
+import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
+import { which } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
@@ -40,6 +42,15 @@ Research notes (shared by every project):
   hub note "title" --body "..." [--tags a,b] [--source <url>]
   hub search "words"
   hub notes                                    most recent notes
+
+Tools the installer installs and updates (your choices on this computer):
+  hub tools                                    list every tool: on or off, installed or not
+  hub tools on <name> [...]                    install it from now on (e.g. hub tools on docker)
+  hub tools off <name> [...]                   stop installing/updating it (e.g. hub tools off muse)
+  hub tools add <name> [--winget <id>] [--apt <pkgs>] [--dnf <pkgs>] [--npm <pkg>] [--uv <pkg>]
+            [--script-windows <url>] [--script-linux <url>] [--command <cmd>] [--description "..."] [--off]
+                                               add a tool of your own
+  hub tools remove <name>                      remove a tool you added
 
 Usage limits:
   hub out <name> [--until 3pm|2h|"tomorrow 9am"] [--note "..."]
@@ -82,6 +93,16 @@ const OPTIONS = {
   note: { type: 'string' },
   key: { type: 'string' },
   limit: { type: 'string' },
+  winget: { type: 'string' },
+  apt: { type: 'string' },
+  dnf: { type: 'string' },
+  npm: { type: 'string' },
+  uv: { type: 'string' },
+  'script-windows': { type: 'string' },
+  'script-linux': { type: 'string' },
+  command: { type: 'string' },
+  description: { type: 'string' },
+  off: { type: 'boolean' },
 };
 
 const list = (s) =>
@@ -297,6 +318,59 @@ export async function run(argv, ctx) {
       if (rules) lines.push(rules);
       if (after.commit !== before.commit) lines.push('Projects pick up new hub rules when you run  hub setup-project  in them again.');
       return emit({ before, after }, lines.join('\n'));
+    }
+
+    case 'tools': {
+      const sub = (args[0] || 'list').toLowerCase();
+      const os = osKey();
+      const after = `\nRun the installer to apply it:\n  ${installerCommand(os)}`;
+      if (sub === 'list' || sub === 'ls') {
+        const tools = toolList();
+        const rows = tools.map((t) => {
+          const installed = t.command ? (which(t.command) ? 'yes' : 'no') : '-';
+          return { name: t.name, on: t.on, why: t.why, installed, description: t.description, custom: Boolean(t.custom) };
+        });
+        if (values.json) return emit(rows, '');
+        const lines = [`Tools on this computer (${os === 'windows' ? 'Windows' : 'Linux'}): the installer installs and updates the ones marked "on".`, ''];
+        lines.push(`  ${'ON?'.padEnd(5)}${'INSTALLED'.padEnd(11)}${'NAME'.padEnd(16)}DESCRIPTION`);
+        for (const r of rows) {
+          const tag = r.on ? 'on' : 'off';
+          const note = r.why === 'on by default' ? '' : `  (${r.why})`;
+          lines.push(`  ${tag.padEnd(5)}${r.installed.padEnd(11)}${r.name.padEnd(16)}${r.description}${note}`);
+        }
+        lines.push('', 'Change: hub tools on <name>   hub tools off <name>   hub tools add <name> ...   (see: hub help)');
+        return print(lines.join('\n'));
+      }
+      if (sub === 'on' || sub === 'off') {
+        const names = args.slice(1);
+        if (!names.length) throw new HubError(`Which tool? e.g. hub tools ${sub} docker`);
+        const done = sub === 'on' ? setOn(names) : setOff(names);
+        return emit({ [sub]: done }, `${sub === 'on' ? 'On' : 'Off'}: ${done.join(', ')}. Saved for this computer.${after}`);
+      }
+      if (sub === 'add') {
+        const name = needArg(args[1], 'hub tools add mytool --winget Vendor.MyTool --apt mytool --command mytool');
+        const list = (v) => String(v || '').split(/[\s,]+/).filter(Boolean);
+        const entry = { name: name.toLowerCase(), description: values.description, default: !values.off, command: values.command };
+        const win = {};
+        const lin = {};
+        if (values.winget) win.winget = values.winget;
+        if (values['script-windows']) win.script = values['script-windows'];
+        if (values.apt) lin.apt = list(values.apt);
+        if (values.dnf) lin.dnf = list(values.dnf);
+        if (values['script-linux']) lin.script = values['script-linux'];
+        if (values.npm) { win.npm = values.npm; lin.npm = values.npm; }
+        if (values.uv) { win.uv = values.uv; lin.uv = values.uv; }
+        if (Object.keys(win).length) entry.windows = win;
+        if (Object.keys(lin).length) entry.linux = lin;
+        const t = addTool(entry);
+        const where = [t.windows && 'Windows', t.linux && 'Linux'].filter(Boolean).join(' and ');
+        return emit(t, `Added "${t.name}" for ${where}${t.default ? '' : ' (off: turn it on with  hub tools on ' + t.name + ')'}.${t.default ? after : ''}`);
+      }
+      if (sub === 'remove' || sub === 'rm') {
+        const n = removeTool(needArg(args[1], 'hub tools remove mytool'));
+        return emit({ removed: n }, `Removed "${n}" from your tools. (Already-installed copies stay; uninstall them yourself if you want.)`);
+      }
+      throw new HubError(`Unknown: hub tools ${sub}. Use: hub tools, hub tools on/off <name>, hub tools add <name> ..., hub tools remove <name>`);
     }
 
     case 'setup-agents': {
