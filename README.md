@@ -184,6 +184,7 @@ network_access = true
 - `hub help` lists every command. Two plain-language guides are built in:
   - `hub help project`: turn the hub on for a project, and do your first handoff between two AIs.
   - `hub help signin`: sign in to each AI app, GitHub and Google, and what to do when a sign-in expires.
+- `hub version` shows which version you have; `hub update` updates just `hub` (the installer updates it too, along with everything else).
 - `hub doctor` checks this computer and the current folder and lists what's ready and what's left, with the exact command for each item: the hub connection, GitHub, git, each AI app (installed? signed in?), the hub rules, Codex's internet access, the plugins, and whether this folder is a hub project. The installers finish by running it.
 
 ## Everyday use

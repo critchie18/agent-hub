@@ -57,7 +57,9 @@ export function writeInstructionFile(file, agent, block = protocolBlock(agent)) 
   const e = current.indexOf(END);
   if (s !== -1 && e > s) {
     const after = current.slice(e + END.length).replace(/^\r?\n/, '');
-    fs.writeFileSync(file, current.slice(0, s) + block + after);
+    const next = current.slice(0, s) + block + after;
+    if (next === current) return 'unchanged';
+    fs.writeFileSync(file, next);
     return 'updated';
   }
   fs.writeFileSync(file, current.replace(/\s*$/, '') + '\n\n' + block);

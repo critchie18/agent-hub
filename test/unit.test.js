@@ -97,8 +97,9 @@ test('instruction files: create, update in place, append to existing', () => {
   assert.match(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8'), /`antigravity` \(Google Antigravity CLI\)/);
 
   const own = path.join(dir, 'CLAUDE.md');
-  fs.writeFileSync(own, '# My rules\n\nBe nice.\n\n' + fs.readFileSync(own, 'utf8') + '\nAfter.\n');
+  fs.writeFileSync(own, '# My rules\n\nBe nice.\n\n' + fs.readFileSync(own, 'utf8').replace('Shared hub', 'Old hub rules') + '\nAfter.\n');
   assert.equal(writeInstructionFile(own, 'claude'), 'updated');
+  assert.equal(writeInstructionFile(own, 'claude'), 'unchanged');
   const text = fs.readFileSync(own, 'utf8');
   assert.match(text, /^# My rules/);
   assert.match(text, /After\.\n$/);
@@ -340,7 +341,7 @@ test('setupAgents: writes every global rules file and Codex config; safe to repe
   }
   assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /\[sandbox_workspace_write\]\nnetwork_access = true/);
   const second = setupAgents({ home, env });
-  assert.deepEqual(second.map((r) => r.result), ['updated', 'updated', 'updated', 'updated', 'unchanged']);
+  assert.deepEqual(second.map((r) => r.result), ['unchanged', 'unchanged', 'unchanged', 'unchanged', 'unchanged']);
   assert.equal(fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8').split('agent-hub:start').length, 2);
 });
 
