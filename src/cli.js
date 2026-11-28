@@ -17,6 +17,8 @@ import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
 import { which } from './doctor.js';
 import { execFileSync } from 'node:child_process';
+import { GitHub, parseRepo } from './github.js';
+import { linkProject, unlinkProject, pushTasks, syncProject } from './sync.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -52,6 +54,14 @@ Knowledge base (shared memory for every AI; types: note decision fact howto gotc
   hub kb [--type decision]                     this project's knowledge (and global)
   hub memory                                   key decisions and gotchas for this project
   hub notes                                    most recent notes everywhere
+
+GitHub issues (each task gets an issue; changes are posted as comments; closing an issue closes its task):
+  hub github link [owner/repo] [--no-import]   once per project (default: this folder's GitHub repository);
+                                               open issues become tasks unless --no-import
+  hub github sync                              bring both sides up to date (hub start does this too)
+  hub github status                            which repository, and anything waiting to be sent
+  hub github unlink                            stop (issues and tasks are kept)
+  Add --no-github to any command to leave GitHub alone that time.
 
 Export to GitHub (Markdown files: knowledge base + task boards):
   hub export setup <owner/repo>                once: link an (empty, private) GitHub repository
@@ -125,6 +135,8 @@ const OPTIONS = {
   title: { type: 'string' },
   'no-push': { type: 'boolean' },
   to: { type: 'string' },
+  'no-import': { type: 'boolean' },
+  'no-github': { type: 'boolean' },
 };
 
 const list = (s) =>
@@ -273,6 +285,22 @@ export async function run(argv, ctx) {
   const emit = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : text);
   const hub = () => ctx.getHub();
   const limit = values.limit ? Math.max(1, Number(values.limit) || 10) : undefined;
+  let ghClient = null;
+  const gh = () => ghClient || (ghClient = ctx.getGitHub ? ctx.getGitHub() : new GitHub());
+  const githubOff = () => values['no-github'] || /^(0|off|false|no)$/i.test(process.env.HUB_GITHUB || '');
+  // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
+  const toGitHub = async (ids) => {
+    if (githubOff()) return [];
+    try {
+      return await pushTasks(hub(), gh(), [].concat(ids));
+    } catch (e) {
+      return [`GitHub not updated (it will be retried by  hub github sync): ${e.message}`];
+    }
+  };
+  const emitTask = async (data, text, ids) => {
+    const warnings = await toGitHub(ids);
+    return emit(data, [text, ...warnings.map((w) => `Note: ${w}`)].join('\n'));
+  };
 
   if (cmd === 'help' && args[0]) {
     const topic = TOPICS[args[0].toLowerCase()];
@@ -478,8 +506,24 @@ export async function run(argv, ctx) {
 
     case 'start': {
       const agent = requireAgent(values);
+      const ghLines = [];
+      if (!githubOff()) {
+        try {
+          const p = await hub().getProject(project());
+          if (p?.github?.repo) {
+            const sm = await syncProject(hub(), gh(), project());
+            const bits = [sm.imported.length && `${sm.imported.length} new issue(s) added as tasks`, sm.closed.length && `closed on GitHub: ${sm.closed.join(', ')}`,
+              sm.reopened.length && `reopened on GitHub: ${sm.reopened.join(', ')}`, sm.comments && `${sm.comments} comment(s) added to task history`].filter(Boolean);
+            if (bits.length) ghLines.push(`GitHub (${sm.repo}): ${bits.join('; ')}`);
+            for (const w of sm.warnings) ghLines.push(`Note: GitHub not updated for ${w}`);
+          }
+        } catch (e) {
+          ghLines.push(`Note: couldn't check GitHub issues this time (${e.message}). Carry on; run  hub github sync  later.`);
+        }
+      }
       const r = await hub().start({ agent, project: project() });
       const lines = [fmtStatus(r, now), ''];
+      if (ghLines.length) lines.push(...ghLines, '');
       const mem = fmtMemory(r.memory);
       if (mem) lines.push(mem, '');
       if (r.task) {
@@ -525,7 +569,7 @@ export async function run(argv, ctx) {
         role: values.role,
         phase: values.phase || 'planning',
       });
-      return emit(t, `Added ${t.id} to ${t.project} (phase: ${t.phase}): ${t.title}`);
+      return emitTask(t, `Added ${t.id} to ${t.project} (phase: ${t.phase}): ${t.title}`, t.id);
     }
 
     case 'task': {
@@ -550,18 +594,18 @@ export async function run(argv, ctx) {
         const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep });
         const lines = [`${t.id}: ${t.from} -> ${t.phase}${t.status === 'claimed' ? ` (still yours, as ${t.claimedRole})` : t.status === 'todo' ? ' (back in the queue for whoever takes the next step)' : ''}`];
         for (const w of t.warnings) lines.push(`Note: ${w}`);
-        return emit(t, lines.join('\n'));
+        return emitTask(t, lines.join('\n'), t.id);
       }
       if (sub === 'note') {
         const agent = requireAgent(values);
         const id = needArg(rest[0], 'hub task note AH-0042 "Found the cause" --agent claude');
         const t = await hub().addTaskNote({ taskId: id, agent, role: values.role, note: values.note ?? rest.slice(1).join(' ') });
-        return emit(t, `Added to ${t.id}'s history.`);
+        return emitTask(t, `Added to ${t.id}'s history.`, t.id);
       }
       if (sub === 'link') {
         const id = needArg(rest[0], 'hub task link AH-0042 pr https://github.com/...');
         const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user' });
-        return emit(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`);
+        return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`, t.id);
       }
       if (sub === 'board' || sub === 'list') {
         const groups = await hub().board({ project: project(), all: values.all });
@@ -612,13 +656,13 @@ export async function run(argv, ctx) {
     case 'done': {
       const agent = requireAgent(values);
       const t = await hub().done({ taskId: args[0], agent, summary: values.summary });
-      return emit(t, `Done: ${t.id}  ${t.title}`);
+      return emitTask(t, `Done: ${t.id}  ${t.title}`, t.id);
     }
 
     case 'release': {
       const agent = requireAgent(values);
       const t = await hub().release({ taskId: needArg(args[0], 'hub release t-abc12 --agent claude'), agent });
-      return emit(t, `Released ${t.id}; it's back in the queue.`);
+      return emitTask(t, `Released ${t.id}; it's back in the queue.`, t.id);
     }
 
     case 'handoff': {
@@ -633,7 +677,7 @@ export async function run(argv, ctx) {
       });
       const lines = [`Handoff saved for ${h.project}. The next agent will see it when it runs hub start.`];
       for (const t of h.released) lines.push(`  ${t.id} ${t.title}: ${t.status === 'todo' ? 'back in the queue, to be continued first' : t.status}`);
-      return emit(h, lines.join('\n'));
+      return emitTask(h, lines.join('\n'), h.released.map((t) => t.id));
     }
 
     case 'last': {
@@ -706,6 +750,59 @@ export async function run(argv, ctx) {
         result = { unchanged: 'nothing changed since the last export', committed: 'committed (not pushed: --no-push)', pushed: `committed and pushed${cfg.exportRepo ? ` to https://github.com/${cfg.exportRepo}` : ''}` }[r];
       }
       return emit({ dir, notes: data.notes.length, tasks: data.tasks.length, result }, `Exported ${data.notes.length} knowledge entries and ${data.tasks.length} tasks to ${dir}: ${result}.`);
+    }
+
+    case 'github': {
+      const sub = (args[0] || 'status').toLowerCase();
+      const p = project();
+      if (sub === 'link') {
+        let repo = args[1] ? parseRepo(args[1]) : null;
+        if (args[1] && !repo) throw new HubError('Give the repository as owner/name, e.g. hub github link critchie18/agent-hub');
+        if (!repo) {
+          try {
+            repo = parseRepo(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] }).toString());
+          } catch {
+            // not a git repository, or no "origin"
+          }
+          if (!repo) throw new HubError("This folder isn't a GitHub repository. Say which one: hub github link <owner/repo>");
+        }
+        if (!(await gh().repoExists(repo))) {
+          throw new HubError(`Can't reach ${repo} on GitHub. Check the name, and that you're signed in with access to it:  gh auth status`);
+        }
+        await linkProject(hub(), p, repo);
+        const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'] });
+        const lines = [`Linked "${p}" to https://github.com/${repo}.`];
+        lines.push(`  ${sm.pushed} task(s) sent to GitHub as issues${sm.imported.length ? `; ${sm.imported.length} open issue(s) added as tasks: ${sm.imported.join(', ')}` : ''}.`);
+        for (const w of sm.warnings) lines.push(`Note: GitHub not updated for ${w}`);
+        lines.push('From now on, task changes appear on the issues, and closing an issue closes its task.');
+        return emit({ project: p, ...sm }, lines.join('\n'));
+      }
+      if (sub === 'sync') {
+        const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'] });
+        const lines = [`GitHub sync for "${p}" (${sm.repo}):`,
+          `  new issues added as tasks: ${sm.imported.length ? sm.imported.join(', ') : 'none'}`,
+          `  closed on GitHub: ${sm.closed.join(', ') || 'none'}    reopened on GitHub: ${sm.reopened.join(', ') || 'none'}`,
+          `  comments added to task history: ${sm.comments}    tasks sent to GitHub: ${sm.pushed}`];
+        for (const w of sm.warnings) lines.push(`Note: not updated: ${w}`);
+        return emit({ project: p, ...sm }, lines.join('\n'));
+      }
+      if (sub === 'status') {
+        const pr = await hub().getProject(p);
+        if (!pr?.github?.repo) return emit({ project: p, repo: null }, `"${p}" isn't linked to GitHub. Link it:  hub github link [owner/repo]`);
+        const snap = await hub().col('tasks').where('project', '==', p).get();
+        const ts = snap.docs.map((d) => d.data());
+        const withIssue = ts.filter((t) => t.github?.issue && t.github.repo === pr.github.repo).length;
+        const waiting = snap.docs.filter((d) => d.data().githubDirty).map((d) => d.id);
+        const pulled = pr.github.pulledAt ? relTime(pr.github.pulledAt, now) : 'never';
+        return emit({ project: p, repo: pr.github.repo, withIssue, waiting, pulledAt: pr.github.pulledAt || null },
+          [`"${p}" is linked to https://github.com/${pr.github.repo}`, `  ${withIssue} of ${ts.length} task(s) have an issue; last checked ${pulled}.`,
+            waiting.length ? `  Waiting to be sent: ${waiting.join(', ')} (run  hub github sync)` : '  Nothing waiting to be sent.'].join('\n'));
+      }
+      if (sub === 'unlink') {
+        const was = await unlinkProject(hub(), p);
+        return emit({ project: p, unlinked: was }, was ? `"${p}" is no longer linked to GitHub. Its tasks and issues are kept as they are.` : `"${p}" wasn't linked to GitHub.`);
+      }
+      throw new HubError(`Unknown: hub github ${sub}. Use: hub github link | sync | status | unlink`);
     }
 
     case 'notes': {

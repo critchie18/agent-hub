@@ -556,3 +556,33 @@ test('real command: hub tools lists and changes choices', () => {
   const r4 = hubCmd(['tools', 'frobnicate'], { AGENT_HUB_HOME: home });
   assert.equal(r4.status, 1);
 });
+
+test('parseRepo reads GitHub addresses', async () => {
+  const { parseRepo } = await import('../src/github.js');
+  assert.equal(parseRepo('https://github.com/critchie18/agent-hub.git'), 'critchie18/agent-hub');
+  assert.equal(parseRepo('git@github.com:critchie18/agent-hub.git\n'), 'critchie18/agent-hub');
+  assert.equal(parseRepo('critchie18/agent-hub'), 'critchie18/agent-hub');
+  assert.equal(parseRepo('https://gitlab.com/a/b'), null);
+  assert.equal(parseRepo('just-a-name'), null);
+});
+
+test('GitHub client: talks to gh with JSON in and out, refuses unreadable answers', async () => {
+  const { GitHub } = await import('../src/github.js');
+  const seen = [];
+  const gh = new GitHub(async (args, input) => {
+    seen.push({ args, input });
+    if (args.includes('--paginate')) return '{"name":"P1"}\n{"name":"bug"}\n';
+    if (args[2] === 'POST' && args[3].endsWith('/issues')) return '{"number":7,"html_url":"https://github.com/a/b/issues/7"}';
+    if (args[3] === 'repos/a/bad') return '<html>';
+    return '';
+  });
+  await gh.ensureLabels('a/b');
+  const posted = seen.filter((s) => s.args[2] === 'POST').map((s) => JSON.parse(s.input).name);
+  assert.ok(posted.includes('agent-hub') && posted.includes('phase: dev') && !posted.includes('P1'), 'only missing labels are created');
+  const n = seen.length;
+  await gh.ensureLabels('a/b');
+  assert.equal(seen.length, n, 'labels are checked once per run');
+  assert.deepEqual(await gh.createIssue('a/b', { title: 't', body: 'b', labels: [] }), { number: 7, url: 'https://github.com/a/b/issues/7' });
+  await assert.rejects(gh.api('GET', 'repos/a/bad'), /unreadable/);
+  assert.equal(await gh.repoExists('a/bad'), false);
+});

@@ -37,6 +37,7 @@ Several AI tools take turns on this work, because each one has usage limits. The
 
 ### While you work
 - In a git repository, commit and push in small steps with clear messages (mention the task ID), so nothing is lost if you're cut off. Do the git steps yourself; don't ask the user to run git commands.
+- If the project is linked to GitHub issues (\`hub github status\`), each task has an issue that hub keeps up to date for you: don't edit or close those issues yourself, use \`hub\`. In a pull request that finishes a task, write "Closes #<issue number>" and the task ID.
 
 ### Before you stop (when finished, or as soon as you're near a usage limit: early, not late)
 - Commit and push first if this is a git repository.

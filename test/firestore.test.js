@@ -306,3 +306,160 @@ test('export: Markdown files for tasks, boards and knowledge, committed and push
   assert.ok(!fs.existsSync(path.join(work, 'kb', '_global')));
   assert.equal(gitCommitPush(work, 'export 3', false), 'committed');
 });
+
+/** An in-memory stand-in for GitHub with the same methods hub uses. */
+class FakeGitHub {
+  constructor(clockFn) {
+    this.clock = clockFn;
+    this.issues = new Map();
+    this.comments = new Map(); // issue number -> [{id, body, user, updated_at}]
+    this.labels = new Set();
+    this.nextIssue = 1;
+    this.nextComment = 1000;
+    this.calls = [];
+    this.fail = null;
+  }
+  stamp() { return new Date(this.clock()).toISOString(); }
+  check(what) { this.calls.push(what); if (this.fail && this.fail.test(what)) throw new Error(`fake GitHub refused ${what}`); }
+  async ensureLabels() { this.check('labels'); }
+  async repoExists(repo) { return repo === 'me/app'; }
+  async createIssue(repo, { title, body, labels }) {
+    this.check('create');
+    const number = this.nextIssue++;
+    this.issues.set(number, { number, title, body, labels, state: 'open', state_reason: null, comments: 0, html_url: `https://github.com/${repo}/issues/${number}`, user: { login: 'hub' }, updated_at: this.stamp() });
+    return { number, url: `https://github.com/${repo}/issues/${number}` };
+  }
+  async updateIssue(repo, number, patch) {
+    this.check('update');
+    Object.assign(this.issues.get(number), patch, { updated_at: this.stamp() });
+  }
+  async comment(repo, number, body, login = 'hub') {
+    this.check('comment');
+    const list = this.comments.get(number) || [];
+    list.push({ id: this.nextComment++, body, user: { login }, updated_at: this.stamp() });
+    this.comments.set(number, list);
+    const i = this.issues.get(number);
+    i.comments = list.length;
+    i.updated_at = this.stamp();
+  }
+  async issuesSince(repo, since) {
+    return [...this.issues.values()].filter((i) => !since || i.updated_at >= since).map((i) => ({ ...i }));
+  }
+  async commentsSince(repo, number, since) {
+    return (this.comments.get(number) || []).filter((c) => !since || c.updated_at >= since);
+  }
+  // what a person does on github.com
+  personOpens(title, body = '') {
+    const number = this.nextIssue++;
+    this.issues.set(number, { number, title, body, labels: [], state: 'open', comments: 0, html_url: `https://github.com/me/app/issues/${number}`, user: { login: 'lisa' }, updated_at: this.stamp() });
+    return number;
+  }
+  personCloses(number, reason = 'completed') { Object.assign(this.issues.get(number), { state: 'closed', state_reason: reason, updated_at: this.stamp() }); }
+  personReopens(number) { Object.assign(this.issues.get(number), { state: 'open', state_reason: 'reopened', updated_at: this.stamp() }); }
+  personComments(number, body) { return this.comment('me/app', number, body, 'lisa'); }
+}
+
+test('GitHub issues: tasks become issues, changes are posted, and GitHub closes, reopens and adds tasks', { skip }, async () => {
+  const { syncProject, pushTask } = await import('../src/sync.js');
+  const { TASK_MARKER_RE, EVENT_MARKER } = await import('../src/github.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  const out = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hubgh-'));
+  const ctx = { getHub: () => h, getGitHub: () => gh, print: (s) => out.push(s), cwd: dir, now };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], ctx); return out.join('\n'); };
+
+  // Not linked: task commands never touch GitHub.
+  const before = await h.addTask({ title: 'Existing task', project: 'app', details: 'made before linking' });
+  await cli('task', 'note', before.id, 'still local', '--agent', 'claude');
+  assert.equal(gh.calls.length, 0);
+  assert.match(await cli('github', 'status'), /isn't linked/);
+
+  // A person had already opened an issue on GitHub.
+  const early = gh.personOpens('Typo on the home page', 'The word "teh"');
+  await assert.rejects(cli('github', 'link', 'me/missing'), /Can't reach me\/missing/);
+  let text = await cli('github', 'link', 'me/app');
+  assert.match(text, /Linked "app" to https:\/\/github.com\/me\/app/);
+  assert.match(text, /1 open issue\(s\) added as tasks: APP-0002 \(#1\)/);
+  const imported = await h.getTask('APP-0002');
+  assert.equal(imported.title, 'Typo on the home page');
+  assert.equal(imported.github.issue, early);
+  assert.match(gh.comments.get(early)[0].body, /Tracked in Agent Hub as \*\*APP-0002\*\*/);
+  assert.deepEqual(gh.issues.get(early).labels, ['agent-hub', 'phase: planning', 'P2'], 'imported issue gets labels');
+  // The existing task got its own issue, with a hidden marker and its history.
+  const t1 = await h.getTask(before.id);
+  const issue1 = gh.issues.get(t1.github.issue);
+  assert.equal(issue1.title, `${before.id}: Existing task`);
+  assert.equal(issue1.body.match(TASK_MARKER_RE)[1], before.id);
+  assert.match(gh.comments.get(t1.github.issue)[0].body, /\*\*user\*\* \(creator\) created this task[\s\S]*\*\*claude\*\* \(planner\) noted: still local/);
+
+  // A new task and its phase change show up on GitHub straight away.
+  text = await cli('task', 'new', 'Add search', '--agent', 'codex', '--priority', '1');
+  const t3 = await h.getTask('APP-0003');
+  const n3 = t3.github.issue;
+  assert.deepEqual(gh.issues.get(n3).labels, ['agent-hub', 'phase: planning', 'P1']);
+  advance(0.1);
+  await cli('task', 'phase', t3.id, 'dev', '--agent', 'claude', '--note', 'spec is obvious');
+  assert.deepEqual(gh.issues.get(n3).labels, ['agent-hub', 'phase: dev', 'P1']);
+  assert.match(gh.comments.get(n3).at(-1).body, /\*\*claude\*\* \(planner\) moved it `planning` → `dev`: spec is obvious/);
+  assert.ok(gh.comments.get(n3).at(-1).body.includes(EVENT_MARKER));
+  const commentsBefore = gh.comments.get(n3).length;
+  await pushTask(h, gh, t3.id);
+  assert.equal(gh.comments.get(n3).length, commentsBefore, 'nothing new: nothing posted twice');
+
+  // Finishing closes the issue; a cancelled task is closed as "not planned".
+  advance(0.1);
+  await cli('done', t3.id, '--agent', 'claude', '--summary', 'shipped');
+  assert.equal(gh.issues.get(n3).state, 'closed');
+  assert.equal(gh.issues.get(n3).state_reason, 'completed');
+  await cli('task', 'phase', before.id, 'cancelled', '--agent', 'claude');
+  assert.equal(gh.issues.get(t1.github.issue).state_reason, 'not_planned');
+
+  // People on GitHub: close one, reopen another, comment, open a new issue.
+  advance(0.1);
+  gh.personCloses(early);
+  gh.personReopens(n3);
+  await gh.personComments(n3, 'Search misses accented words');
+  const fresh = gh.personOpens('Dark mode', 'Please');
+  advance(0.1);
+  text = await cli('start', '--agent', 'grok');
+  assert.match(text, /GitHub \(me\/app\): 1 new issue\(s\) added as tasks; closed on GitHub: APP-0002; reopened on GitHub: APP-0003; 1 comment\(s\) added to task history/);
+  assert.equal((await h.getTask('APP-0002')).phase, 'done');
+  const re = await h.getTask(t3.id);
+  assert.equal(re.phase, 'dev', 'reopened: back to the phase it was last worked in');
+  const hist = await h.taskEvents(t3.id);
+  assert.ok(hist.some((e) => e.agent === 'github' && e.note === '@lisa on GitHub: Search misses accented words'));
+  assert.ok(!hist.some((e) => e.agent === 'github' && e.note.includes('Tracked in Agent Hub')), "hub's own comments aren't copied back");
+  assert.equal((await h.getTask('APP-0004')).github.issue, fresh);
+  assert.equal(gh.issues.get(n3).state, 'open');
+  assert.deepEqual(gh.issues.get(n3).labels, ['agent-hub', 'phase: dev', 'P1']);
+  // The person's comment and the github-made changes aren't echoed back to GitHub.
+  assert.ok(!gh.comments.get(n3).some((c) => c.user.login === 'hub' && /on GitHub/.test(c.body)));
+
+  // Syncing again (even reading back over the same minutes) adds nothing twice.
+  const events = (await h.taskEvents(t3.id)).length;
+  const s2 = await syncProject(h, gh, 'app');
+  assert.deepEqual([s2.imported.length, s2.closed.length, s2.reopened.length, s2.comments], [0, 0, 0, 0]);
+  assert.equal((await h.taskEvents(t3.id)).length, events);
+
+  // GitHub down: the command still works, the task is marked, and sync catches up later.
+  gh.fail = /comment|update/;
+  advance(0.1);
+  text = await cli('task', 'note', t3.id, 'offline note', '--agent', 'claude');
+  assert.match(text, /Added to APP-0003's history\.\nNote: GitHub not updated for APP-0003/);
+  assert.equal((await h.getTask(t3.id)).githubDirty, true);
+  assert.match(await cli('github', 'status'), /Waiting to be sent: APP-0003/);
+  gh.fail = null;
+  const s3 = await syncProject(h, gh, 'app');
+  assert.ok(s3.pushed >= 1);
+  assert.equal((await h.getTask(t3.id)).githubDirty, false);
+  assert.match(gh.comments.get(n3).at(-1).body, /offline note/);
+  // --no-github leaves GitHub alone.
+  const calls = gh.calls.length;
+  await cli('task', 'note', t3.id, 'quiet', '--agent', 'claude', '--no-github');
+  assert.equal(gh.calls.length, calls);
+
+  assert.match(await cli('github', 'unlink'), /no longer linked/);
+  await cli('task', 'note', t3.id, 'after unlink', '--agent', 'claude');
+  assert.equal(gh.calls.length, calls, 'unlinked: GitHub is left alone');
+});

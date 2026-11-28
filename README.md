@@ -227,6 +227,20 @@ hub memory                                       # what every AI is shown at the
 hub note edit n-abc12 --body "..."               # corrects it; the old wording is kept
 ```
 
+### GitHub issues
+
+A project's tasks can be kept in step with its GitHub repository's issues, so you (and anyone you work with) can follow and change the work on GitHub:
+
+```bash
+hub github link                 # in the project folder: uses this folder's GitHub repository
+hub github link you/app         # ...or say which one
+```
+
+- **Every task gets an issue** titled like `AH-0042: Add password reset`, labelled with its phase (`phase: dev`) and priority (`P1`). What happens to the task (phase changes, notes, links, handoffs) is posted on the issue as comments, saying which AI did it and in what role. Finishing a task closes its issue (cancelling closes it as "not planned"); moving it back reopens it.
+- **Issues opened on GitHub become tasks** (when you link, and whenever an AI runs `hub start` or `hub github sync`). Closing or reopening an issue on GitHub closes or reopens its task, and people's comments on the issue are added to the task's history.
+- `hub github status` shows the link and anything waiting to be sent; `hub github unlink` stops (nothing is deleted). `--no-github` on any command leaves GitHub alone that time.
+- It uses each computer's own GitHub sign-in (`gh auth login`), so nothing extra to set up. If GitHub can't be reached, the hub command still works and the change is sent the next time.
+
 ### Export to GitHub
 
 The knowledge base and task boards can be exported as Markdown files to a GitHub repository, so you can browse them there (or share them):

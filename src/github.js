@@ -1,0 +1,134 @@
+import { spawn } from 'node:child_process';
+import { HubError } from './errors.js';
+import { which } from './doctor.js';
+
+/**
+ * Talks to GitHub through the `gh` command, so it uses each computer's own GitHub
+ * sign-in (no keys in the hub). Output is always read as UTF-8: reading it in the
+ * system's default encoding silently broke a similar tool on Windows.
+ */
+
+export const PHASE_LABEL = (p) => `phase: ${p}`;
+export const LABELS = [
+  ...['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'].map((p) => ({
+    name: PHASE_LABEL(p), color: { planning: 'c5def5', spec: 'bfdadc', design: 'd4c5f9', dev: '0e8a16', review: 'fbca04', runbook: 'f9d0c4', deploy: 'b60205', done: 'cccccc', cancelled: 'eeeeee' }[p],
+    description: `Agent Hub phase: ${p}`,
+  })),
+  { name: 'P1', color: 'b60205', description: 'Agent Hub priority: high' },
+  { name: 'P2', color: 'fbca04', description: 'Agent Hub priority: normal' },
+  { name: 'P3', color: 'c2e0c6', description: 'Agent Hub priority: low' },
+  { name: 'agent-hub', color: '5319e7', description: 'Tracked as an Agent Hub task' },
+];
+
+/** Hidden markers: the authoritative link between an issue (or comment) and the hub. */
+export const taskMarker = (id) => `<!-- agent-hub:task=${id} -->`;
+export const EVENT_MARKER = '<!-- agent-hub:event -->';
+export const TASK_MARKER_RE = /<!-- agent-hub:task=([A-Z][A-Z0-9]*-\d+) -->/;
+
+/** Runs `gh` and returns its output. Rejects with the reason gh gave. */
+export function ghRunner() {
+  return (args, input) =>
+    new Promise((resolve, reject) => {
+      const exe = which('gh') || 'gh';
+      let child;
+      try {
+        child = spawn(exe, args, { windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } });
+      } catch (e) {
+        reject(new HubError(`Couldn't run the GitHub CLI (gh): ${e.message}`));
+        return;
+      }
+      const out = [];
+      const err = [];
+      child.stdout.on('data', (d) => out.push(d));
+      child.stderr.on('data', (d) => err.push(d));
+      child.on('error', (e) =>
+        reject(new HubError(e.code === 'ENOENT' ? 'The GitHub CLI (gh) is not installed. Run the Agent Hub installer.' : `gh failed: ${e.message}`)));
+      child.on('close', (code) => {
+        const stdout = Buffer.concat(out).toString('utf8');
+        const stderr = Buffer.concat(err).toString('utf8').trim();
+        if (code === 0) resolve(stdout);
+        else {
+          const e = new HubError(`GitHub said: ${stderr.split('\n')[0] || `gh exited with code ${code}`}`);
+          e.stderr = stderr;
+          reject(e);
+        }
+      });
+      if (input != null) child.stdin.end(input);
+      else child.stdin.end();
+    });
+}
+
+export class GitHub {
+  constructor(run = ghRunner()) {
+    this.run = run;
+    this.labelled = new Set();
+  }
+
+  async api(method, path, body) {
+    const args = ['api', '-X', method, path, '-H', 'Accept: application/vnd.github+json'];
+    if (body !== undefined) args.push('--input', '-');
+    const out = await this.run(args, body !== undefined ? JSON.stringify(body) : undefined);
+    if (!out.trim()) return null;
+    try {
+      return JSON.parse(out);
+    } catch {
+      throw new HubError(`GitHub returned something unreadable for ${method} ${path}. Refusing to guess.`);
+    }
+  }
+
+  /** Every item of a paged list (one JSON object per line via --jq). */
+  async list(path) {
+    const out = await this.run(['api', '--paginate', path, '-H', 'Accept: application/vnd.github+json', '--jq', '.[]']);
+    return out.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+  }
+
+  async ensureLabels(repo) {
+    if (this.labelled.has(repo)) return;
+    const have = new Set((await this.list(`repos/${repo}/labels?per_page=100`)).map((l) => l.name));
+    for (const l of LABELS) {
+      if (!have.has(l.name)) await this.api('POST', `repos/${repo}/labels`, l);
+    }
+    this.labelled.add(repo);
+  }
+
+  async createIssue(repo, { title, body, labels }) {
+    const r = await this.api('POST', `repos/${repo}/issues`, { title, body, labels });
+    return { number: r.number, url: r.html_url };
+  }
+
+  updateIssue(repo, number, patch) {
+    return this.api('PATCH', `repos/${repo}/issues/${number}`, patch);
+  }
+
+  comment(repo, number, body) {
+    return this.api('POST', `repos/${repo}/issues/${number}/comments`, { body });
+  }
+
+  /** Issues (not pull requests) updated since an ISO time, oldest first. */
+  async issuesSince(repo, since) {
+    const q = `state=all&sort=updated&direction=asc&per_page=100${since ? `&since=${encodeURIComponent(since)}` : ''}`;
+    return (await this.list(`repos/${repo}/issues?${q}`)).filter((i) => !i.pull_request);
+  }
+
+  async commentsSince(repo, number, since) {
+    return this.list(`repos/${repo}/issues/${number}/comments?per_page=100${since ? `&since=${encodeURIComponent(since)}` : ''}`);
+  }
+
+  async repoExists(repo) {
+    try {
+      const r = await this.api('GET', `repos/${repo}`);
+      return Boolean(r?.full_name);
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** "owner/name" from a GitHub URL or "owner/name"; null if it isn't one. */
+export function parseRepo(s) {
+  const t = String(s || '').trim().replace(/\.git$/, '');
+  let m = t.match(/^(?:https?:\/\/(?:www\.)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+)\/([\w.-]+)\/?$/i);
+  if (m) return `${m[1]}/${m[2]}`;
+  m = t.match(/^([\w.-]+)\/([\w.-]+)$/);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
