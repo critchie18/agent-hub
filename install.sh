@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Agent Hub installer for Linux (Ubuntu, Debian, Fedora and similar).
 #
-#   bash install.sh                 # uses Firebase project agent-hub-rsc
-#   bash install.sh my-project-id   # or another Firebase project
+#   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) my-project-id
+#   bash install.sh my-project-id   # if you downloaded the file
+#
+# (Default project: agent-hub-rsc.)
 #
 # Safe to run again: it skips whatever is already done.
 # It asks for your password (sudo) only to install system packages.
@@ -148,7 +150,7 @@ if [ -d "$INSTALL_DIR/.git" ]; then
 elif GIT_TERMINAL_PROMPT=0 git clone -q "$REPO_URL" "$INSTALL_DIR" 2>/dev/null; then
   ok "Downloaded"
 else
-  note "The repository is private, so this computer needs to sign in to GitHub once."
+  note "Couldn't download anonymously (is the repository private?). Signing in to GitHub once."
   if ! have gh; then
     note "Installing GitHub's sign-in tool (gh)."
     case "$PM" in

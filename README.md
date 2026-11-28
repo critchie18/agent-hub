@@ -33,15 +33,15 @@ Firestore's free tier covers this easily: 50,000 reads and 20,000 saves a day. W
 
 ### Linux: one command does steps 2 to 4
 
-On Linux (Ubuntu, Debian, Fedora and similar), a script installs everything, signs you in and connects:
+On Linux (Ubuntu, Debian, Fedora and similar), open a terminal and run this. Use your own project ID at the end:
 
-1. On the Linux computer, open https://github.com/critchie18/agent-hub/blob/main/install.sh in a browser where you're signed in to GitHub, and click the **Download raw file** button (the down-arrow icon near the top right of the file).
-2. Open a terminal and run (use your own project ID):
-   ```bash
-   bash ~/Downloads/install.sh agent-hub-rsc
-   ```
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) agent-hub-rsc
+```
 
-It asks for your password when it installs system packages. Because the repository is private, it may also ask you to sign in to GitHub once, with a code in your browser. It is safe to run again if anything is interrupted. When it says **Done!**, open a new terminal, then go to step 5.
+It installs everything that's missing, signs you in to Google (your browser opens) and connects. It asks for your password when it installs system packages. If anything is interrupted, run it again; it skips what's already done. When it says **Done!**, open a new terminal, then go to step 5.
+
+(If `curl` isn't installed: `sudo apt install curl` on Ubuntu/Debian, or `sudo dnf install curl` on Fedora.)
 
 ### 2. Install the tools (on each computer)
 
