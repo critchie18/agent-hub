@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { Hub } from './store.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, phaseOf } from './store.js';
+import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject } from './project.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
-import { defaultKeyPath, hubDir, writeConfig } from './config.js';
+import { defaultKeyPath, hubDir, writeConfig, readConfig } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
@@ -27,21 +28,34 @@ Guides (start here):
   hub update                                   update just hub to the latest version
 
 Start and stop (what agents run):
-  hub start --agent <name>                     show the last handoff and get a task
+  hub start --agent <name>                     the last handoff, project memory, and a task to work on
   hub done <task-id> --agent <name> --summary "..."
   hub handoff --agent <name> --summary "what I did" --next "next step"
 
-Tasks:
-  hub add "title" [--details "..."] [--priority 1|2|3]
-  hub tasks [--done]                           open tasks here (--all for every project)
-  hub show <id>                                one task or note
-  hub claim [task-id] --agent <name> [--force]
+Tasks (IDs like AH-0042; phases: planning -> spec -> dev -> review -> runbook -> deploy -> done, or cancelled;
+       tasks can skip phases or go back, and every change is logged with who and in what role):
+  hub task new "title" [--details "..."] [--priority 1|2|3] [--phase planning]   (also: hub add)
+  hub task board [--all]                       tasks by phase
+  hub task show <id>                           details, links and full history
+  hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
+  hub task note <id> "what happened" --agent <name> [--role <role>]
+  hub task link <id> <kind> <url-or-path>      e.g. spec, pr, runbook, deploy
+  hub tasks [--done] [--all]                   the to-do list
+  hub claim [task-id] --agent <name> [--role <role>] [--force]
   hub release <task-id> --agent <name>
+  Roles by phase: planning=planner, spec=spec-writer, dev=developer, review=reviewer, runbook=runbook-writer, deploy=deployer
 
-Research notes (shared by every project):
-  hub note "title" --body "..." [--tags a,b] [--source <url>]
-  hub search "words"
-  hub notes                                    most recent notes
+Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference):
+  hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
+  hub note edit <note-id> [--title "..."] [--body "..."] [--type ...] [--tags ...]   (keeps the old version)
+  hub search "words"                           search every note
+  hub kb [--type decision]                     this project's knowledge (and global)
+  hub memory                                   key decisions and gotchas for this project
+  hub notes                                    most recent notes everywhere
+
+Export to GitHub (Markdown files: knowledge base + task boards):
+  hub export setup <owner/repo>                once: link an (empty, private) GitHub repository
+  hub export [--no-push] [--to <folder>]       write, commit and push
 
 Tools the installer installs and updates (your choices on this computer):
   hub tools                                    list every tool: on or off, installed or not
@@ -103,6 +117,14 @@ const OPTIONS = {
   command: { type: 'string' },
   description: { type: 'string' },
   off: { type: 'boolean' },
+  phase: { type: 'string' },
+  role: { type: 'string' },
+  keep: { type: 'boolean' },
+  type: { type: 'string' },
+  global: { type: 'boolean' },
+  title: { type: 'string' },
+  'no-push': { type: 'boolean' },
+  to: { type: 'string' },
 };
 
 const list = (s) =>
@@ -120,16 +142,42 @@ function indent(text, pad = '    ') {
 }
 
 export function fmtTask(t, now) {
-  let s = `${t.id}  [P${t.priority ?? 2}] ${t.title}`;
+  let s = `${t.id}  [P${t.priority ?? 2}] [${phaseOf(t)}] ${t.title}`;
   if (t.status === 'claimed') {
-    s += `  (${t.claimedBy}, claimed ${relTime(t.claimedAt, now)}`;
+    s += `  (${t.claimedBy}${t.claimedRole ? ` as ${t.claimedRole}` : ''}, claimed ${relTime(t.claimedAt, now)}`;
     s += t.stale || t.isStale ? '; looks abandoned, any agent may take it)' : ')';
   } else if (t.status === 'done') {
-    s += `  (done by ${t.doneBy} ${relTime(t.doneAt, now)})`;
+    s += `  (${t.phase === 'cancelled' ? 'cancelled' : 'done'} by ${t.doneBy} ${relTime(t.doneAt, now)})`;
   } else if (t.lastHandoff) {
     s += `  (half done; ${t.lastHandoff.agent} handed it back ${relTime(t.lastHandoff.at, now)})`;
   }
   return s;
+}
+
+function fmtEvent(e, now) {
+  const what = e.action === 'phase' ? `${e.from} -> ${e.to}` : e.action === 'created' ? `created (${e.to})` : e.action;
+  return `  ${relTime(e.at, now).padEnd(10)} ${String(e.agent || '').padEnd(12)} ${String(e.role || '').padEnd(15)} ${what}${e.note ? `: ${e.note}` : ''}`;
+}
+
+async function showTask(h, id, now) {
+  const t = await h.getTask(id);
+  const events = await h.taskEvents(t.id);
+  const lines = [fmtTask({ ...t, stale: h.isStale(t, now) }, now), `Project: ${t.project}   Phase: ${phaseOf(t)}   Status: ${t.status}`];
+  if (t.details) lines.push('', t.details);
+  const links = Object.entries(t.links || {});
+  if (links.length) lines.push('', 'Links:', ...links.map(([k, v]) => `  ${k}: ${v}`));
+  if (t.lastHandoff) lines.push('', 'Last handoff:', indent(fmtHandoff(t.lastHandoff, now), '  '));
+  if (t.summary) lines.push('', `Done summary: ${t.summary}`);
+  if (events.length) lines.push('', 'History (when, who, role, what):', ...events.map((e) => fmtEvent(e, now)));
+  return { t: { ...t, events }, text: lines.join('\n') };
+}
+
+function fmtMemory(m) {
+  if (!m || (!m.decisions.length && !m.gotchas.length)) return '';
+  const out = ['Project memory (decisions and gotchas every AI should know; full text: hub show <id>):'];
+  for (const n of m.decisions) out.push(`  ${n.id}  [decision] ${n.title}${n.project ? '' : ' (all projects)'}`);
+  for (const n of m.gotchas) out.push(`  ${n.id}  [gotcha] ${n.title}${n.project ? '' : ' (all projects)'}`);
+  return out.join('\n');
 }
 
 function fmtAgent(a, now) {
@@ -172,12 +220,12 @@ function fmtStatus(s, now) {
 }
 
 function fmtNote(n, now, full = false) {
-  const head = `${n.id}  ${n.title}${n.tags?.length ? `  [${n.tags.join(', ')}]` : ''}  (${n.agent || 'someone'}, ${relTime(n.createdAt, now)}${n.project ? `, ${n.project}` : ''})`;
+  const head = `${n.id}  ${n.type && n.type !== 'note' ? `[${n.type}] ` : ''}${n.title}${n.tags?.length ? `  [${n.tags.join(', ')}]` : ''}  (${n.agent || 'someone'}, ${relTime(n.createdAt, now)}${n.project ? `, ${n.project}` : ', all projects'}${n.version > 1 ? `, edited v${n.version}` : ''})`;
   if (!full) {
     const preview = n.body.replace(/\s+/g, ' ').slice(0, 140);
     return preview ? `${head}\n    ${preview}${n.body.length > 140 ? '...' : ''}` : head;
   }
-  return [head, n.source ? `Source: ${n.source}` : null, '', n.body].filter((x) => x !== null).join('\n');
+  return [head, n.source ? `Source: ${n.source}` : null, n.taskIds?.length ? `Tasks: ${n.taskIds.join(', ')}` : null, '', n.body].filter((x) => x !== null).join('\n');
 }
 
 /** Resolves a user-typed path; handles ~ (which Windows PowerShell may pass through unexpanded) and stray quotes. */
@@ -432,6 +480,8 @@ export async function run(argv, ctx) {
       const agent = requireAgent(values);
       const r = await hub().start({ agent, project: project() });
       const lines = [fmtStatus(r, now), ''];
+      const mem = fmtMemory(r.memory);
+      if (mem) lines.push(mem, '');
       if (r.task) {
         const t = r.task;
         lines.push('='.repeat(60));
@@ -443,16 +493,18 @@ export async function run(argv, ctx) {
               : `Your task (${r.agent}):`
         );
         lines.push(`  ${t.id}  ${t.title}`);
+        lines.push(`  Phase: ${t.phase}   Your role: ${t.claimedRole}`);
         if (t.details) lines.push(indent(t.details));
         if (t.lastHandoff) {
           lines.push('', `Where it was left (${t.lastHandoff.agent}, ${relTime(t.lastHandoff.at, now)}):`);
           lines.push(`  Did:  ${t.lastHandoff.summary}`);
           if (t.lastHandoff.next) lines.push(`  Next: ${t.lastHandoff.next}`);
         }
-        lines.push('', `When finished: hub done ${t.id} --agent ${r.agent} --summary "..."`);
+        lines.push('', `When this phase is finished: hub task phase ${t.id} <next phase> --agent ${r.agent} --note "..."`);
+        lines.push(`When the whole task is finished: hub done ${t.id} --agent ${r.agent} --summary "..."`);
         lines.push(`If you must stop first: hub handoff --agent ${r.agent} --summary "..." --next "..."`);
       } else {
-        lines.push(`No open tasks in "${r.project}". Ask the user what to work on (and add it with hub add), then continue.`);
+        lines.push(`No open tasks in "${r.project}". Ask the user what to work on (and add it with hub task new), then continue.`);
       }
       return emit(r, lines.join('\n'));
     }
@@ -470,8 +522,59 @@ export async function run(argv, ctx) {
         project: project(),
         priority: values.priority ?? 2,
         agent: values.agent || process.env.HUB_AGENT || 'user',
+        role: values.role,
+        phase: values.phase || 'planning',
       });
-      return emit(t, `Added ${t.id} to ${t.project}: ${t.title}`);
+      return emit(t, `Added ${t.id} to ${t.project} (phase: ${t.phase}): ${t.title}`);
+    }
+
+    case 'task': {
+      const sub = (args[0] || 'board').toLowerCase();
+      const rest = args.slice(1);
+      if (sub === 'new' || sub === 'add') {
+        // same as "hub add": drop the words "task" and "new" (only those two) and run it
+        const rest2 = [...argv];
+        const i = rest2.indexOf('task');
+        rest2.splice(i, 1);
+        rest2.splice(rest2.indexOf(args[0], i), 1);
+        return run(['add', ...rest2], ctx);
+      }
+      if (sub === 'show') {
+        const { t, text } = await showTask(hub(), needArg(rest[0], 'hub task show AH-0042'), now);
+        return emit(t, text);
+      }
+      if (sub === 'phase' || sub === 'move') {
+        const agent = requireAgent(values);
+        const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
+        const phase = needArg(rest[1], `hub task phase ${id} review --agent ${agent}   (phases: ${PHASES.join(', ')})`);
+        const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep });
+        const lines = [`${t.id}: ${t.from} -> ${t.phase}${t.status === 'claimed' ? ` (still yours, as ${t.claimedRole})` : t.status === 'todo' ? ' (back in the queue for whoever takes the next step)' : ''}`];
+        for (const w of t.warnings) lines.push(`Note: ${w}`);
+        return emit(t, lines.join('\n'));
+      }
+      if (sub === 'note') {
+        const agent = requireAgent(values);
+        const id = needArg(rest[0], 'hub task note AH-0042 "Found the cause" --agent claude');
+        const t = await hub().addTaskNote({ taskId: id, agent, role: values.role, note: values.note ?? rest.slice(1).join(' ') });
+        return emit(t, `Added to ${t.id}'s history.`);
+      }
+      if (sub === 'link') {
+        const id = needArg(rest[0], 'hub task link AH-0042 pr https://github.com/...');
+        const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user' });
+        return emit(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`);
+      }
+      if (sub === 'board' || sub === 'list') {
+        const groups = await hub().board({ project: project(), all: values.all });
+        const lines = [`Task board${values.all ? ' (all projects)' : `: ${project()}`}`];
+        for (const ph of PHASES) {
+          if (!groups[ph].length) continue;
+          lines.push('', `${ph.toUpperCase()} (${groups[ph].length})`);
+          for (const t of groups[ph]) lines.push('  ' + (values.all ? `${t.project.padEnd(14)} ` : '') + fmtTask(t, now));
+        }
+        if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
+        return emit(groups, lines.join('\n'));
+      }
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | phase | note | link`);
     }
 
     case 'tasks': {
@@ -495,19 +598,15 @@ export async function run(argv, ctx) {
         const n = await hub().getNote(id);
         return emit(n, fmtNote(n, now, true));
       }
-      const t = await hub().getTask(id);
-      const lines = [fmtTask({ ...t, stale: hub().isStale(t, now) }, now), `Project: ${t.project}   Status: ${t.status}`];
-      if (t.details) lines.push('', t.details);
-      if (t.lastHandoff) lines.push('', 'Last handoff:', indent(fmtHandoff(t.lastHandoff, now), '  '));
-      if (t.summary) lines.push('', `Done summary: ${t.summary}`);
-      return emit(t, lines.join('\n'));
+      const { t, text } = await showTask(hub(), id, now);
+      return emit(t, text);
     }
 
     case 'claim': {
       const agent = requireAgent(values);
-      const t = await hub().claim({ agent, project: project(), taskId: args[0], force: values.force });
+      const t = await hub().claim({ agent, project: project(), taskId: args[0], force: values.force, role: values.role });
       if (!t) return emit(null, `No open tasks in "${project()}".`);
-      return emit(t, `${t.resumed ? 'Still yours' : 'Claimed'}: ${t.id}  ${t.title}${t.tookOverFrom ? ` (taken over from ${t.tookOverFrom})` : ''}`);
+      return emit(t, `${t.resumed ? 'Still yours' : 'Claimed'}: ${t.id}  ${t.title} (phase ${t.phase}, as ${t.claimedRole})${t.tookOverFrom ? ` (taken over from ${t.tookOverFrom})` : ''}`);
     }
 
     case 'done': {
@@ -543,16 +642,70 @@ export async function run(argv, ctx) {
     }
 
     case 'note': {
+      if (args[0] === 'edit' && /^n-/.test(args[1] || '')) {
+        const n = await hub().editNote({
+          id: args[1],
+          title: values.title,
+          body: values.body,
+          tags: values.tags != null ? list(values.tags) : undefined,
+          type: values.type,
+          agent: values.agent || process.env.HUB_AGENT || 'user',
+        });
+        return emit(n, `Updated ${n.id} (now version ${n.version}; the previous wording is kept): ${n.title}`);
+      }
       const title = needArg(args.join(' '), 'hub note "Competitor pricing" --body "..." --tags pricing');
       const n = await hub().addNote({
         title,
         body: values.body,
+        type: values.type || 'note',
         tags: list(values.tags),
         source: values.source,
-        project: project(),
+        project: values.global ? null : project(),
+        taskIds: list(values.task),
         agent: values.agent || process.env.HUB_AGENT || 'user',
       });
-      return emit(n, `Saved note ${n.id}: ${n.title}`);
+      return emit(n, `Saved ${n.type === 'note' ? 'note' : n.type} ${n.id}${n.project ? ` (${n.project})` : ' (all projects)'}: ${n.title}`);
+    }
+
+    case 'kb': {
+      const ns = await hub().listNotes({ project: values.all ? undefined : project(), type: values.type, limit: limit ?? 30 });
+      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : 'No knowledge entries yet. Add one: hub note "title" --type decision --body "..."');
+    }
+
+    case 'memory': {
+      const m = await hub().memory(project());
+      return emit(m, fmtMemory(m) || `No decisions or gotchas recorded for "${project()}" yet. Add one: hub note "title" --type decision --body "..."`);
+    }
+
+    case 'export': {
+      const cfg = readConfig() || {};
+      if (args[0] === 'setup') {
+        const repo = needArg(args[1], 'hub export setup critchie18/agent-hub-kb');
+        if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new HubError('Give the repository as owner/name, e.g. critchie18/agent-hub-kb');
+        const dir = values.to ? expandHome(values.to, cwd) : path.join(os.homedir(), repo.split('/')[1]);
+        if (!isGitRepo(dir)) {
+          if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw new HubError(`${dir} already exists and isn't a git repository. Choose another folder with --to <folder>.`);
+          try {
+            execFileSync('git', ['clone', '-q', `https://github.com/${repo}.git`, dir], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 });
+          } catch (e) {
+            throw new HubError(`Couldn't download ${repo}: ${String(e.stderr || e.message).split('\n')[0]}\nCreate it first on GitHub (empty, private), and make sure you're signed in (gh auth status).`);
+          }
+        }
+        writeConfig({ ...cfg, exportDir: dir, exportRepo: repo });
+        return emit({ dir, repo }, `Export linked: ${repo} -> ${dir}\nNow run:  hub export`);
+      }
+      const dir = values.to ? expandHome(values.to, cwd) : cfg.exportDir;
+      if (!dir) throw new HubError('No export folder yet. Create an empty private repository on GitHub (e.g. agent-hub-kb), then run:\n  hub export setup <owner/repo>');
+      const repoFolder = isGitRepo(dir);
+      if (repoFolder) gitPull(dir);
+      const data = await collect(hub());
+      writeExport(dir, render({ ...data, generatedAt: now }));
+      let result = 'written (not a git repository, so nothing was committed)';
+      if (repoFolder) {
+        const r = gitCommitPush(dir, `Agent Hub export: ${data.notes.length} knowledge entries, ${data.tasks.length} tasks`, !values['no-push']);
+        result = { unchanged: 'nothing changed since the last export', committed: 'committed (not pushed: --no-push)', pushed: `committed and pushed${cfg.exportRepo ? ` to https://github.com/${cfg.exportRepo}` : ''}` }[r];
+      }
+      return emit({ dir, notes: data.notes.length, tasks: data.tasks.length, result }, `Exported ${data.notes.length} knowledge entries and ${data.tasks.length} tasks to ${dir}: ${result}.`);
     }
 
     case 'notes': {

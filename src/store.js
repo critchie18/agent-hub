@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { FieldPath } from 'firebase-admin/firestore';
 import { HubError } from './errors.js';
 import { toDate } from './time.js';
 
@@ -8,13 +9,44 @@ export const COLLECTIONS = {
   notes: 'notes',
   agents: 'agents',
   projects: 'projects',
+  projectKeys: 'projectKeys',
   meta: 'meta',
 };
+
+/** A task's life cycle. Tasks can skip phases and go back; every move is logged. */
+export const PHASES = ['planning', 'spec', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
+/** The role an AI plays while working on a task in each phase (can be overridden with --role). */
+export const PHASE_ROLES = {
+  planning: 'planner', spec: 'spec-writer', dev: 'developer', review: 'reviewer',
+  runbook: 'runbook-writer', deploy: 'deployer', done: 'closer', cancelled: 'closer',
+};
+/** Kinds of knowledge-base entries. */
+export const NOTE_TYPES = ['note', 'decision', 'fact', 'howto', 'gotcha', 'runbook', 'reference'];
+
+/** Short project code for task IDs: "agent-hub" -> "AH", "website" -> "WEB". */
+export function projectKey(project) {
+  const words = String(project).toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+  let key = words.length >= 2 ? words.map((w) => w[0]).join('').slice(0, 4) : (words[0] || 'P').slice(0, 3);
+  if (!/^[A-Z]/.test(key)) key = `P${key}`;
+  return key;
+}
+
+export function phaseOf(task) {
+  if (task.phase) return task.phase;
+  return task.status === 'done' ? 'done' : 'dev'; // tasks from before phases existed
+}
+
+function checkPhase(phase) {
+  const p = String(phase || '').trim().toLowerCase();
+  if (!PHASES.includes(p)) throw new HubError(`Unknown phase "${phase}". Phases: ${PHASES.join(', ')}.`);
+  return p;
+}
 
 export const DEFAULT_STALE_HOURS = 6;
 const OPEN = ['todo', 'claimed'];
 const ID_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789'; // no look-alikes (0/o, 1/l/i)
 const ALREADY_EXISTS = 6; // gRPC status code
+let EVENT_SEQ = 0;
 
 export function newId(prefix) {
   const bytes = crypto.randomBytes(5);
@@ -48,10 +80,10 @@ export function tokenize(text) {
   return [...new Set(words)];
 }
 
-function fromDoc(doc) {
+export function fromDoc(doc) {
   const d = doc.data();
   const out = { id: doc.id, ...d };
-  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'lastSeen']) {
+  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'lastSeen', 'at', 'editedAt']) {
     if (k in out) out[k] = toDate(out[k]);
   }
   if (out.lastHandoff) out.lastHandoff = { ...out.lastHandoff, at: toDate(out.lastHandoff.at) };
@@ -116,28 +148,139 @@ export class Hub {
 
   // ---------- tasks ----------
 
-  async addTask({ title, details = '', project, priority = 2, agent = null }) {
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning' }) {
     title = String(title || '').trim();
-    if (!title) throw new HubError('A task needs a title, e.g. hub add "Write the login page".');
+    if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
     priority = Number(priority);
     if (![1, 2, 3].includes(priority)) throw new HubError('Priority must be 1 (high), 2 (normal) or 3 (low).');
     project = normalizeName(project, 'project');
+    phase = checkPhase(phase || 'planning');
     const now = this.now();
+    const by = agent ? normalizeName(agent, 'agent name') : 'user';
     const data = {
       title,
       details: String(details || ''),
       project,
       priority,
-      status: 'todo',
-      createdBy: agent,
+      phase,
+      status: ['done', 'cancelled'].includes(phase) ? 'done' : 'todo',
+      createdBy: by,
       createdAt: now,
       updatedAt: now,
       claimedBy: null,
       claimedAt: null,
+      claimedRole: null,
+      workedBy: {},
+      links: {},
     };
-    const id = await this.createWithShortId('tasks', 't', data);
-    await this.touchProject(project);
+    const projectRef = this.col('projects').doc(project);
+    const id = await this.db.runTransaction(async (tx) => {
+      // A unique task ID like AH-0042: a short project code, then the next number for that project.
+      const proj = await tx.get(projectRef);
+      let key = proj.exists ? proj.data().key : null;
+      const isNewKey = !key;
+      if (!key) {
+        const base = projectKey(project);
+        for (let i = 1; i < 50 && !key; i++) {
+          const candidate = i === 1 ? base : `${base}${i}`;
+          const taken = await tx.get(this.col('projectKeys').doc(candidate));
+          if (!taken.exists || taken.data().project === project) key = candidate;
+        }
+        if (!key) throw new HubError('Could not choose a code for this project; please try again.');
+      }
+      const n = (proj.exists && proj.data().nextTask) || 1;
+      const taskId = `${key}-${String(n).padStart(4, '0')}`;
+      const taskRef = this.col('tasks').doc(taskId);
+      tx.set(projectRef, { name: project, key, nextTask: n + 1, updatedAt: now }, { merge: true });
+      if (isNewKey) tx.set(this.col('projectKeys').doc(key), { project });
+      tx.create(taskRef, data);
+      this.logEvent(taskRef, { agent: by, role: role || 'creator', action: 'created', to: phase, note: title }, tx);
+      return taskId;
+    });
     return { id, ...data };
+  }
+
+  /** The history of a task, oldest first. */
+  async taskEvents(id) {
+    const snap = await this.col('tasks').doc(String(id).trim()).collection('events').orderBy(FieldPath.documentId()).get();
+    return snap.docs.map(fromDoc);
+  }
+
+  /**
+   * Adds a line to a task's history (inside a transaction when tx is given). The entry's ID
+   * sorts by time, then by the order it was written, so history is in order even within a millisecond.
+   */
+  logEvent(taskRef, event, tx = null) {
+    const at = this.now();
+    EVENT_SEQ = (EVENT_SEQ + 1) % 1e6;
+    const id = `${String(at.getTime()).padStart(15, '0')}-${String(EVENT_SEQ).padStart(6, '0')}-${crypto.randomBytes(3).toString('hex')}`;
+    const ref = taskRef.collection('events').doc(id);
+    const data = { at, ...event };
+    if (tx) tx.create(ref, data);
+    else return ref.create(data);
+  }
+
+  /**
+   * Moves a task to any phase (forward, back, or skipping some). The task is handed back
+   * (unclaimed) so the right AI can pick up the next phase, unless keep is true.
+   * Returns the task plus warnings (e.g. the same AI reviewed its own work).
+   */
+  async setPhase({ taskId, phase, agent, role = null, note = '', keep = false }) {
+    agent = normalizeName(agent, 'agent name');
+    phase = checkPhase(phase);
+    const now = this.now();
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      const from = phaseOf(task);
+      const workedBy = { ...(task.workedBy || {}) };
+      if (from !== phase && !['done', 'cancelled'].includes(from)) workedBy[from] = agent;
+      const warnings = [];
+      if (from === 'review' && workedBy.review && workedBy.dev && workedBy.review === workedBy.dev) {
+        warnings.push(`The review was done by the same AI that developed it (${workedBy.dev}). A review by a different AI catches more.`);
+      }
+      const closed = ['done', 'cancelled'].includes(phase);
+      const update = { phase, workedBy, updatedAt: now };
+      if (closed) Object.assign(update, { status: 'done', doneBy: agent, doneAt: now, claimedBy: null, claimedAt: null, claimedRole: null });
+      else if (keep && task.status === 'claimed' && task.claimedBy === agent) Object.assign(update, { claimedRole: role || PHASE_ROLES[phase] });
+      else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
+      tx.update(ref, update);
+      this.logEvent(ref, { agent, role: role || PHASE_ROLES[from] || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
+      return { ...task, ...update, from, warnings };
+    });
+  }
+
+  async addTaskNote({ taskId, agent, role = null, note }) {
+    agent = normalizeName(agent, 'agent name');
+    note = String(note || '').trim();
+    if (!note) throw new HubError('What should the note say? e.g. hub task note AH-0042 "Found the cause" --agent claude');
+    const task = await this.getTask(taskId);
+    const ref = this.col('tasks').doc(task.id);
+    await ref.update({ updatedAt: this.now() });
+    await this.logEvent(ref, { agent, role: role || task.claimedRole || PHASE_ROLES[phaseOf(task)], action: 'note', note });
+    return task;
+  }
+
+  /** Attaches a link to a task (spec, pr, runbook, deploy, ... or any name). */
+  async linkTask({ taskId, kind, url, agent = 'user' }) {
+    kind = normalizeName(kind, 'link name');
+    url = String(url || '').trim();
+    if (!url) throw new HubError('Which link? e.g. hub task link AH-0042 pr https://github.com/...');
+    const task = await this.getTask(taskId);
+    const ref = this.col('tasks').doc(task.id);
+    await ref.update({ [`links.${kind}`]: url, updatedAt: this.now() });
+    await this.logEvent(ref, { agent: normalizeName(agent, 'agent name'), role: null, action: 'link', note: `${kind}: ${url}` });
+    return { ...task, links: { ...(task.links || {}), [kind]: url } };
+  }
+
+  /** Open tasks plus recently finished ones, grouped by phase. */
+  async board({ project, all = false } = {}) {
+    const [open, done] = await Promise.all([this.openTasks(all ? undefined : project), this.doneTasks({ project: all ? undefined : project, limit: 10 })]);
+    const groups = Object.fromEntries(PHASES.map((p) => [p, []]));
+    for (const t of [...open, ...done]) groups[phaseOf(t)].push(t);
+    return groups;
   }
 
   async getTask(id) {
@@ -178,7 +321,7 @@ export class Hub {
    * With no taskId: resumes the agent's own task, else takes the next available one.
    * Returns the task, or null if there's nothing to do.
    */
-  async claim({ agent, project, taskId, force = false }) {
+  async claim({ agent, project, taskId, force = false, role = null }) {
     agent = normalizeName(agent, 'agent name');
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
@@ -204,11 +347,18 @@ export class Hub {
       }
       const resumed = task.status === 'claimed' && task.claimedBy === agent;
       const tookOverFrom = task.status === 'claimed' && task.claimedBy !== agent ? task.claimedBy : null;
+      const phase = phaseOf(task);
+      const asRole = role || (resumed && task.claimedRole) || PHASE_ROLES[phase];
       const update = resumed
-        ? { updatedAt: now }
-        : { status: 'claimed', claimedBy: agent, claimedAt: now, updatedAt: now };
+        ? { updatedAt: now, claimedRole: asRole }
+        : { status: 'claimed', claimedBy: agent, claimedAt: now, claimedRole: asRole, updatedAt: now, [`workedBy.${phase}`]: agent };
       tx.update(ref, update);
-      return { ...task, ...update, resumed, tookOverFrom };
+      if (!resumed) {
+        this.logEvent(ref, { agent, role: asRole, action: tookOverFrom ? 'took-over' : 'claimed', note: tookOverFrom ? `from ${tookOverFrom}` : '' }, tx);
+      }
+      const workedBy = { ...(task.workedBy || {}), ...(resumed ? {} : { [phase]: agent }) };
+      const { [`workedBy.${phase}`]: _drop, ...plain } = update;
+      return { ...task, ...plain, workedBy, phase, resumed, tookOverFrom };
     });
   }
 
@@ -222,8 +372,13 @@ export class Hub {
       if (!snap.exists) throw new HubError(`There's no task "${taskId}".`);
       const task = fromDoc(snap);
       if (task.status === 'done') throw new HubError(`Task ${task.id} was already marked done by ${task.doneBy}.`);
-      const update = { status: 'done', doneBy: agent, doneAt: now, summary: String(summary || ''), updatedAt: now };
+      const from = phaseOf(task);
+      const workedBy = { ...(task.workedBy || {}) };
+      if (!['done', 'cancelled'].includes(from)) workedBy[from] = agent;
+      const update = { status: 'done', phase: 'done', doneBy: agent, doneAt: now, summary: String(summary || ''), updatedAt: now,
+        claimedBy: null, claimedAt: null, claimedRole: null, workedBy };
       tx.update(ref, update);
+      this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from], action: 'done', from, to: 'done', note: String(summary || '') }, tx);
       return { ...task, ...update };
     });
   }
@@ -238,8 +393,9 @@ export class Hub {
       if (!snap.exists) throw new HubError(`There's no task "${taskId}".`);
       const task = fromDoc(snap);
       if (task.status !== 'claimed') throw new HubError(`Task ${task.id} isn't claimed (it's ${task.status}).`);
-      const update = { status: 'todo', claimedBy: null, claimedAt: null, updatedAt: now };
+      const update = { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, updatedAt: now };
       tx.update(ref, update);
+      this.logEvent(ref, { agent, role: task.claimedRole || null, action: 'released', note: '' }, tx);
       return { ...task, ...update, releasedBy: agent };
     });
   }
@@ -274,8 +430,9 @@ export class Hub {
       for (const doc of taskDocs) {
         const t = fromDoc(doc);
         const update = { lastHandoff: entry, updatedAt: now };
-        if (t.status === 'claimed') Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null });
+        if (t.status === 'claimed') Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
         tx.update(doc.ref, update);
+        this.logEvent(doc.ref, { agent, role: t.claimedRole || PHASE_ROLES[phaseOf(t)], action: 'handoff', note: [summary, next && `next: ${next}`].filter(Boolean).join(' / ') }, tx);
         out.push({ id: t.id, title: t.title, status: update.status || t.status });
       }
       tx.create(handoffRef, {
@@ -309,23 +466,88 @@ export class Hub {
 
   // ---------- notes ----------
 
-  async addNote({ title, body = '', tags = [], source = '', project = null, agent = null }) {
+  async addNote({ title, body = '', tags = [], source = '', project = null, agent = null, type = 'note', taskIds = [] }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A note needs a title, e.g. hub note "Competitor pricing" --body "...".');
+    type = String(type || 'note').toLowerCase();
+    if (!NOTE_TYPES.includes(type)) throw new HubError(`Unknown note type "${type}". Types: ${NOTE_TYPES.join(', ')}.`);
     tags = tags.map((t) => normalizeName(t, 'tag'));
     const now = this.now();
     const data = {
       title,
       body: String(body || ''),
+      type,
       tags,
       source: String(source || ''),
       project,
       agent,
+      taskIds: taskIds.filter(Boolean).map((t) => String(t).trim().toUpperCase()),
       createdAt: now,
-      keywords: tokenize(`${title} ${body} ${tags.join(' ')}`).slice(0, 300),
+      updatedAt: now,
+      version: 1,
+      keywords: tokenize(`${title} ${body} ${tags.join(' ')} ${type}`).slice(0, 300),
     };
     const id = await this.createWithShortId('notes', 'n', data);
+    for (const t of data.taskIds) {
+      const ref = this.col('tasks').doc(t);
+      if ((await ref.get()).exists) await this.logEvent(ref, { agent: agent || 'user', role: null, action: 'note', note: `knowledge: ${id} ${title}` });
+    }
     return { id, ...data };
+  }
+
+  /** Changes a note; the previous wording is kept in its history. */
+  async editNote({ id, title, body, tags, type, agent = 'user' }) {
+    const ref = this.col('notes').doc(String(id).trim());
+    const now = this.now();
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no note "${id}".`);
+      const n = fromDoc(snap);
+      const next = {
+        title: title != null ? String(title).trim() || n.title : n.title,
+        body: body != null ? String(body) : n.body,
+        tags: tags != null ? tags.map((t) => normalizeName(t, 'tag')) : n.tags || [],
+        type: type != null ? String(type).toLowerCase() : n.type || 'note',
+      };
+      if (!NOTE_TYPES.includes(next.type)) throw new HubError(`Unknown note type "${next.type}". Types: ${NOTE_TYPES.join(', ')}.`);
+      tx.create(ref.collection('versions').doc(), {
+        title: n.title, body: n.body, tags: n.tags || [], type: n.type || 'note',
+        version: n.version || 1, editedAt: n.updatedAt || n.createdAt, agent: n.updatedBy || n.agent || null,
+      });
+      const update = {
+        ...next, updatedAt: now, updatedBy: agent, version: (n.version || 1) + 1,
+        keywords: tokenize(`${next.title} ${next.body} ${next.tags.join(' ')} ${next.type}`).slice(0, 300),
+      };
+      tx.update(ref, update);
+      return { ...n, ...update };
+    });
+  }
+
+  async noteVersions(id) {
+    const snap = await this.col('notes').doc(String(id).trim()).collection('versions').orderBy('version', 'asc').get();
+    return snap.docs.map(fromDoc);
+  }
+
+  /** Knowledge-base entries, newest first; optionally one type and/or one project (plus global ones). */
+  async listNotes({ project, type, limit = 20 } = {}) {
+    let snap;
+    if (type) snap = await this.col('notes').where('type', '==', String(type).toLowerCase()).get();
+    else snap = await this.col('notes').orderBy('createdAt', 'desc').limit(project ? 500 : limit).get();
+    let list = snap.docs.map(fromDoc);
+    if (project) list = list.filter((n) => n.project === project || !n.project);
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return list.slice(0, limit);
+  }
+
+  /** What every AI should know about a project: its key decisions and known gotchas (plus global ones). */
+  async memory(project) {
+    const snap = await this.col('notes').where('type', 'in', ['decision', 'gotcha']).get();
+    const list = snap.docs.map(fromDoc).filter((n) => n.project === project || !n.project);
+    list.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+    return {
+      decisions: list.filter((n) => n.type === 'decision').slice(0, 8),
+      gotchas: list.filter((n) => n.type === 'gotcha').slice(0, 5),
+    };
   }
 
   async getNote(id) {
@@ -420,7 +642,7 @@ export class Hub {
     agent = normalizeName(agent, 'agent name');
     await this.touchAgent(agent);
     const task = await this.claim({ agent, project });
-    const overview = await this.status(project);
-    return { agent, task, ...overview };
+    const [overview, memory] = await Promise.all([this.status(project), this.memory(project)]);
+    return { agent, task, ...overview, memory };
   }
 }

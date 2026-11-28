@@ -202,6 +202,41 @@ network_access = true
 - `hub version` shows which version you have; `hub update` updates just `hub` (the installer updates it too, along with everything else).
 - `hub doctor` checks this computer and the current folder and lists what's ready and what's left, with the exact command for each item: the hub connection, GitHub, git, each AI app (installed? signed in?), the hub rules, Codex's internet access, the plugins, and whether this folder is a hub project. The installers finish by running it.
 
+## Tasks and the shared knowledge base
+
+**Tasks** get readable IDs like `AH-0042` (a short code for the project, then a number) and move through phases:
+
+`planning → spec → dev → review → runbook → deploy → done` (or `cancelled`)
+
+Tasks can skip phases or go back (for example, a review sends it back to dev). Every change is logged with **which AI** did it, **in what role** (planner, spec-writer, developer, reviewer, runbook-writer, deployer) and when. When an AI finishes its phase it moves the task on, and the task goes back in the queue for whichever AI takes the next step; `hub` points out when the same AI reviewed its own work.
+
+```bash
+hub task new "Add password reset" --details "Email link, 1 hour expiry" --priority 1
+hub task board                                   # every task, by phase
+hub task show AH-0001                            # details, links, full history
+hub task phase AH-0001 review --agent claude --note "ready for review"
+hub task link AH-0001 pr https://github.com/you/app/pull/12
+```
+
+**The knowledge base** is shared memory for every AI. Entries have a type (`decision`, `fact`, `howto`, `gotcha`, `runbook`, `reference`, `note`), belong to a project or to all projects (`--global`), can point at tasks, and keep their old versions when edited. Every time an AI starts (`hub start`) it's shown the project's key decisions and gotchas.
+
+```bash
+hub note "Use Firestore for the hub" --type decision --body "Free tier, no server." --task AH-0001
+hub kb --type decision                           # this project's decisions (and global ones)
+hub memory                                       # what every AI is shown at the start
+hub note edit n-abc12 --body "..."               # corrects it; the old wording is kept
+```
+
+### Export to GitHub
+
+The knowledge base and task boards can be exported as Markdown files to a GitHub repository, so you can browse them there (or share them):
+
+1. On GitHub, create an **empty, private** repository, for example `agent-hub-kb`.
+2. Once, on your computer: `hub export setup critchie18/agent-hub-kb` (it downloads the repository to `~/agent-hub-kb`).
+3. Any time: `hub export` writes everything, commits and pushes. (`--no-push` to keep it local.)
+
+The repository gets a `README.md` index, `tasks/<project>/BOARD.md` (tasks by phase), one file per task with its full history, and `kb/<project>/<type>/...` one file per knowledge entry. These files are regenerated on every export, so change things with `hub`, not by editing them.
+
 ## Everyday use
 
 You mostly just work as normal. The AIs run the hub commands themselves:

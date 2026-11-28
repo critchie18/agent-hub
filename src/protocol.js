@@ -19,18 +19,29 @@ Several AI tools take turns on this work, because each one has usage limits. The
 
 ### When you start
 1. If this folder is a git repository, pull the latest changes first.
-2. Run \`hub start --agent ${name}\`. It shows what the last agent did and what it said to do next, and it gives you a task (yours from before, if you had one).
+2. Run \`hub start --agent ${name}\`. It shows the last handoff, the project's memory (key decisions and gotchas: follow them), and gives you a task with its **phase** and your **role** for it.
 3. Read the last handoff before changing anything. If \`hub start\` says another agent claimed a task here in the last few hours, ask the user before touching the same files.
 
+### Tasks have phases, and you have a role
+- Phases: planning -> spec -> dev -> review -> runbook -> deploy -> done (or cancelled). Tasks can skip phases or go back (for example, review sends it back to dev).
+- Your role follows the phase: planner, spec-writer, developer, reviewer, runbook-writer, deployer. Do that job only (a reviewer reviews and reports; it doesn't rewrite the code).
+- New work: \`hub task new "title" --details "..." --phase planning\` gives it an ID like AH-0042.
+- Log what matters as you go: \`hub task note <id> "what you found or decided" --agent ${name}\`.
+- Attach what you produce: \`hub task link <id> spec docs/specs/AH-0042.md\`, \`hub task link <id> pr <url>\`, \`... runbook ...\`.
+- When your phase is finished, move it on: \`hub task phase <id> <next phase> --agent ${name} --note "what you did"\`. Prefer a different AI for review than the one that developed it.
+
+### Knowledge base (shared memory for every AI)
+- Before researching or deciding something, search: \`hub search "words"\` and check \`hub memory\`.
+- Record what others must know, with a type: \`hub note "title" --type decision --body "what and why" --task <id>\` (types: decision, fact, howto, gotcha, runbook, reference, note). Use \`--global\` for knowledge that applies to every project.
+- Correct an entry instead of duplicating it: \`hub note edit <note-id> --body "..."\` (the old version is kept).
+
 ### While you work
-- Work on the task you were given. Add new work for later with \`hub add "title" --details "..."\`.
-- Before researching something, search what's already known: \`hub search "words"\`.
-- Save findings for the other agents: \`hub note "title" --body "..." --tags tag1,tag2 --source <url>\`.
-- In a git repository, commit and push in small steps with clear messages, so nothing is lost if you're cut off. Do the git steps yourself; don't ask the user to run git commands.
+- In a git repository, commit and push in small steps with clear messages (mention the task ID), so nothing is lost if you're cut off. Do the git steps yourself; don't ask the user to run git commands.
 
 ### Before you stop (when finished, or as soon as you're near a usage limit: early, not late)
 - Commit and push first if this is a git repository.
-- Finished: \`hub done <task-id> --agent ${name} --summary "what you did"\`
+- Whole task finished: \`hub done <task-id> --agent ${name} --summary "what you did"\`
+- Your phase finished: \`hub task phase <task-id> <next phase> --agent ${name} --note "..."\`
 - Not finished: \`hub handoff --agent ${name} --summary "what you did" --next "the exact next step"\`. This hands your task back so the next agent continues it first.
 
 ### Typing text into hub commands
@@ -38,7 +49,7 @@ Several AI tools take turns on this work, because each one has usage limits. The
 - In **PowerShell** (Windows), a \`$\` inside double quotes is replaced, so "$20/month" would be saved as "/month". Use single quotes for text containing \`$\` or backticks: \`--body 'Costs $20/month'\`. To put a single quote inside single quotes in PowerShell, double it: \`'it''s'\`.
 
 ### Other commands
-\`hub status\` (overview), \`hub tasks\`, \`hub show <id>\`, \`hub last\` (recent handoffs), \`hub notes\`, \`hub agents\` (who is out of usage), \`hub help\`.`;
+\`hub status\` (overview), \`hub task board\`, \`hub task show <id>\` (history), \`hub kb\`, \`hub last\` (recent handoffs), \`hub agents\` (who is out of usage), \`hub help\`.`;
 }
 
 /** Wraps the protocol in markers so it can be updated later without touching the rest of the file. */
