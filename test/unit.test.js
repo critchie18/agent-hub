@@ -386,7 +386,9 @@ test('doctor: reads each app\'s signed-in / signed-out answers correctly', async
     ['git -C', { code: 128, out: 'fatal: not a git repository' }],
     ['claude --version', { code: 0, out: '2.1.332 (Claude Code)' }],
   ]);
-  const checks = await runDoctor({ run, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'demo' });
+  // No database connection here: no emulator, no saved settings (whatever this machine has).
+  const checks = await withEnv({ FIRESTORE_EMULATOR_HOST: undefined, HUB_CREDENTIALS: undefined, HUB_HOME: home },
+    () => runDoctor({ run, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'demo' }));
   const by = (label) => checks.find((c) => c.label.startsWith(label));
   assert.equal(by('Claude Code').status, 'ok');
   assert.equal(by('Claude Code').label, 'Claude Code 2.1.332');
