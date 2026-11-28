@@ -72,6 +72,11 @@ jobs:
           }
           if ($doc -notmatch 'Hub rules in every folder: 4 of 4') { throw 'doctor: rules check wrong' }
           if ($doc -notmatch 'Codex internet access: on') { throw 'doctor: Codex check wrong' }
+          $log = Get-ChildItem "$HOME\.agent-hub\logs" -Filter 'install-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $log) { throw 'no install log was written' }
+          $logText = Get-Content $log.FullName -Raw
+          if ($logText -notmatch '== Summary ==' -or $logText -notmatch 'Agent Hub installer log:') { throw "install log is incomplete: $($log.FullName)" }
+          Write-Host "log      $($log.FullName) ($($log.Length) bytes)"
           exit 0
 
   windows-codex-standalone:
@@ -228,6 +233,10 @@ jobs:
           done
           grep -q "Hub rules in every folder: 4 of 4" doctor.txt
           grep -q "Codex internet access: on" doctor.txt
+          log=$(ls -1t ~/.agent-hub/logs/install-*.log | head -1)
+          grep -q "== Summary ==" "$log" && grep -q "Agent Hub installer log:" "$log" || { echo "install log incomplete: $log"; exit 1; }
+          if grep -q $'\x1b\[' "$log"; then echo "colour codes leaked into the log"; exit 1; fi
+          echo "log      $log ($(wc -c <"$log") bytes)"
 
   linux-fresh:
     name: install.sh on fresh ${{ matrix.image }}
@@ -270,3 +279,7 @@ jobs:
           done
           grep -q "Hub rules in every folder: 4 of 4" doctor.txt
           grep -q "Codex internet access: on" doctor.txt
+          log=$(ls -1t ~/.agent-hub/logs/install-*.log | head -1)
+          grep -q "== Summary ==" "$log" && grep -q "Agent Hub installer log:" "$log" || { echo "install log incomplete: $log"; exit 1; }
+          if grep -q $'\x1b\[' "$log"; then echo "colour codes leaked into the log"; exit 1; fi
+          echo "log      $log ($(wc -c <"$log") bytes)"

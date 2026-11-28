@@ -244,6 +244,27 @@ function Invoke-AgentHubInstall {
 
     # ============================ start ============================
 
+    # ---------- log file: a copy of everything this run prints ----------
+    $logDir = Join-Path $hubHome 'logs'
+    $logFile = Join-Path $logDir ('install-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+    $transcribing = $false
+    try {
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        # keep the 9 most recent older logs (plus this one)
+        Get-ChildItem $logDir -Filter 'install-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending |
+            Select-Object -Skip 9 | Remove-Item -Force -ErrorAction SilentlyContinue
+        Start-Transcript -Path $logFile -Force | Out-Null
+        $transcribing = $true
+    } catch { }
+    function Stop-InstallLog {
+        if (-not $transcribing) { return }
+        Write-Host ''
+        Write-Note "A copy of everything above is saved in: $logFile"
+        try { Set-Clipboard -Value $logFile; Write-Note '(That location is on your clipboard: paste it into a file-upload box to find the file.)' } catch { }
+        try { Stop-Transcript | Out-Null } catch { }
+    }
+    Write-Host ("Agent Hub installer log: {0:yyyy-MM-dd HH:mm:ss}, Windows {1}, PowerShell {2}, options: {3}" -f (Get-Date), [Environment]::OSVersion.Version, $PSVersionTable.PSVersion, $(if ($args.Count) { $args -join ' ' } else { 'none' }))
+
     Write-Host 'Agent Hub: install or update everything (Windows)' -ForegroundColor Cyan
     Write-Note "Firebase project: $ProjectId    Agent Hub folder: $InstallDir"
     if ($chosen.Count) { Write-Note "Leaving out (your choice, remembered): $($chosen -join ' '). To include one again: --with-<name>" }
@@ -253,6 +274,7 @@ function Invoke-AgentHubInstall {
         Write-Host ''
         Write-Warn 'This needs "App Installer" (winget) from Microsoft. It comes with Windows 10 and 11, but may need an update:'
         Write-Note 'Open the Microsoft Store, search for "App Installer", click Update (or Get), then run this again.'
+        Stop-InstallLog
         return
     }
 
@@ -537,6 +559,7 @@ function Invoke-AgentHubInstall {
     Write-Note 'Planning with Conductor (Claude Code or Antigravity): /conductor:conductor-setup once per project.'
     Write-Note 'To turn the hub on for a project, run this in the project''s folder:  hub setup-project'
 
+    Stop-InstallLog
     try { [Console]::OutputEncoding = $oldOutputEncoding } catch { }
     if ($Strict -and $script:Failed -gt 0) { throw "$($script:Failed) item(s) failed" }
 }

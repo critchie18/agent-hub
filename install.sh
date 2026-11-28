@@ -97,6 +97,23 @@ NVM_VERSION="v0.40.3"
 
 # ---------- output helpers ----------
 if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B=; G=; Y=; R=; N=; fi
+
+# ---------- log file: a copy of everything this run prints (colours removed) ----------
+LOG_DIR="${AGENT_HUB_HOME:-$HOME/.agent-hub}/logs"
+mkdir -p "$LOG_DIR"
+# keep the 9 most recent older logs (plus this one)
+ls -1t "$LOG_DIR"/install-*.log 2>/dev/null | tail -n +10 | while IFS= read -r old; do rm -f "$old"; done
+LOG_FILE="$LOG_DIR/install-$(date +%Y%m%d-%H%M%S).log"
+exec 3>&1 4>&2 # the screen, for sign-in prompts that must talk to you directly
+exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >>"$LOG_FILE")) 2>&1
+echo "Agent Hub installer log: $(date '+%Y-%m-%d %H:%M:%S'), $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr), bash $BASH_VERSION, options: ${*:-none}"
+finish_log() {
+  echo
+  note "A copy of everything above is saved in: $LOG_FILE"
+  note "To share it, upload that file."
+  exec 1>&3 2>&4
+  sleep 0.5 # let the log catch up
+}
 section() { printf '\n%s== %s ==%s\n' "$B" "$1" "$N"; }
 note() { printf '  %s\n' "$1"; }
 warn() { printf '%s  ! %s%s\n' "$Y" "$1" "$N"; }
@@ -439,7 +456,8 @@ t_github() { # sign in to GitHub once so the AIs can push your work; set git's n
     note "Already signed in to GitHub."
   else
     note "Sign in to GitHub, so the AIs can save (push) your work. A code and a link will appear."
-    gh auth login --hostname github.com --git-protocol https --web || return 1
+    echo "(GitHub sign-in prompt shown on screen; not copied to the log)"
+    gh auth login --hostname github.com --git-protocol https --web >&3 2>&4 || return 1
   fi
   gh auth setup-git || return 1
   if [ -z "$(git config --global user.name)" ] || [ -z "$(git config --global user.email)" ]; then
@@ -470,7 +488,8 @@ t_signin() {
       note "No screen here: gcloud prints a command to run on a computer that has a browser and gcloud"
       note "(for example your Windows PC); then paste back what that prints."
     fi
-    gcloud auth application-default login ${flags[@]+"${flags[@]}"} || return 1
+    echo "(Google sign-in prompt shown on screen; not copied to the log)"
+    gcloud auth application-default login ${flags[@]+"${flags[@]}"} >&3 2>&4 || return 1
   fi
   if ! grep -qs "\"quota_project_id\": *\"$PROJECT_ID\"" "$adc"; then
     gcloud auth application-default set-quota-project "$PROJECT_ID" || return 1
@@ -542,5 +561,6 @@ note "Reviews in Claude Code: /codex:review (run /codex:setup once first), /grok
 note "and /second-opinion:second-opinion for Codex or Antigravity."
 note "Planning with Conductor (Claude Code or Antigravity): /conductor:conductor-setup once per project."
 note "To turn the hub on for a project, run this in the project's folder:  hub setup-project"
+finish_log
 if [ "$STRICT" = 1 ] && [ "$FAILED" -gt 0 ]; then exit 1; fi
 exit 0
