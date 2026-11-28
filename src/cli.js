@@ -1,0 +1,381 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { Hub } from './store.js';
+import { HubError } from './errors.js';
+import { parseUntil, relTime } from './time.js';
+import { resolveProject } from './project.js';
+import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
+import { defaultKeyPath, hubDir, credentialsPath } from './config.js';
+import { readKey } from './db.js';
+
+export const HELP = `hub - a shared database so several AI agents can take turns on the same work
+
+Start and stop (what agents run):
+  hub start --agent <name>                     show the last handoff and get a task
+  hub done <task-id> --agent <name> --summary "..."
+  hub handoff --agent <name> --summary "what I did" --next "next step"
+
+Tasks:
+  hub add "title" [--details "..."] [--priority 1|2|3]
+  hub tasks [--done]                           open tasks here (--all for every project)
+  hub show <id>                                one task or note
+  hub claim [task-id] --agent <name> [--force]
+  hub release <task-id> --agent <name>
+
+Research notes (shared by every project):
+  hub note "title" --body "..." [--tags a,b] [--source <url>]
+  hub search "words"
+  hub notes                                    most recent notes
+
+Usage limits:
+  hub out <name> [--until 3pm|2h|"tomorrow 9am"] [--note "..."]
+  hub back <name>
+  hub agents
+
+Overview and setup:
+  hub status                                   everything about this project
+  hub last                                     recent handoffs here
+  hub init --key <downloaded-key.json>         connect this computer to the database
+  hub setup-project                            add the hub rules to this folder for every agent
+  hub protocol [--agent <name>]                print the rules agents follow
+
+Options: --project <name> (default: this folder's name), --json, --agent (or set HUB_AGENT).
+Agent names: ${KNOWN_AGENTS.join(', ')} (any other lowercase name works too).`;
+
+const OPTIONS = {
+  project: { type: 'string', short: 'p' },
+  agent: { type: 'string', short: 'a' },
+  json: { type: 'boolean' },
+  all: { type: 'boolean' },
+  done: { type: 'boolean' },
+  force: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+  details: { type: 'string', short: 'd' },
+  priority: { type: 'string' },
+  summary: { type: 'string', short: 's' },
+  next: { type: 'string', short: 'n' },
+  task: { type: 'string', short: 't' },
+  files: { type: 'string' },
+  body: { type: 'string', short: 'b' },
+  tags: { type: 'string' },
+  source: { type: 'string' },
+  until: { type: 'string', short: 'u' },
+  note: { type: 'string' },
+  key: { type: 'string' },
+  limit: { type: 'string' },
+};
+
+const list = (s) =>
+  String(s || '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+
+function when(d) {
+  return d ? d.toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '';
+}
+
+function indent(text, pad = '    ') {
+  return String(text).split('\n').map((l) => pad + l).join('\n');
+}
+
+export function fmtTask(t, now) {
+  let s = `${t.id}  [P${t.priority ?? 2}] ${t.title}`;
+  if (t.status === 'claimed') {
+    s += `  (${t.claimedBy}, claimed ${relTime(t.claimedAt, now)}`;
+    s += t.stale || t.isStale ? '; looks abandoned, any agent may take it)' : ')';
+  } else if (t.status === 'done') {
+    s += `  (done by ${t.doneBy} ${relTime(t.doneAt, now)})`;
+  } else if (t.lastHandoff) {
+    s += `  (half done; ${t.lastHandoff.agent} handed it back ${relTime(t.lastHandoff.at, now)})`;
+  }
+  return s;
+}
+
+function fmtAgent(a, now) {
+  if (a.status === 'out') {
+    const until = a.until ? `until ${when(a.until)} (${relTime(a.until, now)})` : 'until further notice';
+    return `${a.name.padEnd(8)} OUT of usage ${until}${a.note ? ` - ${a.note}` : ''}`;
+  }
+  return `${a.name.padEnd(8)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}`;
+}
+
+function fmtHandoff(h, now) {
+  const lines = [`${h.agent}, ${relTime(h.at, now)}:`, `  Did:  ${h.summary}`];
+  if (h.next) lines.push(`  Next: ${h.next}`);
+  return lines.join('\n');
+}
+
+function fmtStatus(s, now) {
+  const out = [`Project: ${s.project}`, ''];
+  out.push('Agents:');
+  if (s.agents.length) for (const a of s.agents) out.push('  ' + fmtAgent(a, now));
+  else out.push('  (none have checked in yet)');
+  out.push('');
+  out.push('Last handoff:');
+  out.push(s.lastHandoff ? indent(fmtHandoff(s.lastHandoff, now), '  ') : '  (none yet)');
+  out.push('');
+  out.push(`In progress (${s.claimed.length}):`);
+  for (const t of s.claimed) out.push('  ' + fmtTask(t, now));
+  if (!s.claimed.length) out.push('  (nothing)');
+  out.push('');
+  out.push(`To do (${s.todo.length}):`);
+  for (const t of s.todo.slice(0, 10)) out.push('  ' + fmtTask(t, now));
+  if (s.todo.length > 10) out.push(`  ...and ${s.todo.length - 10} more (hub tasks)`);
+  if (!s.todo.length) out.push('  (nothing)');
+  const others = Object.entries(s.otherProjects);
+  if (others.length) {
+    out.push('');
+    out.push('Other projects with open tasks: ' + others.map(([p, n]) => `${p} (${n})`).join(', '));
+  }
+  return out.join('\n');
+}
+
+function fmtNote(n, now, full = false) {
+  const head = `${n.id}  ${n.title}${n.tags?.length ? `  [${n.tags.join(', ')}]` : ''}  (${n.agent || 'someone'}, ${relTime(n.createdAt, now)}${n.project ? `, ${n.project}` : ''})`;
+  if (!full) {
+    const preview = n.body.replace(/\s+/g, ' ').slice(0, 140);
+    return preview ? `${head}\n    ${preview}${n.body.length > 140 ? '...' : ''}` : head;
+  }
+  return [head, n.source ? `Source: ${n.source}` : null, '', n.body].filter((x) => x !== null).join('\n');
+}
+
+function requireAgent(values) {
+  const a = values.agent || process.env.HUB_AGENT;
+  if (!a) {
+    throw new HubError(
+      `Say which AI you are: add --agent <name> (${KNOWN_AGENTS.join(', ')}), or set HUB_AGENT.`
+    );
+  }
+  return a;
+}
+
+function needArg(value, example) {
+  if (!value) throw new HubError(`Missing argument. Example: ${example}`);
+  return value;
+}
+
+/**
+ * Runs one hub command.
+ * @param {string[]} argv
+ * @param {{ getHub: () => Hub, print?: (s: string) => void, cwd?: string, now?: () => Date }} ctx
+ */
+export async function run(argv, ctx) {
+  const print = ctx.print || ((s) => console.log(s));
+  const cwd = ctx.cwd || process.cwd();
+  let parsed;
+  try {
+    parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
+  } catch (e) {
+    throw new HubError(`${e.message}\nRun hub help for the list of commands.`);
+  }
+  const { values, positionals } = parsed;
+  const [cmd = 'help', ...args] = positionals;
+  const now = (ctx.now || (() => new Date()))();
+  const project = () => resolveProject(values.project, cwd);
+  const emit = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : text);
+  const hub = () => ctx.getHub();
+  const limit = values.limit ? Math.max(1, Number(values.limit) || 10) : undefined;
+
+  if (values.help || cmd === 'help') return print(HELP);
+
+  switch (cmd) {
+    case 'protocol':
+      return print(protocolText(values.agent || process.env.HUB_AGENT || null));
+
+    case 'setup-project': {
+      const results = setupProject(cwd);
+      return emit(
+        results,
+        results.map((r) => `${r.file}: ${r.result}`).join('\n') +
+          '\n\nEvery agent that opens this folder will now follow the hub rules.\n' +
+          'For a tool that reads none of these files, start its session with: "Run hub protocol and follow it."'
+      );
+    }
+
+    case 'init': {
+      const target = defaultKeyPath();
+      if (values.key) {
+        const src = path.resolve(cwd, values.key);
+        readKey(src); // validates before copying
+        fs.mkdirSync(hubDir(), { recursive: true, mode: 0o700 });
+        fs.copyFileSync(src, target);
+        try {
+          fs.chmodSync(target, 0o600);
+        } catch {
+          // Windows: permissions are handled differently
+        }
+      }
+      const keyFile = values.key ? target : credentialsPath();
+      const projectId = process.env.FIRESTORE_EMULATOR_HOST ? '(local emulator)' : readKey(keyFile).project_id;
+      await hub().ping();
+      const lines = [
+        `Connected to the database in Firebase project "${projectId}".`,
+        values.key ? `Key saved to ${target}. You can delete the downloaded copy.` : `Using key at ${keyFile}.`,
+        '',
+        'Next: in each project folder, run  hub setup-project',
+      ];
+      return emit({ ok: true, projectId, keyFile }, lines.join('\n'));
+    }
+
+    case 'start': {
+      const agent = requireAgent(values);
+      const r = await hub().start({ agent, project: project() });
+      const lines = [fmtStatus(r, now), ''];
+      if (r.task) {
+        const t = r.task;
+        lines.push('='.repeat(60));
+        lines.push(
+          r.task.resumed
+            ? `You (${r.agent}) are continuing your task:`
+            : r.task.tookOverFrom
+              ? `You (${r.agent}) are taking over this task from ${t.tookOverFrom} (it looked abandoned):`
+              : `Your task (${r.agent}):`
+        );
+        lines.push(`  ${t.id}  ${t.title}`);
+        if (t.details) lines.push(indent(t.details));
+        if (t.lastHandoff) {
+          lines.push('', `Where it was left (${t.lastHandoff.agent}, ${relTime(t.lastHandoff.at, now)}):`);
+          lines.push(`  Did:  ${t.lastHandoff.summary}`);
+          if (t.lastHandoff.next) lines.push(`  Next: ${t.lastHandoff.next}`);
+        }
+        lines.push('', `When finished: hub done ${t.id} --agent ${r.agent} --summary "..."`);
+        lines.push(`If you must stop first: hub handoff --agent ${r.agent} --summary "..." --next "..."`);
+      } else {
+        lines.push(`No open tasks in "${r.project}". Ask the user what to work on (and add it with hub add), then continue.`);
+      }
+      return emit(r, lines.join('\n'));
+    }
+
+    case 'status': {
+      const s = await hub().status(project());
+      return emit(s, fmtStatus(s, now));
+    }
+
+    case 'add': {
+      const title = needArg(args.join(' '), 'hub add "Write the login page" --details "..."');
+      const t = await hub().addTask({
+        title,
+        details: values.details,
+        project: project(),
+        priority: values.priority ?? 2,
+        agent: values.agent || process.env.HUB_AGENT || 'user',
+      });
+      return emit(t, `Added ${t.id} to ${t.project}: ${t.title}`);
+    }
+
+    case 'tasks': {
+      const p = values.all ? undefined : project();
+      if (values.done) {
+        const done = await hub().doneTasks({ project: p, limit: limit ?? 20 });
+        return emit(done, done.length ? done.map((t) => fmtTask(t, now) + (t.summary ? `\n    ${t.summary}` : '')).join('\n') : 'No finished tasks yet.');
+      }
+      const open = await hub().openTasks(p);
+      const h = hub();
+      const rows = open.map((t) => ({ ...t, stale: h.isStale(t, now) }));
+      const text = rows.length
+        ? rows.map((t) => (values.all ? `${t.project.padEnd(16)} ` : '') + fmtTask(t, now)).join('\n')
+        : `No open tasks${p ? ` in "${p}"` : ''}.`;
+      return emit(rows, text);
+    }
+
+    case 'show': {
+      const id = needArg(args[0], 'hub show t-abc12');
+      if (id.startsWith('n-')) {
+        const n = await hub().getNote(id);
+        return emit(n, fmtNote(n, now, true));
+      }
+      const t = await hub().getTask(id);
+      const lines = [fmtTask({ ...t, stale: hub().isStale(t, now) }, now), `Project: ${t.project}   Status: ${t.status}`];
+      if (t.details) lines.push('', t.details);
+      if (t.lastHandoff) lines.push('', 'Last handoff:', indent(fmtHandoff(t.lastHandoff, now), '  '));
+      if (t.summary) lines.push('', `Done summary: ${t.summary}`);
+      return emit(t, lines.join('\n'));
+    }
+
+    case 'claim': {
+      const agent = requireAgent(values);
+      const t = await hub().claim({ agent, project: project(), taskId: args[0], force: values.force });
+      if (!t) return emit(null, `No open tasks in "${project()}".`);
+      return emit(t, `${t.resumed ? 'Still yours' : 'Claimed'}: ${t.id}  ${t.title}${t.tookOverFrom ? ` (taken over from ${t.tookOverFrom})` : ''}`);
+    }
+
+    case 'done': {
+      const agent = requireAgent(values);
+      const t = await hub().done({ taskId: args[0], agent, summary: values.summary });
+      return emit(t, `Done: ${t.id}  ${t.title}`);
+    }
+
+    case 'release': {
+      const agent = requireAgent(values);
+      const t = await hub().release({ taskId: needArg(args[0], 'hub release t-abc12 --agent claude'), agent });
+      return emit(t, `Released ${t.id}; it's back in the queue.`);
+    }
+
+    case 'handoff': {
+      const agent = requireAgent(values);
+      const h = await hub().handoff({
+        agent,
+        project: project(),
+        summary: values.summary ?? args.join(' '),
+        next: values.next,
+        taskId: values.task,
+        files: list(values.files),
+      });
+      const lines = [`Handoff saved for ${h.project}. The next agent will see it when it runs hub start.`];
+      for (const t of h.released) lines.push(`  ${t.id} ${t.title}: ${t.status === 'todo' ? 'back in the queue, to be continued first' : t.status}`);
+      return emit(h, lines.join('\n'));
+    }
+
+    case 'last': {
+      const hs = await hub().handoffHistory({ project: values.all ? undefined : project(), limit: limit ?? 5 });
+      return emit(hs, hs.length ? hs.map((x) => (values.all ? `[${x.project}] ` : '') + fmtHandoff(x, now)).join('\n\n') : 'No handoffs yet.');
+    }
+
+    case 'note': {
+      const title = needArg(args.join(' '), 'hub note "Competitor pricing" --body "..." --tags pricing');
+      const n = await hub().addNote({
+        title,
+        body: values.body,
+        tags: list(values.tags),
+        source: values.source,
+        project: project(),
+        agent: values.agent || process.env.HUB_AGENT || 'user',
+      });
+      return emit(n, `Saved note ${n.id}: ${n.title}`);
+    }
+
+    case 'notes': {
+      const ns = await hub().recentNotes({ project: values.project ? project() : undefined, limit: limit ?? 10 });
+      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') : 'No notes yet.');
+    }
+
+    case 'search': {
+      const q = needArg(args.join(' '), 'hub search "pricing research"');
+      const ns = await hub().searchNotes(q, { project: values.project ? project() : undefined, limit: limit ?? 10 });
+      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : `No notes match "${q}".`);
+    }
+
+    case 'out': {
+      const agent = needArg(args[0] || values.agent, 'hub out claude --until 3pm');
+      const until = values.until ? parseUntil(values.until, now) : null;
+      const a = await hub().setOut({ agent, until, note: values.note });
+      return emit(a, `${a.name} marked out of usage ${until ? `until ${when(until)} (${relTime(until, now)})` : 'until you run hub back ' + a.name}.`);
+    }
+
+    case 'back': {
+      const agent = needArg(args[0] || values.agent, 'hub back claude');
+      const a = await hub().setBack({ agent });
+      return emit(a, `${a.name} marked available.`);
+    }
+
+    case 'agents': {
+      const as = await hub().agents();
+      return emit(as, as.length ? as.map((a) => fmtAgent(a, now)).join('\n') : 'No agents have checked in yet.');
+    }
+
+    default:
+      throw new HubError(`Unknown command "${cmd}". Run hub help.`);
+  }
+}

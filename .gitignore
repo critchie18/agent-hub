@@ -1,0 +1,7 @@
+node_modules/
+# Never commit database keys
+*service-account*.json
+*firebase-adminsdk*.json
+.agent-hub/
+firebase-debug.log
+firestore-debug.log

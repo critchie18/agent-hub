@@ -1,0 +1,148 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseUntil, relTime } from '../src/time.js';
+import { tokenize, normalizeName, compareTasks, Hub, newId } from '../src/store.js';
+import { writeInstructionFile, setupProject, protocolText } from '../src/protocol.js';
+import { resolveProject } from '../src/project.js';
+import { readKey } from '../src/db.js';
+import { run } from '../src/cli.js';
+import { HubError } from '../src/errors.js';
+
+const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
+
+test('parseUntil: relative times', () => {
+  assert.equal(parseUntil('2h', NOW).getTime(), NOW.getTime() + 2 * 3600e3);
+  assert.equal(parseUntil('90m', NOW).getTime(), NOW.getTime() + 90 * 60e3);
+  assert.equal(parseUntil('3 days', NOW).getTime(), NOW.getTime() + 3 * 86400e3);
+});
+
+test('parseUntil: clock times today, or tomorrow if already past', () => {
+  const pm = parseUntil('3pm', NOW);
+  assert.equal(pm.getHours(), 15);
+  assert.equal(pm.getDate(), 28);
+  const early = parseUntil('9am', NOW); // already past -> tomorrow
+  assert.equal(early.getHours(), 9);
+  assert.equal(early.getDate(), 29);
+  assert.equal(parseUntil('15:30', NOW).getMinutes(), 30);
+  assert.equal(parseUntil('12am', NOW).getHours(), 0);
+  assert.equal(parseUntil('12pm', NOW).getHours(), 12);
+});
+
+test('parseUntil: tomorrow and ISO', () => {
+  const t = parseUntil('tomorrow 9am', NOW);
+  assert.equal(t.getDate(), 29);
+  assert.equal(t.getHours(), 9);
+  assert.equal(parseUntil('2026-12-01T09:00:00Z', NOW).toISOString(), '2026-12-01T09:00:00.000Z');
+});
+
+test('parseUntil: rejects nonsense', () => {
+  assert.throws(() => parseUntil('soonish', NOW), HubError);
+  assert.throws(() => parseUntil('25:00', NOW), HubError);
+  assert.throws(() => parseUntil('13pm', NOW), HubError);
+  assert.throws(() => parseUntil('', NOW), HubError);
+});
+
+test('relTime', () => {
+  assert.equal(relTime(new Date(NOW.getTime() - 30e3), NOW), 'just now');
+  assert.equal(relTime(new Date(NOW.getTime() - 5 * 60e3), NOW), '5m ago');
+  assert.equal(relTime(new Date(NOW.getTime() + 130 * 60e3), NOW), 'in 2h 10m');
+  assert.equal(relTime(new Date(NOW.getTime() - 3 * 86400e3), NOW), '3d ago');
+  assert.equal(relTime(null, NOW), 'never');
+});
+
+test('tokenize drops stopwords, short words and duplicates', () => {
+  assert.deepEqual(tokenize('The Pricing of the pricing page, v2!'), ['pricing', 'page', 'v2']);
+  assert.deepEqual(tokenize('Café crème'), ['café', 'crème']);
+});
+
+test('normalizeName', () => {
+  assert.equal(normalizeName('  My Cool_Project '), 'my-cool-project');
+  assert.equal(normalizeName('Claude'), 'claude');
+  assert.throws(() => normalizeName('  '), HubError);
+});
+
+test('newId is short and avoids look-alike characters', () => {
+  for (let i = 0; i < 200; i++) assert.match(newId('t'), /^t-[a-hj-km-np-z2-9]{5}$/);
+});
+
+test('compareTasks: priority, then half-done work, then oldest', () => {
+  const t = (id, priority, createdMs, lastHandoff) => ({ id, priority, createdAt: new Date(createdMs), lastHandoff });
+  const sorted = [t('low', 3, 1), t('new', 2, 30), t('old', 2, 10), t('half', 2, 20, { agent: 'x' }), t('urgent', 1, 40)].sort(compareTasks);
+  assert.deepEqual(sorted.map((x) => x.id), ['urgent', 'half', 'old', 'new', 'low']);
+});
+
+test('pickNext: own task first, then todo, stale claims are fair game', () => {
+  const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
+  const hoursAgo = (h) => new Date(NOW.getTime() - h * 3600e3);
+  const tasks = [
+    { id: 'a', project: 'p', status: 'todo', priority: 2, createdAt: hoursAgo(10) },
+    { id: 'b', project: 'p', status: 'claimed', claimedBy: 'gemini', claimedAt: hoursAgo(1), priority: 1, createdAt: hoursAgo(20) },
+    { id: 'c', project: 'p', status: 'claimed', claimedBy: 'grok', claimedAt: hoursAgo(8), priority: 1, createdAt: hoursAgo(20) },
+    { id: 'd', project: 'other', status: 'todo', priority: 1, createdAt: hoursAgo(30) },
+  ];
+  assert.equal(hub.pickNext(tasks, 'claude', 'p').id, 'c'); // stale P1 beats fresh P2; b is taken
+  assert.equal(hub.pickNext(tasks, 'gemini', 'p').id, 'b'); // resumes own task
+  assert.equal(hub.pickNext(tasks, 'claude', undefined).id, 'd'); // no project: everything
+  assert.equal(hub.pickNext(tasks.filter((x) => x.id === 'b'), 'claude', 'p'), null);
+});
+
+test('instruction files: create, update in place, append to existing', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-'));
+  const r1 = setupProject(dir);
+  assert.deepEqual(r1.map((r) => r.result), ['created', 'created', 'created']);
+  assert.match(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), /--agent claude/);
+  assert.match(fs.readFileSync(path.join(dir, 'GEMINI.md'), 'utf8'), /--agent gemini/);
+  assert.match(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8'), /`grok` or `muse`/);
+
+  const own = path.join(dir, 'CLAUDE.md');
+  fs.writeFileSync(own, '# My rules\n\nBe nice.\n\n' + fs.readFileSync(own, 'utf8') + '\nAfter.\n');
+  assert.equal(writeInstructionFile(own, 'claude'), 'updated');
+  const text = fs.readFileSync(own, 'utf8');
+  assert.match(text, /^# My rules/);
+  assert.match(text, /After\.\n$/);
+  assert.equal(text.split('agent-hub:start').length, 2, 'only one hub section');
+
+  const other = path.join(dir, 'README.md');
+  fs.writeFileSync(other, '# Readme');
+  assert.equal(writeInstructionFile(other, null), 'added');
+  assert.match(fs.readFileSync(other, 'utf8'), /^# Readme\n\n<!-- agent-hub:start -->/);
+});
+
+test('protocol mentions the full start/stop routine', () => {
+  const p = protocolText('muse');
+  for (const s of ['hub start --agent muse', 'hub done', 'hub handoff --agent muse', 'hub search', 'hub note']) assert.ok(p.includes(s), s);
+});
+
+test('resolveProject: flag, env, folder name', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'My Project '));
+  assert.equal(resolveProject('Some App', dir), 'some-app');
+  process.env.HUB_PROJECT = 'Env Proj';
+  assert.equal(resolveProject(undefined, dir), 'env-proj');
+  delete process.env.HUB_PROJECT;
+  assert.match(resolveProject(undefined, dir), /^my-project-/);
+});
+
+test('readKey validates the key file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-key-'));
+  assert.throws(() => readKey(path.join(dir, 'missing.json')), /No database key/);
+  fs.writeFileSync(path.join(dir, 'bad.json'), 'nope');
+  assert.throws(() => readKey(path.join(dir, 'bad.json')), /isn't a valid key/);
+  fs.writeFileSync(path.join(dir, 'wrong.json'), JSON.stringify({ type: 'authorized_user' }));
+  assert.throws(() => readKey(path.join(dir, 'wrong.json')), /service-account/);
+  const good = { type: 'service_account', project_id: 'p', private_key: 'k', client_email: 'e' };
+  fs.writeFileSync(path.join(dir, 'good.json'), JSON.stringify(good));
+  assert.deepEqual(readKey(path.join(dir, 'good.json')), good);
+});
+
+test('cli: help, unknown command and missing agent need no database', async () => {
+  const out = [];
+  const ctx = { getHub: () => assert.fail('should not touch the database'), print: (s) => out.push(s) };
+  await run(['help'], ctx);
+  assert.match(out[0], /hub start --agent/);
+  await assert.rejects(run(['frobnicate'], ctx), /Unknown command/);
+  await assert.rejects(run(['start'], ctx), /add --agent/);
+  await assert.rejects(run(['add', '--nope'], ctx), /hub help/);
+});

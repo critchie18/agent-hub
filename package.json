@@ -1,0 +1,25 @@
+{
+  "name": "agent-hub",
+  "version": "0.1.0",
+  "description": "A shared Firestore database that lets several AI coding agents (Claude, Gemini, Grok, Muse...) take turns on the same work: tasks, handoffs, research notes and usage limits.",
+  "type": "module",
+  "bin": {
+    "hub": "bin/hub.js"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:emulator": "firebase emulators:exec --only firestore --project demo-agent-hub \"node --test test/*.test.js\""
+  },
+  "dependencies": {
+    "firebase-admin": "^13.10.0"
+  },
+  "license": "MIT",
+  "private": true
+}
