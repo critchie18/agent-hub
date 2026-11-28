@@ -382,6 +382,7 @@ test('doctor: reads each app\'s signed-in / signed-out answers correctly', async
     ['agy plugin list', { code: 0, out: 'conductor 1.0' }],
     ['muse usage', { code: 0, out: 'Allowance: 80% left' }],
     ['gh auth status', { code: 1, out: 'You are not logged into any GitHub hosts.' }],
+    ['cloudflare auth whoami', { code: 0, out: '{"authenticated": false, "error": "Not logged in"}' }],
     ['git config --global user.name', { code: 1, out: '' }],
     ['git -C', { code: 128, out: 'fatal: not a git repository' }],
     ['claude --version', { code: 0, out: '2.1.332 (Claude Code)' }],
@@ -397,6 +398,7 @@ test('doctor: reads each app\'s signed-in / signed-out answers correctly', async
   assert.equal(by('Google Antigravity').status, 'fix');
   assert.equal(by('Meta Muse Code').status, 'ok');
   assert.equal(by('GitHub').status, 'fix');
+  assert.deepEqual([by('Cloudflare').status, by('Cloudflare').fix], ['fix', 'cf auth login']);
   assert.equal(by('Git').status, 'fix');
   assert.equal(by('Claude Code review plugins').status, 'ok');
   assert.equal(by('Antigravity plugins').status, 'ok');
@@ -437,6 +439,7 @@ test('doctor: everything ready', async () => {
     ['git config --global user.name', { code: 0, out: 'Lisa' }],
     ['git config --global user.email', { code: 0, out: 'l@x' }],
     ['git -C', { code: 0, out: 'https://github.com/critchie18/agent-hub.git' }],
+    ['cloudflare auth whoami', { code: 0, out: '{"authenticated": true}' }],
   ]);
   const checks = await withEnv({ FIRESTORE_EMULATOR_HOST: 'localhost:1' }, () => runDoctor({
     run, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p',

@@ -9,12 +9,12 @@
 #                         (remembered for later runs, so updates leave it out too)
 #   --with-<name>         include a tool again after an earlier --no-<name>
 #   --list-skipped        show which tools you've chosen to leave out, then stop
-#   names: system build-tools ripgrep fd gh gcloud docker glab psql node uv claude codex grok
+#   names: system build-tools ripgrep fd gh gcloud docker glab psql node uv cf claude codex grok
 #          antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
 #   off by default (add with --with-<name>): docker glab psql (PostgreSQL client)
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
-#        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
+#        Node.js (LTS, via nvm), uv, Cloudflare cf, Claude Code, OpenAI Codex, Grok Build,
 #        Google Antigravity CLI, Meta Muse Code, the hub command, and Claude Code review
 #        plugins: OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion,
 #        and Google's Conductor (also installed into Antigravity).
@@ -38,9 +38,10 @@ Options:
   --list-skipped    show which tools you've chosen to leave out, then stop
   --help            this help
 
-Names: system build-tools ripgrep fd gh gcloud docker glab psql node uv claude codex
+Names: system build-tools ripgrep fd gh gcloud docker glab psql node uv cf claude codex
        grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
-       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "gitlab" = glab, "postgres" = psql)
+       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "gitlab" = glab, "postgres" = psql,
+        "cloudflare" = cf)
 Off by default (add with --with-<name>): docker glab psql
 
 Example: leave out Muse and Grok, using the default project:
@@ -49,9 +50,9 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-VALID_NAMES="system build-tools ripgrep fd gh gcloud docker glab psql node uv claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
+VALID_NAMES="system build-tools ripgrep fd gh gcloud docker glab psql node uv cf claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
 DEFAULT_OFF="docker glab psql" # installed only if you add --with-<name>
-canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; rg) echo ripgrep ;; gitlab) echo glab ;; postgres | postgresql) echo psql ;; *) echo "$1" ;; esac; }
+canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; rg) echo ripgrep ;; gitlab) echo glab ;; postgres | postgresql) echo psql ;; cloudflare) echo cf ;; *) echo "$1" ;; esac; }
 check_name() {
   case " $VALID_NAMES " in *" $1 "*) return 0 ;; esac
   echo "Unknown tool name: '$1'." >&2
@@ -237,6 +238,8 @@ load_nvm() {
   fi
 }
 node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
+# Node 22.18 or newer (Cloudflare's cf needs it): prints yes/no
+node_new_enough() { node -e 'const [a,b]=process.versions.node.split(".").map(Number); console.log(a>22||(a===22&&b>=18)?"yes":"no")' 2>/dev/null || echo no; }
 npm_global_prefix() {
   local p
   p="$(npm prefix -g 2>/dev/null || true)"
@@ -417,7 +420,7 @@ EOF
 
 t_node() { # Node.js LTS via nvm (just for you, no sudo). A system Node 20+ is kept if nvm isn't used.
   load_nvm
-  if [ ! -s "$NVM_DIR/nvm.sh" ] && [ "$(node_major)" -ge 20 ]; then
+  if [ ! -s "$NVM_DIR/nvm.sh" ] && [ "$(node_new_enough)" = yes ]; then
     note "Using your system's Node.js $(node --version); your system's updates keep it current."
     return 0
   fi
@@ -432,7 +435,7 @@ t_node() { # Node.js LTS via nvm (just for you, no sudo). A system Node 20+ is k
   rc=$?
   set -u
   hash -r
-  if [ $rc -ne 0 ] || [ "$(node_major)" -lt 20 ]; then
+  if [ $rc -ne 0 ] || [ "$(node_new_enough)" != yes ]; then
     warn "Node.js isn't usable: $(node --version 2>&1 | head -2)"
     return 1
   fi
@@ -448,6 +451,11 @@ t_uv() {
 }
 
 t_claude() { fetch_and_run https://claude.ai/install.sh && find_cmd claude; }
+t_cf() { # Cloudflare's cf CLI (also installed as "cloudflare", in case another tool is called cf)
+  if [ "$(node_new_enough)" != yes ]; then warn "Cloudflare's cf needs Node.js 22.18 or newer."; return 1; fi
+  npm_global cf@latest && find_cmd cloudflare
+}
+
 t_codex() {
   npm_global @openai/codex@latest && find_cmd codex || return 1
   local copies
@@ -642,6 +650,7 @@ run_tool psql t_psql "psql --version"
 # Everything else installs just for you
 run_tool node t_node "node --version"
 run_tool uv t_uv "uv --version"
+run_tool cf t_cf "cloudflare --version"
 run_tool claude t_claude "claude --version"
 run_tool codex t_codex "codex --version"
 run_tool grok t_grok "grok --version"

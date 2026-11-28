@@ -41,7 +41,7 @@ jobs:
         run: |
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $missing = @()
-          foreach ($c in 'git','node','npm','jq','gh','uv','python','gcloud','curl','rg','fd','pwsh','claude','codex','grok','agy','muse','hub') {
+          foreach ($c in 'git','node','npm','jq','gh','uv','python','gcloud','curl','rg','fd','pwsh','cf','cloudflare','claude','codex','grok','agy','muse','hub') {
             $p = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($p) { Write-Host ("{0,-8} {1}" -f $c, $p.Source) } else { Write-Host "$c MISSING" -ForegroundColor Red; $missing += $c }
           }
@@ -68,7 +68,7 @@ jobs:
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $doc = hub.cmd doctor | Out-String
           Write-Host $doc
-          foreach ($app in 'Claude Code','OpenAI Codex','Grok Build','Google Antigravity','Meta Muse Code') {
+          foreach ($app in 'Claude Code','OpenAI Codex','Grok Build','Google Antigravity','Meta Muse Code','Cloudflare \(cf\)') {
             if ($doc -notmatch ([regex]::Escape($app) + '[^\r\n]*: not signed in')) { throw "doctor didn't report '$app' as not signed in" }
           }
           if ($doc -notmatch 'Hub rules in every folder: 4 of 4') { throw 'doctor: rules check wrong' }
@@ -138,7 +138,7 @@ jobs:
           grep -q "Unknown tool name: 'mues'" err.txt
           # A full run with almost everything left out: dependent steps are skipped, not failed
           bash install.sh --with-docker >/dev/null 2>&1 || true; rm -f "$AGENT_HUB_HOME/installer-skip"; bash install.sh --no-gemini --list-skipped
-          AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out.txt
+          AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,cf,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out.txt
           grep -Eq "docker +skipped +off by default \(add --with-docker\)" out.txt
           grep -Eq "agy-plugins +skipped +needs antigravity" out.txt
           grep -Eq "antigravity +skipped +left out" out.txt
@@ -159,7 +159,7 @@ jobs:
           if ((Run --list-skipped) -notmatch 'Added \(off by default\): docker') { throw 'with-docker not remembered' }
           if ((Run --no-docker --list-skipped) -notmatch 'Off unless|Left out: antigravity grok docker') { throw 'no-docker failed' }
           if ((Run --no-mues) -notmatch "Unknown tool name: 'mues'") { throw 'typo accepted' }
-          $env:AGENT_HUB_SKIP = 'git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,muse,hub'
+          $env:AGENT_HUB_SKIP = 'git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,cf,claude-desktop,claude,codex,muse,hub'
           $env:AGENT_HUB_SKIP_LOGIN = '1'
           $out = Run
           Write-Host $out
@@ -197,7 +197,7 @@ jobs:
       - name: The installer's hub step updates it anyway
         shell: powershell
         env:
-          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,cf,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup
           AGENT_HUB_SKIP_LOGIN: '1'
           AGENT_HUB_STRICT: '1'
         run: powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -237,7 +237,7 @@ jobs:
           AGENT_HUB_ALLOW_ROOT: '1'
           AGENT_HUB_SKIP_LOGIN: '1'
           AGENT_HUB_STRICT: '1'
-          AGENT_HUB_SKIP: system,build-tools,ripgrep,fd,gh,gcloud,node,uv,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
+          AGENT_HUB_SKIP: system,build-tools,ripgrep,fd,gh,gcloud,node,uv,cf,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
         run: bash install.sh --with-docker --with-glab --with-psql && docker --version && glab --version && psql --version
 
   docker-windows:
@@ -252,7 +252,7 @@ jobs:
         env:
           AGENT_HUB_SKIP_LOGIN: '1'
           AGENT_HUB_STRICT: '1'
-          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,cf,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
         run: powershell -ExecutionPolicy Bypass -File .\install.ps1 --with-docker
 
   optional-windows:
@@ -266,7 +266,7 @@ jobs:
         env:
           AGENT_HUB_SKIP_LOGIN: '1'
           AGENT_HUB_STRICT: '1'
-          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,cf,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
         run: powershell -ExecutionPolicy Bypass -File .\install.ps1 --with-glab --with-psql
       - name: A new window finds glab and psql
         shell: powershell
@@ -294,13 +294,13 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
       - name: hub doctor spots every app as not signed in (nothing is signed in here)
         shell: bash
         run: |
           bash -ic 'hub doctor' > doctor.txt 2>&1 || true
           cat doctor.txt
-          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code"; do
+          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code" "Cloudflare \(cf\)"; do
             grep -E "$app[^:]*: not signed in" doctor.txt >/dev/null || { echo "doctor didn't report '$app' as not signed in"; exit 1; }
           done
           grep -q "Hub rules in every folder: 4 of 4" doctor.txt
@@ -340,13 +340,13 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
       - name: hub doctor spots every app as not signed in (nothing is signed in here)
         shell: bash
         run: |
           bash -ic 'hub doctor' > doctor.txt 2>&1 || true
           cat doctor.txt
-          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code"; do
+          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code" "Cloudflare \(cf\)"; do
             grep -E "$app[^:]*: not signed in" doctor.txt >/dev/null || { echo "doctor didn't report '$app' as not signed in"; exit 1; }
           done
           grep -q "Hub rules in every folder: 4 of 4" doctor.txt

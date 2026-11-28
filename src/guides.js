@@ -62,6 +62,7 @@ ones are signed in.
   Antigravity      agy   (then follow the sign-in prompt)  your Google account
   Muse Code        muse login                              your Meta account
   Claude Desktop   open the app and sign in (Windows)      your Claude plan
+  Cloudflare (cf)  cf auth login                           your Cloudflare account
 
 The hub itself needs two more sign-ins (the installer does both for you):
 
@@ -84,6 +85,7 @@ No browser on this computer (for example over SSH)?
   grok:   grok login --device-auth
   gcloud: gcloud auth application-default login --no-browser
   gh:     gh auth login (choose "Login with a web browser", open the link on another device)
+  cf:     cf auth login --no-browser
 
 Check everything at once:   hub doctor`,
   },

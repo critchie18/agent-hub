@@ -148,6 +148,22 @@ export async function runDoctor({
   })());
   jobs.push((async () => {
     const G = 'Hub';
+    if (!has('cloudflare')) {
+      return leftOut.includes('cf')
+        ? info(G, 'Cloudflare (cf)', 'left out (your choice)')
+        : fix(G, 'Cloudflare (cf)', 'not installed', 'run the Agent Hub installer again');
+    }
+    // "cf auth whoami" succeeds either way; its JSON says whether you're signed in.
+    const r = await run('cloudflare', ['auth', 'whoami']);
+    let signedIn = null;
+    try { signedIn = JSON.parse(r.out.slice(r.out.indexOf('{'))).authenticated === true; } catch { /* unclear */ }
+    if (signedIn === true) return ok(G, 'Cloudflare (cf)', 'signed in');
+    if (env.CLOUDFLARE_API_TOKEN) return ok(G, 'Cloudflare (cf)', 'uses an API token (CLOUDFLARE_API_TOKEN)');
+    if (signedIn === false) return fix(G, 'Cloudflare (cf)', 'not signed in', 'cf auth login');
+    return info(G, 'Cloudflare (cf)', 'couldn\'t check the sign-in; if needed, run:', 'cf auth login');
+  })());
+  jobs.push((async () => {
+    const G = 'Hub';
     if (!has('git')) return fix(G, 'Git', 'not installed', 'run the Agent Hub installer again');
     const [n, e] = await Promise.all([run('git', ['config', '--global', 'user.name']), run('git', ['config', '--global', 'user.email'])]);
     if (n.out && e.out) return ok(G, 'Git', `saves work as ${firstLine(n.out)} <${firstLine(e.out)}>`);

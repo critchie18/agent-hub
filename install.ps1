@@ -12,13 +12,14 @@
 #   --list-skipped    show which tools you've chosen to leave out, then stop
 #   --help            show this help
 #   <project-id>      Firebase project (default: agent-hub-rsc)
-#   Names: git node jq gh uv python gcloud curl ripgrep fd pwsh github-desktop docker glab psql claude-desktop
+#   Names: git node jq gh uv python gcloud curl ripgrep fd pwsh github-desktop docker glab psql cf claude-desktop
 #          claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
-#          ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql)
+#          ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql,
+#           "cloudflare" = cf)
 #   Off by default (add with --with-<name>): docker glab psql (PostgreSQL command-line tools only)
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
-#        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
+#        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI, Cloudflare cf
 #        (curl is built into Windows), the hub command, and Claude Code review plugins:
 #        OpenAI's Codex plugin, xAI's Grok Build plugin, Trail of Bits' second-opinion, and
 #        Google's Conductor (also installed into Antigravity).
@@ -41,7 +42,7 @@ function Invoke-AgentHubInstall {
     if ($env:AGENT_HUB_PROJECT) { $ProjectId = $env:AGENT_HUB_PROJECT.Trim() }
 
     # ---------- options: --no-<name>, --with-<name>, --list-skipped, --help ----------
-    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'ripgrep', 'fd', 'pwsh', 'github-desktop', 'docker', 'glab', 'psql',
+    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'ripgrep', 'fd', 'pwsh', 'github-desktop', 'docker', 'glab', 'psql', 'cf',
         'claude-desktop', 'claude', 'codex', 'grok', 'antigravity', 'muse', 'claude-plugins', 'agy-plugins', 'hub', 'agent-setup',
         'signin', 'github-signin')
     $defaultOff = @('docker', 'glab', 'psql')   # installed only if you add --with-<name>
@@ -55,7 +56,7 @@ function Invoke-AgentHubInstall {
         elseif ($o -match '^-') { $problem = "Unknown option: $o (try --help)" }
         elseif ($o) { $ProjectId = $o }
     }
-    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude'; 'rg' = 'ripgrep'; 'powershell' = 'pwsh'; 'gitlab' = 'glab'; 'postgres' = 'psql'; 'postgresql' = 'psql' }
+    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude'; 'rg' = 'ripgrep'; 'powershell' = 'pwsh'; 'gitlab' = 'glab'; 'postgres' = 'psql'; 'postgresql' = 'psql'; 'cloudflare' = 'cf' }
     $no = @($no | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
     $with = @($with | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
     foreach ($n in ($no + $with)) {
@@ -75,7 +76,7 @@ function Invoke-AgentHubInstall {
         Write-Host '  <project-id>      Firebase project (default: agent-hub-rsc)'
         Write-Host ''
         Write-Host "Names: $($validNames -join ' ')"
-        Write-Host '       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql)'
+        Write-Host '       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql, "cloudflare" = cf)'
         Write-Host "Off by default (add with --with-<name>): $($defaultOff -join ' ')"
         return
     }
@@ -361,6 +362,9 @@ function Invoke-AgentHubInstall {
         }
         Find-Program 'psql'
     } 'psql'
+
+    # Cloudflare's cf CLI (needs Node.js 22.18+; also installed as "cloudflare", in case another tool is called cf)
+    Invoke-Tool 'cf' { (Invoke-Npm install -g 'cf@latest') -and (Find-Program 'cloudflare') } 'cloudflare'
 
     # ---------- AI apps and coding agents ----------
     Invoke-Tool 'claude-desktop' { Invoke-Winget 'Anthropic.Claude' }
