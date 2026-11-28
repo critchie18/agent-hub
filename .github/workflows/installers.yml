@@ -41,10 +41,11 @@ jobs:
         run: |
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $missing = @()
-          foreach ($c in 'git','node','npm','jq','gh','uv','python','gcloud','curl','claude','codex','grok','agy','muse','hub') {
+          foreach ($c in 'git','node','npm','jq','gh','uv','python','gcloud','curl','rg','fd','pwsh','claude','codex','grok','agy','muse','hub') {
             $p = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($p) { Write-Host ("{0,-8} {1}" -f $c, $p.Source) } else { Write-Host "$c MISSING" -ForegroundColor Red; $missing += $c }
           }
+          if (Test-Path "$env:LOCALAPPDATA\GitHubDesktop\GitHubDesktop.exe") { Write-Host 'GitHub Desktop installed' } else { $missing += 'GitHub Desktop' }
           if ($missing.Count) { throw "Missing in a new window: $($missing -join ', ')" }
           $help = hub.cmd help | Out-String
           if ($help -notmatch 'hub start --agent') { throw 'hub help did not work' }
@@ -126,13 +127,19 @@ jobs:
         run: |
           set -e
           bash install.sh --help | grep -q -- '--no-<name>'
-          [ "$(bash install.sh --no-muse --no-gemini --list-skipped)" = "Left out: muse antigravity" ]
-          [ "$(bash install.sh --list-skipped)" = "Left out: muse antigravity" ]          # remembered
-          [ "$(bash install.sh --with-muse --list-skipped)" = "Left out: antigravity" ]   # --with- undoes it
+          bash install.sh --list-skipped | grep -qx "Off unless you add them: docker (use --with-<name>)"   # docker is off by default
+          [ "$(bash install.sh --no-muse --no-gemini --list-skipped | head -1)" = "Left out: muse antigravity" ]
+          [ "$(bash install.sh --list-skipped | head -1)" = "Left out: muse antigravity" ]          # remembered
+          [ "$(bash install.sh --with-muse --list-skipped | head -1)" = "Left out: antigravity" ]   # --with- undoes it
+          bash install.sh --with-docker --list-skipped | grep -qx "Added (off by default): docker"
+          bash install.sh --list-skipped | grep -qx "Added (off by default): docker"                # remembered
+          bash install.sh --no-docker --list-skipped | grep -q "Left out: antigravity docker"
           if bash install.sh --no-mues 2>err.txt; then echo "typo was accepted"; exit 1; fi
           grep -q "Unknown tool name: 'mues'" err.txt
           # A full run with almost everything left out: dependent steps are skipped, not failed
-          AGENT_HUB_SKIP=system,gh,gcloud,node,uv,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out.txt
+          bash install.sh --with-docker >/dev/null 2>&1 || true; rm -f "$AGENT_HUB_HOME/installer-skip"; bash install.sh --no-gemini --list-skipped
+          AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out.txt
+          grep -Eq "docker +skipped +off by default \(add --with-docker\)" out.txt
           grep -Eq "agy-plugins +skipped +needs antigravity" out.txt
           grep -Eq "claude-plugins +skipped +needs claude" out.txt
           grep -Eq "antigravity +skipped +left out" out.txt
@@ -142,13 +149,18 @@ jobs:
         run: |
           $sb = [scriptblock]::Create((Get-Content .\install.ps1 -Raw))
           function Run { (& $sb @args 6>&1 | Out-String).Trim() }
+          function First { ((Run @args) -split "`r?`n")[0].Trim() }
+          if ((Run --list-skipped) -notmatch 'Off unless you add them: docker') { throw 'docker not off by default' }
           if ((Run --help) -notmatch '--no-<name>') { throw 'help missing' }
-          if ((Run --no-muse --no-gemini --list-skipped) -ne 'Left out: muse antigravity') { throw 'no- failed' }
-          if ((Run --list-skipped) -ne 'Left out: muse antigravity') { throw 'not remembered' }
-          if ((Run --with-muse --list-skipped) -ne 'Left out: antigravity') { throw 'with- failed' }
-          if ((Run -no-grok --list-skipped) -ne 'Left out: antigravity grok') { throw 'single-dash form failed' }
+          if ((First --no-muse --no-gemini --list-skipped) -ne 'Left out: muse antigravity') { throw 'no- failed' }
+          if ((First --list-skipped) -ne 'Left out: muse antigravity') { throw 'not remembered' }
+          if ((First --with-muse --list-skipped) -ne 'Left out: antigravity') { throw 'with- failed' }
+          if ((First -no-grok --list-skipped) -ne 'Left out: antigravity grok') { throw 'single-dash form failed' }
+          if ((Run --with-docker --list-skipped) -notmatch 'Added \(off by default\): docker') { throw 'with-docker failed' }
+          if ((Run --list-skipped) -notmatch 'Added \(off by default\): docker') { throw 'with-docker not remembered' }
+          if ((Run --no-docker --list-skipped) -notmatch 'Off unless|Left out: antigravity grok docker') { throw 'no-docker failed' }
           if ((Run --no-mues) -notmatch "Unknown tool name: 'mues'") { throw 'typo accepted' }
-          $env:AGENT_HUB_SKIP = 'git,node,jq,gh,uv,python,gcloud,curl,claude-desktop,claude,codex,muse,hub'
+          $env:AGENT_HUB_SKIP = 'git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,muse,hub'
           $env:AGENT_HUB_SKIP_LOGIN = '1'
           $out = Run
           Write-Host $out
@@ -186,7 +198,7 @@ jobs:
       - name: The installer's hub step updates it anyway
         shell: powershell
         env:
-          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup
           AGENT_HUB_SKIP_LOGIN: '1'
           AGENT_HUB_STRICT: '1'
         run: powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -206,6 +218,44 @@ jobs:
           if ($doc -notmatch 'Agent Hub doctor') { throw 'hub doctor missing' }
           exit 0
 
+  docker-linux:
+    name: --with-docker on fresh ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'debian:12', 'fedora:latest']
+    steps:
+      - name: Install git
+        run: |
+          if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y git; else dnf install -y git; fi
+      - uses: actions/checkout@v4
+      - name: Install Docker only
+        shell: bash
+        env:
+          AGENT_HUB_ALLOW_ROOT: '1'
+          AGENT_HUB_SKIP_LOGIN: '1'
+          AGENT_HUB_STRICT: '1'
+          AGENT_HUB_SKIP: system,build-tools,ripgrep,fd,gh,gcloud,node,uv,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
+        run: bash install.sh --with-docker && docker --version
+
+  docker-windows:
+    name: --with-docker on Windows (Docker Desktop may refuse Windows Server; informational)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Docker Desktop only
+        shell: powershell
+        env:
+          AGENT_HUB_SKIP_LOGIN: '1'
+          AGENT_HUB_STRICT: '1'
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub
+        run: powershell -ExecutionPolicy Bypass -File .\install.ps1 --with-docker
+
   linux-user:
     name: install.sh on Ubuntu (normal user with sudo)
     runs-on: ubuntu-latest
@@ -223,7 +273,7 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
       - name: hub doctor spots every app as not signed in (nothing is signed in here)
         shell: bash
         run: |
@@ -269,7 +319,7 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
       - name: hub doctor spots every app as not signed in (nothing is signed in here)
         shell: bash
         run: |

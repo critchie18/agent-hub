@@ -9,9 +9,9 @@
 #                         (remembered for later runs, so updates leave it out too)
 #   --with-<name>         include a tool again after an earlier --no-<name>
 #   --list-skipped        show which tools you've chosen to leave out, then stop
-#   names: system gh gcloud node uv claude codex grok antigravity muse
-#          claude-plugins agy-plugins hub agent-setup signin github-signin
-#          ("agy" and "gemini" also mean antigravity)
+#   names: system build-tools ripgrep fd gh gcloud docker node uv claude codex grok
+#          antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
+#   off by default (add with --with-<name>): docker
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
@@ -38,9 +38,10 @@ Options:
   --list-skipped    show which tools you've chosen to leave out, then stop
   --help            this help
 
-Names: system gh gcloud node uv claude codex grok antigravity muse
-       claude-plugins agy-plugins hub agent-setup signin github-signin
-       ("agy" and "gemini" also mean antigravity)
+Names: system build-tools ripgrep fd gh gcloud docker node uv claude codex grok
+       antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
+       ("agy"/"gemini" = antigravity, "rg" = ripgrep)
+Off by default (add with --with-<name>): docker
 
 Example: leave out Muse and Grok, using the default project:
   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) --no-muse --no-grok
@@ -48,15 +49,19 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-VALID_NAMES="system gh gcloud node uv claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
-canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; *) echo "$1" ;; esac; }
+VALID_NAMES="system build-tools ripgrep fd gh gcloud docker node uv claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
+DEFAULT_OFF="docker" # installed only if you add --with-<name>
+canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; rg) echo ripgrep ;; *) echo "$1" ;; esac; }
 check_name() {
   case " $VALID_NAMES " in *" $1 "*) return 0 ;; esac
   echo "Unknown tool name: '$1'." >&2
   echo "Valid names: $VALID_NAMES" >&2
   exit 2
 }
-# Your --no-... choices are remembered here, so later update runs leave the same tools out.
+is_default_off() { case " $DEFAULT_OFF " in *" $1 "*) return 0 ;; esac; return 1; }
+in_list() { local x="$1"; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
+# Your choices are remembered here, so later update runs do the same:
+# one name per line = left out; "+name" = an off-by-default tool you added.
 SKIP_FILE="${AGENT_HUB_HOME:-$HOME/.agent-hub}/installer-skip"
 NO=() WITH=() LIST_ONLY=0
 for arg in "$@"; do
@@ -70,25 +75,42 @@ for arg in "$@"; do
     *) PROJECT_ID="$arg" ;;
   esac
 done
-# Remembered choices, plus this run's --no-..., minus this run's --with-...
-REMEMBERED=()
-if [ -f "$SKIP_FILE" ]; then while IFS= read -r n; do [ -n "$n" ] && REMEMBERED+=("$n"); done <"$SKIP_FILE"; fi
+REMEMBERED=() ADDED_BEFORE=()
+if [ -f "$SKIP_FILE" ]; then
+  while IFS= read -r n; do
+    case "$n" in "") ;; +*) ADDED_BEFORE+=("${n#+}") ;; *) REMEMBERED+=("$n") ;; esac
+  done <"$SKIP_FILE"
+fi
+# Left out = remembered + this run's --no-..., minus this run's --with-...
 CHOSEN=()
 for n in ${REMEMBERED[@]+"${REMEMBERED[@]}"} ${NO[@]+"${NO[@]}"}; do
-  keep=1
-  for w in ${WITH[@]+"${WITH[@]}"}; do [ "$n" = "$w" ] && keep=0; done
-  for c in ${CHOSEN[@]+"${CHOSEN[@]}"}; do [ "$n" = "$c" ] && keep=0; done
-  [ $keep = 1 ] && CHOSEN+=("$n")
+  in_list "$n" ${WITH[@]+"${WITH[@]}"} && continue
+  in_list "$n" ${CHOSEN[@]+"${CHOSEN[@]}"} && continue
+  CHOSEN+=("$n")
+done
+# Added (off-by-default tools) = remembered + this run's --with-..., minus this run's --no-...
+ADDED=()
+for n in ${ADDED_BEFORE[@]+"${ADDED_BEFORE[@]}"} ${WITH[@]+"${WITH[@]}"}; do
+  is_default_off "$n" || continue
+  in_list "$n" ${NO[@]+"${NO[@]}"} && continue
+  in_list "$n" ${ADDED[@]+"${ADDED[@]}"} && continue
+  ADDED+=("$n")
+done
+OFF_NOW=() # off-by-default tools you haven't added
+for n in $DEFAULT_OFF; do
+  in_list "$n" ${ADDED[@]+"${ADDED[@]}"} ${CHOSEN[@]+"${CHOSEN[@]}"} || OFF_NOW+=("$n")
 done
 if [ "${#NO[@]}" -gt 0 ] || [ "${#WITH[@]}" -gt 0 ]; then
   mkdir -p "$(dirname "$SKIP_FILE")"
-  printf '%s\n' ${CHOSEN[@]+"${CHOSEN[@]}"} >"$SKIP_FILE"
+  { printf '%s\n' ${CHOSEN[@]+"${CHOSEN[@]}"}; for n in ${ADDED[@]+"${ADDED[@]}"}; do printf '+%s\n' "$n"; done; } | grep . >"$SKIP_FILE" || : >"$SKIP_FILE"
 fi
 if [ "$LIST_ONLY" = 1 ]; then
-  if [ "${#CHOSEN[@]}" -gt 0 ]; then echo "Left out: ${CHOSEN[*]}"; else echo "Nothing is left out; everything is installed and updated."; fi
+  if [ "${#CHOSEN[@]}" -gt 0 ]; then echo "Left out: ${CHOSEN[*]}"; else echo "Nothing is left out."; fi
+  [ "${#ADDED[@]}" -gt 0 ] && echo "Added (off by default): ${ADDED[*]}"
+  [ "${#OFF_NOW[@]}" -gt 0 ] && echo "Off unless you add them: ${OFF_NOW[*]} (use --with-<name>)"
   exit 0
 fi
-SKIP=",${AGENT_HUB_SKIP:-},$(IFS=,; echo "${CHOSEN[*]+"${CHOSEN[*]}"}"),"
+SKIP=",${AGENT_HUB_SKIP:-},$(IFS=,; echo "${CHOSEN[*]+"${CHOSEN[*]}"},${OFF_NOW[*]+"${OFF_NOW[*]}"}"),"
 REPO_URL="https://github.com/critchie18/agent-hub.git"
 INSTALL_DIR="${AGENT_HUB_DIR:-$HOME/agent-hub}"
 SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = no Google sign-in (automated tests)
@@ -127,7 +149,14 @@ record() { RESULTS+=("$1|$2|$3"); } # name | OK/FAILED/skipped | detail
 # Runs one tool's installer function; never stops the whole script.
 run_tool() { # $1 = name, $2 = function, $3 = command that shows the version (optional)
   local name="$1" fn="$2" vcmd="${3:-}" out
-  if skipped "$name"; then record "$name" skipped "left out"; return 0; fi
+  if skipped "$name"; then
+    if is_default_off "$name" && ! in_list "$name" ${CHOSEN[@]+"${CHOSEN[@]}"}; then
+      record "$name" skipped "off by default (add --with-$name)"
+    else
+      record "$name" skipped "left out"
+    fi
+    return 0
+  fi
   section "$name"
   if "$fn"; then
     out=""
@@ -153,7 +182,9 @@ elif have dnf; then PM=dnf
 else PM=none
 fi
 
-pm_update() { if [ "$PM" = apt ]; then $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -y -q; fi; }
+APT_FRESH=0
+pm_update() { if [ "$PM" = apt ]; then $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -y -q && APT_FRESH=1; fi; }
+pm_update_once() { [ "$APT_FRESH" = 1 ] || pm_update; } # for steps that add no new package sources
 # Installs packages, or upgrades them if they're already installed.
 pm_install() {
   case "$PM" in
@@ -245,6 +276,53 @@ t_system() { # git, curl, jq, tar, unzip, python3 + pip
       ;;
   esac
   pm_update && pm_install "${pkgs[@]}"
+}
+
+t_build_tools() { # compilers some npm and Python packages need while installing
+  case "$PM" in
+    apt) pm_update_once && pm_install build-essential ;;
+    dnf) pm_install gcc gcc-c++ make ;;
+    *) have gcc && have make || { warn "Please install gcc and make."; return 1; } ;;
+  esac
+}
+
+t_ripgrep() { pm_update_once && pm_install ripgrep; }
+
+t_fd() { # fast file finder; Debian/Ubuntu call it fdfind, so add the usual "fd" name
+  case "$PM" in
+    apt)
+      pm_update_once && pm_install fd-find || return 1
+      if ! have fd && have fdfind; then
+        mkdir -p "$HOME/.local/bin" && ln -sf "$(command -v fdfind)" "$HOME/.local/bin/fd" && use_dir "$HOME/.local/bin"
+        hash -r
+      fi
+      ;;
+    dnf) pm_install fd-find ;;
+    *) have fd || { warn "Please install fd (https://github.com/sharkdp/fd)."; return 1; } ;;
+  esac
+  have fd
+}
+
+t_docker() { # only with --with-docker
+  if have docker; then
+    if { [ "$PM" = apt ] && dpkg -s docker-ce >/dev/null 2>&1; } || { [ "$PM" = dnf ] && rpm -q docker-ce >/dev/null 2>&1; }; then
+      note "Updating Docker from Docker's own package source."
+      pm_update && pm_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
+    else
+      note "Docker is already installed (not from Docker's package source); your system's updates keep it current."
+    fi
+  else
+    note "Installing Docker with Docker's official installer (get.docker.com)."
+    local script
+    script="$(curl -fsSL https://get.docker.com)" || { warn "Couldn't download Docker's installer."; return 1; }
+    printf '%s' "$script" | $SUDO sh || return 1
+    if have systemctl; then $SUDO systemctl enable --now docker >/dev/null 2>&1 || true; fi
+  fi
+  if [ -n "$SUDO" ] && ! id -nG "$USER" 2>/dev/null | grep -qw docker; then
+    $SUDO usermod -aG docker "$USER" && note "Added you to the 'docker' group: log out and back in to use docker without sudo."
+  fi
+  hash -r
+  have docker
 }
 
 t_gh() {
@@ -506,6 +584,9 @@ note "Firebase project: $PROJECT_ID    Agent Hub folder: $INSTALL_DIR"
 if [ "${#CHOSEN[@]}" -gt 0 ]; then
   note "Leaving out (your choice, remembered): ${CHOSEN[*]}. To include one again: --with-<name>"
 fi
+if [ "${#OFF_NOW[@]}" -gt 0 ]; then
+  note "Off unless you add them: ${OFF_NOW[*]} (use --with-<name>)"
+fi
 if [ -n "$SUDO" ] && [ "$PM" != none ]; then
   note "Some steps install system packages, so you'll be asked for your password."
   sudo -v || { echo "Can't continue without your password for the system packages." >&2; exit 1; }
@@ -513,8 +594,12 @@ fi
 
 # System packages first (these use sudo)
 run_tool system t_system "git --version"
+run_tool build-tools t_build_tools "gcc --version"
+run_tool ripgrep t_ripgrep "rg --version"
+run_tool fd t_fd "fd --version"
 run_tool gh t_gh "gh --version"
 run_tool gcloud t_gcloud "gcloud --version"
+run_tool docker t_docker "docker --version"
 # Everything else installs just for you
 run_tool node t_node "node --version"
 run_tool uv t_uv "uv --version"

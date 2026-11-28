@@ -12,8 +12,10 @@
 #   --list-skipped    show which tools you've chosen to leave out, then stop
 #   --help            show this help
 #   <project-id>      Firebase project (default: agent-hub-rsc)
-#   Names: git node jq gh uv python gcloud curl claude-desktop claude codex grok antigravity muse
-#          claude-plugins agy-plugins hub agent-setup signin github-signin  ("agy"/"gemini" = antigravity)
+#   Names: git node jq gh uv python gcloud curl ripgrep fd pwsh github-desktop docker claude-desktop
+#          claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
+#          ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh)
+#   Off by default (add with --with-<name>): docker
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
@@ -39,8 +41,10 @@ function Invoke-AgentHubInstall {
     if ($env:AGENT_HUB_PROJECT) { $ProjectId = $env:AGENT_HUB_PROJECT.Trim() }
 
     # ---------- options: --no-<name>, --with-<name>, --list-skipped, --help ----------
-    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'claude-desktop', 'claude', 'codex', 'grok',
-        'antigravity', 'muse', 'claude-plugins', 'agy-plugins', 'hub', 'agent-setup', 'signin', 'github-signin')
+    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'ripgrep', 'fd', 'pwsh', 'github-desktop', 'docker',
+        'claude-desktop', 'claude', 'codex', 'grok', 'antigravity', 'muse', 'claude-plugins', 'agy-plugins', 'hub', 'agent-setup',
+        'signin', 'github-signin')
+    $defaultOff = @('docker')   # installed only if you add --with-<name>
     $no = @(); $with = @(); $listOnly = $false; $showHelp = $false; $problem = $null
     foreach ($a in $args) {
         $o = "$a".Trim()
@@ -51,7 +55,7 @@ function Invoke-AgentHubInstall {
         elseif ($o -match '^-') { $problem = "Unknown option: $o (try --help)" }
         elseif ($o) { $ProjectId = $o }
     }
-    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude' }
+    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude'; 'rg' = 'ripgrep'; 'powershell' = 'pwsh' }
     $no = @($no | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
     $with = @($with | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
     foreach ($n in ($no + $with)) {
@@ -71,25 +75,37 @@ function Invoke-AgentHubInstall {
         Write-Host '  <project-id>      Firebase project (default: agent-hub-rsc)'
         Write-Host ''
         Write-Host "Names: $($validNames -join ' ')"
-        Write-Host '       ("agy" and "gemini" also mean antigravity)'
+        Write-Host '       ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh)'
+        Write-Host "Off by default (add with --with-<name>): $($defaultOff -join ' ')"
         return
     }
-    # Your --no-... choices are remembered, so later update runs leave the same tools out.
+    # Your choices are remembered, so later update runs do the same:
+    # one name per line = left out; "+name" = an off-by-default tool you added.
     $hubHome = Join-Path $HOME '.agent-hub'
     if ($env:AGENT_HUB_HOME) { $hubHome = $env:AGENT_HUB_HOME }
     $skipFile = Join-Path $hubHome 'installer-skip'
-    $remembered = @()
-    if (Test-Path $skipFile) { $remembered = @(Get-Content $skipFile | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    $remembered = @(); $addedBefore = @()
+    if (Test-Path $skipFile) {
+        foreach ($line in (Get-Content $skipFile | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            if ($line.StartsWith('+')) { $addedBefore += $line.Substring(1) } else { $remembered += $line }
+        }
+    }
+    # Left out = remembered + this run's --no-..., minus this run's --with-...
     $chosen = @(($remembered + $no) | Where-Object { $with -notcontains $_ } | Select-Object -Unique)
+    # Added (off-by-default tools) = remembered + this run's --with-..., minus this run's --no-...
+    $added = @(($addedBefore + $with) | Where-Object { ($defaultOff -contains $_) -and ($no -notcontains $_) } | Select-Object -Unique)
+    $offNow = @($defaultOff | Where-Object { ($added -notcontains $_) -and ($chosen -notcontains $_) })
     if ($no.Count -or $with.Count) {
         New-Item -ItemType Directory -Force -Path $hubHome | Out-Null
-        Set-Content -Path $skipFile -Value $chosen -Encoding ASCII
+        Set-Content -Path $skipFile -Value (@($chosen) + @($added | ForEach-Object { "+$_" })) -Encoding ASCII
     }
     if ($listOnly) {
-        if ($chosen.Count) { Write-Host "Left out: $($chosen -join ' ')" } else { Write-Host 'Nothing is left out; everything is installed and updated.' }
+        if ($chosen.Count) { Write-Host "Left out: $($chosen -join ' ')" } else { Write-Host 'Nothing is left out.' }
+        if ($added.Count) { Write-Host "Added (off by default): $($added -join ' ')" }
+        if ($offNow.Count) { Write-Host "Off unless you add them: $($offNow -join ' ') (use --with-<name>)" }
         return
     }
-    $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ',' + ($chosen -join ',') + ','
+    $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ',' + ($chosen -join ',') + ',' + ($offNow -join ',') + ','
     $InstallDir = Join-Path $HOME 'agent-hub'
     if ($env:AGENT_HUB_DIR) { $InstallDir = $env:AGENT_HUB_DIR }
     $SkipLogin = ($env:AGENT_HUB_SKIP_LOGIN -eq '1')
@@ -173,7 +189,11 @@ function Invoke-AgentHubInstall {
     }
     # Runs one tool's installer; a failure never stops the whole script.
     function Invoke-Tool($name, [scriptblock]$install, $versionProgram, $versionArgs) {
-        if ($Skip -like "*,$name,*") { Add-Result $name 'skipped' 'left out'; return }
+        if ($Skip -like "*,$name,*") {
+            if (($defaultOff -contains $name) -and ($chosen -notcontains $name)) { Add-Result $name 'skipped' "off by default (add --with-$name)" }
+            else { Add-Result $name 'skipped' 'left out' }
+            return
+        }
         # Steps that need a tool you left out (and don't have) are skipped rather than failed.
         if ($Needs.ContainsKey($name)) {
             foreach ($need in $Needs[$name]) {
@@ -268,6 +288,7 @@ function Invoke-AgentHubInstall {
     Write-Host 'Agent Hub: install or update everything (Windows)' -ForegroundColor Cyan
     Write-Note "Firebase project: $ProjectId    Agent Hub folder: $InstallDir"
     if ($chosen.Count) { Write-Note "Leaving out (your choice, remembered): $($chosen -join ' '). To include one again: --with-<name>" }
+    if ($offNow.Count) { Write-Note "Off unless you add them: $($offNow -join ' ') (use --with-<name>)" }
     Write-Note 'Some installers ask "Do you want to allow this app to make changes?". Click Yes.'
 
     if (-not (Test-Program 'winget')) {
@@ -315,6 +336,15 @@ function Invoke-AgentHubInstall {
     } 'python'
     Invoke-Tool 'gcloud' { Invoke-Winget 'Google.CloudSDK' } 'gcloud'
     Invoke-Tool 'curl' { if (Test-Program 'curl') { $true } else { Invoke-Winget 'cURL.cURL' } } 'curl'
+    Invoke-Tool 'ripgrep' { Invoke-Winget 'BurntSushi.ripgrep.MSVC' } 'rg'
+    Invoke-Tool 'fd' { Invoke-Winget 'sharkdp.fd' } 'fd'
+    Invoke-Tool 'pwsh' { Invoke-Winget 'Microsoft.PowerShell' } 'pwsh'
+    Invoke-Tool 'github-desktop' { Invoke-Winget 'GitHub.GitHubDesktop' }
+    Invoke-Tool 'docker' {
+        Write-Note 'Docker Desktop needs Windows Subsystem for Linux (WSL 2); it sets that up the first time you open it,'
+        Write-Note 'and Windows may ask you to restart.'
+        Invoke-Winget 'Docker.DockerDesktop'
+    } 'docker'
 
     # ---------- AI apps and coding agents ----------
     Invoke-Tool 'claude-desktop' { Invoke-Winget 'Anthropic.Claude' }
