@@ -7,7 +7,7 @@
 #   [project-id]          Firebase project (default: agent-hub-rsc)
 #   --skip=a,b            leave out some tools, e.g. --skip=grok,muse
 #                         names: system gh gcloud node uv claude codex grok antigravity muse
-#                                claude-plugins agy-plugins hub signin
+#                                claude-plugins agy-plugins hub agent-setup signin github-signin
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
@@ -356,6 +356,34 @@ t_hub() {
   have hub
 }
 
+t_agent_setup() {
+  have hub || { warn "Needs the hub command."; return 1; }
+  hub setup-agents
+}
+
+t_github() { # sign in to GitHub once so the AIs can push your work; set git's name/email if missing
+  have gh || { warn "Needs the GitHub CLI."; return 1; }
+  if gh auth status >/dev/null 2>&1; then
+    note "Already signed in to GitHub."
+  else
+    note "Sign in to GitHub, so the AIs can save (push) your work. A code and a link will appear."
+    gh auth login --hostname github.com --git-protocol https --web || return 1
+  fi
+  gh auth setup-git || return 1
+  if [ -z "$(git config --global user.name)" ] || [ -z "$(git config --global user.email)" ]; then
+    local login name id
+    login="$(gh api user --jq .login 2>/dev/null)" || login=""
+    name="$(gh api user --jq '.name // empty' 2>/dev/null)" || name=""
+    id="$(gh api user --jq .id 2>/dev/null)" || id=""
+    if [ -n "$login" ]; then
+      [ -n "$(git config --global user.name)" ] || git config --global user.name "${name:-$login}"
+      # GitHub's private no-reply address, so your real email isn't published in commits
+      [ -n "$(git config --global user.email)" ] || git config --global user.email "${id}+${login}@users.noreply.github.com"
+      note "Git will record your work as $(git config --global user.name) <$(git config --global user.email)>."
+    fi
+  fi
+}
+
 t_signin() {
   have gcloud || { warn "Needs the Google Cloud CLI."; return 1; }
   have hub || { warn "Needs the hub command."; return 1; }
@@ -402,7 +430,14 @@ run_tool muse t_muse "muse --version"
 run_tool claude-plugins t_plugins plugins_installed
 run_tool agy-plugins t_agy_plugins agy_plugins_installed
 run_tool hub t_hub "command -v hub"
-if [ "$SKIP_LOGIN" = 1 ]; then record signin skipped "AGENT_HUB_SKIP_LOGIN=1"; else run_tool signin t_signin; fi
+run_tool agent-setup t_agent_setup
+if [ "$SKIP_LOGIN" = 1 ]; then
+  record signin skipped "AGENT_HUB_SKIP_LOGIN=1"
+  record github-signin skipped "AGENT_HUB_SKIP_LOGIN=1"
+else
+  run_tool signin t_signin
+  run_tool github-signin t_github "gh api user --jq .login"
+fi
 
 # ---------- summary ----------
 section "Summary"

@@ -47,8 +47,7 @@ export function protocolBlock(agent) {
 }
 
 /** Adds or refreshes the hub section in one instruction file. Returns 'created' | 'updated' | 'added'. */
-export function writeInstructionFile(file, agent) {
-  const block = protocolBlock(agent);
+export function writeInstructionFile(file, agent, block = protocolBlock(agent)) {
   if (!fs.existsSync(file)) {
     fs.writeFileSync(file, block);
     return 'created';

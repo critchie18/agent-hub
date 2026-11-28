@@ -9,6 +9,7 @@ import { resolveProject } from './project.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
+import { setupAgents } from './agents.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -41,6 +42,8 @@ Overview and setup:
   hub init --key <downloaded-key.json>         ...or using a downloaded key file
   hub init                                     test the connection
   hub setup-project                            add the hub rules to this folder for every agent
+  hub setup-agents                             set up every AI tool on this computer: hub rules in
+                                               every folder, and internet access for Codex's sandbox
   hub protocol [--agent <name>]                print the rules agents follow
 
 Options: --project <name> (default: this folder's name), --json, --agent (or set HUB_AGENT).
@@ -202,6 +205,18 @@ export async function run(argv, ctx) {
           '\n\nEvery agent that opens this folder will now follow the hub rules.\n' +
           'For a tool that reads none of these files, start its session with: "Run hub protocol and follow it."'
       );
+    }
+
+    case 'setup-agents': {
+      const results = setupAgents();
+      const label = { created: 'created', updated: 'updated', added: 'added', unchanged: 'already set' };
+      const lines = results.map((r) =>
+        r.result === 'manual'
+          ? `${r.what}: please set  network_access = true  under [sandbox_workspace_write] in ${r.file} yourself`
+          : `${r.what}: ${label[r.result] || r.result}  (${r.file})`
+      );
+      lines.push('', 'Every AI tool now knows about the hub in every folder. Restart any that are open.');
+      return emit(results, lines.join('\n'));
     }
 
     case 'init': {

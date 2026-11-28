@@ -287,3 +287,73 @@ test('real command: hub init rejects something that is not a project ID', () => 
   assert.equal(r.status, 1);
   assert.match(r.stderr, /doesn't look like a Firebase project ID/);
 });
+
+// ---- hub setup-agents: global rules + Codex network access ----
+import { enableCodexNetwork, setupAgents, globalProtocolText } from '../src/agents.js';
+
+test('enableCodexNetwork: empty file -> adds the section', () => {
+  const r = enableCodexNetwork('');
+  assert.equal(r.result, 'added');
+  assert.match(r.text, /^# Added by Agent Hub.*\n\[sandbox_workspace_write\]\nnetwork_access = true\n$/);
+});
+
+test('enableCodexNetwork: keeps other settings, appends section', () => {
+  const r = enableCodexNetwork('model = "gpt-5"\n[profiles.fast]\nmodel = "x"\n');
+  assert.equal(r.result, 'added');
+  assert.match(r.text, /^model = "gpt-5"\n\[profiles\.fast\]\nmodel = "x"\n\n# Added by Agent Hub/);
+});
+
+test('enableCodexNetwork: existing section with false -> true, other keys untouched', () => {
+  const input = '[sandbox_workspace_write]\nwritable_roots = ["/x"]\nnetwork_access = false # old\n[other]\nnetwork_access = false\n';
+  const r = enableCodexNetwork(input);
+  assert.equal(r.result, 'updated');
+  assert.equal(r.text, '[sandbox_workspace_write]\nwritable_roots = ["/x"]\nnetwork_access = true # old\n[other]\nnetwork_access = false\n');
+});
+
+test('enableCodexNetwork: section without the key -> key inserted under the header', () => {
+  const r = enableCodexNetwork('[sandbox_workspace_write]\nexclude_tmpdir_env_var = true\n');
+  assert.equal(r.result, 'updated');
+  assert.equal(r.text, '[sandbox_workspace_write]\nnetwork_access = true\nexclude_tmpdir_env_var = true\n');
+});
+
+test('enableCodexNetwork: already on, dotted key, inline table, Windows line endings', () => {
+  assert.equal(enableCodexNetwork('[sandbox_workspace_write]\nnetwork_access = true\n').result, 'unchanged');
+  const dotted = enableCodexNetwork('sandbox_workspace_write.network_access = false\nmodel = "m"\n');
+  assert.equal(dotted.result, 'updated');
+  assert.equal(dotted.text, 'sandbox_workspace_write.network_access = true\nmodel = "m"\n');
+  assert.equal(enableCodexNetwork('sandbox_workspace_write = { network_access = false }\n').result, 'manual');
+  const crlf = enableCodexNetwork('model = "m"\r\n');
+  assert.equal(crlf.text, 'model = "m"\r\n\r\n# Added by Agent Hub: lets commands such as hub reach the internet\r\n[sandbox_workspace_write]\r\nnetwork_access = true\r\n');
+});
+
+test('setupAgents: writes every global rules file and Codex config; safe to repeat; keeps user text', () => {
+  const home = tmp('agents-home-');
+  const env = {};
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'CLAUDE.md'), '# My own rules\nBe brief.\n');
+  const first = setupAgents({ home, env });
+  assert.deepEqual(first.map((r) => r.result), ['added', 'created', 'created', 'created', 'added']);
+  const claudeMd = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8');
+  assert.match(claudeMd, /^# My own rules\nBe brief\.\n\n<!-- agent-hub:start -->/);
+  for (const f of ['.codex/AGENTS.md', '.gemini/AGENTS.md', '.grok/AGENTS.md']) {
+    assert.match(fs.readFileSync(path.join(home, f), 'utf8'), /Shared hub \(Agent Hub\): applies in every folder/);
+  }
+  assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /\[sandbox_workspace_write\]\nnetwork_access = true/);
+  const second = setupAgents({ home, env });
+  assert.deepEqual(second.map((r) => r.result), ['updated', 'updated', 'updated', 'updated', 'unchanged']);
+  assert.equal(fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8').split('agent-hub:start').length, 2);
+});
+
+test('setupAgents: honours CODEX_HOME and CLAUDE_CONFIG_DIR', () => {
+  const home = tmp('agents-home-');
+  const env = { CODEX_HOME: path.join(home, 'cx'), CLAUDE_CONFIG_DIR: path.join(home, 'cc') };
+  setupAgents({ home, env });
+  assert.ok(fs.existsSync(path.join(home, 'cx', 'AGENTS.md')));
+  assert.ok(fs.existsSync(path.join(home, 'cx', 'config.toml')));
+  assert.ok(fs.existsSync(path.join(home, 'cc', 'CLAUDE.md')));
+});
+
+test('global rules name every agent and the key routines', () => {
+  const t = globalProtocolText();
+  for (const s of ['`claude`', '`codex`', '`antigravity`', '`grok`', '`muse`', 'hub search', 'hub note', 'hub start', 'hub handoff']) assert.ok(t.includes(s), s);
+});

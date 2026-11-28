@@ -7,7 +7,7 @@
 #   $env:AGENT_HUB_PROJECT = "agent-hub-rsc"      # Firebase project (this is the default)
 #   $env:AGENT_HUB_SKIP    = "grok,muse"          # leave some tools out. Names:
 #       git node jq gh uv python gcloud claude-desktop claude codex grok antigravity muse
-#       claude-plugins agy-plugins hub signin
+#       claude-plugins agy-plugins hub agent-setup signin github-signin
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
@@ -351,8 +351,17 @@ function Invoke-AgentHubInstall {
         Find-Program 'hub'
     } 'hub' @('help')
 
+    # Hub rules for every AI tool in every folder, and internet access for Codex's sandbox.
+    Invoke-Tool 'agent-setup' {
+        $hub = Get-Program 'hub'
+        if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
+        & $hub setup-agents | Out-Host
+        return ($LASTEXITCODE -eq 0)
+    }
+
     if ($SkipLogin) {
         Add-Result 'signin' 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'
+        Add-Result 'github-signin' 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'
     } else {
         Invoke-Tool 'signin' {
             $gcloud = Get-Program 'gcloud'
@@ -377,6 +386,37 @@ function Invoke-AgentHubInstall {
             & $hub init $ProjectId | Out-Host
             return ($LASTEXITCODE -eq 0)
         }
+
+        # Sign in to GitHub once so the AIs can push your work; set git's name/email if missing.
+        Invoke-Tool 'github-signin' {
+            $gh = Get-Program 'gh'
+            $git = Get-Program 'git'
+            if (-not $gh -or -not $git) { Write-Warn 'Needs Git and the GitHub CLI (open a new window and run this again).'; return $false }
+            & $gh auth status *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Note 'Already signed in to GitHub.'
+            } else {
+                Write-Note 'Sign in to GitHub, so the AIs can save (push) your work. A code and a link will appear.'
+                & $gh auth login --hostname github.com --git-protocol https --web | Out-Host
+                if ($LASTEXITCODE -ne 0) { return $false }
+            }
+            & $gh auth setup-git | Out-Host
+            if ($LASTEXITCODE -ne 0) { return $false }
+            $name = (& $git config --global user.name) -as [string]
+            $email = (& $git config --global user.email) -as [string]
+            if (-not $name -or -not $email) {
+                $login = (& $gh api user --jq .login 2>$null) -as [string]
+                $full = (& $gh api user --jq '.name // empty' 2>$null) -as [string]
+                $id = (& $gh api user --jq .id 2>$null) -as [string]
+                if ($login) {
+                    if (-not $name) { if ($full) { & $git config --global user.name $full } else { & $git config --global user.name $login } }
+                    # GitHub's private no-reply address, so your real email isn't published in commits
+                    if (-not $email) { & $git config --global user.email "$id+$login@users.noreply.github.com" }
+                    Write-Note "Git will record your work as $(& $git config --global user.name) <$(& $git config --global user.email)>."
+                }
+            }
+            return $true
+        } 'gh' @('api', 'user', '--jq', '.login')
     }
 
     # ---------- summary ----------

@@ -58,9 +58,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/in
 
 It asks for your password to install system packages. (If `curl` is missing: `sudo apt install curl`, or `sudo dnf install curl` on Fedora.)
 
+It also sets up every AI tool on the computer (you can rerun this part alone with `hub setup-agents`): each tool's **global** instructions get the hub rules, so in *any* folder the AIs search and save shared research notes and pick up handoffs when you say "continue"; and Codex is allowed internet access for the commands it runs, so it can reach the hub. Finally, it signs the computer in to **GitHub** once (a code and a link appear), so the AIs can push your work, and sets git's name and email if they're missing (using GitHub's private no-reply address).
+
 **Both:** your browser opens once to sign in to Google: use the account that owns the Firebase project. At the end you get a summary of what's installed. If anything failed, the messages say why; fix it and **run the same command again**: it only redoes what's needed. Run it again any time to **update everything**. Then open a new window and go to step 5.
 
-To leave tools out, Windows: `$env:AGENT_HUB_SKIP = "grok,muse"` before running; Linux: add `--skip=grok,muse`. Names: `claude-desktop` (Windows), `claude`, `codex`, `grok`, `antigravity`, `muse`, `claude-plugins`, `agy-plugins`, `git`/`node`/`jq`/`gh`/`uv`/`python`/`gcloud` (Windows), `system`/`gh`/`gcloud`/`node`/`uv` (Linux), `hub`, `signin`.
+To leave tools out, Windows: `$env:AGENT_HUB_SKIP = "grok,muse"` before running; Linux: add `--skip=grok,muse`. Names: `claude-desktop` (Windows), `claude`, `codex`, `grok`, `antigravity`, `muse`, `claude-plugins`, `agy-plugins`, `git`/`node`/`jq`/`gh`/`uv`/`python`/`gcloud` (Windows), `system`/`gh`/`gcloud`/`node`/`uv` (Linux), `hub`, `agent-setup`, `signin`, `github-signin`.
 
 Each AI tool asks you to sign in to its own account the first time you start it (`claude`, `codex`, `grok`, `agy`, `muse`).
 
@@ -164,7 +166,7 @@ This adds the hub rules to `CLAUDE.md` (read by Claude Code) and `AGENTS.md` (re
 
 (Use `--agent muse` for Muse.)
 
-**Codex:** by default, Codex blocks internet access for the commands it runs, and `hub` needs the internet to reach the database. Add these lines to Codex's settings file (create it if it doesn't exist), or ask Codex to do it for you. The file is `~/.codex/config.toml` on Linux and Mac, and `C:\Users\<you>\.codex\config.toml` on Windows.
+**Codex** (only if you didn't use the one-command installer, which does this for you): by default, Codex blocks internet access for the commands it runs, and `hub` needs the internet to reach the database. Add these lines to Codex's settings file (create it if it doesn't exist), or ask Codex to do it for you. The file is `~/.codex/config.toml` on Linux and Mac, and `C:\Users\<you>\.codex\config.toml` on Windows.
 
 ```toml
 [sandbox_workspace_write]
