@@ -1,0 +1,277 @@
+# Agent Hub for Windows: installs OR updates everything, then connects to the hub.
+#
+# Run in PowerShell (a normal window, not "as administrator"):
+#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/critchie18/agent-hub/main/install.ps1 | iex"
+#
+# Options: set these first, in the same window, if you need them:
+#   $env:AGENT_HUB_PROJECT = "agent-hub-rsc"      # Firebase project (this is the default)
+#   $env:AGENT_HUB_SKIP    = "grok,muse"          # leave some tools out. Names:
+#       git node jq gh uv python gcloud claude-desktop claude codex grok antigravity muse hub signin
+#
+# Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
+#        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
+#        (curl is built into Windows), and the hub command.
+#
+# Run it again any time to update everything. One tool failing doesn't stop the
+# others; a summary at the end lists what worked. Windows may ask "Do you want to
+# allow this app to make changes?" for some installers: click Yes.
+
+function Invoke-AgentHubInstall {
+    $ErrorActionPreference = 'Continue'
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+
+    $ProjectId = 'agent-hub-rsc'
+    if ($env:AGENT_HUB_PROJECT) { $ProjectId = $env:AGENT_HUB_PROJECT.Trim() }
+    $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ','
+    $InstallDir = Join-Path $HOME 'agent-hub'
+    if ($env:AGENT_HUB_DIR) { $InstallDir = $env:AGENT_HUB_DIR }
+    $SkipLogin = ($env:AGENT_HUB_SKIP_LOGIN -eq '1')
+    $Strict = ($env:AGENT_HUB_STRICT -eq '1')
+    $RepoUrl = 'https://github.com/critchie18/agent-hub.git'
+
+    $script:Results = New-Object System.Collections.ArrayList
+    $script:Failed = 0
+
+    function Write-Section($text) { Write-Host ''; Write-Host "== $text ==" -ForegroundColor Cyan }
+    function Write-Note($text) { Write-Host "  $text" }
+    function Write-Warn($text) { Write-Host "  ! $text" -ForegroundColor Yellow }
+
+    # Finds a real program (.exe/.cmd), never a .ps1, so script policies can't block it.
+    function Get-Program($name) {
+        $c = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c) { return $c.Source }
+        return $null
+    }
+    function Test-Program($name) { return [bool](Get-Program $name) }
+
+    # Reloads PATH so programs installed a moment ago can be found in this window.
+    function Update-SessionPath {
+        $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $seen = @{}
+        $parts = New-Object System.Collections.ArrayList
+        foreach ($p in (($machine + ';' + $user + ';' + $env:Path) -split ';')) {
+            $t = $p.Trim()
+            if ($t -and -not $seen.ContainsKey($t.ToLower())) { $seen[$t.ToLower()] = $true; [void]$parts.Add($t) }
+        }
+        $env:Path = ($parts -join ';')
+    }
+    # Adds a folder to your PATH permanently (for new windows) and right now.
+    function Add-UserPath($dir) {
+        if (-not (Test-Path $dir)) { return }
+        $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if (-not $user) { $user = '' }
+        $already = $false
+        foreach ($p in ($user -split ';')) { if ($p.Trim().TrimEnd('\') -ieq $dir.TrimEnd('\')) { $already = $true } }
+        if (-not $already) {
+            [Environment]::SetEnvironmentVariable('Path', ($user.TrimEnd(';') + ';' + $dir).TrimStart(';'), 'User')
+        }
+        Update-SessionPath
+        if (-not (($env:Path -split ';') -contains $dir)) { $env:Path = $dir + ';' + $env:Path }
+    }
+    # After a vendor installer, finds its command even if PATH isn't updated yet.
+    function Find-Program($name) {
+        Update-SessionPath
+        if (Test-Program $name) { return $true }
+        $candidates = @(
+            (Join-Path $HOME '.local\bin'),
+            (Join-Path $HOME ".$name\bin"),
+            (Join-Path $env:LOCALAPPDATA "Programs\$name"),
+            (Join-Path $env:LOCALAPPDATA "Programs\$name\bin"),
+            (Join-Path $env:LOCALAPPDATA "$name\bin"),
+            (Join-Path $env:APPDATA 'npm')
+        )
+        foreach ($d in $candidates) {
+            foreach ($ext in @('.exe', '.cmd', '.bat')) {
+                if (Test-Path (Join-Path $d "$name$ext")) { Add-UserPath $d; return (Test-Program $name) }
+            }
+        }
+        Write-Warn "The installer finished, but the '$name' command can't be found. Open a new window and run this again."
+        return $false
+    }
+
+    function Add-Result($name, $status, $detail) {
+        [void]$script:Results.Add([pscustomobject]@{ Name = $name; Status = $status; Detail = $detail })
+    }
+    # Runs one tool's installer; a failure never stops the whole script.
+    function Invoke-Tool($name, [scriptblock]$install, $versionProgram, $versionArgs) {
+        if ($Skip -like "*,$name,*") { Add-Result $name 'skipped' 'AGENT_HUB_SKIP'; return }
+        Write-Section $name
+        $ok = $false
+        try { $ok = [bool](& $install) } catch { Write-Warn $_.Exception.Message; $ok = $false }
+        if ($ok) {
+            $ver = ''
+            if ($versionProgram) {
+                $exe = Get-Program $versionProgram
+                if ($exe) {
+                    if (-not $versionArgs) { $versionArgs = @('--version') }
+                    try { $ver = ((& $exe @versionArgs 2>$null) | Select-Object -First 1) -as [string] } catch { }
+                }
+            }
+            Write-Host "  OK $ver" -ForegroundColor Green
+            Add-Result $name 'OK' $ver
+        } else {
+            Write-Host "  FAILED: $name (carrying on with the rest)" -ForegroundColor Red
+            Add-Result $name 'FAILED' 'see the messages above'
+            $script:Failed++
+        }
+    }
+
+    # winget: install, or upgrade if already installed.
+    function Invoke-Winget($id) {
+        $common = @('--id', $id, '--exact', '--source', 'winget', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+        $listed = (& winget list --id $id --exact --source winget --accept-source-agreements --disable-interactivity 2>$null) | Out-String
+        if ($listed -match [regex]::Escape($id)) {
+            Write-Note "Already installed; checking for an update..."
+            & winget upgrade @common | Out-Host
+        } else {
+            Write-Note "Installing $id ..."
+            & winget install @common | Out-Host
+        }
+        $code = $LASTEXITCODE
+        # 0 = done; -1978335189 = no update available; -1978335135 = already installed;
+        # 3010/1641 = done, restart needed later
+        $okCodes = @(0, -1978335189, -1978335135, 3010, 1641)
+        Update-SessionPath
+        if ($okCodes -contains $code) { return $true }
+        Write-Warn "winget exit code $code for $id"
+        return $false
+    }
+
+    # Runs a vendor's official PowerShell installer in a separate PowerShell, so it can't close this window.
+    function Invoke-VendorInstaller($url) {
+        $cmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; `$ProgressPreference='SilentlyContinue'; irm '$url' | iex"
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $cmd | Out-Host
+        $code = $LASTEXITCODE
+        Update-SessionPath
+        if ($code -ne 0) { Write-Warn "The installer from $url ended with code $code"; return $false }
+        return $true
+    }
+
+    function Invoke-Npm {
+        $npm = Get-Program 'npm'
+        if (-not $npm) { Write-Warn 'Needs Node.js first (open a new window and run this again if Node.js was just installed).'; return $false }
+        & $npm @args --no-audit --no-fund --no-update-notifier --loglevel=error | Out-Host
+        Update-SessionPath
+        return ($LASTEXITCODE -eq 0)
+    }
+
+    # ============================ start ============================
+
+    Write-Host 'Agent Hub: install or update everything (Windows)' -ForegroundColor Cyan
+    Write-Note "Firebase project: $ProjectId    Agent Hub folder: $InstallDir"
+    Write-Note 'Some installers ask "Do you want to allow this app to make changes?". Click Yes.'
+
+    if (-not (Test-Program 'winget')) {
+        Write-Host ''
+        Write-Warn 'This needs "App Installer" (winget) from Microsoft. It comes with Windows 10 and 11, but may need an update:'
+        Write-Note 'Open the Microsoft Store, search for "App Installer", click Update (or Get), then run this again.'
+        return
+    }
+
+    # Let PowerShell run the small launcher scripts that npm creates (hub, codex): your account only.
+    try {
+        $policy = Get-ExecutionPolicy -Scope CurrentUser
+        if (@('Undefined', 'Restricted', 'AllSigned') -contains "$policy") {
+            Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force -ErrorAction Stop
+            Write-Note 'Allowed PowerShell to run installed commands for your account (RemoteSigned).'
+        }
+    } catch {
+        Write-Warn 'Your organization controls PowerShell script settings. If "hub" or "codex" are blocked, type hub.cmd or codex.cmd instead.'
+    }
+
+    # ---------- developer tools (winget) ----------
+    Invoke-Tool 'git' { Invoke-Winget 'Git.Git' } 'git'
+    Invoke-Tool 'node' { Invoke-Winget 'OpenJS.NodeJS.LTS' } 'node'
+    Invoke-Tool 'jq' { Invoke-Winget 'jqlang.jq' } 'jq'
+    Invoke-Tool 'gh' { Invoke-Winget 'GitHub.cli' } 'gh'
+    Invoke-Tool 'uv' { Invoke-Winget 'astral-sh.uv' } 'uv'
+    Invoke-Tool 'python' {
+        if (Invoke-Winget 'Python.Python.3.14') { return $true }
+        Write-Note 'Trying Python 3.13 instead...'
+        Invoke-Winget 'Python.Python.3.13'
+    } 'python'
+    Invoke-Tool 'gcloud' { Invoke-Winget 'Google.CloudSDK' } 'gcloud'
+    Invoke-Tool 'curl' { if (Test-Program 'curl') { $true } else { Invoke-Winget 'cURL.cURL' } } 'curl'
+
+    # ---------- AI apps and coding agents ----------
+    Invoke-Tool 'claude-desktop' { Invoke-Winget 'Anthropic.Claude' }
+    Invoke-Tool 'claude' { (Invoke-VendorInstaller 'https://claude.ai/install.ps1') -and (Find-Program 'claude') } 'claude'
+    Invoke-Tool 'codex' { (Invoke-Npm install -g '@openai/codex@latest') -and (Find-Program 'codex') } 'codex'
+    Invoke-Tool 'grok' { (Invoke-VendorInstaller 'https://x.ai/cli/install.ps1') -and (Find-Program 'grok') } 'grok'
+    Invoke-Tool 'antigravity' { (Invoke-VendorInstaller 'https://antigravity.google/cli/install.ps1') -and (Find-Program 'agy') } 'agy'
+    Invoke-Tool 'muse' { (Invoke-VendorInstaller 'https://dev.meta.ai/install.ps1') -and (Find-Program 'muse') } 'muse'
+
+    # ---------- Agent Hub ----------
+    Invoke-Tool 'hub' {
+        $git = Get-Program 'git'
+        if (-not $git) { Write-Warn 'Needs Git first.'; return $false }
+        if (Test-Path (Join-Path $InstallDir '.git')) {
+            & $git -C $InstallDir pull --ff-only -q | Out-Host
+            if ($LASTEXITCODE -ne 0) { Write-Note "(Couldn't check for Agent Hub updates; using the copy you have.)" }
+        } else {
+            & $git clone -q $RepoUrl $InstallDir | Out-Host
+            if ($LASTEXITCODE -ne 0) { return $false }
+        }
+        Push-Location $InstallDir
+        try {
+            if (-not (Invoke-Npm install)) { return $false }
+            if (-not (Invoke-Npm install -g .)) { return $false }
+        } finally { Pop-Location }
+        Find-Program 'hub'
+    } 'hub' @('help')
+
+    if ($SkipLogin) {
+        Add-Result 'signin' 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'
+    } else {
+        Invoke-Tool 'signin' {
+            $gcloud = Get-Program 'gcloud'
+            $hub = Get-Program 'hub'
+            if (-not $gcloud) { Write-Warn 'Needs the Google Cloud CLI (open a new window and run this again).'; return $false }
+            if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
+            $adc = Join-Path $env:APPDATA 'gcloud\application_default_credentials.json'
+            if ($env:GOOGLE_APPLICATION_CREDENTIALS) { $adc = $env:GOOGLE_APPLICATION_CREDENTIALS }
+            if (Test-Path $adc) {
+                Write-Note 'Already signed in to Google.'
+            } else {
+                Write-Note 'Your browser will open: sign in with the SAME Google account that owns the Firebase project, then click Allow.'
+                & $gcloud auth application-default login | Out-Host
+                if ($LASTEXITCODE -ne 0) { return $false }
+            }
+            $content = ''
+            if (Test-Path $adc) { $content = Get-Content $adc -Raw }
+            if ($content -notmatch ('"quota_project_id":\s*"' + [regex]::Escape($ProjectId) + '"')) {
+                & $gcloud auth application-default set-quota-project $ProjectId | Out-Host
+                if ($LASTEXITCODE -ne 0) { return $false }
+            }
+            & $hub init $ProjectId | Out-Host
+            return ($LASTEXITCODE -eq 0)
+        }
+    }
+
+    # ---------- summary ----------
+    Write-Section 'Summary'
+    foreach ($r in $script:Results) {
+        $color = 'Yellow'
+        if ($r.Status -eq 'OK') { $color = 'Green' } elseif ($r.Status -eq 'FAILED') { $color = 'Red' }
+        Write-Host ('  {0,-15} ' -f $r.Name) -NoNewline
+        Write-Host ('{0,-8} ' -f $r.Status) -ForegroundColor $color -NoNewline
+        Write-Host $r.Detail
+    }
+    Write-Host ''
+    if ($script:Failed -gt 0) {
+        Write-Warn "$($script:Failed) item(s) failed. Fix what the messages above say, then run this again; it only redoes what's needed."
+    } else {
+        Write-Host 'All done.' -ForegroundColor Green
+    }
+    Write-Note 'Close this window and open a NEW one so it finds all the new commands.'
+    Write-Note 'Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse (and the Claude app).'
+    Write-Note 'To turn the hub on for a project, run this in the project''s folder:  hub setup-project'
+
+    if ($Strict -and $script:Failed -gt 0) { throw "$($script:Failed) item(s) failed" }
+}
+
+Invoke-AgentHubInstall

@@ -1,0 +1,100 @@
+name: Installers
+
+# Runs the full install/update scripts on real Windows and on fresh Linux systems.
+# Also runs weekly, because the AI tools' own installers change often.
+on:
+  push:
+    paths: ['install.sh', 'install.ps1', '.github/workflows/installers.yml']
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AGENT_HUB_SKIP_LOGIN: '1'   # no Google sign-in on test machines
+  AGENT_HUB_STRICT: '1'       # fail the check if any tool failed
+
+jobs:
+  windows:
+    name: install.ps1 on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: First run (installs everything), the way a user runs it (irm | iex)
+        shell: powershell
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+        run: Get-Content .\install.ps1 -Raw | Invoke-Expression
+
+      - name: Second run (updates; must be safe to repeat)
+        shell: powershell
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+        run: powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+      - name: A new window finds every command
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          $missing = @()
+          foreach ($c in 'git','node','npm','jq','gh','uv','python','gcloud','curl','claude','codex','grok','agy','muse','hub') {
+            $p = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($p) { Write-Host ("{0,-8} {1}" -f $c, $p.Source) } else { Write-Host "$c MISSING" -ForegroundColor Red; $missing += $c }
+          }
+          if ($missing.Count) { throw "Missing in a new window: $($missing -join ', ')" }
+          hub.cmd help | Select-Object -First 1
+
+  linux-user:
+    name: install.sh on Ubuntu (normal user with sudo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: First run
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+        run: bash install.sh
+      - name: Second run (updates)
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+        run: bash install.sh
+      - name: A new terminal finds every command
+        shell: bash
+        run: |
+          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1'
+
+  linux-fresh:
+    name: install.sh on fresh ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'ubuntu:22.04', 'debian:12', 'fedora:latest']
+    steps:
+      # Only git, so the code can be checked out; the script installs everything else.
+      - name: Install git
+        run: |
+          if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y git; else dnf install -y git; fi
+      - uses: actions/checkout@v4
+      - name: First run
+        shell: bash
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+          AGENT_HUB_ALLOW_ROOT: '1'
+        run: bash install.sh
+      - name: Second run (updates)
+        shell: bash
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+          AGENT_HUB_ALLOW_ROOT: '1'
+        run: bash install.sh
+      - name: A new terminal finds every command
+        shell: bash
+        run: |
+          bash -ic 'set -e; for c in git curl jq python3 gh gcloud node npm uv claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1'

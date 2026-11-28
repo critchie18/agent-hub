@@ -1,36 +1,70 @@
 #!/usr/bin/env bash
-# Agent Hub installer for Linux (Ubuntu, Debian, Fedora and similar).
+# Agent Hub for Linux: installs OR updates everything, then connects to the hub.
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) my-project-id
-#   bash install.sh my-project-id   # if you downloaded the file
+#   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) agent-hub-rsc
 #
-# (Default project: agent-hub-rsc.)
+# Options:
+#   [project-id]          Firebase project (default: agent-hub-rsc)
+#   --skip=a,b            leave out some tools, e.g. --skip=grok,muse
+#                         names: system gh gcloud node uv claude codex grok antigravity muse hub signin
 #
-# Safe to run again: it skips whatever is already done.
-# It asks for your password (sudo) only to install system packages.
+# Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
+#        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
+#        Google Antigravity CLI, Meta Muse Code, and the hub command.
+#
+# Run it again any time to update everything. One tool failing doesn't stop
+# the others; a summary at the end lists what worked.
 
-set -euo pipefail
+set -uo pipefail
 
-PROJECT_ID="${1:-agent-hub-rsc}"
+PROJECT_ID="agent-hub-rsc"
+SKIP=",${AGENT_HUB_SKIP:-},"
+for arg in "$@"; do
+  case "$arg" in
+    --skip=*) SKIP="$SKIP${arg#--skip=}," ;;
+    -h | --help) sed -n '2,17p' "$0" 2>/dev/null || true; exit 0 ;;
+    -*) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
+    *) PROJECT_ID="$arg" ;;
+  esac
+done
 REPO_URL="https://github.com/critchie18/agent-hub.git"
 INSTALL_DIR="${AGENT_HUB_DIR:-$HOME/agent-hub}"
-SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = stop before the Google sign-in (used by automated tests)
+SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = no Google sign-in (automated tests)
+STRICT="${AGENT_HUB_STRICT:-0}"         # 1 = exit with an error if anything failed (tests)
 NVM_VERSION="v0.40.3"
 
-# ---------- helpers ----------
+# ---------- output helpers ----------
 if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B=; G=; Y=; R=; N=; fi
-STEP=0
-step() { STEP=$((STEP + 1)); printf '\n%s== %s. %s ==%s\n' "$B" "$STEP" "$1" "$N"; }
-ok() { printf '%s  ✓ %s%s\n' "$G" "$1" "$N"; }
+section() { printf '\n%s== %s ==%s\n' "$B" "$1" "$N"; }
 note() { printf '  %s\n' "$1"; }
 warn() { printf '%s  ! %s%s\n' "$Y" "$1" "$N"; }
-die() { printf '\n%s  ✗ %s%s\n\n' "$R" "$1" "$N" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
-trap 'die "Something went wrong on the line above (step $STEP). Nothing is broken; fix the problem shown and run the script again."' ERR
+skipped() { [[ "$SKIP" == *",$1,"* ]]; }
+
+RESULTS=()
+FAILED=0
+record() { RESULTS+=("$1|$2|$3"); } # name | OK/FAILED/skipped | detail
+
+# Runs one tool's installer function; never stops the whole script.
+run_tool() { # $1 = name, $2 = function, $3 = command that shows the version (optional)
+  local name="$1" fn="$2" vcmd="${3:-}" out
+  if skipped "$name"; then record "$name" skipped "--skip"; return 0; fi
+  section "$name"
+  if "$fn"; then
+    out=""
+    if [ -n "$vcmd" ]; then out="$(eval "$vcmd" 2>/dev/null | head -1 | tr -d '\r')"; fi
+    printf '%s  OK %s%s\n' "$G" "$out" "$N"
+    record "$name" OK "$out"
+  else
+    printf '%s  FAILED: %s (carrying on with the rest)%s\n' "$R" "$name" "$N"
+    record "$name" FAILED "see the messages above"
+    FAILED=$((FAILED + 1))
+  fi
+}
 
 if [ "$(id -u)" -eq 0 ] && [ "${AGENT_HUB_ALLOW_ROOT:-0}" != 1 ]; then
-  die "Run this as yourself, not with sudo:  bash install.sh
-     It will ask for your password when it needs to install something."
+  echo "Run this as yourself, not with sudo. It asks for your password when it needs it." >&2
+  exit 1
 fi
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
@@ -40,37 +74,17 @@ elif have dnf; then PM=dnf
 else PM=none
 fi
 
-APT_UPDATED=0
-pkg_install() {
+pm_update() { if [ "$PM" = apt ]; then $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -y -q; fi; }
+# Installs packages, or upgrades them if they're already installed.
+pm_install() {
   case "$PM" in
-    apt)
-      if [ "$APT_UPDATED" = 0 ]; then $SUDO apt-get update -y; APT_UPDATED=1; fi
-      $SUDO apt-get install -y "$@"
-      ;;
-    dnf) $SUDO dnf install -y "$@" ;;
-    *) die "I can't install '$*' automatically on this kind of Linux. Please install it yourself, then run this script again." ;;
+    apt) $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" ;;
+    dnf) $SUDO dnf install -y -q "$@" && { $SUDO dnf upgrade -y -q "$@" || true; } ;;
+    *) warn "Can't install '$*' automatically on this Linux; please install it yourself."; return 1 ;;
   esac
 }
 
-load_nvm() {
-  export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-  if [ -s "$NVM_DIR/nvm.sh" ]; then
-    set +eu # nvm's own scripts don't support strict mode
-    # shellcheck disable=SC1091
-    . "$NVM_DIR/nvm.sh"
-    set -eu
-  fi
-}
-# npm's global folder (falls back to the folder Node itself lives in, which is npm's default)
-npm_global_prefix() {
-  local p
-  p="$(npm prefix -g 2>/dev/null || true)"
-  if [ -z "$p" ] || [ ! -d "$p" ]; then p="$(node -p "require('path').resolve(process.execPath, '..', '..')")"; fi
-  printf '%s' "$p"
-}
-node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
-
-add_to_path_files() { # $1 = directory to add to PATH for future terminals
+add_to_path_files() { # makes new terminals find commands in $1
   local line="export PATH=\"$1:\$PATH\""
   for f in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
     if [ -f "$f" ] || [ "$f" = "$HOME/.bashrc" ]; then
@@ -78,65 +92,117 @@ add_to_path_files() { # $1 = directory to add to PATH for future terminals
     fi
   done
 }
-
-printf '%sAgent Hub installer%s  (Firebase project: %s)\n' "$B" "$N" "$PROJECT_ID"
-
-# ---------- 1. basic tools ----------
-step "Basic tools (curl, git, tar)"
-missing=()
-for c in curl git tar; do have "$c" || missing+=("$c"); done
-if [ "${#missing[@]}" -gt 0 ]; then
-  note "Installing: ${missing[*]}"
-  pkg_install "${missing[@]}" ca-certificates
-fi
-ok "curl, git and tar are installed"
-
-# ---------- 2. Node.js ----------
-step "Node.js 20 or newer"
-load_nvm
-if [ "$(node_major)" -lt 20 ]; then
-  if have node; then note "Your Node.js is $(node --version), which is too old. Installing a newer one just for you (no sudo)."
-  else note "Installing Node.js just for you (no sudo)."; fi
-  # Recent Node.js builds need libatomic, which minimal systems may lack.
-  libs="$(ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || true)"
-  if [[ "$libs" != *libatomic.so.1* ]]; then
-    note "Installing libatomic, a small system library Node.js needs."
-    case "$PM" in
-      apt) pkg_install libatomic1 ;;
-      dnf) pkg_install libatomic ;;
-    esac
-  fi
-  if [ ! -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" ]; then
-    touch "$HOME/.bashrc" # nvm adds itself here so new terminals find Node
-    curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/$NVM_VERSION/install.sh" | bash
-  fi
-  load_nvm
-  set +eu
-  nvm install --lts && nvm alias default 'lts/*' >/dev/null
-  set -eu
+use_dir() { # add a folder to PATH now and for new terminals
+  [ -d "$1" ] || return 0
+  case ":$PATH:" in *":$1:"*) ;; *) export PATH="$1:$PATH" ;; esac
+  add_to_path_files "$1"
+}
+# After a vendor installer, find its command even if it isn't on PATH yet.
+find_cmd() { # $1 = command name
   hash -r
-fi
-if [ "$(node_major)" -lt 20 ]; then
-  note "Details: node is '$(command -v node || echo missing)'; it says: $(node --version 2>&1 | head -3 || true)"
-  die "Node.js 20+ still isn't available. Close this terminal, open a new one, and run the script again."
-fi
-ok "Node.js $(node --version)"
+  have "$1" && return 0
+  local d
+  for d in "$HOME/.local/bin" "$HOME/bin" "$HOME/.$1/bin" "$HOME/.$1"; do
+    if [ -x "$d/$1" ]; then use_dir "$d"; hash -r; return 0; fi
+  done
+  d="$(find "$HOME" -maxdepth 5 \( -type f -o -type l \) -name "$1" -perm -u+x -not -path '*/node_modules/*' 2>/dev/null | head -1)"
+  if [ -n "$d" ]; then use_dir "$(dirname "$d")"; hash -r; return 0; fi
+  warn "The installer finished, but the '$1' command can't be found."
+  return 1
+}
+fetch_and_run() { # $1 = official installer URL (a shell script)
+  local script
+  script="$(curl -fsSL "$1")" || { warn "Couldn't download $1"; return 1; }
+  [ -n "$script" ] || { warn "$1 was empty"; return 1; }
+  bash -c "$script" </dev/null || return 1
+}
 
-# ---------- 3. Google Cloud CLI ----------
-step "Google Cloud CLI (gcloud)"
-if ! have gcloud; then
-  note "Installing the Google Cloud CLI from Google's official package source."
+load_nvm() {
+  export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+  if [ -s "$NVM_DIR/nvm.sh" ]; then
+    set +u # nvm doesn't support strict mode
+    # shellcheck disable=SC1091
+    . "$NVM_DIR/nvm.sh"
+    set -u
+  fi
+}
+node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
+npm_global_prefix() {
+  local p
+  p="$(npm prefix -g 2>/dev/null || true)"
+  if [ -z "$p" ] || [ ! -d "$p" ]; then p="$(node -p "require('path').resolve(process.execPath, '..', '..')")"; fi
+  printf '%s' "$p"
+}
+ensure_npm_global_writable() {
+  local prefix
+  prefix="$(npm_global_prefix)"
+  if [ ! -w "$prefix" ] || { [ -d "$prefix/lib/node_modules" ] && [ ! -w "$prefix/lib/node_modules" ]; }; then
+    note "Setting npm to install commands in your own folder (~/.local), so no sudo is needed."
+    npm config set prefix "$HOME/.local" || return 1
+    mkdir -p "$HOME/.local/bin"
+    use_dir "$HOME/.local/bin"
+  fi
+}
+npm_bin_on_path() { use_dir "$(npm_global_prefix)/bin"; hash -r; }
+npm_global() { # install/update global npm packages
+  have npm || { warn "Needs Node.js first."; return 1; }
+  ensure_npm_global_writable || return 1
+  npm install -g --no-audit --no-fund --no-update-notifier --loglevel=error "$@" || return 1
+  npm_bin_on_path
+}
+
+# ======================= the tools =======================
+
+t_system() { # git, curl, jq, tar, unzip, python3 + pip
+  local pkgs
+  case "$PM" in
+    apt) pkgs=(git curl jq tar unzip ca-certificates gnupg python3 python3-pip python3-venv libatomic1) ;;
+    dnf) pkgs=(git curl jq tar unzip ca-certificates gnupg2 python3 python3-pip libatomic) ;;
+    *)
+      local c missing=()
+      for c in git curl jq tar python3; do have "$c" || missing+=("$c"); done
+      [ "${#missing[@]}" -eq 0 ] || { warn "Please install: ${missing[*]}"; return 1; }
+      return 0
+      ;;
+  esac
+  pm_update && pm_install "${pkgs[@]}"
+}
+
+t_gh() {
   case "$PM" in
     apt)
-      pkg_install apt-transport-https ca-certificates gnupg
-      curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | $SUDO gpg --dearmor --yes -o /usr/share/keyrings/cloud.google.gpg
-      echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" |
-        $SUDO tee /etc/apt/sources.list.d/google-cloud-sdk.list >/dev/null
-      APT_UPDATED=0
-      pkg_install google-cloud-cli
+      if [ ! -f /etc/apt/sources.list.d/github-cli.list ]; then
+        $SUDO mkdir -p -m 755 /etc/apt/keyrings &&
+          curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | $SUDO tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null &&
+          $SUDO chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg &&
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" |
+          $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null || return 1
+      fi
+      pm_update && pm_install gh
       ;;
     dnf)
-      $SUDO tee /etc/yum.repos.d/google-cloud-sdk.repo >/dev/null <<EOF
+      if [ ! -f /etc/yum.repos.d/gh-cli.repo ]; then
+        curl -fsSL https://cli.github.com/packages/rpm/gh-cli.repo | $SUDO tee /etc/yum.repos.d/gh-cli.repo >/dev/null || return 1
+      fi
+      pm_install gh
+      ;;
+    *) have gh || { warn "Install GitHub CLI from https://cli.github.com"; return 1; } ;;
+  esac
+}
+
+t_gcloud() {
+  case "$PM" in
+    apt)
+      if [ ! -f /etc/apt/sources.list.d/google-cloud-sdk.list ]; then
+        curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | $SUDO gpg --dearmor --yes -o /usr/share/keyrings/cloud.google.gpg &&
+          echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" |
+          $SUDO tee /etc/apt/sources.list.d/google-cloud-sdk.list >/dev/null || return 1
+      fi
+      pm_update && pm_install google-cloud-cli || return 1
+      ;;
+    dnf)
+      if [ ! -f /etc/yum.repos.d/google-cloud-sdk.repo ]; then
+        $SUDO tee /etc/yum.repos.d/google-cloud-sdk.repo >/dev/null <<EOF || return 1
 [google-cloud-cli]
 name=Google Cloud CLI
 baseurl=https://packages.cloud.google.com/yum/repos/cloud-sdk-el9-$(uname -m)
@@ -145,110 +211,129 @@ gpgcheck=1
 repo_gpgcheck=0
 gpgkey=https://packages.cloud.google.com/yum/doc/rpm-package-key.gpg
 EOF
-      pkg_install libxcrypt-compat google-cloud-cli || pkg_install google-cloud-cli
+      fi
+      pm_install libxcrypt-compat 2>/dev/null || true
+      pm_install google-cloud-cli || return 1
       ;;
-    *) die "Please install the Google Cloud CLI yourself (https://cloud.google.com/sdk/docs/install), then run this script again." ;;
+    *) have gcloud || { warn "Install the Google Cloud CLI: https://cloud.google.com/sdk/docs/install"; return 1; } ;;
   esac
   hash -r
-fi
-have gcloud || die "gcloud isn't available. Close this terminal, open a new one, and run the script again."
-ok "Google Cloud CLI installed"
+  have gcloud
+}
 
-# ---------- 4. Agent Hub code ----------
-step "Download Agent Hub into $INSTALL_DIR"
-if [ -d "$INSTALL_DIR/.git" ]; then
-  if git -C "$INSTALL_DIR" pull --ff-only -q 2>/dev/null; then ok "Already downloaded; updated to the latest version"
-  else warn "Already downloaded (couldn't check for updates; that's fine)"; fi
-elif GIT_TERMINAL_PROMPT=0 git clone -q "$REPO_URL" "$INSTALL_DIR" 2>/dev/null; then
-  ok "Downloaded"
-else
-  note "Couldn't download anonymously (is the repository private?). Signing in to GitHub once."
-  if ! have gh; then
-    note "Installing GitHub's sign-in tool (gh)."
-    case "$PM" in
-      apt)
-        $SUDO mkdir -p -m 755 /etc/apt/keyrings
-        curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | $SUDO tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
-        $SUDO chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" |
-          $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null
-        APT_UPDATED=0
-        pkg_install gh
-        ;;
-      dnf) pkg_install gh ;;
-      *) die "Please install GitHub CLI (https://cli.github.com), run 'gh auth login', then run this script again." ;;
-    esac
+t_node() { # Node.js LTS via nvm (just for you, no sudo). A system Node 20+ is kept if nvm isn't used.
+  load_nvm
+  if [ ! -s "$NVM_DIR/nvm.sh" ] && [ "$(node_major)" -ge 20 ]; then
+    note "Using your system's Node.js $(node --version); your system's updates keep it current."
+    return 0
   fi
-  if ! gh auth status >/dev/null 2>&1; then
-    note "Follow the prompts: it shows a one-time code and opens GitHub in your browser."
-    note "(No browser on this computer? Open https://github.com/login/device on your phone or PC and type the code.)"
-    gh auth login --hostname github.com --git-protocol https --web
+  if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+    touch "$HOME/.bashrc"
+    curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/$NVM_VERSION/install.sh" | bash || return 1
+    load_nvm
   fi
-  gh auth setup-git
-  git clone -q "$REPO_URL" "$INSTALL_DIR"
-  ok "Downloaded"
-fi
-
-# ---------- 5. Install the hub command ----------
-step "Install the hub command"
-cd "$INSTALL_DIR"
-npm install --no-audit --no-fund --no-update-notifier --loglevel=error
-prefix="$(npm_global_prefix)"
-if [ ! -w "$prefix" ] || { [ -d "$prefix/lib/node_modules" ] && [ ! -w "$prefix/lib/node_modules" ]; }; then
-  note "Setting npm to install commands in your own folder (~/.local), so no sudo is needed."
-  npm config set prefix "$HOME/.local"
-  add_to_path_files "$HOME/.local/bin"
-  export PATH="$HOME/.local/bin:$PATH"
-fi
-npm install -g . --no-audit --no-fund --no-update-notifier --loglevel=error
-hash -r
-bin_dir="$(npm_global_prefix)/bin"
-if ! have hub && [ -x "$bin_dir/hub" ]; then
-  note "Adding $bin_dir to your PATH so the hub command can be found."
-  add_to_path_files "$bin_dir"
-  export PATH="$bin_dir:$PATH"
+  local rc
+  set +u
+  nvm install --lts --no-progress && nvm alias default 'lts/*' >/dev/null
+  rc=$?
+  set -u
   hash -r
-fi
-have hub || die "The hub command was installed but can't be found. Open a new terminal and run the script again."
-ok "hub is installed ($(command -v hub))"
-
-if [ "$SKIP_LOGIN" = 1 ]; then
-  ok "Stopping before the Google sign-in (AGENT_HUB_SKIP_LOGIN=1)"
-  exit 0
-fi
-
-# ---------- 6. Sign in to Google ----------
-step "Sign in to Google"
-ADC="${GOOGLE_APPLICATION_CREDENTIALS:-${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json}"
-if [ -s "$ADC" ]; then
-  ok "Already signed in"
-else
-  note "Sign in with the SAME Google account that owns the Firebase project, then click Allow."
-  flags=()
-  if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-    flags=(--no-browser)
-    note "This computer has no screen, so gcloud will print a command to run on a computer that has"
-    note "a browser and gcloud (for example your Windows PC), and ask you to paste back what it prints."
+  if [ $rc -ne 0 ] || [ "$(node_major)" -lt 20 ]; then
+    warn "Node.js isn't usable: $(node --version 2>&1 | head -2)"
+    return 1
   fi
-  gcloud auth application-default login ${flags[@]+"${flags[@]}"}
+}
+
+t_uv() {
+  if have uv; then
+    uv self update 2>/dev/null || note "uv was installed another way; its own updater handles it."
+  else
+    curl -LsSf https://astral.sh/uv/install.sh | sh || return 1
+  fi
+  find_cmd uv
+}
+
+t_claude() { fetch_and_run https://claude.ai/install.sh && find_cmd claude; }
+t_codex() { npm_global @openai/codex@latest && find_cmd codex; }
+t_grok() { fetch_and_run https://x.ai/cli/install.sh && find_cmd grok; }
+t_antigravity() { fetch_and_run https://antigravity.google/cli/install.sh && find_cmd agy; }
+t_muse() { fetch_and_run https://dev.meta.ai/install.sh && find_cmd muse; }
+
+t_hub() {
+  have npm || { warn "Needs Node.js first."; return 1; }
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    git -C "$INSTALL_DIR" pull --ff-only -q 2>/dev/null || note "(Couldn't check for Agent Hub updates; using the copy you have.)"
+  else
+    git clone -q "$REPO_URL" "$INSTALL_DIR" || return 1
+  fi
+  (cd "$INSTALL_DIR" && npm install --no-audit --no-fund --no-update-notifier --loglevel=error) || return 1
+  ensure_npm_global_writable || return 1
+  (cd "$INSTALL_DIR" && npm install -g . --no-audit --no-fund --no-update-notifier --loglevel=error) || return 1
+  npm_bin_on_path
+  have hub
+}
+
+t_signin() {
+  have gcloud || { warn "Needs the Google Cloud CLI."; return 1; }
+  have hub || { warn "Needs the hub command."; return 1; }
+  local adc="${GOOGLE_APPLICATION_CREDENTIALS:-${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json}"
+  if [ -s "$adc" ]; then
+    note "Already signed in to Google."
+  else
+    note "Sign in with the SAME Google account that owns the Firebase project, then click Allow."
+    local flags=()
+    if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      flags=(--no-browser)
+      note "No screen here: gcloud prints a command to run on a computer that has a browser and gcloud"
+      note "(for example your Windows PC); then paste back what that prints."
+    fi
+    gcloud auth application-default login ${flags[@]+"${flags[@]}"} || return 1
+  fi
+  if ! grep -qs "\"quota_project_id\": *\"$PROJECT_ID\"" "$adc"; then
+    gcloud auth application-default set-quota-project "$PROJECT_ID" || return 1
+  fi
+  hub init "$PROJECT_ID"
+}
+
+# ======================= run =======================
+
+printf '%sAgent Hub: install or update everything (Linux)%s\n' "$B" "$N"
+note "Firebase project: $PROJECT_ID    Agent Hub folder: $INSTALL_DIR"
+if [ -n "$SUDO" ] && [ "$PM" != none ]; then
+  note "Some steps install system packages, so you'll be asked for your password."
+  sudo -v || { echo "Can't continue without your password for the system packages." >&2; exit 1; }
 fi
-if grep -qs "\"quota_project_id\": *\"$PROJECT_ID\"" "$ADC"; then
-  ok "Project $PROJECT_ID already set"
+
+# System packages first (these use sudo)
+run_tool system t_system "git --version"
+run_tool gh t_gh "gh --version"
+run_tool gcloud t_gcloud "gcloud --version"
+# Everything else installs just for you
+run_tool node t_node "node --version"
+run_tool uv t_uv "uv --version"
+run_tool claude t_claude "claude --version"
+run_tool codex t_codex "codex --version"
+run_tool grok t_grok "grok --version"
+run_tool antigravity t_antigravity "agy --version"
+run_tool muse t_muse "muse --version"
+run_tool hub t_hub "command -v hub"
+if [ "$SKIP_LOGIN" = 1 ]; then record signin skipped "AGENT_HUB_SKIP_LOGIN=1"; else run_tool signin t_signin; fi
+
+# ---------- summary ----------
+section "Summary"
+for r in "${RESULTS[@]}"; do
+  IFS='|' read -r name status detail <<<"$r"
+  case "$status" in OK) col=$G ;; FAILED) col=$R ;; *) col=$Y ;; esac
+  printf '  %-12s %s%-8s%s %s\n' "$name" "$col" "$status" "$N" "$detail"
+done
+echo
+if [ "$FAILED" -gt 0 ]; then
+  warn "$FAILED item(s) failed. Fix what the messages above say, then run this again; it only redoes what's needed."
 else
-  gcloud auth application-default set-quota-project "$PROJECT_ID"
-  ok "Project $PROJECT_ID set"
+  printf '%sAll done.%s\n' "$G$B" "$N"
 fi
-
-# ---------- 7. Connect ----------
-step "Connect to the database"
-trap - ERR
-if ! hub init "$PROJECT_ID"; then
-  die "Couldn't connect. The message above says what to fix; then run the script again."
-fi
-
-printf '\n%sDone! This computer is connected to Agent Hub.%s\n\n' "$G$B" "$N"
-note "Check it's the same database as your other computers (you should see your Test task):"
-note "    hub tasks --done --project test"
-note "Turn it on for a project: open a terminal in the project's folder and run:"
-note "    hub setup-project"
-note "Open a NEW terminal first if 'hub' or 'node' isn't found."
+note "Open a NEW terminal so it finds all the new commands."
+note "Each AI tool asks you to sign in the first time you start it: claude, codex, grok, agy, muse."
+note "To turn the hub on for a project, run this in the project's folder:  hub setup-project"
+if [ "$STRICT" = 1 ] && [ "$FAILED" -gt 0 ]; then exit 1; fi
+exit 0
