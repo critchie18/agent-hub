@@ -1,0 +1,3 @@
+# Always use Linux-style line endings, so npm (which rewrites hub.js that way) and git agree on Windows.
+* text=auto eol=lf
+*.png binary

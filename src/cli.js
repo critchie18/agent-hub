@@ -251,8 +251,21 @@ export async function run(argv, ctx) {
           .toString();
       };
       print('Checking GitHub for a newer hub...');
+      // Differences that are only line endings are discarded; real changes are saved in git's stash.
+      const clearChanges = () => {
+        if (!sh('git', ['status', '--porcelain', '--untracked-files=no']).trim()) return;
+        try {
+          sh('git', ['diff', '--ignore-cr-at-eol', '--quiet']);
+          sh('git', ['checkout', '--', '.']);
+        } catch {
+          sh('git', ['stash', 'push', '-q', '-m', `Changes saved by hub update, ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`]);
+          print(`The hub folder had changes of its own; they're saved, not lost (see: git -C "${ROOT}" stash list).`);
+        }
+      };
       try {
+        clearChanges();
         sh('git', ['pull', '--ff-only', '-q']);
+        clearChanges();
       } catch (e) {
         const msg = `${e.stderr || ''}${e.message || ''}`;
         throw new HubError(

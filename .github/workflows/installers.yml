@@ -152,6 +152,54 @@ jobs:
           if ($out -notmatch 'grok\s+skipped\s+left out') { throw 'grok not left out' }
           exit 0
 
+  windows-hub-folder:
+    name: install.ps1 updates hub in a folder cloned with Windows line endings
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone and install like a user did (Windows line endings); the folder must stay clean
+        shell: powershell
+        run: |
+          git config --global core.autocrlf true
+          git clone -q https://github.com/${{ github.repository }} "$HOME\agent-hub"
+          Push-Location "$HOME\agent-hub"
+          npm install --no-audit --no-fund --loglevel=error
+          npm install -g . --no-audit --no-fund --loglevel=error
+          $st = (git status --porcelain --untracked-files=no | Out-String).Trim()
+          Pop-Location
+          if ($st) { throw "The hub folder looks changed right after installing: $st" }
+          exit 0
+      - name: Go back one version and plant a line-ending-only change in hub.js (what blocked the update)
+        shell: powershell
+        run: |
+          git -C "$HOME\agent-hub" reset -q --hard HEAD~1
+          $f = "$HOME\agent-hub\bin\hub.js"
+          $text = [IO.File]::ReadAllText($f) -replace "`r`n", "`n" -replace "`n", "`r`n"
+          [IO.File]::WriteAllText($f, $text, (New-Object System.Text.UTF8Encoding $false))
+          git -C "$HOME\agent-hub" status --porcelain
+      - name: The installer's hub step updates it anyway
+        shell: powershell
+        env:
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup
+          AGENT_HUB_SKIP_LOGIN: '1'
+          AGENT_HUB_STRICT: '1'
+        run: powershell -ExecutionPolicy Bypass -File .\install.ps1
+      - name: hub is on the latest version, the folder is clean, and new commands work
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          git -C "$HOME\agent-hub" fetch -q origin
+          $head = git -C "$HOME\agent-hub" rev-parse HEAD
+          $latest = git -C "$HOME\agent-hub" rev-parse origin/main
+          if ($head -ne $latest) { throw "hub was not updated: $head vs $latest" }
+          $st = (git -C "$HOME\agent-hub" status --porcelain --untracked-files=no | Out-String).Trim()
+          if ($st) { throw "folder not clean after update: $st" }
+          hub.cmd version
+          $doc = hub.cmd doctor | Out-String
+          if ($doc -notmatch 'Agent Hub doctor') { throw 'hub doctor missing' }
+          exit 0
+
   linux-user:
     name: install.sh on Ubuntu (normal user with sudo)
     runs-on: ubuntu-latest

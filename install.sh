@@ -391,8 +391,7 @@ t_agy_plugins() {
     IFS='|' read -r name url <<<"$entry"
     note "Antigravity plugin $name"
     if agy plugins list </dev/null 2>/dev/null | grep -qiw "$name"; then
-      # Update: use agy's updater if it has one, otherwise reinstall from the latest source.
-      if agy plugins update "$name" </dev/null; then continue; fi
+      # Antigravity has no plugin update command: update = reinstall from the latest source.
       agy plugins uninstall "$name" </dev/null >/dev/null 2>&1 || true
     fi
     agy plugins install "$url" </dev/null || rc=1
@@ -401,10 +400,24 @@ t_agy_plugins() {
 }
 agy_plugins_installed() { agy plugins list </dev/null 2>/dev/null | grep -i conductor | head -1 | tr -s ' '; }
 
+# Changes in the hub folder would block the update. Differences that are only line endings are
+# discarded; real changes are saved in git's stash, not lost.
+clear_hub_folder_changes() {
+  [ -n "$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ] || return 0
+  if git -C "$INSTALL_DIR" diff --ignore-cr-at-eol --quiet; then
+    git -C "$INSTALL_DIR" checkout -- .
+  else
+    git -C "$INSTALL_DIR" stash push -q -m "Changes saved by the Agent Hub installer, $(date '+%Y-%m-%d %H:%M')" &&
+      note "Your hub folder had changes of its own; they're saved, not lost (see: git -C \"$INSTALL_DIR\" stash list)."
+  fi
+}
+
 t_hub() {
   have npm || { warn "Needs Node.js first."; return 1; }
   if [ -d "$INSTALL_DIR/.git" ]; then
+    clear_hub_folder_changes
     git -C "$INSTALL_DIR" pull --ff-only -q 2>/dev/null || note "(Couldn't check for Agent Hub updates; using the copy you have.)"
+    clear_hub_folder_changes
   else
     git clone -q "$REPO_URL" "$INSTALL_DIR" || return 1
   fi

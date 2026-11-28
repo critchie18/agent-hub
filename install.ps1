@@ -397,9 +397,7 @@ function Invoke-AgentHubInstall {
             Write-Note "Antigravity plugin $($pl.Name)"
             $listed = (& $agy plugins list 2>$null) | Out-String
             if ($listed -match ('\b' + [regex]::Escape($pl.Name) + '\b')) {
-                # Update: agy's updater if it has one, otherwise reinstall from the latest source.
-                & $agy plugins update $pl.Name | Out-Host
-                if ($LASTEXITCODE -eq 0) { continue }
+                # Antigravity has no plugin update command: update = reinstall from the latest source.
                 & $agy plugins uninstall $pl.Name 2>$null | Out-Host
             }
             & $agy plugins install $pl.Url | Out-Host
@@ -413,8 +411,24 @@ function Invoke-AgentHubInstall {
         $git = Get-Program 'git'
         if (-not $git) { Write-Warn 'Needs Git first.'; return $false }
         if (Test-Path (Join-Path $InstallDir '.git')) {
+            # Changes in the hub folder would block the update. Differences that are only line
+            # endings (Windows vs Linux style) are discarded; real changes are saved in git's stash.
+            function Clear-HubFolderChanges {
+                $dirty = ((& $git -C $InstallDir status --porcelain --untracked-files=no) | Out-String).Trim()
+                if (-not $dirty) { return }
+                & $git -C $InstallDir diff --ignore-cr-at-eol --quiet
+                if ($LASTEXITCODE -eq 0) {
+                    & $git -C $InstallDir checkout -- . | Out-Host
+                } else {
+                    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
+                    & $git -C $InstallDir stash push -m "Changes saved by the Agent Hub installer, $stamp" | Out-Host
+                    Write-Note "Your hub folder had changes of its own; they're saved, not lost (see: git -C `"$InstallDir`" stash list)."
+                }
+            }
+            Clear-HubFolderChanges
             & $git -C $InstallDir pull --ff-only -q | Out-Host
             if ($LASTEXITCODE -ne 0) { Write-Note "(Couldn't check for Agent Hub updates; using the copy you have.)" }
+            Clear-HubFolderChanges
         } else {
             & $git clone -q $RepoUrl $InstallDir | Out-Host
             if ($LASTEXITCODE -ne 0) { return $false }
