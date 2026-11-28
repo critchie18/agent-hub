@@ -220,7 +220,8 @@ test('phases: forward, skip, back; roles and history logged; review-by-same-AI w
   await h.addTaskNote({ taskId: t.id, agent: 'grok', role: 'reviewer', note: 'looks good' });
   await h.claim({ agent: 'grok', project: 'app', taskId: t.id });
   r = await h.setPhase({ taskId: t.id, phase: 'deploy', agent: 'grok', keep: true });
-  assert.deepEqual(r.warnings, [], 'different AIs developed and reviewed it');
+  assert.equal(r.warnings.length, 1, 'different AIs developed and reviewed it: no same-AI warning');
+  assert.match(r.warnings[0], /dev work wasn't reviewed by another AI/, 'but no verdict was recorded');
   assert.deepEqual([r.status, r.claimedBy, r.claimedRole], ['claimed', 'grok', 'deployer'], '--keep: grok carries on, now as deployer');
   const done = await h.done({ taskId: t.id, agent: 'grok', summary: 'shipped' });
   assert.deepEqual([done.phase, done.status], ['done', 'done']);
@@ -462,4 +463,93 @@ test('GitHub issues: tasks become issues, changes are posted, and GitHub closes,
   assert.match(await cli('github', 'unlink'), /no longer linked/);
   await cli('task', 'note', t3.id, 'after unlink', '--agent', 'claude');
   assert.equal(gh.calls.length, calls, 'unlinked: GitHub is left alone');
+});
+
+test('reviews: a different AI reviews; gates hold a task until it passes; changes and fail go back to the author', { skip }, async () => {
+  const h = hub();
+  const t = await h.addTask({ title: 'Password reset', project: 'app', phase: 'spec' });
+  await h.claim({ agent: 'claude', project: 'app', taskId: t.id });
+
+  // Gates off: moving on without a review is allowed, with a warning.
+  let m = await h.setPhase({ taskId: t.id, phase: 'design', agent: 'claude' });
+  assert.equal(m.phase, 'design');
+  assert.match(m.warnings.join(), /spec work wasn't reviewed/);
+  await h.setPhase({ taskId: t.id, phase: 'spec', agent: 'claude', note: 'back for a proper review' });
+
+  // Gates on: the task waits for a reviewer instead of moving.
+  await h.setGates('app', true);
+  await h.claim({ agent: 'claude', project: 'app', taskId: t.id });
+  m = await h.setPhase({ taskId: t.id, phase: 'design', agent: 'claude', note: 'spec ready' });
+  assert.equal(m.waitingReview, true);
+  let cur = await h.getTask(t.id);
+  assert.equal(cur.phase, 'spec');
+  assert.deepEqual([cur.review.phase, cur.review.next, cur.review.author, cur.status], ['spec', 'design', 'claude', 'todo']);
+
+  // The author isn't handed its own review; another AI is, as reviewer, without becoming the spec's author.
+  assert.equal(await h.claim({ agent: 'claude', project: 'app' }), null);
+  const r = await h.claim({ agent: 'codex', project: 'app' });
+  assert.equal(r.id, t.id);
+  assert.equal(r.claimedRole, 'reviewer');
+  assert.equal((await h.getTask(t.id)).workedBy.spec, 'claude');
+  await assert.rejects(h.review({ taskId: t.id, agent: 'claude', verdict: 'pass' }), /claude did the spec work .* a different AI should review it/s);
+  await assert.rejects(h.review({ taskId: t.id, agent: 'codex', verdict: 'fail' }), /Say what must change/);
+
+  // FAIL: back to its author in the same phase, who is offered it first; it needs another review.
+  let v = await h.review({ taskId: t.id, agent: 'codex', verdict: 'fail', note: 'No expiry time for the link' });
+  assert.deepEqual([v.phase, v.status, v.returnedTo, v.review], ['spec', 'todo', 'claude', null]);
+  const other = await h.addTask({ title: 'Something else', project: 'app', priority: 1 });
+  assert.equal((await h.claim({ agent: 'claude', project: 'app' })).id, t.id, 'returned work comes back to its author first');
+  m = await h.setPhase({ taskId: t.id, phase: 'design', agent: 'claude', note: 'added expiry' });
+  assert.equal(m.waitingReview, true, 'after a fail, another review is needed');
+
+  // PASS: it moves on to the phase that was asked for, by itself.
+  await h.claim({ agent: 'grok', project: 'app', taskId: t.id });
+  v = await h.review({ taskId: t.id, agent: 'grok', verdict: 'pass' });
+  assert.equal(v.movedTo, 'design');
+  cur = await h.getTask(t.id);
+  assert.deepEqual([cur.phase, cur.reviews.spec.verdict, cur.reviews.spec.by, cur.workedBy.spec], ['design', 'pass', 'grok', 'claude']);
+
+  // Skipping design and dev work is fine (only the phase being left is checked); dev -> review needs no gate.
+  await h.claim({ agent: 'claude', project: 'app', taskId: t.id });
+  m = await h.setPhase({ taskId: t.id, phase: 'dev', agent: 'claude', force: true });
+  assert.match(m.warnings.join(), /without a review of the design work \(--force\)/);
+  await h.claim({ agent: 'claude', project: 'app', taskId: t.id });
+  m = await h.setPhase({ taskId: t.id, phase: 'review', agent: 'claude' });
+  assert.equal(m.phase, 'review');
+  // Code review: the developer isn't given it.
+  assert.notEqual((await h.claim({ agent: 'claude', project: 'app' }))?.id, t.id);
+  await h.release({ taskId: other.id, agent: 'claude' });
+  await h.claim({ agent: 'codex', project: 'app', taskId: t.id });
+  // PASS WITH CHANGES in code review: back to dev for the developer, then on without a second review.
+  v = await h.review({ taskId: t.id, agent: 'codex', verdict: 'changes', note: 'rename resetToken' });
+  assert.deepEqual([v.movedTo, v.returnedTo], ['dev', 'claude']);
+  await h.claim({ agent: 'claude', project: 'app', taskId: t.id });
+  m = await h.setPhase({ taskId: t.id, phase: 'deploy', agent: 'claude', note: 'renamed' });
+  assert.equal(m.phase, 'deploy');
+  assert.equal(m.warnings.length, 0);
+  // Going back to dev means new work: it needs a fresh review.
+  m = await h.setPhase({ taskId: t.id, phase: 'dev', agent: 'claude' });
+  assert.equal(m.reviews.dev, undefined);
+
+  const hist = await h.taskEvents(t.id);
+  assert.deepEqual(hist.filter((e) => e.action === 'review').map((e) => `${e.agent}:${e.from}:${e.verdict}`), ['codex:spec:fail', 'grok:spec:pass', 'codex:dev:changes']);
+  assert.equal(hist.filter((e) => e.action === 'review-requested').length, 2);
+
+  // The cli shows the reviewer what to do.
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now };
+  await h.done({ taskId: other.id, agent: 'claude' });
+  const t2 = await h.addTask({ title: 'Runbook for reset', project: 'app', phase: 'runbook', priority: 1 });
+  await h.claim({ agent: 'claude', project: 'app', taskId: t2.id });
+  await run(['task', 'phase', t2.id, 'deploy', '--agent', 'claude', '--project', 'app'], ctx);
+  assert.match(out.join('\n'), /waiting for another AI to review the runbook work/);
+  out.length = 0;
+  await run(['start', '--agent', 'muse', '--project', 'app'], ctx);
+  assert.match(out.join('\n'), /You are reviewing the runbook work, done by claude[\s\S]*hub task review APP-0003 pass\|changes\|fail --agent muse/);
+  out.length = 0;
+  await run(['task', 'review', t2.id, 'pass', '--agent', 'muse', '--project', 'app'], ctx);
+  assert.match(out.join('\n'), /Review of APP-0003's runbook work: PASS\.\nIt moved on to deploy\./);
+  out.length = 0;
+  await run(['task', 'gates', '--project', 'app'], ctx);
+  assert.match(out.join('\n'), /Review gates for "app" are ON/);
 });

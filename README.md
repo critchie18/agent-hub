@@ -206,9 +206,9 @@ network_access = true
 
 **Tasks** get readable IDs like `AH-0042` (a short code for the project, then a number) and move through phases:
 
-`planning → spec → dev → review → runbook → deploy → done` (or `cancelled`)
+`planning → spec → design → dev → review → runbook → deploy → done` (or `cancelled`)
 
-Tasks can skip phases or go back (for example, a review sends it back to dev). Every change is logged with **which AI** did it, **in what role** (planner, spec-writer, developer, reviewer, runbook-writer, deployer) and when. When an AI finishes its phase it moves the task on, and the task goes back in the queue for whichever AI takes the next step; `hub` points out when the same AI reviewed its own work.
+Tasks can skip phases or go back (for example, a review sends it back to dev). Every change is logged with **which AI** did it, **in what role** (planner, spec-writer, designer, developer, reviewer, runbook-writer, deployer) and when. When an AI finishes its phase it moves the task on, and the task goes back in the queue for whichever AI takes the next step; `hub` points out when the same AI reviewed its own work.
 
 ```bash
 hub task new "Add password reset" --details "Email link, 1 hour expiry" --priority 1
@@ -217,6 +217,20 @@ hub task show AH-0001                            # details, links, full history
 hub task phase AH-0001 review --agent claude --note "ready for review"
 hub task link AH-0001 pr https://github.com/you/app/pull/12
 ```
+
+**Reviews.** Spec, design, dev and runbook work is checked by a *different* AI before the task moves on (an AI can't review its own work, and isn't handed it to review). The reviewer gives a verdict:
+
+- `pass`: accepted. A task waiting for review moves on by itself.
+- `changes` (pass with changes): it goes back to its author to make the listed changes, then it moves on without a second review.
+- `fail`: it goes back to its author to redo, and needs another review.
+
+```bash
+hub task review AH-0001 pass --agent codex
+hub task review AH-0001 fail --agent codex --note "The link never expires"
+hub task gates on        # this project: a task can't move on until its work passes a review
+```
+
+With gates **off** (the default), moving on without a review just gives a warning. With gates **on**, moving a task on puts it in the queue for a reviewer, and it moves on once the review passes. In a code review (the `review` phase), `changes` or `fail` sends the task back to dev. The author's notes, the verdicts and who gave them are all in the task's history.
 
 **The knowledge base** is shared memory for every AI. Entries have a type (`decision`, `fact`, `howto`, `gotcha`, `runbook`, `reference`, `note`), belong to a project or to all projects (`--global`), can point at tasks, and keep their old versions when edited. Every time an AI starts (`hub start`) it's shown the project's key decisions and gotchas.
 

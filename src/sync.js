@@ -20,7 +20,7 @@ import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE } from './github.
 const CLOSED = ['done', 'cancelled'];
 const toMs = (d) => toDate(d)?.getTime() ?? 0;
 const OVERLAP_MS = 5 * 60e3; // re-read a few minutes back, in case computers' clocks differ
-const POSTED_ACTIONS = new Set(['created', 'phase', 'note', 'link', 'review', 'handoff', 'done', 'took-over', 'released']);
+const POSTED_ACTIONS = new Set(['created', 'phase', 'note', 'link', 'review', 'review-requested', 'handoff', 'done', 'took-over', 'released']);
 
 function issueTitle(t) {
   return `${t.id}: ${t.title}`;
@@ -38,7 +38,7 @@ function issueBody(t) {
 }
 
 function labelsFor(t) {
-  return ['agent-hub', PHASE_LABEL(phaseOf(t)), `P${t.priority ?? 2}`];
+  return ['agent-hub', PHASE_LABEL(phaseOf(t)), `P${t.priority ?? 2}`, ...(t.review ? ['needs review'] : [])];
 }
 
 function describe(e) {
@@ -47,7 +47,8 @@ function describe(e) {
   switch (e.action) {
     case 'created': return `${who} created this task (phase \`${e.to}\`)`;
     case 'phase': return `${who} moved it \`${e.from}\` → \`${e.to}\`${note}`;
-    case 'review': return `${who} reviewed \`${e.from}\`: **${String(e.verdict || '').toUpperCase()}**${note}`;
+    case 'review': return `${who} reviewed the \`${e.from}\` work: **${{ pass: 'PASS', changes: 'PASS WITH CHANGES', fail: 'FAIL' }[e.verdict] || String(e.verdict || '').toUpperCase()}**${note}`;
+    case 'review-requested': return `${who} asked for a review of the \`${e.from}\` work (then \`${e.to}\`)${note}`;
     case 'done': return `${who} finished it${note}`;
     case 'handoff': return `${who} handed it off${note}`;
     case 'took-over': return `${who} took it over${note}`;

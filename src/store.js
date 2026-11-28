@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { FieldPath } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { HubError } from './errors.js';
 import { toDate } from './time.js';
 
@@ -14,12 +14,38 @@ export const COLLECTIONS = {
 };
 
 /** A task's life cycle. Tasks can skip phases and go back; every move is logged. */
-export const PHASES = ['planning', 'spec', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
+export const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
 /** The role an AI plays while working on a task in each phase (can be overridden with --role). */
 export const PHASE_ROLES = {
-  planning: 'planner', spec: 'spec-writer', dev: 'developer', review: 'reviewer',
+  planning: 'planner', spec: 'spec-writer', design: 'designer', dev: 'developer', review: 'reviewer',
   runbook: 'runbook-writer', deploy: 'deployer', done: 'closer', cancelled: 'closer',
 };
+/** Review verdicts: pass; pass with changes (fix these, no second review needed); fail (redo, then review again). */
+export const VERDICTS = ['pass', 'changes', 'fail'];
+/** Phases whose work another AI reviews before the task moves on (dev is reviewed in the review phase). */
+export const GATED = ['spec', 'design', 'dev', 'runbook'];
+const CLOSED_PHASES = ['done', 'cancelled'];
+
+/** The work a review in this phase looks at: in the review phase, that's the dev work. */
+export function reviewedPhase(phase) {
+  return phase === 'review' ? 'dev' : phase;
+}
+
+/**
+ * The phase whose review is missing if the task moves to `to`, or null if the move is fine.
+ * Going back, cancelling, or moving dev -> review never needs a review first.
+ */
+export function gateFor(task, to) {
+  const from = phaseOf(task);
+  if (CLOSED_PHASES.includes(from) || to === 'cancelled' || to === from) return null;
+  if (PHASES.indexOf(to) < PHASES.indexOf(from)) return null;
+  const work = reviewedPhase(from);
+  if (!GATED.includes(work)) return null;
+  if (work === 'dev' && from === 'dev' && to === 'review') return null;
+  const r = task.reviews?.[work];
+  return r && (r.verdict === 'pass' || r.verdict === 'changes') ? null : work;
+}
+
 /** Kinds of knowledge-base entries. */
 export const NOTE_TYPES = ['note', 'decision', 'fact', 'howto', 'gotcha', 'runbook', 'reference'];
 
@@ -223,9 +249,12 @@ export class Hub {
   /**
    * Moves a task to any phase (forward, back, or skipping some). The task is handed back
    * (unclaimed) so the right AI can pick up the next phase, unless keep is true.
-   * Returns the task plus warnings (e.g. the same AI reviewed its own work).
+   * Review gates: moving on from spec/design/dev/runbook work that no other AI has reviewed
+   * gives a warning; with the project's gates on, the task instead waits for a review and
+   * moves on by itself once it passes (force skips the gate).
+   * Returns the task plus from, warnings, and waitingReview when it's waiting.
    */
-  async setPhase({ taskId, phase, agent, role = null, note = '', keep = false }) {
+  async setPhase({ taskId, phase, agent, role = null, note = '', keep = false, force = false, byReviewer = false, keepReview = false }) {
     agent = normalizeName(agent, 'agent name');
     phase = checkPhase(phase);
     const now = this.now();
@@ -234,22 +263,111 @@ export class Hub {
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
       const task = fromDoc(snap);
+      const proj = await tx.get(this.col('projects').doc(task.project));
+      const gatesOn = Boolean(proj.exists && proj.data().gates);
       const from = phaseOf(task);
-      const workedBy = { ...(task.workedBy || {}) };
-      if (from !== phase && !['done', 'cancelled'].includes(from)) workedBy[from] = agent;
       const warnings = [];
+      const gate = gateFor(task, phase);
+      if (gate && gatesOn && !force) {
+        const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
+        const review = { phase: gate, next: phase, author, requestedBy: agent, at: now, note: String(note || '') };
+        const update = { review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, [`workedBy.${from}`]: task.workedBy?.[from] || agent };
+        tx.update(ref, update);
+        this.logEvent(ref, { agent, role: role || PHASE_ROLES[from] || null, action: 'review-requested', from: gate, to: phase, note: String(note || '') }, tx);
+        const { [`workedBy.${from}`]: _w, ...plain } = update;
+        return { ...task, ...plain, from, warnings, waitingReview: true };
+      }
+      if (gate) {
+        warnings.push(
+          gatesOn
+            ? `Moved on without a review of the ${gate} work (--force).`
+            : `The ${gate} work wasn't reviewed by another AI. Before moving on, another AI can check it:  hub task review ${task.id} pass|changes|fail --agent <name>`
+        );
+      }
+      const workedBy = { ...(task.workedBy || {}) };
+      if (from !== phase && !CLOSED_PHASES.includes(from) && (!byReviewer || from === 'review')) workedBy[from] = agent;
       if (from === 'review' && workedBy.review && workedBy.dev && workedBy.review === workedBy.dev) {
         warnings.push(`The review was done by the same AI that developed it (${workedBy.dev}). A review by a different AI catches more.`);
       }
-      const closed = ['done', 'cancelled'].includes(phase);
-      const update = { phase, workedBy, updatedAt: now };
+      const closed = CLOSED_PHASES.includes(phase);
+      const update = { phase, workedBy, updatedAt: now, review: null };
+      // Coming back to a phase means its work changes, so it needs a fresh review.
+      if (from !== phase && GATED.includes(phase) && task.reviews?.[phase] && !keepReview) update[`reviews.${phase}`] = FieldValue.delete();
       if (closed) Object.assign(update, { status: 'done', doneBy: agent, doneAt: now, claimedBy: null, claimedAt: null, claimedRole: null });
       else if (keep && task.status === 'claimed' && task.claimedBy === agent) Object.assign(update, { claimedRole: role || PHASE_ROLES[phase] });
       else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
-      this.logEvent(ref, { agent, role: role || PHASE_ROLES[from] || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
-      return { ...task, ...update, from, warnings };
+      this.logEvent(ref, { agent, role: role || (byReviewer ? 'reviewer' : PHASE_ROLES[from]) || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
+      const { [`reviews.${phase}`]: _r, ...plain } = update;
+      const reviews = { ...(task.reviews || {}) };
+      if (`reviews.${phase}` in update) delete reviews[phase];
+      return { ...task, ...plain, reviews, from, warnings };
     });
+  }
+
+  /**
+   * Another AI's verdict on the task's current work (in the review phase: the dev work).
+   *   pass:    the work is accepted; a task waiting for review moves on (or to `then`).
+   *   changes: accepted once the listed changes are made; it goes back to its author, who
+   *            makes them and moves on without a second review.
+   *   fail:    it goes back to its author to redo, and needs another review.
+   */
+  async review({ taskId, agent, verdict, note = '', then = null, force = false }) {
+    agent = normalizeName(agent, 'agent name');
+    verdict = String(verdict || '').trim().toLowerCase();
+    if (verdict === 'pass-with-changes') verdict = 'changes';
+    if (!VERDICTS.includes(verdict)) throw new HubError(`The verdict is pass, changes (pass with changes) or fail, e.g. hub task review AH-0042 pass --agent ${agent}`);
+    note = String(note || '').trim();
+    if (verdict !== 'pass' && !note) throw new HubError(`Say what must change: --note "..." (the author sees it when it picks the task up).`);
+    if (then) then = checkPhase(then);
+    const now = this.now();
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    const r = await this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      const phase = phaseOf(task);
+      if (CLOSED_PHASES.includes(phase)) throw new HubError(`Task ${task.id} is already ${phase}.`);
+      const pending = task.review || null;
+      const work = pending?.phase || reviewedPhase(phase);
+      const author = pending?.author || task.workedBy?.[work] || null;
+      const warnings = [];
+      if (author === agent) {
+        if (!force) {
+          throw new HubError(
+            `${agent} did the ${work} work on ${task.id}, so a different AI should review it (it catches more).\n` +
+              'If no other AI is available, add --force.'
+          );
+        }
+        warnings.push(`${agent} reviewed its own ${work} work (--force).`);
+      }
+      const entry = { verdict, by: agent, at: now, note, author };
+      const lastReview = { ...entry, phase: work };
+      const update = { [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null };
+      // The author picks it up again unless it passed.
+      if (verdict !== 'pass') Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, returnedTo: author });
+      tx.update(ref, update);
+      this.logEvent(ref, { agent, role: 'reviewer', action: 'review', from: work, verdict, note }, tx);
+      return { task, pending, work, phase, warnings };
+    });
+    const { task, pending, work, phase, warnings } = r;
+    let moved = null;
+    if (verdict === 'pass') {
+      const to = pending?.next || then;
+      if (to && to !== phase) moved = await this.setPhase({ taskId: task.id, phase: to, agent, role: 'reviewer', note: 'review passed', byReviewer: true });
+    } else if (phase !== work) {
+      // e.g. a code review (review phase) that isn't a pass sends the task back to dev.
+      moved = await this.setPhase({ taskId: task.id, phase: work, agent, role: 'reviewer', note: `review: ${verdict}`, byReviewer: true, keepReview: verdict === 'changes' });
+    }
+    const t = await this.getTask(task.id);
+    return { ...t, verdict, reviewed: work, movedTo: moved ? moved.phase : null, warnings: [...warnings, ...(moved?.warnings || [])] };
+  }
+
+  /** Turns a project's review gates on or off. */
+  async setGates(project, on) {
+    project = normalizeName(project, 'project');
+    await this.col('projects').doc(project).set({ name: project, gates: Boolean(on), updatedAt: this.now() }, { merge: true });
+    return Boolean(on);
   }
 
   async addTaskNote({ taskId, agent, role = null, note }) {
@@ -312,7 +430,12 @@ export class Hub {
     const inScope = project ? tasks.filter((t) => t.project === project) : tasks;
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
-    const available = inScope.filter((t) => t.status === 'todo' || this.isStale(t, now)).sort(compareTasks);
+    const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
+    const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !ownWork(t)).sort((a, b) => {
+      const ra = a.returnedTo === agent ? 0 : 1;
+      const rb = b.returnedTo === agent ? 0 : 1;
+      return ra - rb || compareTasks(a, b);
+    });
     return available[0] || null;
   }
 
@@ -348,15 +471,17 @@ export class Hub {
       const resumed = task.status === 'claimed' && task.claimedBy === agent;
       const tookOverFrom = task.status === 'claimed' && task.claimedBy !== agent ? task.claimedBy : null;
       const phase = phaseOf(task);
-      const asRole = role || (resumed && task.claimedRole) || PHASE_ROLES[phase];
+      const reviewing = Boolean(task.review);
+      const asRole = role || (resumed && task.claimedRole) || (reviewing ? 'reviewer' : PHASE_ROLES[phase]);
       const update = resumed
         ? { updatedAt: now, claimedRole: asRole }
-        : { status: 'claimed', claimedBy: agent, claimedAt: now, claimedRole: asRole, updatedAt: now, [`workedBy.${phase}`]: agent };
+        : { status: 'claimed', claimedBy: agent, claimedAt: now, claimedRole: asRole, updatedAt: now, ...(reviewing ? {} : { [`workedBy.${phase}`]: agent }) };
+      if (!resumed && task.returnedTo === agent) update.returnedTo = null;
       tx.update(ref, update);
       if (!resumed) {
         this.logEvent(ref, { agent, role: asRole, action: tookOverFrom ? 'took-over' : 'claimed', note: tookOverFrom ? `from ${tookOverFrom}` : '' }, tx);
       }
-      const workedBy = { ...(task.workedBy || {}), ...(resumed ? {} : { [phase]: agent }) };
+      const workedBy = { ...(task.workedBy || {}), ...(resumed || reviewing ? {} : { [phase]: agent }) };
       const { [`workedBy.${phase}`]: _drop, ...plain } = update;
       return { ...task, ...plain, workedBy, phase, resumed, tookOverFrom };
     });

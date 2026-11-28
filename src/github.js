@@ -18,6 +18,7 @@ export const LABELS = [
   { name: 'P2', color: 'fbca04', description: 'Agent Hub priority: normal' },
   { name: 'P3', color: 'c2e0c6', description: 'Agent Hub priority: low' },
   { name: 'agent-hub', color: '5319e7', description: 'Tracked as an Agent Hub task' },
+  { name: 'needs review', color: 'e99695', description: 'Agent Hub: waiting for a review by another AI' },
 ];
 
 /** Hidden markers: the authoritative link between an issue (or comment) and the hub. */

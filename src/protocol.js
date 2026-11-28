@@ -23,8 +23,9 @@ Several AI tools take turns on this work, because each one has usage limits. The
 3. Read the last handoff before changing anything. If \`hub start\` says another agent claimed a task here in the last few hours, ask the user before touching the same files.
 
 ### Tasks have phases, and you have a role
-- Phases: planning -> spec -> dev -> review -> runbook -> deploy -> done (or cancelled). Tasks can skip phases or go back (for example, review sends it back to dev).
-- Your role follows the phase: planner, spec-writer, developer, reviewer, runbook-writer, deployer. Do that job only (a reviewer reviews and reports; it doesn't rewrite the code).
+- Phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done (or cancelled). Tasks can skip phases or go back (for example, review sends it back to dev).
+- Your role follows the phase: planner, spec-writer, designer, developer, reviewer, runbook-writer, deployer. Do that job only (a reviewer reviews and reports; it doesn't rewrite the code).
+- Reviews: spec, design, dev and runbook work is checked by a *different* AI before the task moves on: \`hub task review <id> pass|changes|fail --agent ${name} --note "..."\` (changes = pass once these changes are made; fail = redo and review again). If the project's review gates are on, moving a task on puts it in the queue for a reviewer, and it moves on by itself once the review passes. If \`hub start\` gives you a review, check the work and give a verdict; don't redo it. If it gives you back your own work with review notes, make those changes first.
 - New work: \`hub task new "title" --details "..." --phase planning\` gives it an ID like AH-0042.
 - Log what matters as you go: \`hub task note <id> "what you found or decided" --agent ${name}\`.
 - Attach what you produce: \`hub task link <id> spec docs/specs/AH-0042.md\`, \`hub task link <id> pr <url>\`, \`... runbook ...\`.

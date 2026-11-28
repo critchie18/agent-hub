@@ -34,7 +34,7 @@ Start and stop (what agents run):
   hub done <task-id> --agent <name> --summary "..."
   hub handoff --agent <name> --summary "what I did" --next "next step"
 
-Tasks (IDs like AH-0042; phases: planning -> spec -> dev -> review -> runbook -> deploy -> done, or cancelled;
+Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done, or cancelled;
        tasks can skip phases or go back, and every change is logged with who and in what role):
   hub task new "title" [--details "..."] [--priority 1|2|3] [--phase planning]   (also: hub add)
   hub task board [--all]                       tasks by phase
@@ -45,7 +45,16 @@ Tasks (IDs like AH-0042; phases: planning -> spec -> dev -> review -> runbook ->
   hub tasks [--done] [--all]                   the to-do list
   hub claim [task-id] --agent <name> [--role <role>] [--force]
   hub release <task-id> --agent <name>
-  Roles by phase: planning=planner, spec=spec-writer, dev=developer, review=reviewer, runbook=runbook-writer, deploy=deployer
+  Roles by phase: planning=planner, spec=spec-writer, design=designer, dev=developer, review=reviewer,
+                  runbook=runbook-writer, deploy=deployer
+
+Reviews (a different AI checks spec, design, dev and runbook work before the task moves on):
+  hub task review <id> pass|changes|fail --agent <name> [--note "what must change"] [--then <phase>] [--force]
+                                               pass: accepted (a task waiting for review moves on by itself)
+                                               changes: back to its author to make the changes, then it moves on
+                                               fail: back to its author to redo, then another review
+  hub task gates on|off                        on: a task can't move on until its work passes a review
+                                               (it waits, and moves on once passed); off: just a warning
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
@@ -137,6 +146,8 @@ const OPTIONS = {
   to: { type: 'string' },
   'no-import': { type: 'boolean' },
   'no-github': { type: 'boolean' },
+  verdict: { type: 'string' },
+  then: { type: 'string' },
 };
 
 const list = (s) =>
@@ -160,6 +171,10 @@ export function fmtTask(t, now) {
     s += t.stale || t.isStale ? '; looks abandoned, any agent may take it)' : ')';
   } else if (t.status === 'done') {
     s += `  (${t.phase === 'cancelled' ? 'cancelled' : 'done'} by ${t.doneBy} ${relTime(t.doneAt, now)})`;
+  } else if (t.review) {
+    s += `  (waiting for a review of the ${t.review.phase} work by an AI other than ${t.review.author})`;
+  } else if (t.returnedTo) {
+    s += `  (back with ${t.returnedTo}: review said ${t.lastReview?.verdict === 'fail' ? 'FAIL' : 'make changes'})`;
   } else if (t.lastHandoff) {
     s += `  (half done; ${t.lastHandoff.agent} handed it back ${relTime(t.lastHandoff.at, now)})`;
   }
@@ -167,7 +182,8 @@ export function fmtTask(t, now) {
 }
 
 function fmtEvent(e, now) {
-  const what = e.action === 'phase' ? `${e.from} -> ${e.to}` : e.action === 'created' ? `created (${e.to})` : e.action;
+  const what = e.action === 'phase' ? `${e.from} -> ${e.to}` : e.action === 'created' ? `created (${e.to})`
+    : e.action === 'review' ? `review of ${e.from}: ${String(e.verdict).toUpperCase()}` : e.action === 'review-requested' ? `asked for a review of ${e.from} (then ${e.to})` : e.action;
   return `  ${relTime(e.at, now).padEnd(10)} ${String(e.agent || '').padEnd(12)} ${String(e.role || '').padEnd(15)} ${what}${e.note ? `: ${e.note}` : ''}`;
 }
 
@@ -178,6 +194,8 @@ async function showTask(h, id, now) {
   if (t.details) lines.push('', t.details);
   const links = Object.entries(t.links || {});
   if (links.length) lines.push('', 'Links:', ...links.map(([k, v]) => `  ${k}: ${v}`));
+  const reviews = Object.entries(t.reviews || {});
+  if (reviews.length) lines.push('', 'Reviews:', ...reviews.map(([ph, r]) => `  ${ph}: ${String(r.verdict).toUpperCase()} by ${r.by}${r.note ? ` - ${r.note}` : ''}`));
   if (t.lastHandoff) lines.push('', 'Last handoff:', indent(fmtHandoff(t.lastHandoff, now), '  '));
   if (t.summary) lines.push('', `Done summary: ${t.summary}`);
   if (events.length) lines.push('', 'History (when, who, role, what):', ...events.map((e) => fmtEvent(e, now)));
@@ -539,12 +557,21 @@ export async function run(argv, ctx) {
         lines.push(`  ${t.id}  ${t.title}`);
         lines.push(`  Phase: ${t.phase}   Your role: ${t.claimedRole}`);
         if (t.details) lines.push(indent(t.details));
+        if (t.review) {
+          lines.push('', `You are reviewing the ${t.review.phase} work, done by ${t.review.author}${t.review.note ? ` ("${t.review.note}")` : ''}. Check it; don't redo it.`);
+          lines.push(`Then:  hub task review ${t.id} pass|changes|fail --agent ${r.agent} --note "what must change"`);
+          lines.push(`(pass moves it on to ${t.review.next}; changes or fail send it back to ${t.review.author}.)`);
+        } else if (t.lastReview && t.lastReview.verdict !== 'pass' && t.lastReview.phase === t.phase) {
+          lines.push('', `Review by ${t.lastReview.by}: ${t.lastReview.verdict === 'fail' ? 'FAIL, redo this and ask for another review' : 'PASS WITH CHANGES, make these changes, then move on'}:`);
+          lines.push(indent(t.lastReview.note));
+        }
         if (t.lastHandoff) {
           lines.push('', `Where it was left (${t.lastHandoff.agent}, ${relTime(t.lastHandoff.at, now)}):`);
           lines.push(`  Did:  ${t.lastHandoff.summary}`);
           if (t.lastHandoff.next) lines.push(`  Next: ${t.lastHandoff.next}`);
         }
-        lines.push('', `When this phase is finished: hub task phase ${t.id} <next phase> --agent ${r.agent} --note "..."`);
+        if (t.phase === 'review' && !t.review) lines.push('', `You are reviewing the dev work. When done:  hub task review ${t.id} pass|changes|fail --agent ${r.agent} --note "..." [--then <phase>]`);
+        if (!t.review) lines.push('', `When this phase is finished: hub task phase ${t.id} <next phase> --agent ${r.agent} --note "..."`);
         lines.push(`When the whole task is finished: hub done ${t.id} --agent ${r.agent} --summary "..."`);
         lines.push(`If you must stop first: hub handoff --agent ${r.agent} --summary "..." --next "..."`);
       } else {
@@ -591,7 +618,11 @@ export async function run(argv, ctx) {
         const agent = requireAgent(values);
         const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
         const phase = needArg(rest[1], `hub task phase ${id} review --agent ${agent}   (phases: ${PHASES.join(', ')})`);
-        const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep });
+        const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep, force: values.force });
+        if (t.waitingReview) {
+          return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
+            `It moves to ${t.review.next} by itself once the review passes. It's back in the queue for a reviewer; you can take other work.`, t.id);
+        }
         const lines = [`${t.id}: ${t.from} -> ${t.phase}${t.status === 'claimed' ? ` (still yours, as ${t.claimedRole})` : t.status === 'todo' ? ' (back in the queue for whoever takes the next step)' : ''}`];
         for (const w of t.warnings) lines.push(`Note: ${w}`);
         return emitTask(t, lines.join('\n'), t.id);
@@ -607,6 +638,30 @@ export async function run(argv, ctx) {
         const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user' });
         return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`, t.id);
       }
+      if (sub === 'review') {
+        const agent = requireAgent(values);
+        const id = needArg(rest[0], 'hub task review AH-0042 pass --agent codex');
+        const verdict = needArg(values.verdict || rest[1], `hub task review ${id} pass|changes|fail --agent ${agent} --note "..."`);
+        const t = await hub().review({ taskId: id, agent, verdict, note: values.note ?? rest.slice(2).join(' '), then: values.then, force: values.force });
+        const lines = [`Review of ${t.id}'s ${t.reviewed} work: ${t.verdict.toUpperCase()}.`];
+        if (t.movedTo && t.verdict === 'pass') lines.push(`It moved on to ${t.movedTo}.`);
+        else if (t.verdict === 'pass') lines.push(`Move it on when ready:  hub task phase ${t.id} <next phase> --agent ${agent}`);
+        else lines.push(`It's back${t.movedTo ? ` in ${t.movedTo}` : ''} for ${t.returnedTo || 'its author'} to ${t.verdict === 'fail' ? 'redo, then another review' : 'make the changes, then move on (no second review needed)'}.`);
+        for (const w of t.warnings) lines.push(`Note: ${w}`);
+        return emitTask(t, lines.join('\n'), t.id);
+      }
+      if (sub === 'gates') {
+        const p = project();
+        const want = (rest[0] || '').toLowerCase();
+        if (!['on', 'off'].includes(want)) {
+          const pr = await hub().getProject(p);
+          return emit({ project: p, gates: Boolean(pr?.gates) }, `Review gates for "${p}" are ${pr?.gates ? 'ON: work must pass a review by another AI before the task moves on' : 'OFF: moving on without a review gives a warning'}.\nChange:  hub task gates on|off`);
+        }
+        const on = await hub().setGates(p, want === 'on');
+        return emit({ project: p, gates: on }, on
+          ? `Review gates ON for "${p}": spec, design, dev and runbook work must pass a review by a different AI before the task moves on.`
+          : `Review gates OFF for "${p}": moving on without a review gives a warning only.`);
+      }
       if (sub === 'board' || sub === 'list') {
         const groups = await hub().board({ project: project(), all: values.all });
         const lines = [`Task board${values.all ? ' (all projects)' : `: ${project()}`}`];
@@ -618,7 +673,7 @@ export async function run(argv, ctx) {
         if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
         return emit(groups, lines.join('\n'));
       }
-      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | phase | note | link`);
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | phase | review | gates | note | link`);
     }
 
     case 'tasks': {
