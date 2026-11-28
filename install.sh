@@ -430,7 +430,7 @@ run_tool muse t_muse "muse --version"
 run_tool claude-plugins t_plugins plugins_installed
 run_tool agy-plugins t_agy_plugins agy_plugins_installed
 run_tool hub t_hub "command -v hub"
-run_tool agent-setup t_agent_setup
+if skipped hub && ! have hub; then record agent-setup skipped "needs hub (skipped)"; else run_tool agent-setup t_agent_setup; fi
 if [ "$SKIP_LOGIN" = 1 ]; then
   record signin skipped "AGENT_HUB_SKIP_LOGIN=1"
   record github-signin skipped "AGENT_HUB_SKIP_LOGIN=1"

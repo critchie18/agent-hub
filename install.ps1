@@ -352,12 +352,14 @@ function Invoke-AgentHubInstall {
     } 'hub' @('help')
 
     # Hub rules for every AI tool in every folder, and internet access for Codex's sandbox.
-    Invoke-Tool 'agent-setup' {
+    if (($Skip -like '*,hub,*') -and -not (Test-Program 'hub')) {
+        Add-Result 'agent-setup' 'skipped' 'needs hub (skipped)'
+    } else { Invoke-Tool 'agent-setup' {
         $hub = Get-Program 'hub'
         if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
         & $hub setup-agents | Out-Host
         return ($LASTEXITCODE -eq 0)
-    }
+    } }
 
     if ($SkipLogin) {
         Add-Result 'signin' 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'
