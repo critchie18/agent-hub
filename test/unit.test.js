@@ -609,3 +609,7 @@ test('Claude Code hooks: added once, kept alongside your own, invalid settings l
   assert.equal(installClaudeHooks('').result, 'added');
   assert.match(installClaudeHooks('{}\r\n').text, /\r\n/, 'Windows line endings kept');
 });
+
+test("global rules defer to a project's own knowledge base and tracker", () => {
+  assert.match(globalProtocolText(), /Projects with their own system:.*use that for the project's facts, tasks and handoffs/);
+});
