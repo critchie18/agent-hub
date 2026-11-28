@@ -94,7 +94,10 @@ export function render({ tasks, notes, generatedAt = new Date() }) {
     const md = [frontMatter({
       id: n.id, title: n.title, type: n.type || 'note', project: n.project || 'global', tags: n.tags, tasks: n.taskIds,
       source: n.source, author: n.agent, created: iso(n.createdAt), updated: iso(n.updatedAt), version: n.version,
+      status: n.status, confidence: n.confidence, severity: n.severity, replaces: n.replaces, supersededBy: n.supersededBy,
     }), GENERATED, '', `# ${n.title}`, '', n.body || '', ''];
+    if (n.evidence?.length) md.push('## Evidence', '', ...n.evidence.map((e) => `- **${e.method}** (${e.agent}): ${e.detail}`), '');
+    if (n.type === 'question') md.push(n.status === 'answered' ? `## Answer\n\n${n.answer || ''}${n.settledBy ? `\n\nSettled by ${n.settledBy}.` : ''}\n` : '_Still open._\n');
     if (n.source) md.push(`**Source:** ${/^https?:\/\//.test(n.source) ? `<${n.source}>` : n.source}`, '');
     const ts = (n.taskIds || []).filter((id) => byId.has(id));
     if (ts.length) md.push('**Tasks:** ' + ts.map((id) => `[${id}](../../../${taskPath(byId.get(id))})`).join(', '), '');
@@ -106,7 +109,8 @@ export function render({ tasks, notes, generatedAt = new Date() }) {
     for (const type of [...new Set(mine.map((n) => n.type || 'note'))].sort()) {
       md.push(`## ${type}`, '');
       for (const n of mine.filter((x) => (x.type || 'note') === type).sort((a, b) => b.createdAt - a.createdAt)) {
-        md.push(`- [${n.title}](${type}/${slugify(n.title)}--${n.id}.md)${n.tags?.length ? ` (${n.tags.join(', ')})` : ''}`);
+        const st = [n.severity, n.status && n.status !== 'active' ? n.status : null].filter(Boolean).join(', ');
+        md.push(`- [${n.title}](${type}/${slugify(n.title)}--${n.id}.md)${st ? ` **${st}**` : ''}${n.tags?.length ? ` (${n.tags.join(', ')})` : ''}`);
       }
       md.push('');
     }

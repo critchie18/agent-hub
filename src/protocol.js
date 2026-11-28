@@ -33,7 +33,9 @@ Several AI tools take turns on this work, because each one has usage limits. The
 
 ### Knowledge base (shared memory for every AI)
 - Before researching or deciding something, search: \`hub search "words"\` and check \`hub memory\`.
-- Record what others must know, with a type: \`hub note "title" --type decision --body "what and why" --task <id>\` (types: decision, fact, howto, gotcha, runbook, reference, note). Use \`--global\` for knowledge that applies to every project.
+- Record what others must know, with a type: \`hub note "title" --type decision --body "what and why" --task <id>\` (types: decision, fact, howto, gotcha, runbook, reference, finding, question, note). Use \`--global\` for knowledge that applies to every project.
+- Say how sure you are: \`--confidence confirmed|proposed|unknown\`, and what showed it: \`--evidence "ran the test, it fails" --method tested\`. Don't mark something confirmed you haven't checked.
+- A decision that changes an earlier one: \`--replaces <note-id>\` (the old one is kept as amended). A problem you found but aren't fixing now: \`--type finding --severity high|medium|low\`; mark it fixed later with \`hub note edit <id> --status fixed\`. Something only the user can settle: \`--type question\`; answer it with \`hub note answer <id> "..."\`.
 - Correct an entry instead of duplicating it: \`hub note edit <note-id> --body "..."\` (the old version is kept).
 
 ### While you work

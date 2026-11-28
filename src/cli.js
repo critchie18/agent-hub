@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, phaseOf } from './store.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
@@ -56,12 +56,19 @@ Reviews (a different AI checks spec, design, dev and runbook work before the tas
   hub task gates on|off                        on: a task can't move on until its work passes a review
                                                (it waits, and moves on once passed); off: just a warning
 
-Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference):
+Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
-  hub note edit <note-id> [--title "..."] [--body "..."] [--type ...] [--tags ...]   (keeps the old version)
+            [--confidence confirmed|proposed|unknown] [--evidence "what showed it" --method tested|read-code|docs|observed]
+  hub note "title" --type decision --replaces <note-id>     a new decision that amends an earlier one
+  hub note "title" --type finding --severity high|medium|low   a problem found (status open, fixed, wontfix)
+  hub note "title" --type question                          an open question someone must settle
+  hub note answer <note-id> "the answer" [--settled-by <note-id>]
+  hub note edit <note-id> [--title "..."] [--body "..."] [--type ...] [--tags ...] [--status ...] [--confidence ...]
+            [--evidence "..." --method ...] [--severity ...]   (keeps the old version)
+  Decision status: active, amended, reversed, expired (only active ones are shown at hub start)
   hub search "words"                           search every note
-  hub kb [--type decision]                     this project's knowledge (and global)
-  hub memory                                   key decisions and gotchas for this project
+  hub kb [--type decision] [--status open]     this project's knowledge (and global)
+  hub memory                                   active decisions, gotchas, open findings and questions
   hub notes                                    most recent notes everywhere
 
 GitHub issues (each task gets an issue; changes are posted as comments; closing an issue closes its task):
@@ -148,6 +155,13 @@ const OPTIONS = {
   'no-github': { type: 'boolean' },
   verdict: { type: 'string' },
   then: { type: 'string' },
+  confidence: { type: 'string' },
+  evidence: { type: 'string' },
+  method: { type: 'string' },
+  status: { type: 'string' },
+  severity: { type: 'string' },
+  replaces: { type: 'string' },
+  'settled-by': { type: 'string' },
 };
 
 const list = (s) =>
@@ -203,10 +217,15 @@ async function showTask(h, id, now) {
 }
 
 function fmtMemory(m) {
-  if (!m || (!m.decisions.length && !m.gotchas.length)) return '';
-  const out = ['Project memory (decisions and gotchas every AI should know; full text: hub show <id>):'];
-  for (const n of m.decisions) out.push(`  ${n.id}  [decision] ${n.title}${n.project ? '' : ' (all projects)'}`);
-  for (const n of m.gotchas) out.push(`  ${n.id}  [gotcha] ${n.title}${n.project ? '' : ' (all projects)'}`);
+  const findings = m?.findings || [];
+  const questions = m?.questions || [];
+  if (!m || (!m.decisions.length && !m.gotchas.length && !findings.length && !questions.length)) return '';
+  const out = ['Project memory (what every AI should know; full text: hub show <id>):'];
+  const all = (n) => (n.project ? '' : ' (all projects)');
+  for (const n of m.decisions) out.push(`  ${n.id}  [decision] ${n.title}${all(n)}`);
+  for (const n of m.gotchas) out.push(`  ${n.id}  [gotcha] ${n.title}${all(n)}`);
+  for (const n of findings) out.push(`  ${n.id}  [finding, ${n.severity || 'medium'}, open] ${n.title}${all(n)}`);
+  for (const n of questions) out.push(`  ${n.id}  [open question] ${n.title}${all(n)}  (answer: hub note answer ${n.id} "...")`);
   return out.join('\n');
 }
 
@@ -249,13 +268,28 @@ function fmtStatus(s, now) {
   return out.join('\n');
 }
 
+function noteBadge(n) {
+  const bits = [n.type && n.type !== 'note' ? n.type : null, n.severity, n.status && n.status !== 'active' ? n.status : null,
+    n.confidence].filter(Boolean);
+  return bits.length ? `[${bits.join(', ')}] ` : '';
+}
+
 function fmtNote(n, now, full = false) {
-  const head = `${n.id}  ${n.type && n.type !== 'note' ? `[${n.type}] ` : ''}${n.title}${n.tags?.length ? `  [${n.tags.join(', ')}]` : ''}  (${n.agent || 'someone'}, ${relTime(n.createdAt, now)}${n.project ? `, ${n.project}` : ', all projects'}${n.version > 1 ? `, edited v${n.version}` : ''})`;
+  const head = `${n.id}  ${noteBadge(n)}${n.title}${n.tags?.length ? `  [${n.tags.join(', ')}]` : ''}  (${n.agent || 'someone'}, ${relTime(n.createdAt, now)}${n.project ? `, ${n.project}` : ', all projects'}${n.version > 1 ? `, edited v${n.version}` : ''})`;
   if (!full) {
     const preview = n.body.replace(/\s+/g, ' ').slice(0, 140);
     return preview ? `${head}\n    ${preview}${n.body.length > 140 ? '...' : ''}` : head;
   }
-  return [head, n.source ? `Source: ${n.source}` : null, n.taskIds?.length ? `Tasks: ${n.taskIds.join(', ')}` : null, '', n.body].filter((x) => x !== null).join('\n');
+  const extra = [
+    n.source ? `Source: ${n.source}` : null,
+    n.taskIds?.length ? `Tasks: ${n.taskIds.join(', ')}` : null,
+    n.replaces ? `Amends: ${n.replaces}` : null,
+    n.supersededBy ? `Amended by: ${n.supersededBy} (this one is no longer in force)` : null,
+  ];
+  const tail = [];
+  if (n.evidence?.length) tail.push('', 'Evidence:', ...n.evidence.map((e) => `  - (${e.method}, ${e.agent}) ${e.detail}`));
+  if (n.type === 'question') tail.push('', n.status === 'answered' ? `Answer (${n.answeredBy}): ${n.answer}${n.settledBy ? `  [settled by ${n.settledBy}]` : ''}` : `Still open. Answer it: hub note answer ${n.id} "..."`);
+  return [head, ...extra, '', n.body, ...tail].filter((x) => x !== null).join('\n');
 }
 
 /** Resolves a user-typed path; handles ~ (which Windows PowerShell may pass through unexpanded) and stray quotes. */
@@ -741,6 +775,12 @@ export async function run(argv, ctx) {
     }
 
     case 'note': {
+      if (args[0] === 'answer' && /^n-/.test(args[1] || '')) {
+        const answer = values.note ?? values.body ?? args.slice(2).join(' ');
+        if (!answer.trim() && !values['settled-by']) throw new HubError(`What's the answer? e.g. hub note answer ${args[1]} "Yes, because ..." [--settled-by <note-id>]`);
+        const n = await hub().editNote({ id: args[1], answer, settledBy: values['settled-by'], agent: values.agent || process.env.HUB_AGENT || 'user' });
+        return emit(n, `Answered ${n.id}: ${n.title}`);
+      }
       if (args[0] === 'edit' && /^n-/.test(args[1] || '')) {
         const n = await hub().editNote({
           id: args[1],
@@ -748,9 +788,14 @@ export async function run(argv, ctx) {
           body: values.body,
           tags: values.tags != null ? list(values.tags) : undefined,
           type: values.type,
+          confidence: values.confidence,
+          status: values.status,
+          severity: values.severity,
+          evidence: values.evidence,
+          method: values.method,
           agent: values.agent || process.env.HUB_AGENT || 'user',
         });
-        return emit(n, `Updated ${n.id} (now version ${n.version}; the previous wording is kept): ${n.title}`);
+        return emit(n, `Updated ${n.id} (now version ${n.version}; the previous version is kept): ${noteBadge(n)}${n.title}`);
       }
       const title = needArg(args.join(' '), 'hub note "Competitor pricing" --body "..." --tags pricing');
       const n = await hub().addNote({
@@ -762,18 +807,25 @@ export async function run(argv, ctx) {
         project: values.global ? null : project(),
         taskIds: list(values.task),
         agent: values.agent || process.env.HUB_AGENT || 'user',
+        confidence: values.confidence,
+        evidence: values.evidence,
+        method: values.method,
+        status: values.status,
+        severity: values.severity,
+        replaces: values.replaces,
       });
-      return emit(n, `Saved ${n.type === 'note' ? 'note' : n.type} ${n.id}${n.project ? ` (${n.project})` : ' (all projects)'}: ${n.title}`);
+      return emit(n, `Saved ${n.type === 'note' ? 'note' : n.type} ${n.id}${n.project ? ` (${n.project})` : ' (all projects)'}: ${n.title}` +
+        (n.replaces ? `\n${n.replaces} is now marked amended (kept as history).` : ''));
     }
 
     case 'kb': {
-      const ns = await hub().listNotes({ project: values.all ? undefined : project(), type: values.type, limit: limit ?? 30 });
+      const ns = await hub().listNotes({ project: values.all ? undefined : project(), type: values.type, status: values.status, limit: limit ?? 30 });
       return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : 'No knowledge entries yet. Add one: hub note "title" --type decision --body "..."');
     }
 
     case 'memory': {
       const m = await hub().memory(project());
-      return emit(m, fmtMemory(m) || `No decisions or gotchas recorded for "${project()}" yet. Add one: hub note "title" --type decision --body "..."`);
+      return emit(m, fmtMemory(m) || `No decisions, gotchas, open findings or open questions for "${project()}" yet. Add one: hub note "title" --type decision --body "..."`);
     }
 
     case 'export': {

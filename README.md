@@ -232,13 +232,27 @@ hub task gates on        # this project: a task can't move on until its work pas
 
 With gates **off** (the default), moving on without a review just gives a warning. With gates **on**, moving a task on puts it in the queue for a reviewer, and it moves on once the review passes. In a code review (the `review` phase), `changes` or `fail` sends the task back to dev. The author's notes, the verdicts and who gave them are all in the task's history.
 
-**The knowledge base** is shared memory for every AI. Entries have a type (`decision`, `fact`, `howto`, `gotcha`, `runbook`, `reference`, `note`), belong to a project or to all projects (`--global`), can point at tasks, and keep their old versions when edited. Every time an AI starts (`hub start`) it's shown the project's key decisions and gotchas.
+**The knowledge base** is shared memory for every AI. Entries have a type, belong to a project or to all projects (`--global`), can point at tasks, and keep their old versions when edited:
+
+| Type | For | Extra |
+|---|---|---|
+| `decision` | what was decided and why | status: active, amended, reversed, expired; `--replaces <id>` amends an earlier one |
+| `fact` | something true about the project or the world | `--confidence confirmed\|proposed\|unknown`, `--evidence "..." --method tested` |
+| `finding` | a problem found but not fixed yet | `--severity high\|medium\|low`; status open, fixed, wontfix |
+| `question` | something only you (or someone) can settle | answered with `hub note answer <id> "..."` |
+| `gotcha`, `howto`, `runbook`, `reference`, `note` | everything else | |
+
+Every time an AI starts (`hub start`) it's shown the project's decisions still in force, gotchas, open findings (high and medium) and open questions.
 
 ```bash
 hub note "Use Firestore for the hub" --type decision --body "Free tier, no server." --task AH-0001
-hub kb --type decision                           # this project's decisions (and global ones)
+hub note "API allows 100 calls a minute" --type fact --evidence "429 after 100 calls" --method tested
+hub note "No rate limit on login" --type finding --severity high
+hub note "Which payment provider?" --type question
+hub note answer n-abc12 "Stripe"
+hub kb --type finding --status open              # this project's open findings
 hub memory                                       # what every AI is shown at the start
-hub note edit n-abc12 --body "..."               # corrects it; the old wording is kept
+hub note edit n-abc12 --status fixed             # changes it; the old version is kept
 ```
 
 ### GitHub issues

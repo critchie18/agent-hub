@@ -553,3 +553,61 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   await run(['task', 'gates', '--project', 'app'], ctx);
   assert.match(out.join('\n'), /Review gates for "app" are ON/);
 });
+
+test('knowledge: confidence and evidence, decisions amended or reversed, findings and open questions in memory', { skip }, async () => {
+  const h = hub();
+  const fact = await h.addNote({ title: 'API limit is 100/min', type: 'fact', project: 'app', agent: 'grok', confidence: 'proposed' });
+  assert.deepEqual([fact.confidence, fact.evidence], ['proposed', []]);
+  await assert.rejects(h.addNote({ title: 'x', type: 'fact', project: 'app', confidence: 'maybe' }), /Unknown confidence "maybe"/);
+  // Evidence makes it confirmed (unless said otherwise), and the old version is kept.
+  const checked = await h.editNote({ id: fact.id, evidence: 'Got 429 after 100 calls', method: 'tested', agent: 'claude' });
+  assert.equal(checked.confidence, 'confirmed');
+  assert.deepEqual(checked.evidence.map((e) => [e.method, e.agent, e.detail]), [['tested', 'claude', 'Got 429 after 100 calls']]);
+  assert.equal((await h.noteVersions(fact.id))[0].confidence, 'proposed');
+
+  // Decisions: active by default; a new one can amend an old one; reversed ones drop out of memory.
+  const d1 = await h.addNote({ title: 'Use REST', type: 'decision', project: 'app' });
+  assert.equal(d1.status, 'active');
+  const d2 = await h.addNote({ title: 'Use GraphQL', type: 'decision', project: 'app', replaces: d1.id, agent: 'codex' });
+  assert.equal(d2.replaces, d1.id);
+  const old = await h.getNote(d1.id);
+  assert.deepEqual([old.status, old.supersededBy], ['amended', d2.id]);
+  const d3 = await h.addNote({ title: 'Cache for an hour', type: 'decision', project: 'app' });
+  await h.editNote({ id: d3.id, status: 'reversed' });
+  await assert.rejects(h.editNote({ id: d3.id, status: 'open' }), /Unknown decision status "open"/);
+  await assert.rejects(h.addNote({ title: 'x', type: 'fact', project: 'app', replaces: d1.id }), /--replaces is for decisions/);
+  await assert.rejects(h.editNote({ id: fact.id, status: 'fixed' }), /fact entries don't have a status/);
+
+  // Findings and questions.
+  const f1 = await h.addNote({ title: 'No rate limiting on login', type: 'finding', severity: 'high', project: 'app' });
+  const f2 = await h.addNote({ title: 'Typo in footer', type: 'finding', severity: 'low', project: 'app' });
+  const f3 = await h.addNote({ title: 'Slow search', type: 'finding', project: 'app' });
+  assert.deepEqual([f1.status, f3.severity], ['open', 'medium']);
+  await assert.rejects(h.addNote({ title: 'x', type: 'fact', severity: 'high', project: 'app' }), /Only findings have a severity/);
+  const q = await h.addNote({ title: 'Which payment provider?', type: 'question', project: 'app' });
+
+  let m = await h.memory('app');
+  assert.deepEqual(m.decisions.map((n) => n.title), ['Use GraphQL'], 'only decisions in force');
+  assert.deepEqual(m.findings.map((n) => n.title), ['No rate limiting on login', 'Slow search'], 'open, serious first, low left out');
+  assert.deepEqual(m.questions.map((n) => n.title), ['Which payment provider?']);
+
+  await h.editNote({ id: f1.id, status: 'fixed' });
+  const a = await h.editNote({ id: q.id, answer: 'Stripe', settledBy: d2.id, agent: 'user' });
+  assert.deepEqual([a.status, a.answer, a.settledBy, a.answeredBy], ['answered', 'Stripe', d2.id, 'user']);
+  await assert.rejects(h.editNote({ id: fact.id, answer: 'x' }), /isn't a question/);
+  m = await h.memory('app');
+  assert.deepEqual([m.findings.map((n) => n.title), m.questions.length], [['Slow search'], 0]);
+  assert.deepEqual((await h.listNotes({ project: 'app', type: 'finding', status: 'open' })).map((n) => n.title).sort(), ['Slow search', 'Typo in footer']);
+  assert.ok((await h.searchNotes('stripe')).some((n) => n.id === q.id), 'answers are searchable');
+
+  // cli
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now };
+  const cli = async (...args) => { out.length = 0; await run([...args, '--project', 'app'], ctx); return out.join('\n'); };
+  assert.match(await cli('note', 'Use gRPC', '--type', 'decision', '--replaces', d2.id, '--agent', 'claude'), new RegExp(`${d2.id} is now marked amended`));
+  assert.match(await cli('note', 'Is the logo final?', '--type', 'question'), /Saved question/);
+  assert.match(await cli('memory'), /\[decision\] Use gRPC[\s\S]*\[finding, medium, open\] Slow search[\s\S]*\[open question\] Is the logo final\?/);
+  assert.match(await cli('show', fact.id), /\[fact, confirmed\] API limit[\s\S]*Evidence:\n  - \(tested, claude\) Got 429 after 100 calls/);
+  assert.match(await cli('show', q.id), /Answer \(user\): Stripe  \[settled by n-/);
+  await assert.rejects(cli('note', 'answer', q.id), /What's the answer\?/);
+});

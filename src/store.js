@@ -47,7 +47,30 @@ export function gateFor(task, to) {
 }
 
 /** Kinds of knowledge-base entries. */
-export const NOTE_TYPES = ['note', 'decision', 'fact', 'howto', 'gotcha', 'runbook', 'reference'];
+export const NOTE_TYPES = ['note', 'decision', 'fact', 'howto', 'gotcha', 'runbook', 'reference', 'finding', 'question'];
+/** How sure we are of a fact (or any entry): confirmed (checked), proposed (believed, not checked), unknown. */
+export const CONFIDENCE = ['confirmed', 'proposed', 'unknown'];
+/** Lifecycle of the entry types that have one; the first is the default. */
+export const NOTE_STATUSES = {
+  decision: ['active', 'amended', 'reversed', 'expired'],
+  finding: ['open', 'fixed', 'wontfix'],
+  question: ['open', 'answered'],
+};
+export const SEVERITIES = ['high', 'medium', 'low'];
+
+function checkChoice(value, choices, what) {
+  if (value == null || value === '') return null;
+  const v = String(value).trim().toLowerCase();
+  if (!choices.includes(v)) throw new HubError(`Unknown ${what} "${value}". Choose: ${choices.join(', ')}.`);
+  return v;
+}
+
+/** One piece of evidence: how it was found out (tested, read-code, docs, observed, told...) and what showed it. */
+function evidenceEntry(detail, method, agent, at) {
+  detail = String(detail || '').trim();
+  if (!detail) return null;
+  return { method: method ? normalizeName(method, 'evidence method') : 'observed', detail, agent: agent || 'user', at };
+}
 
 /** Short project code for task IDs: "agent-hub" -> "AH", "website" -> "WEB". */
 export function projectKey(project) {
@@ -591,13 +614,31 @@ export class Hub {
 
   // ---------- notes ----------
 
-  async addNote({ title, body = '', tags = [], source = '', project = null, agent = null, type = 'note', taskIds = [] }) {
+  async addNote({ title, body = '', tags = [], source = '', project = null, agent = null, type = 'note', taskIds = [],
+    confidence = null, evidence = null, method = null, status = null, severity = null, replaces = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A note needs a title, e.g. hub note "Competitor pricing" --body "...".');
     type = String(type || 'note').toLowerCase();
     if (!NOTE_TYPES.includes(type)) throw new HubError(`Unknown note type "${type}". Types: ${NOTE_TYPES.join(', ')}.`);
     tags = tags.map((t) => normalizeName(t, 'tag'));
     const now = this.now();
+    const statuses = NOTE_STATUSES[type];
+    if (status && !statuses) throw new HubError(`Only ${Object.keys(NOTE_STATUSES).join(', ')} entries have a status.`);
+    if (severity && type !== 'finding') throw new HubError('Only findings have a severity (--type finding).');
+    let old = null;
+    if (replaces) {
+      if (type !== 'decision') throw new HubError('--replaces is for decisions: the new decision amends an earlier one.');
+      old = await this.getNote(replaces);
+      if ((old.type || 'note') !== 'decision') throw new HubError(`${old.id} isn't a decision.`);
+    }
+    const extra = {
+      confidence: checkChoice(confidence, CONFIDENCE, 'confidence'),
+      evidence: [evidenceEntry(evidence, method, agent, now)].filter(Boolean),
+      ...(statuses ? { status: checkChoice(status, statuses, `${type} status`) || statuses[0] } : {}),
+      ...(type === 'finding' ? { severity: checkChoice(severity, SEVERITIES, 'severity') || 'medium' } : {}),
+      ...(old ? { replaces: old.id } : {}),
+    };
+    if (extra.evidence.length && !extra.confidence) extra.confidence = 'confirmed';
     const data = {
       title,
       body: String(body || ''),
@@ -610,9 +651,11 @@ export class Hub {
       createdAt: now,
       updatedAt: now,
       version: 1,
+      ...extra,
       keywords: tokenize(`${title} ${body} ${tags.join(' ')} ${type}`).slice(0, 300),
     };
     const id = await this.createWithShortId('notes', 'n', data);
+    if (old) await this.editNote({ id: old.id, status: 'amended', supersededBy: id, agent: agent || 'user' });
     for (const t of data.taskIds) {
       const ref = this.col('tasks').doc(t);
       if ((await ref.get()).exists) await this.logEvent(ref, { agent: agent || 'user', role: null, action: 'note', note: `knowledge: ${id} ${title}` });
@@ -620,10 +663,14 @@ export class Hub {
     return { id, ...data };
   }
 
-  /** Changes a note; the previous wording is kept in its history. */
-  async editNote({ id, title, body, tags, type, agent = 'user' }) {
+  /**
+   * Changes a note; the previous version is kept in its history. Also sets confidence,
+   * status (decision/finding/question), severity, adds evidence, or answers a question.
+   */
+  async editNote({ id, title, body, tags, type, agent = 'user', confidence, status, severity, evidence, method, answer, settledBy, supersededBy }) {
     const ref = this.col('notes').doc(String(id).trim());
     const now = this.now();
+    if (settledBy) await this.getNote(settledBy); // must exist
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HubError(`There's no note "${id}".`);
@@ -635,13 +682,35 @@ export class Hub {
         type: type != null ? String(type).toLowerCase() : n.type || 'note',
       };
       if (!NOTE_TYPES.includes(next.type)) throw new HubError(`Unknown note type "${next.type}". Types: ${NOTE_TYPES.join(', ')}.`);
+      const statuses = NOTE_STATUSES[next.type];
+      if (confidence != null) next.confidence = checkChoice(confidence, CONFIDENCE, 'confidence');
+      if (answer != null || settledBy) {
+        if (next.type !== 'question') throw new HubError(`${n.id} isn't a question (--type question).`);
+        Object.assign(next, { status: 'answered', answer: String(answer || n.answer || ''), settledBy: settledBy || n.settledBy || null, answeredBy: agent, answeredAt: now });
+      }
+      if (status != null) {
+        if (!statuses) throw new HubError(`${n.type || 'note'} entries don't have a status (only ${Object.keys(NOTE_STATUSES).join(', ')}).`);
+        next.status = checkChoice(status, statuses, `${next.type} status`);
+      } else if (statuses && !n.status && !next.status) next.status = statuses[0];
+      if (severity != null) {
+        if (next.type !== 'finding') throw new HubError('Only findings have a severity.');
+        next.severity = checkChoice(severity, SEVERITIES, 'severity');
+      }
+      if (supersededBy) next.supersededBy = supersededBy;
+      const ev = evidenceEntry(evidence, method, agent, now);
+      if (ev) {
+        next.evidence = [...(n.evidence || []), ev];
+        if (confidence == null && (!n.confidence || n.confidence !== 'confirmed')) next.confidence = 'confirmed';
+      }
+      const keep = ['title', 'body', 'tags', 'type', 'confidence', 'status', 'severity', 'answer', 'settledBy'];
       tx.create(ref.collection('versions').doc(), {
-        title: n.title, body: n.body, tags: n.tags || [], type: n.type || 'note',
+        ...Object.fromEntries(keep.filter((k) => n[k] !== undefined).map((k) => [k, n[k]])),
+        tags: n.tags || [], type: n.type || 'note',
         version: n.version || 1, editedAt: n.updatedAt || n.createdAt, agent: n.updatedBy || n.agent || null,
       });
       const update = {
         ...next, updatedAt: now, updatedBy: agent, version: (n.version || 1) + 1,
-        keywords: tokenize(`${next.title} ${next.body} ${next.tags.join(' ')} ${next.type}`).slice(0, 300),
+        keywords: tokenize(`${next.title} ${next.body} ${next.tags.join(' ')} ${next.type} ${next.answer || ''}`).slice(0, 300),
       };
       tx.update(ref, update);
       return { ...n, ...update };
@@ -654,24 +723,30 @@ export class Hub {
   }
 
   /** Knowledge-base entries, newest first; optionally one type and/or one project (plus global ones). */
-  async listNotes({ project, type, limit = 20 } = {}) {
+  async listNotes({ project, type, status, limit = 20 } = {}) {
     let snap;
     if (type) snap = await this.col('notes').where('type', '==', String(type).toLowerCase()).get();
     else snap = await this.col('notes').orderBy('createdAt', 'desc').limit(project ? 500 : limit).get();
     let list = snap.docs.map(fromDoc);
     if (project) list = list.filter((n) => n.project === project || !n.project);
+    if (status) list = list.filter((n) => n.status === String(status).toLowerCase());
     list.sort((a, b) => b.createdAt - a.createdAt);
     return list.slice(0, limit);
   }
 
   /** What every AI should know about a project: its key decisions and known gotchas (plus global ones). */
   async memory(project) {
-    const snap = await this.col('notes').where('type', 'in', ['decision', 'gotcha']).get();
+    const snap = await this.col('notes').where('type', 'in', ['decision', 'gotcha', 'finding', 'question']).get();
     const list = snap.docs.map(fromDoc).filter((n) => n.project === project || !n.project);
     list.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+    const sev = { high: 0, medium: 1, low: 2 };
     return {
-      decisions: list.filter((n) => n.type === 'decision').slice(0, 8),
+      // only decisions still in force (amended, reversed and expired ones are history)
+      decisions: list.filter((n) => n.type === 'decision' && (!n.status || n.status === 'active')).slice(0, 8),
       gotchas: list.filter((n) => n.type === 'gotcha').slice(0, 5),
+      findings: list.filter((n) => n.type === 'finding' && (n.status || 'open') === 'open' && n.severity !== 'low')
+        .sort((a, b) => sev[a.severity || 'medium'] - sev[b.severity || 'medium']).slice(0, 5),
+      questions: list.filter((n) => n.type === 'question' && (n.status || 'open') === 'open').slice(0, 5),
     };
   }
 
