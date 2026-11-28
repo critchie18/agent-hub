@@ -90,6 +90,55 @@ jobs:
           codex --version
           exit 0
 
+  options:
+    name: installer options (--no-, --with-, remembered choices) on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      AGENT_HUB_HOME: ${{ github.workspace }}/.test-hub-home
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux options
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -e
+          bash install.sh --help | grep -q -- '--no-<name>'
+          [ "$(bash install.sh --no-muse --no-gemini --list-skipped)" = "Left out: muse antigravity" ]
+          [ "$(bash install.sh --list-skipped)" = "Left out: muse antigravity" ]          # remembered
+          [ "$(bash install.sh --with-muse --list-skipped)" = "Left out: antigravity" ]   # --with- undoes it
+          if bash install.sh --no-mues 2>err.txt; then echo "typo was accepted"; exit 1; fi
+          grep -q "Unknown tool name: 'mues'" err.txt
+          # A full run with almost everything left out: dependent steps are skipped, not failed
+          AGENT_HUB_SKIP=system,gh,gcloud,node,uv,claude,codex,grok,muse,hub AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh | tee out.txt
+          grep -Eq "agy-plugins +skipped +needs antigravity" out.txt
+          grep -Eq "claude-plugins +skipped +needs claude" out.txt
+          grep -Eq "antigravity +skipped +left out" out.txt
+      - name: Windows options
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $sb = [scriptblock]::Create((Get-Content .\install.ps1 -Raw))
+          function Run { (& $sb @args 6>&1 | Out-String).Trim() }
+          if ((Run --help) -notmatch '--no-<name>') { throw 'help missing' }
+          if ((Run --no-muse --no-gemini --list-skipped) -ne 'Left out: muse antigravity') { throw 'no- failed' }
+          if ((Run --list-skipped) -ne 'Left out: muse antigravity') { throw 'not remembered' }
+          if ((Run --with-muse --list-skipped) -ne 'Left out: antigravity') { throw 'with- failed' }
+          if ((Run -no-grok --list-skipped) -ne 'Left out: antigravity grok') { throw 'single-dash form failed' }
+          if ((Run --no-mues) -notmatch "Unknown tool name: 'mues'") { throw 'typo accepted' }
+          $env:AGENT_HUB_SKIP = 'git,node,jq,gh,uv,python,gcloud,curl,claude-desktop,claude,codex,muse,hub'
+          $env:AGENT_HUB_SKIP_LOGIN = '1'
+          $out = Run
+          Write-Host $out
+          if ($out -notmatch 'agy-plugins\s+skipped\s+needs antigravity') { throw 'agy-plugins not skipped' }
+          if ($out -notmatch 'claude-plugins\s+skipped\s+needs claude') { throw 'claude-plugins not skipped' }
+          if ($out -notmatch 'grok\s+skipped\s+left out') { throw 'grok not left out' }
+          exit 0
+
   linux-user:
     name: install.sh on Ubuntu (normal user with sudo)
     runs-on: ubuntu-latest

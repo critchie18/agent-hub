@@ -3,11 +3,17 @@
 # Run in PowerShell (a normal window, not "as administrator"):
 #   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/critchie18/agent-hub/main/install.ps1 | iex"
 #
-# Options: set these first, in the same window, if you need them:
-#   $env:AGENT_HUB_PROJECT = "agent-hub-rsc"      # Firebase project (this is the default)
-#   $env:AGENT_HUB_SKIP    = "grok,muse"          # leave some tools out. Names:
-#       git node jq gh uv python gcloud claude-desktop claude codex grok antigravity muse
-#       claude-plugins agy-plugins hub agent-setup signin github-signin
+# With options (for example, leave out Muse and Grok), paste this instead:
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/critchie18/agent-hub/main/install.ps1))) --no-muse --no-grok
+#
+# Options:
+#   --no-<name>       don't install or update that tool (remembered, so later update runs leave it out too)
+#   --with-<name>     include a tool again after an earlier --no-<name>
+#   --list-skipped    show which tools you've chosen to leave out, then stop
+#   --help            show this help
+#   <project-id>      Firebase project (default: agent-hub-rsc)
+#   Names: git node jq gh uv python gcloud curl claude-desktop claude codex grok antigravity muse
+#          claude-plugins agy-plugins hub agent-setup signin github-signin  ("agy"/"gemini" = antigravity)
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI
@@ -31,12 +37,73 @@ function Invoke-AgentHubInstall {
 
     $ProjectId = 'agent-hub-rsc'
     if ($env:AGENT_HUB_PROJECT) { $ProjectId = $env:AGENT_HUB_PROJECT.Trim() }
-    $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ','
+
+    # ---------- options: --no-<name>, --with-<name>, --list-skipped, --help ----------
+    $validNames = @('git', 'node', 'jq', 'gh', 'uv', 'python', 'gcloud', 'curl', 'claude-desktop', 'claude', 'codex', 'grok',
+        'antigravity', 'muse', 'claude-plugins', 'agy-plugins', 'hub', 'agent-setup', 'signin', 'github-signin')
+    $no = @(); $with = @(); $listOnly = $false; $showHelp = $false; $problem = $null
+    foreach ($a in $args) {
+        $o = "$a".Trim()
+        if ($o -match '^--?no-(.+)$') { $no += $Matches[1].ToLower() }
+        elseif ($o -match '^--?with-(.+)$') { $with += $Matches[1].ToLower() }
+        elseif ($o -match '^--?list-skipped$') { $listOnly = $true }
+        elseif ($o -match '^(--?help|-h|/\?)$') { $showHelp = $true }
+        elseif ($o -match '^-') { $problem = "Unknown option: $o (try --help)" }
+        elseif ($o) { $ProjectId = $o }
+    }
+    $aliases = @{ 'agy' = 'antigravity'; 'gemini' = 'antigravity'; 'claude-code' = 'claude' }
+    $no = @($no | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
+    $with = @($with | ForEach-Object { if ($aliases.ContainsKey($_)) { $aliases[$_] } else { $_ } })
+    foreach ($n in ($no + $with)) {
+        if ($validNames -notcontains $n) { $problem = "Unknown tool name: '$n'. Valid names: $($validNames -join ' ')" }
+    }
+    if ($problem) { Write-Host $problem -ForegroundColor Red; return }
+    if ($showHelp) {
+        Write-Host 'Agent Hub installer for Windows: installs OR updates everything, then connects to the hub.'
+        Write-Host ''
+        Write-Host 'With options, paste this in PowerShell (example leaves out Muse and Grok):'
+        Write-Host '  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/critchie18/agent-hub/main/install.ps1))) --no-muse --no-grok'
+        Write-Host ''
+        Write-Host 'Options:'
+        Write-Host '  --no-<name>       don''t install or update that tool (remembered for later runs)'
+        Write-Host '  --with-<name>     include a tool again after an earlier --no-<name>'
+        Write-Host '  --list-skipped    show which tools you''ve chosen to leave out'
+        Write-Host '  <project-id>      Firebase project (default: agent-hub-rsc)'
+        Write-Host ''
+        Write-Host "Names: $($validNames -join ' ')"
+        Write-Host '       ("agy" and "gemini" also mean antigravity)'
+        return
+    }
+    # Your --no-... choices are remembered, so later update runs leave the same tools out.
+    $hubHome = Join-Path $HOME '.agent-hub'
+    if ($env:AGENT_HUB_HOME) { $hubHome = $env:AGENT_HUB_HOME }
+    $skipFile = Join-Path $hubHome 'installer-skip'
+    $remembered = @()
+    if (Test-Path $skipFile) { $remembered = @(Get-Content $skipFile | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    $chosen = @(($remembered + $no) | Where-Object { $with -notcontains $_ } | Select-Object -Unique)
+    if ($no.Count -or $with.Count) {
+        New-Item -ItemType Directory -Force -Path $hubHome | Out-Null
+        Set-Content -Path $skipFile -Value $chosen -Encoding ASCII
+    }
+    if ($listOnly) {
+        if ($chosen.Count) { Write-Host "Left out: $($chosen -join ' ')" } else { Write-Host 'Nothing is left out; everything is installed and updated.' }
+        return
+    }
+    $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ',' + ($chosen -join ',') + ','
     $InstallDir = Join-Path $HOME 'agent-hub'
     if ($env:AGENT_HUB_DIR) { $InstallDir = $env:AGENT_HUB_DIR }
     $SkipLogin = ($env:AGENT_HUB_SKIP_LOGIN -eq '1')
     $Strict = ($env:AGENT_HUB_STRICT -eq '1')
     $RepoUrl = 'https://github.com/critchie18/agent-hub.git'
+
+    # step -> tools it needs: @(tool name, command it provides)
+    $Needs = @{
+        'claude-plugins' = @(, @('claude', 'claude'))
+        'agy-plugins'    = @(, @('antigravity', 'agy'))
+        'agent-setup'    = @(, @('hub', 'hub'))
+        'signin'         = @(@('hub', 'hub'), @('gcloud', 'gcloud'))
+        'github-signin'  = @(@('gh', 'gh'), @('git', 'git'))
+    }
 
     $script:Results = New-Object System.Collections.ArrayList
     $script:Failed = 0
@@ -106,7 +173,15 @@ function Invoke-AgentHubInstall {
     }
     # Runs one tool's installer; a failure never stops the whole script.
     function Invoke-Tool($name, [scriptblock]$install, $versionProgram, $versionArgs) {
-        if ($Skip -like "*,$name,*") { Add-Result $name 'skipped' 'AGENT_HUB_SKIP'; return }
+        if ($Skip -like "*,$name,*") { Add-Result $name 'skipped' 'left out'; return }
+        # Steps that need a tool you left out (and don't have) are skipped rather than failed.
+        if ($Needs.ContainsKey($name)) {
+            foreach ($need in $Needs[$name]) {
+                if (($Skip -like "*,$($need[0]),*") -and -not (Test-Program $need[1])) {
+                    Add-Result $name 'skipped' "needs $($need[0]) (left out)"; return
+                }
+            }
+        }
         Write-Section $name
         $ok = $false
         try { $ok = [bool](& $install) } catch { Write-Warn $_.Exception.Message; $ok = $false }
@@ -171,6 +246,7 @@ function Invoke-AgentHubInstall {
 
     Write-Host 'Agent Hub: install or update everything (Windows)' -ForegroundColor Cyan
     Write-Note "Firebase project: $ProjectId    Agent Hub folder: $InstallDir"
+    if ($chosen.Count) { Write-Note "Leaving out (your choice, remembered): $($chosen -join ' '). To include one again: --with-<name>" }
     Write-Note 'Some installers ask "Do you want to allow this app to make changes?". Click Yes.'
 
     if (-not (Test-Program 'winget')) {
@@ -352,14 +428,12 @@ function Invoke-AgentHubInstall {
     } 'hub' @('help')
 
     # Hub rules for every AI tool in every folder, and internet access for Codex's sandbox.
-    if (($Skip -like '*,hub,*') -and -not (Test-Program 'hub')) {
-        Add-Result 'agent-setup' 'skipped' 'needs hub (skipped)'
-    } else { Invoke-Tool 'agent-setup' {
+    Invoke-Tool 'agent-setup' {
         $hub = Get-Program 'hub'
         if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
         & $hub setup-agents | Out-Host
         return ($LASTEXITCODE -eq 0)
-    } }
+    }
 
     if ($SkipLogin) {
         Add-Result 'signin' 'skipped' 'AGENT_HUB_SKIP_LOGIN=1'
@@ -447,4 +521,4 @@ function Invoke-AgentHubInstall {
     if ($Strict -and $script:Failed -gt 0) { throw "$($script:Failed) item(s) failed" }
 }
 
-Invoke-AgentHubInstall
+Invoke-AgentHubInstall @args

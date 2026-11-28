@@ -62,7 +62,13 @@ It also sets up every AI tool on the computer (you can rerun this part alone wit
 
 **Both:** your browser opens once to sign in to Google: use the account that owns the Firebase project. At the end you get a summary of what's installed. If anything failed, the messages say why; fix it and **run the same command again**: it only redoes what's needed. Run it again any time to **update everything**. Then open a new window and go to step 5.
 
-To leave tools out, Windows: `$env:AGENT_HUB_SKIP = "grok,muse"` before running; Linux: add `--skip=grok,muse`. Names: `claude-desktop` (Windows), `claude`, `codex`, `grok`, `antigravity`, `muse`, `claude-plugins`, `agy-plugins`, `git`/`node`/`jq`/`gh`/`uv`/`python`/`gcloud` (Windows), `system`/`gh`/`gcloud`/`node`/`uv` (Linux), `hub`, `agent-setup`, `signin`, `github-signin`.
+**Leaving tools out.** Add `--no-<name>` for each tool you don't want, for example `--no-muse --no-grok`. Your choice is **remembered**, so later update runs leave those tools out too; `--with-<name>` brings one back, and `--list-skipped` shows what you've left out. Names: `claude`, `codex`, `grok`, `antigravity` (or `gemini`), `muse`, `claude-plugins`, `agy-plugins`, `hub`, `agent-setup`, `signin`, `github-signin`; Windows also `claude-desktop`, `git`, `node`, `jq`, `gh`, `uv`, `python`, `gcloud`, `curl`; Linux also `system`, `gh`, `gcloud`, `node`, `uv`. Steps that need a tool you left out are skipped too (for example, `--no-antigravity` also skips the Antigravity plugins).
+
+- Linux: add the options at the end: `bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) --no-muse`
+- Windows: the one-line command can't take options, so paste this form instead:
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/critchie18/agent-hub/main/install.ps1))) --no-muse
+  ```
 
 Each AI tool asks you to sign in to its own account the first time you start it (`claude`, `codex`, `grok`, `agy`, `muse`).
 

@@ -5,9 +5,13 @@
 #
 # Options:
 #   [project-id]          Firebase project (default: agent-hub-rsc)
-#   --skip=a,b            leave out some tools, e.g. --skip=grok,muse
-#                         names: system gh gcloud node uv claude codex grok antigravity muse
-#                                claude-plugins agy-plugins hub agent-setup signin github-signin
+#   --no-<name>           don't install or update that tool, e.g. --no-muse --no-grok
+#                         (remembered for later runs, so updates leave it out too)
+#   --with-<name>         include a tool again after an earlier --no-<name>
+#   --list-skipped        show which tools you've chosen to leave out, then stop
+#   names: system gh gcloud node uv claude codex grok antigravity muse
+#          claude-plugins agy-plugins hub agent-setup signin github-signin
+#          ("agy" and "gemini" also mean antigravity)
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Claude Code, OpenAI Codex, Grok Build,
@@ -20,16 +24,71 @@
 
 set -uo pipefail
 
+print_help() {
+  cat <<'HELP'
+Agent Hub installer for Linux: installs OR updates everything, then connects to the hub.
+
+  bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) [project-id] [options]
+
+Options:
+  [project-id]      Firebase project (default: agent-hub-rsc)
+  --no-<name>       don't install or update that tool, e.g. --no-muse --no-grok
+                    (remembered, so later update runs leave it out too)
+  --with-<name>     include a tool again after an earlier --no-<name>
+  --list-skipped    show which tools you've chosen to leave out, then stop
+  --help            this help
+
+Names: system gh gcloud node uv claude codex grok antigravity muse
+       claude-plugins agy-plugins hub agent-setup signin github-signin
+       ("agy" and "gemini" also mean antigravity)
+
+Example: leave out Muse and Grok, using the default project:
+  bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh) --no-muse --no-grok
+HELP
+}
+
 PROJECT_ID="agent-hub-rsc"
-SKIP=",${AGENT_HUB_SKIP:-},"
+VALID_NAMES="system gh gcloud node uv claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin"
+canon_name() { case "$1" in agy | gemini) echo antigravity ;; claude-code) echo claude ;; *) echo "$1" ;; esac; }
+check_name() {
+  case " $VALID_NAMES " in *" $1 "*) return 0 ;; esac
+  echo "Unknown tool name: '$1'." >&2
+  echo "Valid names: $VALID_NAMES" >&2
+  exit 2
+}
+# Your --no-... choices are remembered here, so later update runs leave the same tools out.
+SKIP_FILE="${AGENT_HUB_HOME:-$HOME/.agent-hub}/installer-skip"
+NO=() WITH=() LIST_ONLY=0
 for arg in "$@"; do
   case "$arg" in
-    --skip=*) SKIP="$SKIP${arg#--skip=}," ;;
-    -h | --help) sed -n '2,17p' "$0" 2>/dev/null || true; exit 0 ;;
+    --no-*) n="$(canon_name "${arg#--no-}")"; check_name "$n"; NO+=("$n") ;;
+    --with-*) n="$(canon_name "${arg#--with-}")"; check_name "$n"; WITH+=("$n") ;;
+    --skip=*) IFS=',' read -ra parts <<<"${arg#--skip=}"; for n in "${parts[@]}"; do n="$(canon_name "$n")"; check_name "$n"; NO+=("$n"); done ;;
+    --list-skipped) LIST_ONLY=1 ;;
+    -h | --help) print_help; exit 0 ;;
     -*) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
     *) PROJECT_ID="$arg" ;;
   esac
 done
+# Remembered choices, plus this run's --no-..., minus this run's --with-...
+REMEMBERED=()
+if [ -f "$SKIP_FILE" ]; then while IFS= read -r n; do [ -n "$n" ] && REMEMBERED+=("$n"); done <"$SKIP_FILE"; fi
+CHOSEN=()
+for n in ${REMEMBERED[@]+"${REMEMBERED[@]}"} ${NO[@]+"${NO[@]}"}; do
+  keep=1
+  for w in ${WITH[@]+"${WITH[@]}"}; do [ "$n" = "$w" ] && keep=0; done
+  for c in ${CHOSEN[@]+"${CHOSEN[@]}"}; do [ "$n" = "$c" ] && keep=0; done
+  [ $keep = 1 ] && CHOSEN+=("$n")
+done
+if [ "${#NO[@]}" -gt 0 ] || [ "${#WITH[@]}" -gt 0 ]; then
+  mkdir -p "$(dirname "$SKIP_FILE")"
+  printf '%s\n' ${CHOSEN[@]+"${CHOSEN[@]}"} >"$SKIP_FILE"
+fi
+if [ "$LIST_ONLY" = 1 ]; then
+  if [ "${#CHOSEN[@]}" -gt 0 ]; then echo "Left out: ${CHOSEN[*]}"; else echo "Nothing is left out; everything is installed and updated."; fi
+  exit 0
+fi
+SKIP=",${AGENT_HUB_SKIP:-},$(IFS=,; echo "${CHOSEN[*]+"${CHOSEN[*]}"}"),"
 REPO_URL="https://github.com/critchie18/agent-hub.git"
 INSTALL_DIR="${AGENT_HUB_DIR:-$HOME/agent-hub}"
 SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = no Google sign-in (automated tests)
@@ -51,7 +110,7 @@ record() { RESULTS+=("$1|$2|$3"); } # name | OK/FAILED/skipped | detail
 # Runs one tool's installer function; never stops the whole script.
 run_tool() { # $1 = name, $2 = function, $3 = command that shows the version (optional)
   local name="$1" fn="$2" vcmd="${3:-}" out
-  if skipped "$name"; then record "$name" skipped "--skip"; return 0; fi
+  if skipped "$name"; then record "$name" skipped "left out"; return 0; fi
   section "$name"
   if "$fn"; then
     out=""
@@ -410,6 +469,9 @@ t_signin() {
 
 printf '%sAgent Hub: install or update everything (Linux)%s\n' "$B" "$N"
 note "Firebase project: $PROJECT_ID    Agent Hub folder: $INSTALL_DIR"
+if [ "${#CHOSEN[@]}" -gt 0 ]; then
+  note "Leaving out (your choice, remembered): ${CHOSEN[*]}. To include one again: --with-<name>"
+fi
 if [ -n "$SUDO" ] && [ "$PM" != none ]; then
   note "Some steps install system packages, so you'll be asked for your password."
   sudo -v || { echo "Can't continue without your password for the system packages." >&2; exit 1; }
@@ -427,16 +489,20 @@ run_tool codex t_codex "codex --version"
 run_tool grok t_grok "grok --version"
 run_tool antigravity t_antigravity "agy --version"
 run_tool muse t_muse "muse --version"
-run_tool claude-plugins t_plugins plugins_installed
-run_tool agy-plugins t_agy_plugins agy_plugins_installed
+# Steps that need a tool you left out (and don't have) are skipped rather than failed.
+needs() { # $1 = step, $2 = tool it needs, $3 = command that tool provides
+  if skipped "$2" && ! have "$3"; then record "$1" skipped "needs $2 (left out)"; return 1; fi
+}
+needs claude-plugins claude claude && run_tool claude-plugins t_plugins plugins_installed
+needs agy-plugins antigravity agy && run_tool agy-plugins t_agy_plugins agy_plugins_installed
 run_tool hub t_hub "command -v hub"
-if skipped hub && ! have hub; then record agent-setup skipped "needs hub (skipped)"; else run_tool agent-setup t_agent_setup; fi
+needs agent-setup hub hub && run_tool agent-setup t_agent_setup
 if [ "$SKIP_LOGIN" = 1 ]; then
   record signin skipped "AGENT_HUB_SKIP_LOGIN=1"
   record github-signin skipped "AGENT_HUB_SKIP_LOGIN=1"
 else
-  run_tool signin t_signin
-  run_tool github-signin t_github "gh api user --jq .login"
+  needs signin hub hub && needs signin gcloud gcloud && run_tool signin t_signin
+  needs github-signin gh gh && run_tool github-signin t_github "gh api user --jq .login"
 fi
 
 # ---------- summary ----------
