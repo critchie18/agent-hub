@@ -219,10 +219,26 @@ function Invoke-AgentHubInstall {
         Update-SessionPath
         if ($Prepend -or -not (($env:Path -split ';') -contains $dir)) { $env:Path = $dir + ';' + $env:Path }
     }
-    # After a vendor installer, finds its command even if PATH isn't updated yet.
+    # True if a folder is in the saved (Machine or User) PATH that new windows start with.
+    function Test-SavedPath($dir) {
+        $saved = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+        foreach ($p in ($saved -split ';')) {
+            $t = [Environment]::ExpandEnvironmentVariables($p.Trim()).TrimEnd('\')
+            if ($t -and $t -ieq $dir.TrimEnd('\')) { return $true }
+        }
+        return $false
+    }
+    # After a vendor installer, finds its command even if PATH isn't updated yet,
+    # and makes sure new windows will find it too.
     function Find-Program($name) {
         Update-SessionPath
-        if (Test-Program $name) { return $true }
+        $found = Get-Program $name
+        if ($found) {
+            # Found only through this window's PATH? Save its folder so new windows find it too.
+            $dir = Split-Path $found -Parent
+            if (-not (Test-SavedPath $dir)) { Add-UserPath $dir; Write-Host "  Added $dir to your PATH (for new windows)." }
+            return $true
+        }
         $candidates = @(
             (Join-Path $HOME '.local\bin'),
             (Join-Path $HOME ".$name\bin"),
