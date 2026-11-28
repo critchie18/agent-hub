@@ -280,6 +280,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Note which PostgreSQL servers this machine already has
+        shell: powershell
+        run: |
+          $before = @(Get-Service -Name 'postgresql*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ','
+          Write-Host "PostgreSQL services before: [$before]"
+          "PG_BEFORE=$before" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Install only glab and psql
         shell: powershell
         env:
@@ -293,8 +299,12 @@ jobs:
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           glab --version
           psql --version
-          # (GitHub's machines already have a PostgreSQL server; check only the version the installer adds)
-          if (Test-Path "$env:ProgramFiles\PostgreSQL\18\bin\postgres.exe") { throw 'a PostgreSQL 18 server was installed; only the command-line tools were wanted' }
+          # Only the command-line tools were wanted: no new PostgreSQL server (Windows service) may appear.
+          $after = @(Get-Service -Name 'postgresql*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+          $before = @("$env:PG_BEFORE" -split ',' | Where-Object { $_ })
+          $new = @($after | Where-Object { $before -notcontains $_ })
+          Write-Host "PostgreSQL services after: [$($after -join ',')]"
+          if ($new.Count) { throw "a PostgreSQL server was installed ($($new -join ', ')); only the command-line tools were wanted" }
           exit 0
 
   linux-user:

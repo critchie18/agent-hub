@@ -249,7 +249,7 @@ t_glab() { # GitLab CLI (only with --with-glab): latest official package from Gi
   have curl && have jq || { pm_update_once && pm_install curl jq ca-certificates; } || return 1
   api="https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases/permalink/latest"
   local release latest
-  release="$(curl -fsSL "$api")" || { warn "Couldn't reach GitLab to find the latest glab."; return 1; }
+  release="$(curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors "$api")" || { warn "Couldn't reach GitLab to find the latest glab."; return 1; }
   latest="$(printf '%s' "$release" | jq -r '.tag_name // empty' | sed 's/^v//')"
   url="$(printf '%s' "$release" | jq -r --arg re "linux_${arch}\\.${ext}$" '[.assets.links[] | select(.name | test($re; "i")) | .url][0] // empty')"
   [ -n "$url" ] || { warn "Couldn't find the latest glab package for linux_${arch}.${ext}."; return 1; }
@@ -257,7 +257,7 @@ t_glab() { # GitLab CLI (only with --with-glab): latest official package from Gi
     note "glab is already the latest version ($latest)."
     return 0
   fi
-  tmp="$(mktemp -d)" && curl -fsSL -o "$tmp/glab.$ext" "$url" || return 1
+  tmp="$(mktemp -d)" && curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors -o "$tmp/glab.$ext" "$url" || return 1
   case "$ext" in
     deb) $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$tmp/glab.deb" ;;
     rpm) $SUDO dnf install -y -q "$tmp/glab.rpm" ;;
