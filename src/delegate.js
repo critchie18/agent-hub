@@ -16,7 +16,9 @@ import { hubDir } from './config.js';
 export const RUNNERS = {
   claude: { cmd: 'claude', args: ({ prompt }) => ['-p', prompt, '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(hub:*)', 'Bash(git:*)', 'mcp__agent-hub__*'] },
   codex: { cmd: 'codex', args: ({ prompt, dir }) => ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', dir, prompt] },
-  antigravity: { cmd: 'agy', args: ({ prompt }) => ['-p', prompt, '--mode', 'auto'] },
+  // No --mode auto: it needs Windows 11 24H2 and falls back to the default mode anyway. Unattended,
+  // Antigravity uses the allow rules in its settings (the hub's tools; reading the project folder).
+  antigravity: { cmd: 'agy', args: ({ prompt }) => ['-p', prompt] },
   grok: { cmd: 'grok', args: ({ file }) => ['--prompt-file', file, '--permission-mode', 'auto'] },
   muse: { cmd: 'muse', args: ({ file }) => ['exec', '--prompt-file', file, '--disable-approval', '--user-input-auto-resolve', '--trust-workspace'] },
 };
@@ -36,6 +38,71 @@ export function jobPrompt({ agent, task, dir }) {
   ].filter(Boolean).join('\n');
 }
 
+/** What each phase's work produces, and where it goes next. */
+const PHASE_WORK = {
+  planning: ['Write the plan: the goal, what changes, what is out of scope, and how it will be tested. Keep it short. Save it in the repository (docs/plans/<task id>-<short name>.md), commit it and link it: hub task link <id> plan <path>.', 'spec'],
+  spec: ['Write the spec from the plan: the data, functions, commands and tests, precise enough to build from. Save it (docs/specs/<task id>-<short name>.md), commit it and link it: hub task link <id> spec <path>.', 'dev'],
+  design: ['Design what people will see or use (screens, commands, messages), from the spec. Save it in the repository, commit it and link it: hub task link <id> design <path>.', 'dev'],
+  dev: ['Build it from the spec, with tests. Run the tests. Commit and push in small steps.', 'review'],
+  runbook: ['Write the runbook: how to deploy it, how to check it is working, and how to undo it. Save it (docs/runbooks/), commit it and link it: hub task link <id> runbook <path>.', 'deploy'],
+  deploy: ['Deploy it by following the project\'s runbook (its runbook link, or docs/runbooks/deploy.md). Check that CI is green for the commit first. Check that it works once it is live, then record it: hub deployed <id> "what went live".', 'done'],
+};
+
+/** The rules every unattended job follows, at the end of its prompt. */
+function jobRules(agent, task) {
+  return [
+    `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys are already approved), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
+    `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
+  ];
+}
+
+function context(task) {
+  const links = Object.entries(task.links || {}).map(([k, v]) => `${k}: ${v}`).join('; ');
+  return [
+    task.details ? `Details: ${task.details}` : '',
+    links ? `Links: ${links}` : '',
+    task.lastHandoff ? `Last handoff (${task.lastHandoff.agent}): ${task.lastHandoff.summary}${task.lastHandoff.next ? ` Next: ${task.lastHandoff.next}` : ''}` : '',
+    `Full history: hub task show ${task.id}`,
+  ].filter(Boolean);
+}
+
+/** A review: claim as reviewer, read the work, record the verdict. No hub done, no edits, no commits. */
+export function reviewPrompt({ agent, task, dir }) {
+  const work = task.review ? task.review.phase : 'dev';
+  const author = task.review ? task.review.author : task.workedBy?.dev;
+  return [
+    `You are ${agent}, working through Agent Hub (the shared task list for the user's AI tools). You are the reviewer of the ${work} work on task ${task.id}: ${task.title}. It was done by ${author || 'another AI'}.`,
+    ...context(task),
+    task.lastReview ? `The last review (${task.lastReview.by}, ${task.lastReview.verdict}): ${task.lastReview.note || '(no note)'}` : '',
+    `Work in this folder: ${dir}`,
+    `1. Claim it as reviewer: hub claim ${task.id} --agent ${agent} --role reviewer   (or hub_claim).`,
+    `2. Read the ${work} work: its linked documents, the commits for ${task.id} (git log --grep ${task.id}) and their tests. Check that it is complete, correct and safe.`,
+    `3. Record your verdict on ${task.id}: hub task review ${task.id} pass --agent ${agent}, or changes or fail with --note saying exactly what must change.`,
+    'Review only: do not run hub done, do not edit files, commit or push.',
+    jobRules(agent, task)[0],
+  ].filter(Boolean).join('\n');
+}
+
+/** Work or rework in a task's phase: do that phase's work, then move the task to the next phase. */
+export function phasePrompt({ agent, task, dir, kind = 'work' }) {
+  const phase = task.phase || 'planning';
+  const [what, next] = PHASE_WORK[phase] || PHASE_WORK.dev;
+  const finish = next === 'done'
+    ? `When it is live and checked: hub done ${task.id} --agent ${agent} --summary "what went live"   (or hub_done).`
+    : `When the ${phase} work is finished: hub task phase ${task.id} ${next} --agent ${agent} --note "what you did"   (it then waits for another AI to review it).`;
+  return [
+    `You are ${agent}, working through Agent Hub (the shared task list for the user's AI tools). Your task is ${task.id}: ${task.title}. It is in the ${phase} phase.`,
+    kind === 'rework' && task.lastReview ? `A review sent it back to you (${task.lastReview.by}, ${task.lastReview.verdict}). Make exactly these changes: ${task.lastReview.note}` : '',
+    ...context(task),
+    `Work in this folder: ${dir}`,
+    `1. Claim it: hub claim ${task.id} --agent ${agent}   (or hub_claim).`,
+    `2. ${what.replace(/<task id>|<id>/g, task.id)}`,
+    `3. Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@<computer name>", and push.`,
+    `4. ${finish}`,
+    ...jobRules(agent, task),
+  ].filter(Boolean).join('\n');
+}
+
 /** Can this AI run a job on this computer? */
 export function canRun(agent, { has = (c) => Boolean(which(c)), env = process.env } = {}) {
   if (env.HUB_CLOUD === '1') return false; // the online hub has no AI tools to start
@@ -43,26 +110,41 @@ export function canRun(agent, { has = (c) => Boolean(which(c)), env = process.en
   return Boolean(r && has(r.cmd));
 }
 
+/** The one line a job gets on its command line: where its instructions are. No % or newlines (cmd.exe). */
+export function pointer(file, task) {
+  return `You are working through Agent Hub on task ${task.id}. Read your instructions in this file and follow them exactly: ${file}`.replace(/%/g, ' percent');
+}
+
+/** Which prompt a job gets: a review, the phase's work (or rework), or a one-off hub ask job. */
+export function promptFor({ agent, task, dir, kind = 'work' }) {
+  if (kind === 'review') return reviewPrompt({ agent, task, dir });
+  if (task.askedBy && kind === 'work' && !task.workedBy?.[task.phase || 'dev'] && !(task.reviews && Object.keys(task.reviews).length)) return jobPrompt({ agent, task, dir });
+  return phasePrompt({ agent, task, dir, kind });
+}
+
 /**
- * Starts the AI on the job in the background. Returns { pid, log, file }.
- * One line of instructions on the command line (Windows-safe), the full text in a file.
+ * Starts the AI on the job in the background. Returns { pid, log, file, computer }.
+ * The full instructions go in a file; the command line only says where it is, so it stays short
+ * (Windows' command-line limit) whatever the task's details are.
  */
-export function startJob({ agent, task, dir, spawnFn = spawn, now = new Date() }) {
+export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date() }) {
   const r = RUNNERS[agent];
   const runs = path.join(hubDir(), 'runs');
   fs.mkdirSync(runs, { recursive: true });
   const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const file = path.join(runs, `${task.id}-${agent}-${stamp}.md`);
-  const log = path.join(runs, `${task.id}-${agent}-${stamp}.log`);
-  const text = jobPrompt({ agent, task, dir });
-  fs.writeFileSync(file, `${text}\n`);
-  // A single line for the command line: cmd.exe treats % and newlines specially.
-  const prompt = text.replace(/\s*\n\s*/g, ' ').replace(/%/g, ' percent');
+  const file = path.join(runs, `${task.id}-${agent}-${kind}-${stamp}.md`);
+  const log = path.join(runs, `${task.id}-${agent}-${kind}-${stamp}.log`);
+  fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind })}\n`);
+  const prompt = pointer(file, task);
   const exe = which(r.cmd) || r.cmd;
-  const [f, a, extra] = launch(exe, r.args({ prompt, file, dir }));
+  const args = r.args({ prompt, file, dir });
+  const [f, a, extra] = launch(exe, args);
   const out = fs.openSync(log, 'a');
-  fs.writeSync(out, `# ${agent} working on ${task.id} in ${dir}, started ${now.toISOString()}\n`);
-  const child = spawnFn(f, a, { cwd: dir, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: { ...process.env, HUB_AGENT: agent }, ...extra });
+  // The exact command, with the prompt shown as its file.
+  fs.writeSync(out, `# ${agent} ${kind} on ${task.id} in ${dir}, started ${now.toISOString()}\n# command: ${[exe, ...args.map((x) => (x === prompt ? `<instructions in ${file}>` : x))].join(' ')}\n`);
+  // The job's own hub commands keep the loop going, so dispatch is never switched off for it.
+  const { HUB_NO_DISPATCH: _off, ...env } = process.env;
+  const child = spawnFn(f, a, { cwd: dir, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: { ...env, HUB_AGENT: agent }, ...extra });
   child.on?.('error', (e) => {
     try {
       fs.appendFileSync(log, `\nCouldn't start ${r.cmd}: ${e.message}\n`);

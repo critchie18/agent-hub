@@ -26,7 +26,8 @@ process.on('unhandledRejection', (e) => {
 
 let code = 0;
 try {
-  await run(process.argv.slice(2), { getHub });
+  // dispatch: after a command that changes a task, start the next AI job (AH-0013). Off with HUB_NO_DISPATCH=1.
+  await run(process.argv.slice(2), { getHub, dispatch: process.env.HUB_NO_DISPATCH !== '1' });
 } catch (e) {
   console.error(explain(e));
   failed = true;

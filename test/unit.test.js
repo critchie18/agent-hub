@@ -12,6 +12,8 @@ import { run } from '../src/cli.js';
 import { HubError } from '../src/errors.js';
 
 const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
+// Tests never start real AI jobs (the hub command started below inherits this).
+process.env.HUB_NO_DISPATCH = '1';
 
 test('parseUntil: relative times', () => {
   assert.equal(parseUntil('2h', NOW).getTime(), NOW.getTime() + 2 * 3600e3);
@@ -1067,13 +1069,125 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   const a = (n) => RUNNERS[n].args({ prompt: 'P', file: '/f.md', dir: '/w' });
   assert.deepEqual(a('claude'), ['-p', 'P', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(hub:*)', 'Bash(git:*)', 'mcp__agent-hub__*']);
   assert.deepEqual(a('codex'), ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', '/w', 'P']);
-  assert.deepEqual(a('antigravity'), ['-p', 'P', '--mode', 'auto']);
+  assert.deepEqual(a('antigravity'), ['-p', 'P'], 'no --mode auto (needs Windows 11 24H2)');
   assert.deepEqual(a('grok'), ['--prompt-file', '/f.md', '--permission-mode', 'auto']);
   assert.deepEqual(a('muse').slice(0, 3), ['exec', '--prompt-file', '/f.md']);
   for (const n of Object.keys(RUNNERS)) assert.ok(!a(n).some((x) => /dangerously|bypass/i.test(x)), `${n}: no bypass flags`);
   assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
   assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
   assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
+});
+
+test('nextJob: who is started on what, within the limits', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const base = (over = {}) => ({
+    out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: { p: { planning: 'antigravity', spec: 'antigravity' } },
+    canRun: (a) => ['claude', 'codex', 'antigravity'].includes(a), running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p', q: '/w/q' }, live: (r) => Boolean(r?.live), stale: () => false, ...over,
+  });
+  const t = (id, over = {}) => ({ id, project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {}, ...over });
+  const pick = (tasks, over) => { const j = nextJob(tasks, base(over)); return j && `${j.task.id}:${j.agent}:${j.kind}`; };
+
+  // Reviews: the chosen reviewer; otherwise the first AI in the order that didn't do the work.
+  const plan = t('pl', { phase: 'planning', review: { phase: 'planning', next: 'spec', author: 'claude' } });
+  assert.equal(pick([plan]), 'pl:antigravity:review');
+  assert.equal(pick([plan], { running: [{ agent: 'antigravity', project: 'q', kind: 'review' }] }), null, 'a busy chosen reviewer: the review waits for it');
+  assert.equal(pick([plan], { out: new Set(['antigravity']) }), 'pl:codex:review', 'chosen reviewer out of usage: the next AI that can');
+  const code = t('cd', { review: { phase: 'dev', next: 'review', author: 'claude' } });
+  assert.equal(pick([code]), 'cd:codex:review', 'not the author');
+  assert.equal(pick([t('rv', { phase: 'review', workedBy: { dev: 'codex' } })]), 'rv:claude:review');
+  // Rework goes back to its author; work to the assignee, then the dev runner.
+  assert.equal(pick([t('rw', { returnedTo: 'claude', lastReview: { verdict: 'fail' } })]), 'rw:claude:rework');
+  assert.equal(pick([t('as', { assignee: 'antigravity' })]), 'as:antigravity:work');
+  assert.equal(pick([t('gb', { assignee: 'grok-bot' })]), null, 'a job for an AI that is not here waits for it');
+  assert.equal(pick([t('wk')]), 'wk:codex:work', 'the dev runner by default');
+  assert.equal(pick([t('wk', { runFailures: { count: 1, lastAgent: 'codex' } })]), 'wk:claude:work', 'a retry goes to another AI');
+  // Limits: two jobs at once, one per AI, one writer per folder (a review can still run).
+  assert.equal(pick([t('wk')], { running: [{ agent: 'claude', project: 'q', kind: 'work' }, { agent: 'antigravity', project: 'q', kind: 'review' }] }), null);
+  assert.equal(pick([t('wk')], { running: [{ agent: 'claude', project: 'p', kind: 'work' }] }), null, 'someone is already writing in /w/p');
+  assert.equal(pick([t('wk'), code], { running: [{ agent: 'claude', project: 'p', kind: 'work' }] }), 'cd:codex:review', 'a review alongside a writer');
+  assert.equal(pick([t('wk')], { running: [{ agent: 'codex', project: 'q', kind: 'review' }] }), 'wk:claude:work', 'codex is busy');
+  // Skipped: a live lease, a question for the user, the fail cap, failed runs, a fresh claim, an unknown folder.
+  for (const [why, over] of [['lease', { run: { agent: 'codex', live: true } }], ['question', { waitingOn: ['n-1'] }], ['cap', { failCount: { dev: 3 } }],
+    ['failed runs', { runFailures: { count: 2, lastAgent: 'codex' } }], ['claimed', { status: 'claimed', claimedBy: 'grok' }], ['folder', { project: 'zzz' }]]) {
+    assert.equal(pick([t('x', over)]), null, why);
+  }
+  assert.equal(pick([t('x', { status: 'claimed', claimedBy: 'grok' })], { out: new Set(['grok']) }), 'x:codex:work', 'a claim stranded by an AI out of usage');
+  // Priority order.
+  assert.equal(pick([t('low', { priority: 3 }), t('high', { priority: 1 })]), 'high:codex:work');
+});
+
+test('dispatch does nothing on the online hub, or when switched off', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const hub = { now: () => NOW, openTasks: () => { throw new Error('should not be called'); } };
+  assert.deepEqual(await dispatch(hub, { env: { HUB_CLOUD: '1' } }), { started: [], notes: [] });
+  assert.deepEqual(await dispatch(hub, { env: { HUB_NO_DISPATCH: '1' } }), { started: [], notes: [] });
+});
+
+test('isLive: a lease is live while its process runs, briefly before it starts, and from another computer until stale', async () => {
+  const { isLive, START_GRACE_MS } = await import('../src/runs.js');
+  const at = new Date('2026-11-29T12:00:00Z');
+  const now = at.getTime() + 10e3;
+  const here = { computer: 'pc1', alive: (pid) => pid === 7 };
+  assert.equal(isLive({ agent: 'codex', computer: 'pc1', pid: 7, startedAt: at }, { now, ...here }), true);
+  assert.equal(isLive({ agent: 'codex', computer: 'pc1', pid: 8, startedAt: at }, { now, ...here }), false, 'its process ended');
+  assert.equal(isLive({ agent: 'codex', computer: 'pc1', pid: null, startedAt: at }, { now, ...here }), true, 'still starting');
+  assert.equal(isLive({ agent: 'codex', computer: 'pc1', pid: null, startedAt: at }, { now: at.getTime() + START_GRACE_MS + 1, ...here }), false);
+  assert.equal(isLive({ agent: 'codex', computer: 'pc2', pid: 8, startedAt: at }, { now, ...here }), true, 'another computer: trusted');
+  assert.equal(isLive({ agent: 'codex', computer: 'pc2', pid: 8, startedAt: at }, { now: at.getTime() + 7 * 3600e3, ...here }), false, 'until stale');
+  assert.equal(isLive(null, { now }), false);
+});
+
+test('rememberFolder: only a folder that says which project it is', async () => {
+  const { rememberFolder } = await import('../src/cli.js');
+  const { execFileSync } = await import('node:child_process');
+  const repo = path.join(tmp('folder-'), 'My Shop');
+  fs.mkdirSync(repo);
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  let saved = { maxJobs: 2 };
+  const io = { read: () => saved, write: (c) => (saved = c), env: {} };
+  assert.equal(rememberFolder({}, repo, io), 'my-shop');
+  assert.equal(fs.realpathSync.native(saved.projectFolders['my-shop']).toLowerCase(), fs.realpathSync.native(repo).toLowerCase());
+  assert.equal(saved.maxJobs, 2, 'other settings stay');
+  assert.equal(rememberFolder({ project: 'other' }, repo, io), null, '--project from elsewhere does not count');
+  assert.equal(rememberFolder({}, repo, { ...io, env: { HUB_PROJECT: 'x' } }), null, 'nor HUB_PROJECT');
+  assert.equal(rememberFolder({}, tmp('nogit-'), io), null, 'not a git repository');
+});
+
+test('job prompts: reviews only review; phase work names the next phase; the command line stays short', async () => {
+  const { reviewPrompt, phasePrompt, promptFor, startJob } = await import('../src/delegate.js');
+  const task = { id: 'X-0002', title: 'Search', phase: 'dev', details: 'x'.repeat(8000), links: { spec: 'docs/specs/x.md' },
+    review: { phase: 'dev', next: 'review', author: 'claude' }, lastReview: { by: 'codex', verdict: 'fail', note: 'add a test for empty input' } };
+  const r = reviewPrompt({ agent: 'codex', task, dir: '/w' });
+  assert.match(r, /reviewer of the dev work on task X-0002[\s\S]*done by claude[\s\S]*hub task review X-0002 pass --agent codex/);
+  assert.doesNotMatch(r, /hub done X-0002|^3\. Commit/m);
+  assert.match(r, /do not run hub done, do not edit files, commit or push/);
+  const w = phasePrompt({ agent: 'claude', task: { ...task, review: null, returnedTo: 'claude' }, dir: '/w', kind: 'rework' });
+  assert.match(w, /in the dev phase[\s\S]*Make exactly these changes: add a test for empty input[\s\S]*hub task phase X-0002 review --agent claude/);
+  assert.doesNotMatch(w, /hub done X-0002/, 'dev work moves on to review, not straight to done');
+  assert.match(phasePrompt({ agent: 'codex', task: { id: 'X-3', title: 'Ship', phase: 'deploy' }, dir: '/w' }), /hub deployed X-3[\s\S]*hub done X-3/);
+  assert.match(phasePrompt({ agent: 'codex', task: { id: 'X-4', title: 'P', phase: 'planning' }, dir: '/w' }), /hub task phase X-4 spec/);
+  assert.match(w, /--type question --task X-0002[\s\S]*never wait for an answer/);
+  // hub ask jobs keep their own prompt for their first step.
+  assert.match(promptFor({ agent: 'muse', task: { id: 'X-5', title: 'Page', phase: 'dev', askedBy: 'user' }, dir: '/w' }), /The user asked for this job to be done by you/);
+  assert.match(promptFor({ agent: 'codex', task, dir: '/w', kind: 'review' }), /reviewer of the dev work/);
+  // The command line only points at the instructions file.
+  const prev = process.env.HUB_HOME;
+  process.env.HUB_HOME = tmp('jobs-');
+  try {
+    let seen;
+    const fakeSpawn = (f, a) => { seen = [f, ...a]; return { pid: 4242, on() {}, unref() {} }; };
+    const job = startJob({ agent: 'codex', task, dir: '/w', kind: 'review', spawnFn: fakeSpawn, now: new Date('2026-11-29T12:00:00Z') });
+    const line = seen[seen.length - 1];
+    assert.ok(line.length < 1000, `short command line (${line.length})`);
+    assert.match(line, /Read your instructions in this file and follow them exactly: .*X-0002-codex-review-/);
+    assert.match(fs.readFileSync(job.file, 'utf8'), /reviewer of the dev work/);
+    assert.match(fs.readFileSync(job.log, 'utf8'), /# command: .*codex.* exec --sandbox workspace-write .*<instructions in /);
+    assert.equal(job.pid, 4242);
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prev;
+  }
 });
 
 test('doctor: Muse command sandbox on Windows', async () => {

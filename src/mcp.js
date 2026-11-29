@@ -94,6 +94,8 @@ export const TOOLS = [
   { name: 'hub_task_link', description: 'Attach a link to a task: spec, pr, runbook, deploy, or any name.', props: { id: str('Task ID'), kind: str('Link name, e.g. pr'), url: str('URL or path') }, required: ['id', 'kind', 'url'], cmd: (a) => argv(['task', 'link', a.id, a.kind, a.url]) },
   { name: 'hub_done', description: 'Mark a task finished.', props: { id: str('Task ID'), summary: str('What was done') }, required: ['id', 'summary'], cmd: (a) => argv(['done', a.id], { summary: a.summary }) },
   { name: 'hub_release', description: 'Put a task you claimed back in the queue.', props: { id: str('Task ID') }, required: ['id'], cmd: (a) => argv(['release', a.id]) },
+  { name: 'hub_deployed', description: "Record that a task's work went live (in the deploy phase, after checking it works). The user is told about it.", props: { id: str('Task ID'), what: str('What went live, e.g. "online hub revision 00009"') }, required: ['id', 'what'], cmd: (a) => argv(['deployed', a.id, a.what]) },
+  { name: 'hub_run', description: 'Start the next AI jobs now (reviews, rework, next phases) and see why other tasks are waiting.', props: {}, required: [], cmd: () => argv(['run']) },
   {
     name: 'hub_handoff',
     description: 'Record where you left off, so another AI can continue. Do this before you stop mid-task or when you are near a usage limit (commit and push first).',
@@ -158,7 +160,7 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
   if (agent) flags.push('--agent', agent);
   if (args.project) flags.push('--project', String(args.project));
   try {
-    await run([...flags, ...tool.cmd(args, agent)], { ...ctx, cwd: args.folder || ctx.cwd, print: (s) => out.push(s) });
+    await run([...flags, ...tool.cmd(args, agent)], { ...ctx, cwd: args.folder || ctx.cwd, print: (s) => out.push(s), viaMcp: true });
     return { content: [{ type: 'text', text: out.join('\n') || 'Done.' }] };
   } catch (e) {
     return { content: [{ type: 'text', text: [out.join('\n'), explain(e)].filter(Boolean).join('\n') }], isError: true };
@@ -172,7 +174,7 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
 /** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
 const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents']);
 /** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
-const LOCAL_ONLY = new Set(['hub_github_sync']);
+const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run']); // the online hub has no AI tools to start
 
 /**
  * Answers one JSON-RPC message. Returns the response object, or null for a notification.

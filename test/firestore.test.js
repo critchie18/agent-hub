@@ -9,6 +9,8 @@ import { Hub } from '../src/store.js';
 import { run } from '../src/cli.js';
 
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
+// Tests never start real AI jobs.
+process.env.HUB_NO_DISPATCH = '1';
 const PROJECT_ID = process.env.HUB_PROJECT_ID || 'demo-agent-hub';
 const skip = HOST ? false : 'Firestore emulator not running (use npm run test:emulator)';
 
@@ -1035,19 +1037,21 @@ test('hub ask: a job for another AI; started in the background when it is on thi
   fs.mkdirSync(bin);
   // A stand-in for the muse command: records how it was started.
   fs.writeFileSync(path.join(bin, 'muse'), `#!/bin/sh\nprintf '%s\\n' "$PWD" "$@" > "${home}/muse-called.txt"\necho "pretend muse ran"\n`, { mode: 0o755 });
-  const prev = { HUB_HOME: process.env.HUB_HOME, PATH: process.env.PATH };
+  const prev = { HUB_HOME: process.env.HUB_HOME, PATH: process.env.PATH, HUB_NO_DISPATCH: process.env.HUB_NO_DISPATCH };
   process.env.HUB_HOME = home;
   process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+  delete process.env.HUB_NO_DISPATCH; // this test starts the stand-in through the hub's dispatch step
   try {
     const h = hub();
     const dir = path.join(home, 'site');
     fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { site: dir } }));
     const out = [];
-    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: dir, now };
+    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: dir, now, dispatch: true };
     const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
 
     let text = await cli('ask', 'muse', 'Create a web page', '--details', 'One page, Beer CSS', '--agent', 'claude');
-    assert.match(text, /SIT-0001 is for muse: Create a web page\nmuse is working on it now, in the background/);
+    assert.match(text, /SIT-0001 is for muse: Create a web page\nFollow it: hub task show SIT-0001\nStarted muse on SIT-0001 in the background \(log: /);
     const called = path.join(home, 'muse-called.txt');
     for (let i = 0; i < 50 && !fs.existsSync(called); i++) await new Promise((r) => setTimeout(r, 100));
     const lines = fs.readFileSync(called, 'utf8').trim().split('\n');
@@ -1057,14 +1061,16 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     const prompt = fs.readFileSync(lines[3], 'utf8');
     assert.match(prompt, /You are muse[\s\S]*Your task is SIT-0001: Create a web page\.\nDetails: One page, Beer CSS[\s\S]*hub claim SIT-0001 --agent muse[\s\S]*hub done SIT-0001 --agent muse/);
     const t = await h.getTask('SIT-0001');
-    assert.deepEqual([t.assignee, t.phase, t.run.agent], ['muse', 'dev', 'muse']);
-    assert.match(fs.readFileSync(t.run.log, 'utf8'), /pretend muse ran/);
-    const ev = await h.taskEvents('SIT-0001');
-    assert.match(ev.at(-1).note, /started muse on it in the background/);
+    assert.deepEqual([t.assignee, t.askedBy, t.phase, t.run.agent, t.run.kind], ['muse', 'claude', 'dev', 'muse', 'work']);
+    for (let i = 0; i < 50 && !/pretend muse ran/.test(fs.readFileSync(t.run.log, 'utf8')); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.match(fs.readFileSync(t.run.log, 'utf8'), /# command: .*muse exec --prompt-file [\s\S]*pretend muse ran/);
 
-    // Left for an AI that isn't here: others don't take it; it does, first.
+    // Left for an AI that isn't here: others don't take it; it does, first. (The stand-in ended
+    // without moving SIT-0001 on, so the next dispatch counts that as a failed run.)
     text = await cli('ask', 'grok-bot', 'Research competitor pricing', '--agent', 'claude');
     assert.match(text, /SIT-0002 is for grok-bot[\s\S]*gets this task first the next time/);
+    assert.match(text, /muse's job on SIT-0001 ended without moving it on/);
+    assert.deepEqual([(await h.getTask('SIT-0001')).runFailures.lastAgent, (await h.getTask('SIT-0001')).run], ['muse', null]);
     await cli('ask', 'codex', 'Write tests', '--no-run', '--agent', 'claude');
     assert.equal(await h.claim({ agent: 'antigravity', project: 'site' }), null, 'jobs for other AIs are left for them');
     assert.equal((await h.claim({ agent: 'grok-bot', project: 'site' })).id, 'SIT-0002');
