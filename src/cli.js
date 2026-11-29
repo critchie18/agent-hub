@@ -19,6 +19,7 @@ import { which, launch } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
 import { serveMcp } from './mcp.js';
+import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { linkProject, unlinkProject, pushTasks, syncProject } from './sync.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
@@ -69,6 +70,9 @@ Knowledge base (shared memory for every AI; types: note decision fact howto gotc
   Decision status: active, amended, reversed, expired (only active ones are shown at hub start)
   hub search "words"                           search every note
   hub kb [--type decision] [--status open]     this project's knowledge (and global)
+  hub kb agents [--plan "claude=Pro"]... [--account you@example.com]
+                                               add or update an entry for each AI tool (all projects),
+                                               with your plan and account for each (kept in your database)
   hub memory                                   active decisions, gotchas, open findings and questions
   hub notes                                    most recent notes everywhere
 
@@ -168,6 +172,8 @@ const OPTIONS = {
   severity: { type: 'string' },
   replaces: { type: 'string' },
   'settled-by': { type: 'string' },
+  account: { type: 'string' },
+  plan: { type: 'string', multiple: true },
 };
 
 const list = (s) =>
@@ -236,11 +242,13 @@ function fmtMemory(m) {
 }
 
 function fmtAgent(a, now) {
+  const plan = a.plan ? `  [${a.plan}]` : '';
   if (a.status === 'out') {
     const until = a.until ? `until ${when(a.until)} (${relTime(a.until, now)})` : 'until further notice';
-    return `${a.name.padEnd(8)} OUT of usage ${until}${a.note ? ` - ${a.note}` : ''}`;
+    return `${a.name.padEnd(12)} OUT of usage ${until}${a.note ? ` - ${a.note}` : ''}${plan}`;
   }
-  return `${a.name.padEnd(8)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}`;
+  if (a.status === 'never') return `${a.name.padEnd(12)} hasn't used the hub yet${plan}`;
+  return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${plan}`;
 }
 
 function fmtHandoff(h, now) {
@@ -299,6 +307,19 @@ function fmtNote(n, now, full = false) {
 }
 
 /** Resolves a user-typed path; handles ~ (which Windows PowerShell may pass through unexpanded) and stray quotes. */
+/** Adds or updates the knowledge-base entry for each AI tool. */
+async function addAgentProfiles(h) {
+  const results = [];
+  const accounts = await h.agentAccounts();
+  for (const p of AGENT_PROFILES) {
+    results.push(await h.upsertNote({
+      key: `agent-profile:${p.agent}`, title: p.title, body: profileBody(p, accounts[p.agent]), tags: [...PROFILE_TAGS, p.agent], type: 'reference',
+      confidence: 'confirmed', evidence: PROFILE_EVIDENCE, method: 'tested',
+    }));
+  }
+  return results;
+}
+
 function parseHookInput(text) {
   try {
     const v = JSON.parse(String(text || '').trim() || '{}');
@@ -562,6 +583,14 @@ export async function run(argv, ctx) {
             : `${r.what}: please set  network_access = true  under [sandbox_workspace_write] in ${r.file} yourself`
           : `${r.what}: ${label[r.result] || r.result}  (${r.file})`
       );
+      // Best effort: the knowledge-base entry for each AI tool (needs the database).
+      try {
+        const added = await addAgentProfiles(hub());
+        const changed = added.filter((r) => r.result !== 'unchanged').length;
+        lines.push(`Knowledge base: an entry for each AI tool ${changed ? `(${changed} added or updated)` : '(already up to date)'}  (hub search "AI agent")`);
+      } catch {
+        lines.push("Knowledge base: couldn't reach the database, so the AI tool entries weren't added (run  hub kb agents  later)");
+      }
       lines.push('', 'Every AI tool now knows about the hub in every folder. Restart any that are open.');
       return emit(results, lines.join('\n'));
     }
@@ -872,6 +901,27 @@ export async function run(argv, ctx) {
     }
 
     case 'kb': {
+      if (args[0] === 'agents') {
+        if (values.plan?.length || values.account) {
+          const plans = {};
+          const known = AGENT_PROFILES.map((p) => p.agent);
+          for (const pv of values.plan || []) {
+            const m = String(pv).match(/^\s*([\w.-]+)\s*=\s*(.+?)\s*$/);
+            if (!m) throw new HubError(`Give each plan as name=plan, e.g. --plan "claude=Pro" (names: ${known.join(', ')})`);
+            if (!known.includes(m[1].toLowerCase())) throw new HubError(`Unknown AI "${m[1]}". Names: ${known.join(', ')}`);
+            plans[m[1].toLowerCase()] = m[2];
+          }
+          await hub().setAgentAccounts({ plans, account: values.account, agents: known });
+        }
+        const lines = ['Knowledge-base entries for each AI tool (all projects):'];
+        const out = [];
+        for (const r of await addAgentProfiles(hub())) {
+          out.push(r);
+          lines.push(`  ${r.note.id}  ${r.note.title}: ${{ added: 'added', updated: 'updated (old version kept)', unchanged: 'already up to date' }[r.result]}`);
+        }
+        lines.push('', 'Read one: hub show <id>    All of them: hub search "AI agent"');
+        return emit(out.map((r) => ({ id: r.note.id, title: r.note.title, result: r.result })), lines.join('\n'));
+      }
       const ns = await hub().listNotes({ project: values.all ? undefined : project(), type: values.type, status: values.status, limit: limit ?? 30 });
       return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : 'No knowledge entries yet. Add one: hub note "title" --type decision --body "..."');
     }
@@ -1046,8 +1096,11 @@ export async function run(argv, ctx) {
     }
 
     case 'agents': {
-      const as = await hub().agents();
-      return emit(as, as.length ? as.map((a) => fmtAgent(a, now)).join('\n') : 'No agents have checked in yet.');
+      const [seen, accounts] = await Promise.all([hub().agents(), hub().agentAccounts()]);
+      // every AI tool hub knows about, plus any other agent that has checked in
+      const names = [...new Set([...AGENT_PROFILES.map((p) => p.agent), ...seen.map((a) => a.name)])];
+      const as = names.map((n) => ({ ...(seen.find((a) => a.name === n) || { name: n, status: 'never' }), ...(accounts[n]?.plan ? { plan: accounts[n].plan } : {}) }));
+      return emit(as, as.map((a) => fmtAgent(a, now)).join('\n'));
     }
 
     default:

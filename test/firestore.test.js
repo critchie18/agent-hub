@@ -176,7 +176,7 @@ test('cli end to end', { skip }, async () => {
   assert.match(await cli('note', 'API', 'limits', '--body', 'Gemini free tier: N requests/day', '--tags', 'limits', '--agent', 'antigravity'), /^Saved note n-/);
   assert.match(await cli('search', 'limits'), /API limits {2}\[limits\]/);
   assert.match(await cli('out', 'claude', '--until', '2h', '--note', 'weekly cap'), /claude marked out of usage until .* \(in 2h\)/);
-  assert.match(await cli('agents'), /claude {3}OUT of usage until .* - weekly cap/);
+  assert.match(await cli('agents'), /claude +OUT of usage until .* - weekly cap/);
   assert.match(await cli('status'), /Last handoff:\n {2}claude, just now:/);
 
   const json = JSON.parse(await cli('status', '--json'));
@@ -683,4 +683,37 @@ test('MCP tools work end to end: start, new task, phase, note, search, handoff',
   assert.match(r.text, /Say what must change/);
   const events = await h.taskEvents('SHO-0001');
   assert.deepEqual(events.map((e) => `${e.agent}:${e.action}`).slice(0, 3), ['codex:created', 'codex:claimed', 'codex:phase']);
+});
+
+test('knowledge base: an entry for each AI tool, with plans and account; re-running updates in place', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now };
+  const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
+  let text = await cli('kb', 'agents');
+  assert.equal((text.match(/: added/g) || []).length, 5);
+  assert.match(text, /AI agent: Claude Code \(claude\): added/);
+  text = await cli('kb', 'agents');
+  assert.equal((text.match(/already up to date/g) || []).length, 5, 'running again changes nothing');
+
+  text = await cli('kb', 'agents', '--plan', 'claude=Pro', '--plan', 'codex=ChatGPT Plus', '--account', 'someone@example.com');
+  assert.equal((text.match(/updated \(old version kept\)/g) || []).length, 5, 'account applies to all five');
+  const notes = await h.listNotes({ type: 'reference', limit: 50 });
+  const claude = notes.find((n) => n.key === 'agent-profile:claude');
+  assert.equal(claude.project, null, 'for every project');
+  assert.match(claude.body, /## Plan and account\n- Plan: \*\*Pro\*\*\. Usage limits depend on it[\s\S]*- Signed in as: someone@example\.com/);
+  assert.equal(claude.version, 2);
+  assert.deepEqual(claude.tags, ['ai-agent', 'agent-hub', 'claude']);
+  assert.equal(notes.filter((n) => n.key?.startsWith('agent-profile:')).length, 5, 'no duplicates');
+  const grok = notes.find((n) => n.key === 'agent-profile:grok');
+  assert.match(grok.body, /Signed in as: someone@example\.com/);
+  assert.doesNotMatch(grok.body, /- Plan:/);
+
+  await assert.rejects(cli('kb', 'agents', '--plan', 'claude'), /name=plan/);
+  await assert.rejects(cli('kb', 'agents', '--plan', 'bard=Pro'), /Unknown AI "bard"/);
+  assert.ok((await h.searchNotes('Muse Code')).some((n) => n.key === 'agent-profile:muse'));
+  text = await cli('agents');
+  assert.match(text, /^claude {6} hasn't used the hub yet {2}\[Pro\]$/m);
+  assert.match(text, /^codex .*\[ChatGPT Plus\]$/m);
+  assert.match(text, /^muse {8} hasn't used the hub yet$/m);
 });

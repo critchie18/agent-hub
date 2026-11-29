@@ -615,7 +615,7 @@ export class Hub {
   // ---------- notes ----------
 
   async addNote({ title, body = '', tags = [], source = '', project = null, agent = null, type = 'note', taskIds = [],
-    confidence = null, evidence = null, method = null, status = null, severity = null, replaces = null }) {
+    confidence = null, evidence = null, method = null, status = null, severity = null, replaces = null, key = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A note needs a title, e.g. hub note "Competitor pricing" --body "...".');
     type = String(type || 'note').toLowerCase();
@@ -637,6 +637,7 @@ export class Hub {
       ...(statuses ? { status: checkChoice(status, statuses, `${type} status`) || statuses[0] } : {}),
       ...(type === 'finding' ? { severity: checkChoice(severity, SEVERITIES, 'severity') || 'medium' } : {}),
       ...(old ? { replaces: old.id } : {}),
+      ...(key ? { key: String(key) } : {}),
     };
     if (extra.evidence.length && !extra.confidence) extra.confidence = 'confirmed';
     const data = {
@@ -715,6 +716,41 @@ export class Hub {
       tx.update(ref, update);
       return { ...n, ...update };
     });
+  }
+
+  /**
+   * Adds a note identified by a stable key, or brings the existing one up to date (keeping the
+   * old version). Returns { note, result: 'added' | 'updated' | 'unchanged' }.
+   */
+  async upsertNote({ key, title, body = '', tags = [], type = 'reference', project = null, agent = 'agent-hub', confidence = null, evidence = null, method = null }) {
+    const snap = await this.col('notes').where('key', '==', String(key)).limit(1).get();
+    if (snap.empty) {
+      const note = await this.addNote({ key, title, body, tags, type, project, agent, confidence, evidence, method });
+      return { note, result: 'added' };
+    }
+    const n = fromDoc(snap.docs[0]);
+    const same = n.title === title && n.body === body && (n.type || 'note') === type && JSON.stringify(n.tags || []) === JSON.stringify(tags.map((t) => normalizeName(t, 'tag')));
+    if (same) return { note: n, result: 'unchanged' };
+    const note = await this.editNote({ id: n.id, title, body, tags, type, agent });
+    return { note, result: 'updated' };
+  }
+
+  /** Each AI tool's plan and account (kept in the database only). */
+  async agentAccounts() {
+    const snap = await this.col('meta').doc('accounts').get();
+    return (snap.exists && snap.data().agents) || {};
+  }
+
+  /** Saves plans ({ claude: 'Pro' }) and/or one account for the given (or all) agents. */
+  async setAgentAccounts({ plans = {}, account = null, agents = [] }) {
+    const cur = await this.agentAccounts();
+    const names = new Set([...Object.keys(plans), ...(account ? agents : [])]);
+    for (const a of names) {
+      const n = normalizeName(a, 'agent name');
+      cur[n] = { ...(cur[n] || {}), ...(plans[a] ? { plan: String(plans[a]).trim() } : {}), ...(account ? { account: String(account).trim() } : {}) };
+    }
+    await this.col('meta').doc('accounts').set({ agents: cur, updatedAt: this.now() });
+    return cur;
   }
 
   async noteVersions(id) {

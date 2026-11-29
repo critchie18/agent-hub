@@ -18,6 +18,7 @@ You are one of several AI tools that share notes and hand work to each other thr
 
 - **Hub tools:** if you have the \`agent-hub\` MCP tools (\`hub_start\`, \`hub_handoff\`, \`hub_search\`, \`hub_note\`, \`hub_task_phase\`...), use them instead of typing \`hub\` commands, and pass \`folder\` (the full path you're working in) on each call. The \`agent-hub\` skill explains the routine.
 - **Shared memory:** before researching or deciding something, run \`hub search "a few words"\` (and \`hub memory\` in a project) and reuse what other agents found. Record what they must know, with a type: \`hub note "title" --type decision --body "what and why"\` (types: decision, fact, howto, gotcha, runbook, reference, finding, question, note; say how sure you are with \`--confidence confirmed|proposed\` and \`--evidence \"...\"\`; add \`--global\` if it applies to every project, \`--source <url>\` for research). Correct an entry with \`hub note edit <id>\` rather than adding a duplicate.
+- **The other AIs:** the knowledge base has an entry for each AI tool (how it's installed and signed in, how to get a review from it, its plan and usage limits): \`hub search "AI agent"\`, and \`hub agents\` shows which are available.
 - **Tasks:** work is tracked as tasks with IDs like AH-0042 that move through phases (planning, spec, design, dev, review, runbook, deploy, done); your role follows the phase, and a different AI reviews each phase's work (\`hub task review\`). See \`hub task board\` and \`hub help\`.
 - **Picking up work:** if the user says "continue", "pick up where we left off" or similar, run \`hub start --agent <your-name>\` and follow the last handoff.
 - **Projects with their own system:** if a folder's own instructions (its CLAUDE.md, AGENTS.md or similar) name its own knowledge base, task tracker or handoff process, use that for the project's facts, tasks and handoffs, and follow its rules where they differ from these. Use the hub there only for what that system doesn't cover, such as usage limits.
@@ -149,6 +150,9 @@ Use the \`agent-hub\` MCP tools if you have them (pass \`folder\`, the full path
 - Search before researching or deciding: \`hub_search\`. Record what others must know with \`hub_note\` (type decision, fact, gotcha, howto, runbook, reference, finding or question; say how sure you are with confidence, and what showed it with evidence). Correct an entry with \`hub_note_edit\` instead of duplicating it.
 - Add progress to the task's history: \`hub_task_note\`. Attach links (spec, pr, runbook): \`hub_task_link\`.
 - Commit and push in small steps. Start the subject with the task ID and end the message with a line \`Agent: <your-name>@<computer name>\`.
+
+## The other AIs
+The knowledge base has an entry for each AI tool: how it's installed and signed in, where it reads the hub, how to get a review from it, and the user's plan for it. \`hub_search\` "AI agent" finds them; \`hub_agents\` shows which are available or out of usage, with their plans.
 
 ## Phases and reviews
 - When your phase's work is done: \`hub_task_phase\` to the next phase, with a note. Tasks can skip phases or go back.

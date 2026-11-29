@@ -273,6 +273,16 @@ hub memory                                       # what every AI is shown at the
 hub note edit n-abc12 --status fixed             # changes it; the old version is kept
 ```
 
+### Each AI tool in the knowledge base
+
+`hub setup-agents` also adds an entry to the knowledge base for each AI tool (Claude Code, Codex, Antigravity, Grok Build, Muse Code): how it's installed and signed in, where it reads the hub, how to get a review from it, and its gotchas, so every AI can look the others up (`hub search "AI agent"`). Add your plan and account for each, once, from any computer:
+
+```bash
+hub kb agents --account you@example.com --plan "claude=Pro" --plan "codex=ChatGPT Plus" --plan "antigravity=Google AI Pro" --plan "grok=SuperGrok" --plan "muse=Free"
+```
+
+They're kept in your hub database only (not in this repository), appear in each tool's entry, and `hub agents` shows them next to who's available.
+
 ### GitHub issues
 
 A project's tasks can be kept in step with its GitHub repository's issues, so you (and anyone you work with) can follow and change the work on GitHub:
