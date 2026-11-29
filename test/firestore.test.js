@@ -538,7 +538,7 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   // The cli shows the reviewer what to do.
   const out = [];
   const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now };
-  await h.done({ taskId: other.id, agent: 'claude' });
+  await h.done({ taskId: other.id, agent: 'claude', force: true }); // planning work, finished without a review
   const t2 = await h.addTask({ title: 'Runbook for reset', project: 'app', phase: 'runbook', priority: 1 });
   await h.claim({ agent: 'claude', project: 'app', taskId: t2.id });
   await run(['task', 'phase', t2.id, 'deploy', '--agent', 'claude', '--project', 'app'], ctx);
@@ -595,7 +595,7 @@ test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its 
   assert.equal(v.movedTo, 'spec');
 
   // Deploy work is reviewed before done, by any other AI here.
-  const d = await h.addTask({ title: 'Ship wishlist', project: 'shop', phase: 'deploy' });
+  const d = await h.addTask({ title: 'Ship wishlist', project: 'shop', phase: 'deploy', priority: 1 });
   await h.claim({ agent: 'claude', project: 'shop', taskId: d.id });
   assert.equal((await h.done({ taskId: d.id, agent: 'claude', summary: 'deployed' })).waitingReview, true);
   assert.equal((await h.claim({ agent: 'codex', project: 'shop' })).id, d.id);
