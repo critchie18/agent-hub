@@ -13,10 +13,19 @@ How the plan (`docs/plans/AH-0013-automated-dev-loop.md`) is built. Section numb
 | `failCount: { <phase>: n }` | `fail` verdicts per phase. Reset when that phase passes, or when the user answers "keep going". |
 | `waitingOn: [questionId]` | Open business questions linked to the task. |
 
-**Project field:** `reviewers: { phase: agent }` (exists, AH-0005).
+**Project fields:**
+- `reviewers: { phase: agent }` (exists, AH-0005).
+- `skipRunbook: true`: a passed code review moves straight to `deploy`.
+- `deploys: [{ task, what, by, at }]`: the latest 20 automated deploys. They live on the project document so `hub start` and `hub status` can read them without a cross-collection query or a new index.
+
+**A live lease** (used by `nextJob`, `pickNext`, `claim` and `dispatch` alike):
+- `run` is set and `run.startedAt` is less than 6 hours old (the stale-claim time).
+- If `run.computer` is this computer, the lease also needs either a running `run.pid`, or no `pid` with `startedAt` less than 60 seconds old.
+- A lease held by another computer is trusted until the 6 hours are up.
 
 **Local, per computer** (`~/.agent-hub/config.json`, which holds the hub's other local settings):
-- `projectFolders: { project: folder }`, saved whenever a command runs with the folder's project worked out from it (`--project` from somewhere else doesn't count).
+- `projectFolders: { project: folder }`, saved whenever a command runs with the folder's project worked out from the folder itself. A project named by `--project` or `HUB_PROJECT` doesn't count.
+- `userLastLooked`: when the user last saw `hub start` or `hub status`. Only a person's command updates it: one without `--agent`, not through MCP, and not from a job the hub started (`HUB_AGENT` unset). AI calls to `hub_status` never hide deploys from the user.
 - `maxJobs`: default 2.
 - `devRunner`: default `codex`.
 
@@ -31,7 +40,11 @@ The rules, in order:
 2. A task is skipped if it has a live lease, `waitingOn` isn't empty, `runFailures.count >= 2`, a `failCount` of 3 or more, it's claimed and not stale, or it's in another project with no known folder.
 3. **Reviews** (`review` is set, or the phase is `review`): the chosen reviewer for that phase if it's usable. Otherwise the first usable AI in `order`. An AI is usable if it isn't the author, isn't out, `canRun` is true, and it isn't running a job.
 4. **Rework** (`returnedTo` is set): `returnedTo` if usable, otherwise as for work.
-5. **Work:** the assignee if usable, then `devRunner`, then `order`. The AI in `runFailures.lastAgent` is skipped.
+5. **Work:** the assignee if usable, then `devRunner`, then `order`.
+
+In rules 3 to 5, the AI in `runFailures.lastAgent` is skipped, so a retry after a failed or refused run goes to a different AI.
+
+**Which prompt:** a task with `askedBy` set (from `hub ask`; the field is added there) gets `jobPrompt` in its first work phase. Everything else gets `phasePrompt` or `reviewPrompt`.
 6. A writing job (work or rework) is skipped when a writing job is already running in the same project folder.
 
 Tasks are taken by `compareTasks` order. Claimed tasks are left alone unless stale or claimed by an AI that's out, matching `pickNext`.
@@ -40,7 +53,7 @@ Tasks are taken by `compareTasks` order. Claimed tasks are left alone unless sta
 
 1. If `HUB_CLOUD=1`, it returns at once: no jobs on the online hub.
 2. It reaps this computer's leases. A lease whose `pid` is gone, or with no `pid` after 60 seconds, is a failed run if the task hasn't moved past `run.step`. A failed run adds to `runFailures`, releases a claim held by that agent, and clears `run`.
-3. It loads open tasks (all projects with a known folder, or just `project`), then `out`, `order` and the reviewers, and calls `nextJob`.
+3. It always loads all open tasks, so that `running` (this computer's live leases), the job limit, one job per AI and one writer per folder are counted across every project. Only then does it narrow the candidates to `project`, if given, and to projects with a known folder. It loads `out`, `order` and the reviewers, and calls `nextJob`.
 4. It takes the lease in a transaction. It re-reads the task, checks there's still no live lease and the status is unchanged, and sets `run` with `pid: null`. If that fails, it goes back to step 3, at most 3 times.
 5. It writes the prompt file, starts the AI (the existing `RUNNERS`, `launch` and detached spawn), and updates `run.pid` and `run.log`. If the start fails, it clears `run` and records a failed run.
 6. It repeats from step 3 until `nextJob` returns null or `maxJobs` is reached.
@@ -55,19 +68,21 @@ Errors inside dispatch are caught and become notes, so the calling command alway
 ## Store changes (`src/store.js`)
 
 - `pickNext` and `claim` refuse a task whose live `run` belongs to another agent. The lease's own agent can claim it.
-- `setPhase`, `done`, `review`, `release` and `handoff` clear `run` and `runFailures`. `review()` keeps `runFailures` and clears `run`.
+- `setPhase`, `done`, `review`, `release` and `handoff` clear `run` and `runFailures`. So does `gateMove` when it sets `review`, so the author's finished lease never blocks the reviewer.
 - `review()`:
   - A `fail` adds one to `failCount[work]`, and a `pass` clears it.
   - A pass in the `review` phase with no `--then` and no pending target moves to the next phase: `runbook`, or `deploy` if the project has `skipRunbook`.
 - `pickNext` skips tasks with a non-empty `waitingOn`.
 - `hub note "..." --type question --task <id>` adds the question's id to that task's `waitingOn`. `note answer` removes it from every task.
-- When `failCount[phase]` reaches 3, `review()` files the user question itself. It uses the agent `hub`, is linked to the task, and asks "keep going, change the approach, or drop it?". Answering "keep going" (the answer starts with "keep going") resets `failCount[phase]`.
+- When `failCount[phase]` reaches 3, `review()` files the user question itself. It uses the agent `hub`, is linked to the task, and asks "keep going, change the approach, or drop it?". The question note stores `{ task, phase }` in a `loop` field. Answering it, with `note answer` or `note edit --status answered`, removes it from `waitingOn`. If the answer starts with "keep going", it also resets `failCount[loop.phase]`. "Drop it" cancels the task, and any other answer is added to the task's history for the next run's prompt.
 
 ## Prompts (`src/delegate.js`)
 
 - `reviewPrompt({ agent, task, dir })`: claim as reviewer, read the work, and record the verdict with `hub task review`. It includes the phase being reviewed, the task's links and last handoff, and the earlier review notes. No `hub done`, no file edits, no commits.
 - `phasePrompt({ agent, task, dir, kind })`: the phase and the role, what that phase produces, and the next phase (`hub task phase <id> <next>`, or `hub done` only from `deploy`). It includes links, the last handoff and, for rework, the last review's note. It also covers committing and pushing in small steps, the business-question rule, and `hub handoff` if the job can't finish.
 - `jobPrompt` stays for `hub ask` jobs.
+- `RUNNERS.antigravity` drops `--mode auto`, which doesn't work on Windows 10 and falls back to the default mode anyway. Unattended, Antigravity relies on its settings' allow rules: `mcp(agent-hub/*)`, plus `read_file` for the project folder, both approved by the user.
+- `startJob` writes the exact command it ran (program and arguments, with the prompt shown as its file) as the first line of the job's log.
 - Every prompt is written to the runs folder. The command line carries a one-line instruction pointing at that file, which also fixes AH-0012.
 - The business-question rule is added to `protocol.js` and the skill too: product scope, priorities, money, plans, accounts, anything other people see or use (except deploys), legal and privacy go to the user as `--type question`. Everything else is decided through the process. Never wait for an answer.
 
@@ -86,7 +101,7 @@ The deploy phase prompt for a project comes from the project's runbook link (`hu
 2. Run `hub online update`.
 3. Check `/health` for the new version.
 4. Check `/health`'s `you` against a made-up `X-Forwarded-For` (AH-0003).
-5. Record a `deployed` event with `hub task note <id> "deployed ..." --kind deployed`, then move the task on.
+5. Record the deploy with `hub deployed <id> "what went live"`, then move the task on. This is a new command, also available as the MCP tool `hub_deployed`. It adds a `deployed` event to the task's history and an entry to the project's `deploys` list.
 
 The deploy review checks the same things against the live service.
 
