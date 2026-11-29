@@ -89,6 +89,25 @@ test('pickNext: own task first, then todo, stale claims are fair game', () => {
   assert.equal(hub.pickNext(tasks.filter((x) => x.id === 'b'), 'claude', 'p'), null);
 });
 
+test('pickNext: a review on a job sent to one AI goes to the other AIs, never to its author', () => {
+  const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
+  const waiting = { id: 'r', project: 'p', status: 'todo', priority: 2, createdAt: NOW, assignee: 'claude', workedBy: { dev: 'claude' },
+    review: { phase: 'dev', next: 'done', author: 'claude' } };
+  const job = { id: 'j', project: 'p', status: 'todo', priority: 2, createdAt: NOW, assignee: 'claude' };
+  assert.equal(hub.pickNext([waiting], 'claude', 'p'), null, 'not its own review');
+  assert.equal(hub.pickNext([waiting], 'codex', 'p').id, 'r', 'another AI reviews it');
+  assert.equal(hub.pickNext([waiting, job], 'claude', 'p').id, 'j', 'the author gets its next job');
+  assert.equal(hub.pickNext([job], 'codex', 'p'), null, 'a job for claude stays claude\'s');
+  // Review phase (dev -> review): the same.
+  const inReview = { ...job, id: 'v', phase: 'review', workedBy: { dev: 'claude' } };
+  assert.equal(hub.pickNext([inReview], 'claude', 'p'), null);
+  assert.equal(hub.pickNext([inReview], 'grok', 'p').id, 'v');
+  // Sent back with changes: it's the author's again.
+  const back = { ...job, id: 'b', phase: 'dev', returnedTo: 'claude', lastReview: { verdict: 'changes', by: 'codex' } };
+  assert.equal(hub.pickNext([back], 'codex', 'p'), null);
+  assert.equal(hub.pickNext([back], 'claude', 'p').id, 'b');
+});
+
 test('instruction files: create, update in place, append to existing', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-'));
   const r1 = setupProject(dir);
@@ -712,7 +731,22 @@ test('MCP: every AI tool installed gets hub tools under its own agent name; miss
     'codex mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent codex',
     'agy mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent antigravity',
     'grok mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent grok',
-  ]);
+    'grok mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent grok',
+  ], 'a failed add is tried once more');
+});
+
+test('MCP: a failed re-add is retried, and says so plainly if the tool is left without the hub', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  let codexAdds = 0;
+  const run = async (cmd, args) => {
+    if (cmd === 'claude' && args[1] === 'add') return { code: 1, out: 'claude: timed out' };
+    if (cmd === 'codex' && args[1] === 'add') return ++codexAdds === 1 ? { code: 1, out: 'busy' } : { code: 0, out: '' };
+    return { code: 0, out: '' };
+  };
+  const results = await registerMcp({ run, has: (c) => ['claude', 'codex'].includes(c), node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[0].result, 'failed, and it\'s no longer added: claude: timed out (run  hub setup-agents  again)');
+  assert.equal(results[1].result, 'added', 'the second try worked');
+  assert.equal(codexAdds, 2);
 });
 
 test('MCP: tool calls run the matching hub command; text typed by an AI is never read as an option', async () => {

@@ -454,14 +454,17 @@ export class Hub {
     const inScope = project ? tasks.filter((t) => t.project === project) : tasks;
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
+    // Reviewing your own work doesn't count, so it's never offered to its author.
+    const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
+    // A review is for any other AI, even on a job that was sent to one particular AI.
+    const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review';
     // A job sent to a particular AI is only for it (unless it's out of usage).
-    const forOthers = (t) => t.assignee && t.assignee !== agent && !out.has(t.assignee);
-    const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && t.assignee === agent).sort(compareTasks);
+    const forOthers = (t) => t.assignee && t.assignee !== agent && !out.has(t.assignee) && !needsReviewer(t);
+    const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && t.assignee === agent && !ownWork(t)).sort(compareTasks);
     if (assigned.length) return assigned[0];
     // Work left claimed by an AI that ran out of usage comes first: that's what "continue" means.
     const stranded = inScope.filter((t) => t.status === 'claimed' && t.claimedBy !== agent && out.has(t.claimedBy)).sort(compareTasks);
     if (stranded.length) return stranded[0];
-    const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
     const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !ownWork(t) && !forOthers(t)).sort((a, b) => {
       const ra = a.returnedTo === agent ? 0 : 1;
       const rb = b.returnedTo === agent ? 0 : 1;
@@ -520,24 +523,50 @@ export class Hub {
     });
   }
 
-  async done({ taskId, agent, summary = '' }) {
+  /**
+   * Finishes a task. Review gates apply as for any move to done: with the project's gates on,
+   * unreviewed spec/design/dev/runbook work waits for a review instead (the summary is kept, and
+   * the task is done by itself once the review passes; force skips the gate). Returns the task
+   * plus warnings, and waitingReview when it's waiting.
+   */
+  async done({ taskId, agent, summary = '', force = false }) {
     agent = normalizeName(agent, 'agent name');
     if (!taskId) throw new HubError('Which task? e.g. hub done t-abc12 --agent claude --summary "..."');
     const now = this.now();
     const ref = this.col('tasks').doc(String(taskId).trim());
+    summary = String(summary || '');
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HubError(`There's no task "${taskId}".`);
       const task = fromDoc(snap);
       if (task.status === 'done') throw new HubError(`Task ${task.id} was already marked done by ${task.doneBy}.`);
+      const proj = await tx.get(this.col('projects').doc(task.project));
+      const gatesOn = Boolean(proj.exists && proj.data().gates);
       const from = phaseOf(task);
       const workedBy = { ...(task.workedBy || {}) };
-      if (!['done', 'cancelled'].includes(from)) workedBy[from] = agent;
-      const update = { status: 'done', phase: 'done', doneBy: agent, doneAt: now, summary: String(summary || ''), updatedAt: now,
-        claimedBy: null, claimedAt: null, claimedRole: null, workedBy };
+      if (!CLOSED_PHASES.includes(from)) workedBy[from] = agent;
+      const warnings = [];
+      const gate = gateFor(task, 'done');
+      if (gate && gatesOn && !force) {
+        const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
+        const review = { phase: gate, next: 'done', author, requestedBy: agent, at: now, note: summary };
+        const update = { review, summary, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, workedBy };
+        tx.update(ref, update);
+        this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from] || null, action: 'review-requested', from: gate, to: 'done', note: summary }, tx);
+        return { ...task, ...update, from, warnings, waitingReview: true };
+      }
+      if (gate) {
+        warnings.push(
+          gatesOn
+            ? `Finished without a review of the ${gate} work (--force).`
+            : `The ${gate} work wasn't reviewed by another AI. Another AI can still check it:  hub task review ${task.id} pass|changes|fail --agent <name>`
+        );
+      }
+      const update = { status: 'done', phase: 'done', doneBy: agent, doneAt: now, summary, updatedAt: now,
+        claimedBy: null, claimedAt: null, claimedRole: null, workedBy, review: null };
       tx.update(ref, update);
-      this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from], action: 'done', from, to: 'done', note: String(summary || '') }, tx);
-      return { ...task, ...update };
+      this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from], action: 'done', from, to: 'done', note: summary }, tx);
+      return { ...task, ...update, from, warnings };
     });
   }
 
@@ -778,14 +807,19 @@ export class Hub {
 
   /** Saves plans ({ claude: 'Pro' }) and/or one account for the given (or all) agents. */
   async setAgentAccounts({ plans = {}, account = null, agents = [] }) {
-    const cur = await this.agentAccounts();
-    const names = new Set([...Object.keys(plans), ...(account ? agents : [])]);
-    for (const a of names) {
-      const n = normalizeName(a, 'agent name');
-      cur[n] = { ...(cur[n] || {}), ...(plans[a] ? { plan: String(plans[a]).trim() } : {}), ...(account ? { account: String(account).trim() } : {}) };
-    }
-    await this.col('meta').doc('accounts').set({ agents: cur, updatedAt: this.now() });
-    return cur;
+    // Only the given agents' fields change; the fallback order (same document) and the rest stay.
+    const ref = this.col('meta').doc('accounts');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const cur = { ...((snap.exists && snap.data().agents) || {}) };
+      const names = new Set([...Object.keys(plans), ...(account ? agents : [])]);
+      for (const a of names) {
+        const n = normalizeName(a, 'agent name');
+        cur[n] = { ...(cur[n] || {}), ...(plans[a] ? { plan: String(plans[a]).trim() } : {}), ...(account ? { account: String(account).trim() } : {}) };
+      }
+      tx.set(ref, { agents: cur, updatedAt: this.now() }, { merge: true });
+      return cur;
+    });
   }
 
   async noteVersions(id) {

@@ -552,6 +552,38 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   out.length = 0;
   await run(['task', 'gates', '--project', 'app'], ctx);
   assert.match(out.join('\n'), /Review gates for "app" are ON/);
+
+  // hub done follows the gates too: unreviewed dev work waits, keeping the summary, and is done once it passes.
+  const t3 = await h.addTask({ title: 'Reset email', project: 'app', phase: 'dev', priority: 1 });
+  await h.claim({ agent: 'claude', project: 'app', taskId: t3.id });
+  const d = await h.done({ taskId: t3.id, agent: 'claude', summary: 'email sent with link' });
+  assert.equal(d.waitingReview, true);
+  cur = await h.getTask(t3.id);
+  assert.deepEqual([cur.phase, cur.status, cur.review.next, cur.review.author, cur.summary], ['dev', 'todo', 'done', 'claude', 'email sent with link']);
+  assert.equal((await h.claim({ agent: 'claude', project: 'app' }))?.id === t3.id, false, 'not its own review');
+  await h.claim({ agent: 'codex', project: 'app', taskId: t3.id });
+  v = await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass' });
+  cur = await h.getTask(t3.id);
+  assert.deepEqual([v.movedTo, cur.phase, cur.status, cur.summary, cur.review], ['done', 'done', 'done', 'email sent with link', null]);
+  out.length = 0;
+  const t4 = await h.addTask({ title: 'Reset page copy', project: 'app', phase: 'dev', priority: 1 });
+  await run(['done', t4.id, '--agent', 'claude', '--summary', 'copy', '--project', 'app'], ctx);
+  assert.match(out.join('\n'), /waiting for another AI to review the dev work[\s\S]*done by itself once the review passes/);
+  out.length = 0;
+  await run(['done', t4.id, '--agent', 'claude', '--summary', 'copy', '--force', '--project', 'app'], ctx);
+  assert.match(out.join('\n'), /Done: APP-0005[\s\S]*Note: Finished without a review of the dev work \(--force\)/);
+});
+
+test('agent plans and accounts: editing them keeps the fallback order', { skip }, async () => {
+  const h = hub();
+  await h.setAgentOrder(['claude', 'grok-bot', 'codex', 'antigravity', 'muse']);
+  await h.setAgentAccounts({ plans: { claude: 'Pro' } });
+  await h.setAgentAccounts({ account: 'someone@example.com', agents: ['codex'] });
+  assert.deepEqual(await h.agentOrder(), ['claude', 'grok-bot', 'codex', 'antigravity', 'muse']);
+  assert.deepEqual(await h.agentAccounts(), { claude: { plan: 'Pro' }, codex: { account: 'someone@example.com' } });
+  await Promise.all([h.setAgentAccounts({ plans: { grok: 'Premium' } }), h.setAgentAccounts({ plans: { muse: 'Everyday' } })]);
+  const acc = await h.agentAccounts();
+  assert.deepEqual([acc.grok.plan, acc.muse.plan, acc.claude.plan], ['Premium', 'Everyday', 'Pro'], 'edits at the same time both stay');
 });
 
 test('knowledge: confidence and evidence, decisions amended or reversed, findings and open questions in memory', { skip }, async () => {
@@ -823,6 +855,19 @@ test('online hub: OAuth sign-in with the passcode, then MCP over HTTP as the cho
     r = await j('/token', form({ grant_type: 'refresh_token', refresh_token: refresh, client_id: clientId }));
     assert.equal(r.body.error, 'invalid_grant');
     access = refreshed.access_token;
+    // Two requests with the same refresh token at once: only one gets new tokens.
+    const race = await Promise.all([1, 2, 3].map(() => j('/token', form({ grant_type: 'refresh_token', refresh_token: refreshed.refresh_token, client_id: clientId }))));
+    assert.equal(race.filter((x) => x.status === 200).length, 1, 'a refresh token works once, even when requests race');
+    r = await j('/token', form({ grant_type: 'refresh_token', refresh_token: race.find((x) => x.status === 200).body.refresh_token, client_id: 'hubc_someone-else' }));
+    assert.equal(r.body.error_description, 'This token belongs to another app.');
+
+    // Wrong passcodes are counted per address: one source can't lock everyone else out.
+    const from = (ip) => (o) => ({ ...form(o), headers: { ...form(o).headers, 'x-forwarded-for': `9.9.9.9, ${ip}` } });
+    for (let i = 0; i < 10; i++) await j('/authorize', from('203.0.113.7')({ ...q, passcode: 'wrong', agent: 'chatgpt' }));
+    r = await j('/authorize', from('203.0.113.7')({ ...q, passcode: 'abcde-fghij', agent: 'chatgpt' }));
+    assert.match(r.body, /Too many wrong passcodes/);
+    r = await j('/authorize', from('198.51.100.2')({ ...q, passcode: 'abcde-fghij', agent: 'chatgpt' }));
+    assert.equal(r.status, 302, 'another address still signs in');
 
     // A fixed token for tools that send a header (e.g. Grok Bot).
     const fixed = await makeStaticToken(h, 'grok-bot', 'Grok Bot');

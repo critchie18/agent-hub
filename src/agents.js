@@ -291,9 +291,18 @@ export async function registerMcp({ run = runCmd, has = (c) => Boolean(which(c))
       results.push({ what, file: '', result: 'not installed' });
       continue;
     }
-    if (c.remove) await run(c.cmd, c.remove, { timeout: 60000 });
-    const r = await run(c.cmd, c.add(mcpCommand(c.agent, { node, script })), { timeout: 60000 });
-    results.push({ what, file: `${c.cmd} mcp`, result: r.code === 0 ? 'added' : `failed: ${String(r.out || '').split('\n').find((l) => l.trim()) || `exit code ${r.code}`}` });
+    // These tools can't replace an entry in one step, so it's removed and added again. If adding
+    // fails, it's tried once more, so a passing hiccup doesn't leave the tool without the hub.
+    const removed = c.remove ? (await run(c.cmd, c.remove, { timeout: 60000 })).code === 0 : false;
+    const add = c.add(mcpCommand(c.agent, { node, script }));
+    let r = await run(c.cmd, add, { timeout: 60000 });
+    if (r.code !== 0) r = await run(c.cmd, add, { timeout: 60000 });
+    const why = String(r.out || '').split('\n').find((l) => l.trim()) || `exit code ${r.code}`;
+    results.push({
+      what,
+      file: `${c.cmd} mcp`,
+      result: r.code === 0 ? 'added' : removed ? `failed, and it's no longer added: ${why} (run  hub setup-agents  again)` : `failed: ${why}`,
+    });
   }
   return results;
 }

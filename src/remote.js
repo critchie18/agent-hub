@@ -125,6 +125,15 @@ button{background:#5319e7;color:#fff;border:0;margin-top:1.2rem;cursor:pointer}.
 @media (prefers-color-scheme:dark){body{background:#121212;color:#eee}input,select{background:#222;color:#eee}.note{color:#aaa}}</style></head><body>${inner}</body></html>`;
 }
 
+/**
+ * Who's asking: on Cloud Run, Google's front end adds the caller's address as the last entry of
+ * X-Forwarded-For (earlier entries are whatever the caller sent, so they aren't trusted).
+ */
+export function clientAddress(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return fwd[fwd.length - 1] || req.socket?.remoteAddress || 'unknown';
+}
+
 function guessAgent(clientName) {
   const n = String(clientName || '').toLowerCase();
   if (/chatgpt|openai/.test(n)) return 'chatgpt';
@@ -150,7 +159,26 @@ function validRedirect(uri) {
  * @param {{ getHub: () => import('./store.js').Hub, run: Function, publicUrl?: string, now?: () => Date }} opts
  */
 export function createRemoteHandler({ getHub, run, publicUrl = process.env.HUB_PUBLIC_URL || '', now = () => new Date() }) {
-  const failures = []; // recent wrong passcodes (the service runs as a single instance)
+  // Recent wrong passcodes, per address: one source that keeps guessing is slowed down without
+  // locking everyone else out. (The passcode is about 120 bits, so the limit is against noise,
+  // not guessing; it's per instance of the service.)
+  const failures = new Map(); // address -> times of wrong passcodes
+  const MAX_FAILURES = 10;
+  const FAILURE_WINDOW = 15 * 60e3;
+  const MAX_SOURCES = 10000;
+  const recentFailures = (source, t) => {
+    const list = (failures.get(source) || []).filter((at) => at >= t - FAILURE_WINDOW);
+    if (list.length) failures.set(source, list);
+    else failures.delete(source);
+    return list;
+  };
+  const addFailure = (source, t) => {
+    if (!failures.has(source) && failures.size >= MAX_SOURCES) {
+      for (const [k, v] of failures) if (!v.some((at) => at >= t - FAILURE_WINDOW)) failures.delete(k);
+      if (failures.size >= MAX_SOURCES) failures.delete(failures.keys().next().value);
+    }
+    failures.set(source, [...recentFailures(source, t), t]);
+  };
   const col = (name) => getHub().db.collection(name);
 
   async function passcodeRecord() {
@@ -172,10 +200,13 @@ export function createRemoteHandler({ getHub, run, publicUrl = process.env.HUB_P
     const snap = await col('remoteTokens').doc(sha256(token)).get();
     if (!snap.exists) return null;
     const d = snap.data();
-    if (!kinds.includes(d.kind)) return null;
-    const exp = d.expiresAt?.toDate ? d.expiresAt.toDate() : d.expiresAt ? new Date(d.expiresAt) : null;
-    if (exp && exp.getTime() < now().getTime()) return null;
+    if (!kinds.includes(d.kind) || expired(d.expiresAt)) return null;
     return { ref: snap.ref, ...d };
+  }
+
+  function expired(expiresAt) {
+    const exp = expiresAt?.toDate ? expiresAt.toDate() : expiresAt ? new Date(expiresAt) : null;
+    return Boolean(exp && exp.getTime() < now().getTime());
   }
 
   function unauthorized(res, base, why = 'Sign in to Agent Hub first.') {
@@ -262,12 +293,12 @@ ${message ? `<p class="err">${esc(message)}</p>` : ''}
 
         // POST: check the passcode
         const t = now().getTime();
-        while (failures.length && failures[0] < t - 15 * 60e3) failures.shift();
-        if (failures.length >= 10) return authorizePage(res, q, client, 'Too many wrong passcodes. Wait 15 minutes and try again.');
+        const source = clientAddress(req);
+        if (recentFailures(source, t).length >= MAX_FAILURES) return authorizePage(res, q, client, 'Too many wrong passcodes. Wait 15 minutes and try again.');
         const stored = await passcodeRecord();
         if (!stored) return authorizePage(res, q, client, 'No passcode is set yet. Run  hub online setup  on your computer.');
         if (!checkPasscode(String(q.passcode || '').trim(), stored)) {
-          failures.push(t);
+          addFailure(source, t);
           return authorizePage(res, q, client, 'That passcode isn\'t right.');
         }
         let agent;
@@ -303,10 +334,19 @@ ${message ? `<p class="err">${esc(message)}</p>` : ''}
           return send(res, 200, await issueTokens(rec.agent, rec.clientId));
         }
         if (body.grant_type === 'refresh_token') {
-          const rec = await tokenRecord(body.refresh_token, ['refresh']);
-          if (!rec) return oauthError(res, 400, 'invalid_grant', 'Sign in again.');
-          if (body.client_id && body.client_id !== rec.clientId) return oauthError(res, 400, 'invalid_grant', 'This token belongs to another app.');
-          await rec.ref.delete(); // refresh tokens are used once
+          // Checked and used up in one transaction: a refresh token works once, even if two requests race.
+          const token = String(body.refresh_token || '');
+          const ref = col('remoteTokens').doc(sha256(token));
+          const rec = !token ? { error: 'Sign in again.' } : await getHub().db.runTransaction(async (tx) => {
+            const s = await tx.get(ref);
+            if (!s.exists) return { error: 'Sign in again.' };
+            const d = s.data();
+            if (d.kind !== 'refresh' || expired(d.expiresAt)) return { error: 'Sign in again.' };
+            if (body.client_id && body.client_id !== d.clientId) return { error: 'This token belongs to another app.' };
+            tx.delete(ref);
+            return d;
+          });
+          if (rec.error) return oauthError(res, 400, 'invalid_grant', rec.error);
           return send(res, 200, await issueTokens(rec.agent, rec.clientId));
         }
         return oauthError(res, 400, 'unsupported_grant_type', 'Use authorization_code or refresh_token.');

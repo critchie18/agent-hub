@@ -563,7 +563,8 @@ export async function run(argv, ctx) {
       // The new hub may come with updated rules for the AI tools.
       let rules = '';
       try {
-        const out = execFileSync(process.execPath, [path.join(ROOT, 'bin', 'hub.js'), 'setup-agents'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 }).toString();
+        // Each AI tool's MCP step can take up to a minute (twice, if it's retried), so allow for all of them.
+        const out = execFileSync(process.execPath, [path.join(ROOT, 'bin', 'hub.js'), 'setup-agents'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 15 * 60000 }).toString();
         rules = /updated|added|created/.test(out) ? 'Refreshed the hub rules in your AI tools.' : '';
       } catch {
         rules = 'Note: refreshing the hub rules failed; run  hub setup-agents  to try again.';
@@ -929,8 +930,14 @@ export async function run(argv, ctx) {
 
     case 'done': {
       const agent = requireAgent(values);
-      const t = await hub().done({ taskId: args[0], agent, summary: values.summary });
-      return emitTask(t, `Done: ${t.id}  ${t.title}`, t.id);
+      const t = await hub().done({ taskId: args[0], agent, summary: values.summary, force: values.force });
+      if (t.waitingReview) {
+        return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
+          'It is done by itself once the review passes, with your summary kept. It\'s back in the queue for a reviewer; you can take other work.', t.id);
+      }
+      const lines = [`Done: ${t.id}  ${t.title}`];
+      for (const w of t.warnings || []) lines.push(`Note: ${w}`);
+      return emitTask(t, lines.join('\n'), t.id);
     }
 
     case 'release': {
