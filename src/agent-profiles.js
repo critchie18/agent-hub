@@ -16,6 +16,7 @@ const COMMON_TAIL = (name, mcpAdd) => `
 export const AGENT_PROFILES = [
   {
     agent: 'claude',
+    docs: 'https://code.claude.com/docs/en/overview',
     title: 'AI agent: Claude Code (claude)',
     body: `**Who:** Anthropic's Claude Code, the \`claude\` command (Claude Desktop is a separate app on Windows). Hub agent name: \`claude\`.
 
@@ -39,6 +40,7 @@ ${COMMON_TAIL('claude', 'claude mcp add --scope user agent-hub -- node <hub>/bin
   },
   {
     agent: 'codex',
+    docs: 'https://developers.openai.com/codex',
     title: 'AI agent: OpenAI Codex (codex)',
     body: `**Who:** OpenAI's Codex CLI, the \`codex\` command. Hub agent name: \`codex\`.
 
@@ -59,6 +61,7 @@ ${COMMON_TAIL('codex', 'codex mcp add agent-hub -- node <hub>/bin/hub.js mcp --a
   },
   {
     agent: 'antigravity',
+    docs: 'https://antigravity.google/docs/cli/overview',
     title: 'AI agent: Google Antigravity (antigravity)',
     body: `**Who:** Google's Antigravity CLI, the \`agy\` command. Hub agent name: \`antigravity\`.
 
@@ -78,6 +81,7 @@ ${COMMON_TAIL('antigravity', 'agy mcp add agent-hub -- node <hub>/bin/hub.js mcp
   },
   {
     agent: 'grok',
+    docs: 'https://docs.x.ai/build/overview',
     title: 'AI agent: Grok Build (grok)',
     body: `**Who:** xAI's Grok Build, the \`grok\` command. Hub agent name: \`grok\`.
 
@@ -97,6 +101,7 @@ ${COMMON_TAIL('grok', 'grok mcp add agent-hub -- node <hub>/bin/hub.js mcp --age
   },
   {
     agent: 'muse',
+    docs: 'https://developer.meta.com/ai/products/muse-code/',
     title: 'AI agent: Meta Muse Code (muse)',
     body: `**Who:** Meta's Muse Code, the \`muse\` command. Hub agent name: \`muse\`.
 
@@ -121,8 +126,9 @@ export const PROFILE_EVIDENCE = EVIDENCE;
 
 /** A profile's text, with the user's plan and account for that tool when known. */
 export function profileBody(profile, acct = null) {
-  if (!acct || (!acct.plan && !acct.account)) return profile.body;
-  return `${profile.body}
+  const base = profile.docs ? `**Docs:** <${profile.docs}>\n\n${profile.body}` : profile.body;
+  if (!acct || (!acct.plan && !acct.account)) return base;
+  return `${base}
 
 ## Plan and account
 ${acct.plan ? `- Plan: **${acct.plan}**. Usage limits depend on it; near the limit, hand off (\`hub handoff\`) and mark it out (\`hub out ${profile.agent} --until ...\`) so another AI takes over.\n` : ''}${acct.account ? `- Signed in as: ${acct.account}\n` : ''}`.trimEnd();

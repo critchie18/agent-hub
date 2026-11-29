@@ -275,7 +275,7 @@ hub note edit n-abc12 --status fixed             # changes it; the old version i
 
 ### Each AI tool in the knowledge base
 
-`hub setup-agents` also adds an entry to the knowledge base for each AI tool (Claude Code, Codex, Antigravity, Grok Build, Muse Code): how it's installed and signed in, where it reads the hub, how to get a review from it, and its gotchas, so every AI can look the others up (`hub search "AI agent"`). Add your plan and account for each, once, from any computer:
+`hub setup-agents` also adds an entry to the knowledge base for each AI tool (Claude Code, Codex, Antigravity, Grok Build, Muse Code): a link to its official docs, how it's installed and signed in, where it reads the hub, how to get a review from it, and its gotchas, so every AI can look the others up (`hub search "AI agent"`). Add your plan and account for each, once, from any computer:
 
 ```bash
 hub kb agents --account you@example.com --plan "claude=Pro" --plan "codex=ChatGPT Plus" --plan "antigravity=Google AI Pro" --plan "grok=SuperGrok" --plan "muse=Free"

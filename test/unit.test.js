@@ -714,3 +714,13 @@ test('real command: hub mcp speaks MCP over stdin/stdout and prints nothing else
   assert.match(lines[2].result.content[0].text, /isn't connected to the hub database/);
   assert.equal(lines[3].error.code, -32601);
 });
+
+test('every AI tool entry links to its official docs', async () => {
+  const { AGENT_PROFILES, profileBody } = await import('../src/agent-profiles.js');
+  assert.deepEqual(AGENT_PROFILES.map((p) => p.agent), ['claude', 'codex', 'antigravity', 'grok', 'muse']);
+  for (const p of AGENT_PROFILES) {
+    assert.match(p.docs, /^https:\/\/[\w.-]+\//, p.agent);
+    assert.ok(profileBody(p).startsWith(`**Docs:** <${p.docs}>\n\n`), p.agent);
+    assert.ok(profileBody(p, { plan: 'Pro' }).startsWith('**Docs:**'), p.agent);
+  }
+});
