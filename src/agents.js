@@ -83,6 +83,72 @@ export function enableCodexNetwork(toml) {
   };
 }
 
+/** The Codex models hub keeps you on: gpt-<version>-sol or gpt-<version>-astra. */
+const CODEX_PREFERRED = /^gpt-(\d+(?:\.\d+)*)-(sol|astra)$/;
+
+function parseCodexModel(slug) {
+  const m = CODEX_PREFERRED.exec(String(slug ?? ''));
+  return m ? { slug: m[0], version: m[1].split('.').map(Number), family: m[2] } : null;
+}
+
+/** Newer version wins (6 < 6.1 < 6.2); at the same version Sol wins over Astra. */
+function compareCodexModels(a, b) {
+  for (let i = 0; i < Math.max(a.version.length, b.version.length); i++) {
+    const d = (a.version[i] ?? 0) - (b.version[i] ?? 0);
+    if (d) return d;
+  }
+  return (a.family === 'sol') - (b.family === 'sol');
+}
+
+/** Codex's own lists of the models it can use (it refreshes them itself): the text of each models_cache*.json. */
+export function readCodexModelCaches(codexHome) {
+  let names = [];
+  try { names = fs.readdirSync(codexHome).filter((n) => /^models_cache.*\.json$/i.test(n)); } catch { return []; }
+  return names.map((n) => { try { return fs.readFileSync(path.join(codexHome, n), 'utf8'); } catch { return ''; } });
+}
+
+/** The newest Sol or Astra model in Codex's model lists (hidden ones left out), or null if there's none. */
+export function newestCodexModel(cacheTexts) {
+  let best = null;
+  for (const text of cacheTexts || []) {
+    let data;
+    try { data = JSON.parse(text); } catch { continue; }
+    for (const m of Array.isArray(data?.models) ? data.models : []) {
+      if (!m || m.visibility === 'hide') continue;
+      const p = parseCodexModel(m.slug);
+      if (p && (!best || compareCodexModels(p, best) > 0)) best = p;
+    }
+  }
+  return best ? best.slug : null;
+}
+
+/**
+ * Sets the top-level `model =` in Codex's config.toml to `slug`, keeping everything else
+ * (profiles, comments, line endings). It only moves up: an older Sol/Astra model is replaced,
+ * a newer one is left, and a model of another kind (your own choice) is kept.
+ * Returns { text, result, from }: 'added' | 'updated' | 'unchanged' | 'kept'.
+ */
+export function setCodexModel(toml, slug) {
+  const text = String(toml ?? '');
+  const want = parseCodexModel(slug);
+  if (!want) return { text, result: 'unchanged', from: null };
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.length ? text.split(/\r?\n/) : [];
+  const firstSection = lines.findIndex((l) => /^\s*\[/.test(l));
+  const topEnd = firstSection === -1 ? lines.length : firstSection;
+  for (let i = 0; i < topEnd; i++) {
+    const m = lines[i].match(/^(\s*model\s*=\s*)(["'])([^"']*)\2(.*)$/);
+    if (!m) continue;
+    const have = parseCodexModel(m[3]);
+    if (m[3] === want.slug) return { text, result: 'unchanged', from: m[3] };
+    if (!have) return { text, result: 'kept', from: m[3] };
+    if (compareCodexModels(have, want) >= 0) return { text, result: 'unchanged', from: m[3] };
+    lines[i] = `${m[1]}${m[2]}${want.slug}${m[2]}${m[4]}`;
+    return { text: lines.join(eol), result: 'updated', from: m[3] };
+  }
+  return { text: `model = "${want.slug}"${eol}${text}`, result: 'added', from: null };
+}
+
 /** The Claude Code hooks hub installs: project memory at the start of a session, and a reminder before stopping with a task still claimed. */
 export const CLAUDE_HOOKS = {
   SessionStart: { hooks: [{ type: 'command', command: 'hub hook session-start', timeout: 20 }] },
@@ -255,11 +321,21 @@ export function setupAgents({ home = os.homedir(), env = process.env, platform =
     fs.mkdirSync(path.dirname(file), { recursive: true });
     results.push({ what: `${tool}: hub rules`, file, result: writeInstructionFile(file, null, block) });
   }
-  const codexConfig = path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml');
+  const codexHome = env.CODEX_HOME || path.join(home, '.codex');
+  const codexConfig = path.join(codexHome, 'config.toml');
   const current = fs.existsSync(codexConfig) ? fs.readFileSync(codexConfig, 'utf8') : '';
   const { text, result } = enableCodexNetwork(current);
-  if (result === 'added' || result === 'updated') fs.writeFileSync(codexConfig, text);
+  let codexText = result === 'added' || result === 'updated' ? text : current;
   results.push({ what: 'OpenAI Codex: internet access for commands (hub)', file: codexConfig, result });
+  // Codex's newest Sol/Astra model, from Codex's own model list (none yet until Codex has run once).
+  const newest = newestCodexModel(readCodexModelCaches(codexHome));
+  if (newest) {
+    const set = setCodexModel(codexText, newest);
+    codexText = set.text;
+    const label = set.result === 'updated' ? `updated (was ${set.from})` : set.result === 'kept' ? `kept your choice, ${set.from}` : set.result;
+    results.push({ what: `OpenAI Codex: model ${set.result === 'kept' ? set.from : newest} (newest Sol/Astra)`, file: codexConfig, result: label });
+  }
+  if (codexText !== current) fs.writeFileSync(codexConfig, codexText);
   const claudeSettings = path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'settings.json');
   const before = fs.existsSync(claudeSettings) ? fs.readFileSync(claudeSettings, 'utf8') : '';
   const hooked = installClaudeHooks(before);

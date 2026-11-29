@@ -290,7 +290,55 @@ test('real command: hub init rejects something that is not a project ID', () => 
 });
 
 // ---- hub setup-agents: global rules + Codex network access ----
-import { enableCodexNetwork, setupAgents, globalProtocolText } from '../src/agents.js';
+import { enableCodexNetwork, setupAgents, globalProtocolText, newestCodexModel, setCodexModel } from '../src/agents.js';
+
+const codexCache = (...slugs) => JSON.stringify({ models: slugs.map((s) => (typeof s === 'string' ? { slug: s, visibility: 'list' } : s)) });
+
+test('newestCodexModel: newest version wins, compared as numbers, others ignored', () => {
+  assert.equal(newestCodexModel([codexCache('gpt-6-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-reserve')]), 'gpt-6.1-sol');
+  assert.equal(newestCodexModel([codexCache('gpt-6.10-astra', 'gpt-6.9-sol')]), 'gpt-6.10-astra');
+  assert.equal(newestCodexModel([codexCache('gpt-6.1-sol'), codexCache('gpt-6.2-astra')]), 'gpt-6.2-astra');
+});
+
+test('newestCodexModel: Sol wins a tie; hidden models, bad files and no files give nothing', () => {
+  assert.equal(newestCodexModel([codexCache('gpt-6.2-astra', 'gpt-6.2-sol')]), 'gpt-6.2-sol');
+  assert.equal(newestCodexModel([codexCache('gpt-6.2-sol', 'gpt-6.2-astra')]), 'gpt-6.2-sol');
+  assert.equal(newestCodexModel([codexCache({ slug: 'gpt-7-sol', visibility: 'hide' }, 'gpt-6.2-sol')]), 'gpt-6.2-sol');
+  assert.equal(newestCodexModel(['{ broken', codexCache('gpt-6.1-luna')]), null);
+  assert.equal(newestCodexModel([]), null);
+});
+
+test('setCodexModel: moves an older Sol/Astra up, keeps profiles, comments and line endings', () => {
+  const r = setCodexModel('model = "gpt-6.1-sol" # mine\r\nmodel_reasoning_effort = "medium"\r\n[profiles.fast]\r\nmodel = "gpt-5.6-luna"\r\n', 'gpt-6.2-sol');
+  assert.equal(r.result, 'updated');
+  assert.equal(r.from, 'gpt-6.1-sol');
+  assert.equal(r.text, 'model = "gpt-6.2-sol" # mine\r\nmodel_reasoning_effort = "medium"\r\n[profiles.fast]\r\nmodel = "gpt-5.6-luna"\r\n');
+  assert.equal(setCodexModel("model = 'gpt-6-astra'\n", 'gpt-6.2-sol').text, "model = 'gpt-6.2-sol'\n");
+});
+
+test('setCodexModel: never moves down, keeps your own kind of model, adds one when missing', () => {
+  assert.equal(setCodexModel('model = "gpt-6.2-sol"\n', 'gpt-6.2-sol').result, 'unchanged');
+  assert.equal(setCodexModel('model = "gpt-6.3-astra"\n', 'gpt-6.2-sol').result, 'unchanged');
+  assert.equal(setCodexModel('model = "gpt-6.2-astra"\n', 'gpt-6.2-sol').result, 'updated');
+  const kept = setCodexModel('model = "gpt-6.1-terra"\n', 'gpt-6.2-sol');
+  assert.deepEqual([kept.result, kept.from, kept.text], ['kept', 'gpt-6.1-terra', 'model = "gpt-6.1-terra"\n']);
+  const only = setCodexModel('[profiles.x]\nmodel = "gpt-6-sol"\n', 'gpt-6.2-sol');
+  assert.deepEqual([only.result, only.text], ['added', 'model = "gpt-6.2-sol"\n[profiles.x]\nmodel = "gpt-6-sol"\n']);
+  assert.equal(setCodexModel('', 'gpt-6.2-sol').text, 'model = "gpt-6.2-sol"\n');
+});
+
+test('setupAgents: sets Codex to the newest Sol/Astra from its model list', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cxmodel-'));
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model = "gpt-6.1-sol"\n');
+  fs.writeFileSync(path.join(home, '.codex', 'models_cache.json'), codexCache('gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol'));
+  const row = setupAgents({ home, env: {} }).find((r) => /Codex: model/.test(r.what));
+  assert.equal(row.result, 'updated (was gpt-6.1-sol)');
+  const toml = fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8');
+  assert.match(toml, /^model = "gpt-6\.2-sol"\n/);
+  assert.match(toml, /network_access = true/);
+  assert.equal(setupAgents({ home, env: {} }).find((r) => /Codex: model/.test(r.what)).result, 'unchanged');
+});
 
 test('enableCodexNetwork: empty file -> adds the section', () => {
   const r = enableCodexNetwork('');

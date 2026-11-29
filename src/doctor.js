@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
-import { enableCodexNetwork, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
+import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
 import { hubDir } from './config.js';
 import { explain } from './explain.js';
@@ -326,6 +326,18 @@ export async function runDoctor({
       return enableCodexNetwork(text).result === 'unchanged'
         ? ok(G, 'Codex internet access', 'on (Codex can reach the hub)')
         : fix(G, 'Codex internet access', 'off (Codex can\'t reach the hub)', 'hub setup-agents');
+    })());
+    jobs.push((async () => {
+      const G = 'Setup';
+      const codexHome = env.CODEX_HOME || path.join(home, '.codex');
+      const newest = newestCodexModel(readCodexModelCaches(codexHome));
+      if (!newest) return info(G, 'Codex model', 'Codex hasn\'t listed its models yet (run Codex once)');
+      let text = '';
+      try { text = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8'); } catch { /* none yet */ }
+      const r = setCodexModel(text, newest);
+      if (r.result === 'unchanged') return ok(G, 'Codex model', `${r.from} (newest Sol/Astra)`);
+      if (r.result === 'kept') return info(G, 'Codex model', `${r.from} (your choice; the newest Sol/Astra is ${newest})`);
+      return fix(G, 'Codex model', `${r.from || 'not set'}; the newest Sol/Astra is ${newest}`, 'hub setup-agents');
     })());
   }
   if (has('claude')) {
