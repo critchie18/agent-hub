@@ -160,11 +160,18 @@ function validRedirect(uri) {
  */
 export function createRemoteHandler({ getHub, run, publicUrl = process.env.HUB_PUBLIC_URL || '', now = () => new Date() }) {
   // Recent wrong passcodes, per address: one source that keeps guessing is slowed down without
-  // locking everyone else out. (The passcode is about 120 bits, so the limit is against noise,
-  // not guessing; it's per instance of the service.)
+  // locking everyone else out. After FREE_TRIES wrong ones, each try waits 1, 2, 4... seconds after
+  // the last wrong one (at most 15 minutes), so people sharing an address wait seconds, not a
+  // quarter of an hour. (The passcode is about 120 bits, so this is against noise, not guessing;
+  // it's kept per instance of the service, which is enough for that.)
   const failures = new Map(); // address -> times of wrong passcodes
-  const MAX_FAILURES = 10;
+  const FREE_TRIES = 5;
   const FAILURE_WINDOW = 15 * 60e3;
+  const waitFor = (list, t) => {
+    if (list.length < FREE_TRIES) return 0;
+    const delay = Math.min(FAILURE_WINDOW, 1000 * 2 ** (list.length - FREE_TRIES));
+    return Math.max(0, list[list.length - 1] + delay - t);
+  };
   const MAX_SOURCES = 10000;
   const recentFailures = (source, t) => {
     const list = (failures.get(source) || []).filter((at) => at >= t - FAILURE_WINDOW);
@@ -294,7 +301,11 @@ ${message ? `<p class="err">${esc(message)}</p>` : ''}
         // POST: check the passcode
         const t = now().getTime();
         const source = clientAddress(req);
-        if (recentFailures(source, t).length >= MAX_FAILURES) return authorizePage(res, q, client, 'Too many wrong passcodes. Wait 15 minutes and try again.');
+        const wait = waitFor(recentFailures(source, t), t);
+        if (wait > 0) {
+          const s = Math.ceil(wait / 1000);
+          return authorizePage(res, q, client, `Too many wrong passcodes. Wait ${s < 120 ? `${s} second${s === 1 ? '' : 's'}` : `${Math.ceil(s / 60)} minutes`} and try again.`);
+        }
         const stored = await passcodeRecord();
         if (!stored) return authorizePage(res, q, client, 'No passcode is set yet. Run  hub online setup  on your computer.');
         if (!checkPasscode(String(q.passcode || '').trim(), stored)) {

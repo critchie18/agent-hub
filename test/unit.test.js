@@ -132,6 +132,27 @@ test('pickNext: a review on a job sent to one AI goes to the other AIs, never to
   assert.equal(hub.pickNext([back], 'claude', 'p').id, 'b');
 });
 
+test('pickNext: the author never gets its own review back by resuming or taking over a claim', () => {
+  const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
+  const review = { phase: 'dev', next: 'done', author: 'claude' };
+  // The reviewer (grok) ran out of usage mid-review: another AI takes it over, not the author.
+  const held = { id: 'h', project: 'p', status: 'claimed', claimedBy: 'grok', claimedRole: 'reviewer', claimedAt: NOW, priority: 2, createdAt: NOW, review };
+  assert.equal(hub.pickNext([held], 'claude', 'p', NOW, new Set(['grok'])), null);
+  assert.equal(hub.pickNext([held], 'codex', 'p', NOW, new Set(['grok'])).id, 'h');
+  // A claim the author somehow holds on its own review isn't resumed as work.
+  const mine = { ...held, claimedBy: 'claude' };
+  assert.equal(hub.pickNext([mine], 'claude', 'p'), null);
+});
+
+test('pickNext: rework goes to the AI the review sent it back to, ahead of the original assignee', () => {
+  const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
+  // Sent to codex, but taken over and written by claude; the review returned it to claude.
+  const t = { id: 'w', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', assignee: 'codex', returnedTo: 'claude' };
+  assert.equal(hub.pickNext([t], 'codex', 'p'), null, 'not the original assignee');
+  assert.equal(hub.pickNext([t], 'claude', 'p').id, 'w');
+  assert.equal(hub.pickNext([t], 'codex', 'p', NOW, new Set(['claude'])).id, 'w', 'unless the author is out of usage');
+});
+
 test('instruction files: create, update in place, append to existing', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-'));
   const r1 = setupProject(dir);
@@ -747,7 +768,7 @@ test('MCP: every AI tool installed gets hub tools under its own agent name; miss
   const { registerMcp } = await import('../src/agents.js');
   const calls = [];
   const run = async (cmd, args) => { calls.push([cmd, ...args].join(' ')); return cmd === 'grok' && args[1] === 'add' ? { code: 1, out: 'grok: not signed in\nmore' } : { code: 0, out: '' }; };
-  const results = await registerMcp({ run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js' });
+  const results = await registerMcp({ run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js', current: () => null });
   assert.deepEqual(results.map((r) => r.result), ['added', 'added', 'added', 'failed: grok: not signed in', 'not installed']);
   assert.deepEqual(calls, [
     'claude mcp remove --scope user agent-hub',
@@ -768,10 +789,34 @@ test('MCP: a failed re-add is retried, and says so plainly if the tool is left w
     if (cmd === 'codex' && args[1] === 'add') return ++codexAdds === 1 ? { code: 1, out: 'busy' } : { code: 0, out: '' };
     return { code: 0, out: '' };
   };
-  const results = await registerMcp({ run, has: (c) => ['claude', 'codex'].includes(c), node: '/n/node', script: '/h/bin/hub.js' });
+  const results = await registerMcp({ run, has: (c) => ['claude', 'codex'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: () => ['/old/node', '/h/bin/hub.js', 'mcp', '--agent', 'x'] });
   assert.equal(results[0].result, 'failed, and it\'s no longer added: claude: timed out (run  hub setup-agents  again)');
   assert.equal(results[1].result, 'added', 'the second try worked');
   assert.equal(codexAdds, 2);
+});
+
+test('MCP: an entry that is already right is left alone, so a failing add can\'t remove it', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  const calls = [];
+  const run = async (cmd, args) => { calls.push(`${cmd} ${args[1]}`); return { code: 1, out: 'down' }; };
+  const right = (cmd) => ['/n/node', '/h/bin/hub.js', 'mcp', '--agent', { claude: 'claude', codex: 'codex', muse: 'muse' }[cmd]];
+  const results = await registerMcp({ run, has: (c) => ['claude', 'codex', 'muse'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: right });
+  assert.deepEqual(results.filter((r) => r.result !== 'not installed').map((r) => r.result), ['unchanged', 'unchanged', 'unchanged']);
+  assert.deepEqual(calls, [], 'nothing removed or added');
+});
+
+test('currentMcpCommand reads the hub entry from Claude, Codex and Muse settings', async () => {
+  const { currentMcpCommand } = await import('../src/agents.js');
+  const home = tmp('mcp-cur-');
+  fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'agent-hub': { type: 'stdio', command: 'C:\\node.exe', args: ['C:\\h\\hub.js', 'mcp', '--agent', 'claude'] } } }));
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), "model = \"x\"\r\n[mcp_servers.agent-hub]\r\ncommand = 'C:\\node.exe'\r\nargs = [\r\n    'C:\\h\\hub.js',\r\n    \"mcp\",\r\n    \"--agent\",\r\n    \"codex\",\r\n]\r\n[other]\r\nargs = [\"no\"]\r\n");
+  fs.mkdirSync(path.join(home, '.config', 'muse'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'muse', 'settings.json'), JSON.stringify({ mcpServers: { 'agent-hub': { command: '/n', args: ['a'] } } }));
+  assert.deepEqual(currentMcpCommand('claude', { home, env: {} }), ['C:\\node.exe', 'C:\\h\\hub.js', 'mcp', '--agent', 'claude']);
+  assert.deepEqual(currentMcpCommand('codex', { home, env: {} }), ['C:\\node.exe', 'C:\\h\\hub.js', 'mcp', '--agent', 'codex']);
+  assert.deepEqual(currentMcpCommand('muse', { home, env: {} }), ['/n', 'a']);
+  assert.equal(currentMcpCommand('claude', { home: tmp('mcp-none-'), env: {} }), null);
 });
 
 test('MCP: tool calls run the matching hub command; text typed by an AI is never read as an option', async () => {

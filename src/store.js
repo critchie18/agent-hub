@@ -485,10 +485,10 @@ export class Hub {
   /** Picks what `agent` should work on next from a list of open tasks. */
   pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}) {
     const inScope = project ? tasks.filter((t) => t.project === project) : tasks;
-    const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
-    if (mine.length) return mine[0];
-    // Reviewing your own work doesn't count, so it's never offered to its author.
+    // Reviewing your own work doesn't count, so it's never offered to its author (by any route below).
     const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
+    const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent && !ownWork(t)).sort(compareTasks);
+    if (mine.length) return mine[0];
     // A review is for any other AI, even on a job that was sent to one particular AI...
     const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review';
     // ...unless the project chose who reviews that phase (and that AI didn't do the work and isn't out of usage).
@@ -498,18 +498,21 @@ export class Hub {
       const who = reviewers[t.project]?.[work];
       return who && who !== author && !out.has(who) ? who : null;
     };
-    // A job sent to a particular AI is only for it (unless it's out of usage).
+    // Whose work it is: the AI a review sent it back to, else the AI the job was sent to.
+    const workerOf = (t) => t.returnedTo || t.assignee || null;
+    // Work for a particular AI is only for it (unless it's out of usage).
     const forOthers = (t) => {
       if (needsReviewer(t)) {
         const who = chosenReviewer(t);
         return Boolean(who && who !== agent);
       }
-      return t.assignee && t.assignee !== agent && !out.has(t.assignee);
+      const who = workerOf(t);
+      return Boolean(who && who !== agent && !out.has(who));
     };
-    const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && t.assignee === agent && !ownWork(t)).sort(compareTasks);
+    const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !needsReviewer(t) && workerOf(t) === agent).sort(compareTasks);
     if (assigned.length) return assigned[0];
     // Work left claimed by an AI that ran out of usage comes first: that's what "continue" means.
-    const stranded = inScope.filter((t) => t.status === 'claimed' && t.claimedBy !== agent && out.has(t.claimedBy)).sort(compareTasks);
+    const stranded = inScope.filter((t) => t.status === 'claimed' && t.claimedBy !== agent && out.has(t.claimedBy) && !ownWork(t) && !forOthers(t)).sort(compareTasks);
     if (stranded.length) return stranded[0];
     const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !ownWork(t) && !forOthers(t)).sort((a, b) => {
       const ra = a.returnedTo === agent ? 0 : 1;
@@ -590,14 +593,21 @@ export class Hub {
       const proj = await tx.get(this.col('projects').doc(task.project));
       const gatesOn = Boolean(proj.exists && proj.data().gates);
       const from = phaseOf(task);
+      const warnings = [];
+      // Already waiting for its review: asking again changes nothing (who did the work, the pending
+      // review, a reviewer's claim), except a new summary replaces the saved one.
+      if (task.review && task.review.next === 'done' && !force) {
+        const update = summary && summary !== task.summary ? { summary, updatedAt: now } : null;
+        if (update) tx.update(ref, update);
+        return { ...task, ...(update || {}), from, warnings, waitingReview: true };
+      }
       const workedBy = { ...(task.workedBy || {}) };
       if (!CLOSED_PHASES.includes(from)) workedBy[from] = agent;
-      const warnings = [];
       const gate = gateFor(task, 'done');
       if (gate && gatesOn && !force) {
         const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
         const review = { phase: gate, next: 'done', author, requestedBy: agent, at: now, note: summary };
-        const update = { review, summary, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, workedBy };
+        const update = { review, summary: summary || task.summary || '', updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, workedBy };
         tx.update(ref, update);
         this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from] || null, action: 'review-requested', from: gate, to: 'done', note: summary }, tx);
         return { ...task, ...update, from, warnings, waitingReview: true };

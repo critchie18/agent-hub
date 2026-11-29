@@ -565,13 +565,38 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   v = await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass' });
   cur = await h.getTask(t3.id);
   assert.deepEqual([v.movedTo, cur.phase, cur.status, cur.summary, cur.review], ['done', 'done', 'done', 'email sent with link', null]);
+  // Asking again while the review is pending changes nothing: not who did the work, not the
+  // pending review, not the reviewer's claim, and not the summary (unless a new one is given).
+  const t5 = await h.addTask({ title: 'Reset audit log', project: 'app', phase: 'dev', priority: 1 });
+  await h.claim({ agent: 'claude', project: 'app', taskId: t5.id });
+  await h.done({ taskId: t5.id, agent: 'claude', summary: 'logs each reset' });
+  await h.claim({ agent: 'codex', project: 'app', taskId: t5.id });
+  const before5 = await h.getTask(t5.id);
+  const again = await h.done({ taskId: t5.id, agent: 'grok' });
+  const after5 = await h.getTask(t5.id);
+  assert.equal(again.waitingReview, true);
+  assert.deepEqual([after5.status, after5.claimedBy, after5.claimedRole, after5.workedBy.dev, after5.review.author, after5.summary],
+    ['claimed', 'codex', 'reviewer', 'claude', 'claude', 'logs each reset']);
+  assert.deepEqual(after5.review, before5.review);
+  await h.done({ taskId: t5.id, agent: 'claude', summary: 'logs each reset, with who did it' });
+  assert.equal((await h.getTask(t5.id)).summary, 'logs each reset, with who did it');
+  await h.review({ taskId: t5.id, agent: 'codex', verdict: 'pass' });
+  assert.deepEqual([(await h.getTask(t5.id)).phase, (await h.getTask(t5.id)).summary], ['done', 'logs each reset, with who did it']);
+
+  // The hub_done tool (what the AIs call) follows the gates the same way.
+  const { callTool } = await import('../src/mcp.js');
+  const t6 = await h.addTask({ title: 'Reset rate limit', project: 'app', phase: 'dev', priority: 1 });
+  const viaTool = await callTool({ name: 'hub_done', args: { id: t6.id, summary: 'limit added', project: 'app' }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'grok' });
+  assert.match(viaTool.content[0].text, /waiting for another AI to review the dev work/);
+  assert.equal((await h.getTask(t6.id)).phase, 'dev');
+
   out.length = 0;
   const t4 = await h.addTask({ title: 'Reset page copy', project: 'app', phase: 'dev', priority: 1 });
   await run(['done', t4.id, '--agent', 'claude', '--summary', 'copy', '--project', 'app'], ctx);
   assert.match(out.join('\n'), /waiting for another AI to review the dev work[\s\S]*done by itself once the review passes/);
   out.length = 0;
   await run(['done', t4.id, '--agent', 'claude', '--summary', 'copy', '--force', '--project', 'app'], ctx);
-  assert.match(out.join('\n'), /Done: APP-0005[\s\S]*Note: Finished without a review of the dev work \(--force\)/);
+  assert.match(out.join('\n'), new RegExp(`Done: ${t4.id}[\\s\\S]*Note: Finished without a review of the dev work \\(--force\\)`));
 });
 
 test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its phases', { skip }, async () => {
@@ -896,9 +921,14 @@ test('online hub: OAuth sign-in with the passcode, then MCP over HTTP as the cho
 
     // Wrong passcodes are counted per address: one source can't lock everyone else out.
     const from = (ip) => (o) => ({ ...form(o), headers: { ...form(o).headers, 'x-forwarded-for': `9.9.9.9, ${ip}` } });
-    for (let i = 0; i < 10; i++) await j('/authorize', from('203.0.113.7')({ ...q, passcode: 'wrong', agent: 'chatgpt' }));
+    for (let i = 0; i < 4; i++) await j('/authorize', from('203.0.113.7')({ ...q, passcode: 'wrong', agent: 'chatgpt' }));
+    r = await j('/authorize', from('203.0.113.7')({ ...q, passcode: 'wrong', agent: 'chatgpt' }));
+    assert.match(r.body, /isn&#39;t right|isn't right/, 'five wrong tries are free');
     r = await j('/authorize', from('203.0.113.7')({ ...q, passcode: 'abcde-fghij', agent: 'chatgpt' }));
-    assert.match(r.body, /Too many wrong passcodes/);
+    assert.match(r.body, /Too many wrong passcodes\. Wait 1 second and try again/, 'then a short wait, not a long block');
+    await new Promise((ok) => setTimeout(ok, 1100));
+    r = await j('/authorize', from('203.0.113.7')({ ...q, passcode: 'abcde-fghij', agent: 'chatgpt' }));
+    assert.equal(r.status, 302, 'after the wait, the right passcode works from that address');
     r = await j('/authorize', from('198.51.100.2')({ ...q, passcode: 'abcde-fghij', agent: 'chatgpt' }));
     assert.equal(r.status, 302, 'another address still signs in');
 
