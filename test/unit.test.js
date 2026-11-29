@@ -512,6 +512,7 @@ test('doctor: everything ready', async () => {
     ['claude auth status', { code: 0, out: '{"loggedIn": true}' }],
     ['claude plugin list', { code: 0, out: '[{"id":"codex@openai-codex"},{"id":"grok-build@xai-grok-build"},{"id":"second-opinion@trailofbits"},{"id":"conductor@conductor"}]' }],
     ['agy plugin list', { code: 0, out: 'conductor' }],
+    ['muse sandbox windows check', { code: 0, out: 'status=ready' }],
     ['git config --global user.name', { code: 0, out: 'Lisa' }],
     ['git config --global user.email', { code: 0, out: 'l@x' }],
     ['git -C', { code: 0, out: 'https://github.com/critchie18/agent-hub.git' }],
