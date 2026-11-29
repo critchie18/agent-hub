@@ -445,6 +445,11 @@ function needArg(value, example) {
   return value;
 }
 
+/** The lines of hub setup-agents' output that say something didn't work, as notes for hub update to show. */
+export function setupProblems(output) {
+  return String(output || '').split(/\r?\n/).filter((l) => /: (failed|skipped, because|skipped: )/.test(l)).map((l) => `Note: ${l.trim()}`);
+}
+
 /**
  * Runs one hub command.
  * @param {string[]} argv
@@ -567,13 +572,9 @@ export async function run(argv, ctx) {
       try {
         // Each AI tool's MCP step can take up to a minute (twice, if it's retried), so allow for all of them.
         const out = execFileSync(process.execPath, [path.join(ROOT, 'bin', 'hub.js'), 'setup-agents'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 15 * 60000 }).toString();
-        rules = /updated|added|created/.test(out) ? 'Refreshed the hub rules in your AI tools.' : '';
-        // Anything that didn't work is shown, not hidden in the setup output.
-        const failed = out.split(/\r?\n/).filter((l) => /: (failed|skipped, because)/.test(l));
-        if (failed.length) rules = [rules, ...failed.map((l) => `Note: ${l.trim()}`)].filter(Boolean).join('\n');
+        rules = [/updated|added|created/.test(out) ? 'Refreshed the hub rules in your AI tools.' : '', ...setupProblems(out)].filter(Boolean).join('\n');
       } catch (e) {
-        const failed = String(e.stdout || '').split(/\r?\n/).filter((l) => /: (failed|skipped, because)/.test(l));
-        rules = ['Note: refreshing the hub rules failed; run  hub setup-agents  to try again.', ...failed.map((l) => `Note: ${l.trim()}`)].join('\n');
+        rules = ['Note: refreshing the hub rules failed; run  hub setup-agents  to try again.', ...setupProblems(e.stdout)].join('\n');
       }
       const after = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'bin', 'hub.js'), 'version', '--json'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString());
       const lines = [

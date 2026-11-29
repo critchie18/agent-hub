@@ -126,8 +126,10 @@ button{background:#5319e7;color:#fff;border:0;margin-top:1.2rem;cursor:pointer}.
 }
 
 /**
- * Who's asking: on Cloud Run, Google's front end adds the caller's address as the last entry of
- * X-Forwarded-For (earlier entries are whatever the caller sent, so they aren't trusted).
+ * Who's asking: the last entry of X-Forwarded-For, which is the one the hosting front end adds
+ * (earlier entries are whatever the caller sent, so they aren't trusted and can't pick the bucket).
+ * Google documents this layout for its load balancers but not for a run.app address, so the deploy
+ * review checks it against the live service through /health's `you` (AH-0003).
  */
 export function clientAddress(req) {
   const fwd = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -179,6 +181,9 @@ export function createRemoteHandler({ getHub, run, publicUrl = process.env.HUB_P
     else failures.delete(source);
     return list;
   };
+  // One passcode check at a time per address: a second one waiting on the database would see the
+  // same failure history and get past the delay, so it's turned away until the first is done.
+  const checking = new Set();
   const addFailure = (source, t) => {
     if (!failures.has(source) && failures.size >= MAX_SOURCES) {
       for (const [k, v] of failures) if (!v.some((at) => at >= t - FAILURE_WINDOW)) failures.delete(k);
@@ -263,7 +268,9 @@ ${message ? `<p class="err">${esc(message)}</p>` : ''}
       }
       // /health, not /healthz: Cloud Run keeps paths ending in "z" for itself and never passes them on.
       if (req.method === 'GET' && (p === '/' || p === '/health' || p === '/healthz')) {
-        if (p !== '/') return send(res, 200, { ok: true, version: hubVersion().version });
+        // `you`: the address this caller is counted under for wrong passcodes (its own, so nothing is
+        // given away). The deploy check sends a made-up X-Forwarded-For and expects its real address here.
+        if (p !== '/') return send(res, 200, { ok: true, version: hubVersion().version, you: clientAddress(req) });
         return send(res, 200, page('Agent Hub', `<h1>Agent Hub</h1><p>This is your hub online. AI apps connect to <code>${esc(base)}/mcp</code>.</p>`));
       }
 
@@ -306,12 +313,18 @@ ${message ? `<p class="err">${esc(message)}</p>` : ''}
           const s = Math.ceil(wait / 1000);
           return authorizePage(res, q, client, `Too many wrong passcodes. Wait ${s < 120 ? `${s} second${s === 1 ? '' : 's'}` : `${Math.ceil(s / 60)} minutes`} and try again.`);
         }
-        const stored = await passcodeRecord();
-        if (!stored) return authorizePage(res, q, client, 'No passcode is set yet. Run  hub online setup  on your computer.');
-        if (!checkPasscode(String(q.passcode || '').trim(), stored)) {
-          addFailure(source, t);
-          return authorizePage(res, q, client, 'That passcode isn\'t right.');
+        if (checking.has(source)) return authorizePage(res, q, client, 'Another sign-in from your address is being checked. Try again in a moment.');
+        checking.add(source);
+        let right;
+        try {
+          const stored = await passcodeRecord();
+          if (!stored) return authorizePage(res, q, client, 'No passcode is set yet. Run  hub online setup  on your computer.');
+          right = checkPasscode(String(q.passcode || '').trim(), stored);
+          if (!right) addFailure(source, now().getTime());
+        } finally {
+          checking.delete(source);
         }
+        if (!right) return authorizePage(res, q, client, 'That passcode isn\'t right.');
         let agent;
         try {
           agent = normalizeName(q.agent || guessAgent(client.client_name), 'agent name');

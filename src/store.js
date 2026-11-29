@@ -272,6 +272,41 @@ export class Hub {
   }
 
   /**
+   * The review gate, shared by every move forward (setPhase and done), inside their transaction.
+   * Returns the task when the move waits for a review instead (or the task is already waiting for
+   * one), or null when the move can go ahead (adding a warning to `warnings` if it skips a review).
+   * A task already waiting for a review keeps it as it is (where it will move to, who did the work,
+   * a reviewer's claim) when it's asked to move on again; only a new summary replaces the saved one.
+   */
+  gateMove(tx, ref, task, { to, agent, role, note, now, force, gatesOn, warnings, verb, summary }) {
+    const from = phaseOf(task);
+    const gate = gateFor(task, to);
+    if (!gate) return null;
+    if (gatesOn && !force) {
+      if (task.review) {
+        const update = summary && summary !== task.summary ? { summary, updatedAt: now } : null;
+        if (update) tx.update(ref, update);
+        if (task.review.next !== to) warnings.push(`It's already waiting for a review of the ${task.review.phase} work, to move to ${task.review.next}; that stays as it is.`);
+        return { ...task, ...(update || {}), from, warnings, waitingReview: true };
+      }
+      const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
+      const review = { phase: gate, next: to, author, requestedBy: agent, at: now, note };
+      const update = { review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, [`workedBy.${from}`]: task.workedBy?.[from] || agent };
+      if (summary !== undefined) update.summary = summary || task.summary || '';
+      tx.update(ref, update);
+      this.logEvent(ref, { agent, role, action: 'review-requested', from: gate, to, note }, tx);
+      const { [`workedBy.${from}`]: _w, ...plain } = update;
+      return { ...task, ...plain, workedBy: { ...(task.workedBy || {}), [from]: task.workedBy?.[from] || agent }, from, warnings, waitingReview: true };
+    }
+    warnings.push(
+      gatesOn
+        ? `${verb === 'finish' ? 'Finished' : 'Moved on'} without a review of the ${gate} work (--force).`
+        : `The ${gate} work wasn't reviewed by another AI. ${verb === 'finish' ? 'Another AI can still check it' : 'Before moving on, another AI can check it'}:  hub task review ${task.id} pass|changes|fail --agent <name>`
+    );
+    return null;
+  }
+
+  /**
    * Moves a task to any phase (forward, back, or skipping some). The task is handed back
    * (unclaimed) so the right AI can pick up the next phase, unless keep is true.
    * Review gates: moving on from any phase's work that no other AI has reviewed
@@ -292,23 +327,8 @@ export class Hub {
       const gatesOn = Boolean(proj.exists && proj.data().gates);
       const from = phaseOf(task);
       const warnings = [];
-      const gate = gateFor(task, phase);
-      if (gate && gatesOn && !force) {
-        const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
-        const review = { phase: gate, next: phase, author, requestedBy: agent, at: now, note: String(note || '') };
-        const update = { review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, [`workedBy.${from}`]: task.workedBy?.[from] || agent };
-        tx.update(ref, update);
-        this.logEvent(ref, { agent, role: role || PHASE_ROLES[from] || null, action: 'review-requested', from: gate, to: phase, note: String(note || '') }, tx);
-        const { [`workedBy.${from}`]: _w, ...plain } = update;
-        return { ...task, ...plain, from, warnings, waitingReview: true };
-      }
-      if (gate) {
-        warnings.push(
-          gatesOn
-            ? `Moved on without a review of the ${gate} work (--force).`
-            : `The ${gate} work wasn't reviewed by another AI. Before moving on, another AI can check it:  hub task review ${task.id} pass|changes|fail --agent <name>`
-        );
-      }
+      const held = this.gateMove(tx, ref, task, { to: phase, agent, role: role || PHASE_ROLES[from] || null, note: String(note || ''), now, force, gatesOn, warnings, verb: 'move' });
+      if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };
       if (from !== phase && !CLOSED_PHASES.includes(from) && (!byReviewer || from === 'review')) workedBy[from] = agent;
       if (from === 'review' && workedBy.review && workedBy.dev && workedBy.review === workedBy.dev) {
@@ -594,31 +614,10 @@ export class Hub {
       const gatesOn = Boolean(proj.exists && proj.data().gates);
       const from = phaseOf(task);
       const warnings = [];
-      // Already waiting for its review: asking again changes nothing (who did the work, the pending
-      // review, a reviewer's claim), except a new summary replaces the saved one.
-      if (task.review && task.review.next === 'done' && !force) {
-        const update = summary && summary !== task.summary ? { summary, updatedAt: now } : null;
-        if (update) tx.update(ref, update);
-        return { ...task, ...(update || {}), from, warnings, waitingReview: true };
-      }
+      const held = this.gateMove(tx, ref, task, { to: 'done', agent, role: task.claimedRole || PHASE_ROLES[from] || null, note: summary, now, force, gatesOn, warnings, verb: 'finish', summary });
+      if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };
       if (!CLOSED_PHASES.includes(from)) workedBy[from] = agent;
-      const gate = gateFor(task, 'done');
-      if (gate && gatesOn && !force) {
-        const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
-        const review = { phase: gate, next: 'done', author, requestedBy: agent, at: now, note: summary };
-        const update = { review, summary: summary || task.summary || '', updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, workedBy };
-        tx.update(ref, update);
-        this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from] || null, action: 'review-requested', from: gate, to: 'done', note: summary }, tx);
-        return { ...task, ...update, from, warnings, waitingReview: true };
-      }
-      if (gate) {
-        warnings.push(
-          gatesOn
-            ? `Finished without a review of the ${gate} work (--force).`
-            : `The ${gate} work wasn't reviewed by another AI. Another AI can still check it:  hub task review ${task.id} pass|changes|fail --agent <name>`
-        );
-      }
       const update = { status: 'done', phase: 'done', doneBy: agent, doneAt: now, summary, updatedAt: now,
         claimedBy: null, claimedAt: null, claimedRole: null, workedBy, review: null };
       tx.update(ref, update);

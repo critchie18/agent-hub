@@ -583,6 +583,22 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   await h.review({ taskId: t5.id, agent: 'codex', verdict: 'pass' });
   assert.deepEqual([(await h.getTask(t5.id)).phase, (await h.getTask(t5.id)).summary], ['done', 'logs each reset, with who did it']);
 
+  // A review pending for a move to another phase (not done): an ordinary done leaves all of it alone.
+  const t7 = await h.addTask({ title: 'Reset docs', project: 'app', phase: 'dev', priority: 1 });
+  await h.claim({ agent: 'claude', project: 'app', taskId: t7.id });
+  await h.setPhase({ taskId: t7.id, phase: 'runbook', agent: 'claude', note: 'docs written' });
+  await h.claim({ agent: 'codex', project: 'app', taskId: t7.id });
+  const held7 = await h.getTask(t7.id);
+  const d7 = await h.done({ taskId: t7.id, agent: 'grok', summary: 'all done' });
+  assert.equal(d7.waitingReview, true);
+  assert.match(d7.warnings.join(), /already waiting for a review of the dev work, to move to runbook; that stays as it is/);
+  const now7 = await h.getTask(t7.id);
+  assert.deepEqual([now7.review, now7.status, now7.claimedBy, now7.claimedRole, now7.workedBy.dev], [held7.review, 'claimed', 'codex', 'reviewer', 'claude']);
+  const m7 = await h.setPhase({ taskId: t7.id, phase: 'deploy', agent: 'grok' });
+  assert.equal(m7.waitingReview, true, 'a phase move asks the same gate');
+  assert.equal((await h.getTask(t7.id)).review.next, 'runbook');
+  assert.equal((await h.review({ taskId: t7.id, agent: 'codex', verdict: 'pass' })).movedTo, 'runbook');
+
   // The hub_done tool (what the AIs call) follows the gates the same way.
   const { callTool } = await import('../src/mcp.js');
   const t6 = await h.addTask({ title: 'Reset rate limit', project: 'app', phase: 'dev', priority: 1 });

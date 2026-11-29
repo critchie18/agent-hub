@@ -789,10 +789,56 @@ test('MCP: a failed re-add is retried, and says so plainly if the tool is left w
     if (cmd === 'codex' && args[1] === 'add') return ++codexAdds === 1 ? { code: 1, out: 'busy' } : { code: 0, out: '' };
     return { code: 0, out: '' };
   };
-  const results = await registerMcp({ run, has: (c) => ['claude', 'codex'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: () => ['/old/node', '/h/bin/hub.js', 'mcp', '--agent', 'x'] });
-  assert.equal(results[0].result, 'failed, and it\'s no longer added: claude: timed out (run  hub setup-agents  again)');
+  const results = await registerMcp({ run, has: (c) => ['claude', 'codex'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: () => null });
+  assert.equal(results[0].result, 'failed: claude: timed out', 'nothing was there, so nothing was lost');
   assert.equal(results[1].result, 'added', 'the second try worked');
   assert.equal(codexAdds, 2);
+});
+
+test('MCP: a different working entry is put back exactly when replacing it fails; an unreadable one is never removed', async () => {
+  const { registerMcp, MCP_UNKNOWN } = await import('../src/agents.js');
+  const old = ['C:\\old\\node.exe', 'C:\\old\\hub.js', 'mcp', '--agent', 'claude'];
+  let entry = old; // what Claude has registered
+  const calls = [];
+  const run = async (cmd, args) => {
+    calls.push(args.join(' '));
+    if (args[1] === 'remove') { entry = null; return { code: 0, out: '' }; }
+    const command = args.slice(args.indexOf('--') + 1);
+    if (command[0] === '/n/node') return { code: 1, out: 'claude: disk full' }; // the new entry can't be added
+    entry = command;
+    return { code: 0, out: '' };
+  };
+  let results = await registerMcp({ run, has: (c) => c === 'claude', node: '/n/node', script: '/h/bin/hub.js', current: () => entry });
+  assert.equal(results[0].result, 'failed: claude: disk full; the entry it had before was put back as it was');
+  assert.deepEqual(entry, old, 'exactly the old entry');
+  assert.equal(calls.length, 4, 'remove, two tries, put back');
+  // If putting it back doesn't stick either, it says so.
+  entry = old;
+  const stuck = async (cmd, args) => (args[1] === 'remove' ? ((entry = null), { code: 0, out: '' }) : { code: 1, out: 'claude: disk full' });
+  results = await registerMcp({ run: stuck, has: (c) => c === 'claude', node: '/n/node', script: '/h/bin/hub.js', current: () => entry });
+  assert.match(results[0].result, /^failed, and it's no longer added: claude: disk full \(putting back the old entry didn't work either/);
+  // An entry that can't be read is left alone.
+  calls.length = 0;
+  results = await registerMcp({ run, has: (c) => c === 'claude', node: '/n/node', script: '/h/bin/hub.js', current: () => MCP_UNKNOWN });
+  assert.match(results[0].result, /^skipped: couldn't read its current "agent-hub" entry/);
+  assert.deepEqual(calls, []);
+});
+
+test('hub update shows each AI tool whose hub entry failed or was skipped, and nothing else', async () => {
+  const { setupProblems } = await import('../src/cli.js');
+  const out = [
+    'Claude Code: hub rules: already set  (C:\\u\\.claude\\CLAUDE.md)',
+    'Claude Code: hub tools (MCP server "agent-hub"): failed: claude: disk full; the entry it had before was put back as it was  (claude mcp)',
+    'OpenAI Codex: hub tools (MCP server "agent-hub"): skipped: couldn\'t read its current "agent-hub" entry, so it was left as it is (check it, then run  hub setup-agents  again)  (codex mcp)',
+    'Claude Code: hooks (project memory at start, reminder before stopping): skipped, because C:\\u\\settings.json isn\'t valid JSON. Fix that file, then run  hub setup-agents  again',
+    'Grok Build: hub tools (MCP server "agent-hub"): added  (grok mcp)',
+  ].join('\r\n');
+  const notes = setupProblems(out);
+  assert.equal(notes.length, 3);
+  assert.match(notes[0], /^Note: Claude Code: hub tools .*failed: claude: disk full; the entry it had before was put back/);
+  assert.match(notes[1], /^Note: OpenAI Codex: .*skipped: couldn't read/);
+  assert.match(notes[2], /^Note: Claude Code: hooks .*skipped, because/);
+  assert.deepEqual(setupProblems(undefined), []);
 });
 
 test('MCP: an entry that is already right is left alone, so a failing add can\'t remove it', async () => {
@@ -817,6 +863,55 @@ test('currentMcpCommand reads the hub entry from Claude, Codex and Muse settings
   assert.deepEqual(currentMcpCommand('codex', { home, env: {} }), ['C:\\node.exe', 'C:\\h\\hub.js', 'mcp', '--agent', 'codex']);
   assert.deepEqual(currentMcpCommand('muse', { home, env: {} }), ['/n', 'a']);
   assert.equal(currentMcpCommand('claude', { home: tmp('mcp-none-'), env: {} }), null);
+});
+
+test('online hub: wrong passcodes slow one address down (growing delay, expiry), never others, one check at a time', async () => {
+  const http = await import('node:http');
+  const { createRemoteHandler, hashPasscode, clientAddress } = await import('../src/remote.js');
+  let clock = new Date('2026-11-29T12:00:00Z');
+  let hold = null; // when set, the passcode read waits for it (to test two checks at once)
+  const stored = hashPasscode('abcde-fghij');
+  const client = { client_id: 'c1', client_name: 'ChatGPT', redirect_uris: ['https://x.example/cb'] };
+  const doc = (data) => ({ get: async () => { if (hold) await hold; return { exists: Boolean(data), data: () => data, ref: {} }; }, set: async () => {} });
+  const db = { collection: (name) => ({ doc: () => (name === 'meta' ? doc({ passcode: stored }) : name === 'remoteClients' ? { get: async () => ({ exists: true, data: () => client }) } : doc(null)) }) };
+  const server = http.createServer(createRemoteHandler({ getHub: () => ({ db }), run: async () => {}, now: () => clock }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const q = { client_id: 'c1', redirect_uri: 'https://x.example/cb', code_challenge: 'abc', code_challenge_method: 'S256', agent: 'chatgpt' };
+  const tryCode = async (ip, passcode) => {
+    const r = await fetch(`${base}/authorize`, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': `6.6.6.6, ${ip}` }, body: new URLSearchParams({ ...q, passcode }).toString() });
+    const text = await r.text();
+    return r.status === 302 ? 'in' : (text.match(/class="err">([^<]+)</) || [])[1];
+  };
+  const later = (s) => (clock = new Date(clock.getTime() + s * 1000));
+  try {
+    for (let i = 0; i < 5; i++) assert.match(await tryCode('203.0.113.1', 'nope'), /isn&#39;t right/, `wrong try ${i + 1} is free`);
+    assert.match(await tryCode('203.0.113.1', 'abcde-fghij'), /Wait 1 second and/);
+    later(1);
+    assert.match(await tryCode('203.0.113.1', 'nope'), /isn&#39;t right/);
+    assert.match(await tryCode('203.0.113.1', 'abcde-fghij'), /Wait 2 seconds/, 'the delay doubles');
+    assert.equal(await tryCode('198.51.100.9', 'abcde-fghij'), 'in', 'another address is never held up');
+    later(2);
+    assert.equal(await tryCode('203.0.113.1', 'abcde-fghij'), 'in', 'after the wait the right passcode works');
+    later(15 * 60);
+    for (let i = 0; i < 5; i++) assert.match(await tryCode('203.0.113.1', 'nope'), /isn&#39;t right/, 'old wrong tries expire after 15 minutes');
+    // Two checks at once from one address: the second is turned away, not let past the delay.
+    let release;
+    hold = new Promise((r) => (release = r));
+    const first = tryCode('192.0.2.5', 'nope');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.match(await tryCode('192.0.2.5', 'nope'), /being checked/);
+    hold = null;
+    release();
+    assert.match(await first, /isn&#39;t right/);
+    // The bucket comes from the last X-Forwarded-For entry, so a caller can't choose it.
+    assert.equal(clientAddress({ headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2' }, socket: {} }), '2.2.2.2');
+    assert.equal(clientAddress({ headers: {}, socket: { remoteAddress: '::1' } }), '::1');
+    const h = await (await fetch(`${base}/health`, { headers: { 'x-forwarded-for': '9.9.9.9, 192.0.2.77' } })).json();
+    assert.equal(h.you, '192.0.2.77', '/health shows the address a caller is counted under');
+  } finally {
+    server.close();
+  }
 });
 
 test('MCP: tool calls run the matching hub command; text typed by an AI is never read as an option', async () => {
