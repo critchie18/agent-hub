@@ -498,7 +498,7 @@ test('catalog: valid, unique names, every tool installable somewhere, known meth
     for (const n of t.needs || []) assert.ok(cat.tools.some((x) => x.name === n.tool), `${t.name} needs a known tool (${n.tool})`);
   }
   const off = cat.tools.filter((t) => t.default === false).map((t) => t.name);
-  assert.deepEqual(off.sort(), ['docker', 'glab', 'psql']);
+  assert.deepEqual(off.sort(), ['docker', 'glab', 'muse-plugin', 'psql']);
 });
 
 test('hub tools: migrate old choices, on/off, add/remove your own, order kept', () => {

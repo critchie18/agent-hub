@@ -13,10 +13,10 @@
 #   --help            show this help
 #   <project-id>      Firebase project (default: agent-hub-rsc)
 #   Names: git node jq gh uv python gcloud curl ripgrep fd pwsh github-desktop docker glab psql cf claude-desktop
-#          claude codex grok antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
+#          claude codex grok antigravity muse claude-plugins muse-plugin agy-plugins hub agent-setup signin github-signin
 #          ("agy"/"gemini" = antigravity, "rg" = ripgrep, "powershell" = pwsh, "gitlab" = glab, "postgres" = psql,
 #           "cloudflare" = cf)
-#   Off by default (add with --with-<name>): docker glab psql (PostgreSQL command-line tools only)
+#   Off by default (add with --with-<name>): docker glab psql (PostgreSQL command-line tools only) muse-plugin (community Claude Code plugin for Muse)
 #
 # Tools: Claude Desktop, Claude Code, OpenAI Codex, Grok Build, Google Antigravity CLI,
 #        Meta Muse Code, Git, Node.js LTS, jq, GitHub CLI, uv, Python, Google Cloud CLI, Cloudflare cf
@@ -482,11 +482,15 @@ function Invoke-AgentHubInstall {
         }
         return $null
     }
-    $Builtins['claude-plugins'] = {
+    # Community plugins: optional, off unless you turn them on (hub tools on muse-plugin).
+    $musePlugin = @(
+        @{ Source = 'rtravellin/muse-code-plugin-cc'; Market = 'meta-muse-code'; Id = 'muse@meta-muse-code' }   # community (not Meta): /muse:review
+    )
+    function Install-CcPlugins($list) {
         $claude = Get-Program 'claude'
         if (-not $claude) { Write-Warn 'Needs Claude Code first (open a new window and run this again).'; return $false }
         $allOk = $true
-        foreach ($pl in $ccPlugins) {
+        foreach ($pl in $list) {
             Write-Note "Plugin $($pl.Id)"
             & $claude plugin marketplace add $pl.Source | Out-Host
             if ($LASTEXITCODE -ne 0) {
@@ -510,6 +514,8 @@ function Invoke-AgentHubInstall {
         }
         return $allOk
     }
+    $Builtins['claude-plugins'] = { Install-CcPlugins $ccPlugins }
+    $Builtins['muse-plugin'] = { Install-CcPlugins $musePlugin }
 
     # ---------- Antigravity CLI plugins ----------
     $agyPlugins = @(

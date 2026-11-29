@@ -275,6 +275,18 @@ export async function runDoctor({
       if (leftOut.includes('claude-plugins')) return info(G, 'Claude Code review plugins', 'left out (your choice)');
       return fix(G, 'Claude Code review plugins', `missing: ${missing.map((p) => p.split('@')[0]).join(', ')}`, 'run the Agent Hub installer again');
     })());
+    if (!leftOut.includes('muse-plugin')) {
+      // optional (off by default); checked only once you've turned it on
+      jobs.push((async () => {
+        const G = 'Setup';
+        const r = await run('claude', ['plugin', 'list', '--json']);
+        let ids = [];
+        try { ids = JSON.parse(r.out).map((p) => p.id); } catch { /* unknown */ }
+        return ids.includes('muse@meta-muse-code')
+          ? ok(G, 'Muse Code plugin (community)', 'installed: /muse:review, /muse:delegate')
+          : fix(G, 'Muse Code plugin (community)', 'turned on, but not installed yet', 'run the Agent Hub installer again');
+      })());
+    }
   }
   if (has('agy')) {
     jobs.push((async () => {

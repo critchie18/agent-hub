@@ -52,6 +52,8 @@
       "windows": { "script": "https://dev.meta.ai/install.ps1" }, "linux": { "script": "https://dev.meta.ai/install.sh" }, "command": "muse" },
     { "name": "claude-plugins", "description": "Claude Code plugins: Codex, Grok Build, second-opinion, Conductor", "default": true, "stage": "setup",
       "windows": { "builtin": true }, "linux": { "builtin": true }, "needs": [{ "tool": "claude", "command": "claude" }] },
+    { "name": "muse-plugin", "description": "Claude Code plugin for Muse Code reviews (community-made, not by Meta)", "default": false, "stage": "setup",
+      "windows": { "builtin": true }, "linux": { "builtin": true }, "needs": [{ "tool": "claude", "command": "claude" }, { "tool": "muse", "command": "muse" }] },
     { "name": "agy-plugins", "description": "Antigravity plugins: Conductor", "default": true, "stage": "setup",
       "windows": { "builtin": true }, "linux": { "builtin": true }, "needs": [{ "tool": "antigravity", "command": "agy" }] },
     { "name": "hub", "description": "Agent Hub (the hub command)", "default": true, "stage": "setup",

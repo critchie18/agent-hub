@@ -62,6 +62,22 @@ jobs:
           if ((Get-Content (Join-Path $HOME '.codex\config.toml') -Raw) -notmatch 'network_access = true') { throw 'Codex network access not set' } else { Write-Host 'codex    network_access = true' }
           exit 0
 
+      - name: The optional Muse Code plugin installs when turned on (--with-muse-plugin)
+        shell: powershell
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+          AGENT_HUB_SKIP: git,node,jq,gh,uv,python,gcloud,curl,ripgrep,fd,pwsh,github-desktop,cf,claude-desktop,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub,agent-setup,signin,github-signin
+          AGENT_HUB_SKIP_LOGIN: '1'
+          AGENT_HUB_STRICT: '1'
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          powershell -ExecutionPolicy Bypass -File .\install.ps1 --with-muse-plugin
+          if ($LASTEXITCODE -ne 0) { throw "installer failed ($LASTEXITCODE)" }
+          $plugins = claude.exe plugin list --json | Out-String
+          if ($plugins -notmatch [regex]::Escape('muse@meta-muse-code')) { throw 'Muse Code plugin missing after --with-muse-plugin' }
+          Write-Host 'plugin   muse@meta-muse-code'
+          exit 0
+
       - name: hub doctor spots every app as not signed in (nothing is signed in here)
         shell: powershell
         run: |
@@ -127,7 +143,7 @@ jobs:
         run: |
           set -e
           bash install.sh --help | grep -q -- '--no-<name>'
-          bash install.sh --list-skipped | grep -qx "Off unless you add them: docker glab psql (use --with-<name>)"   # off by default
+          bash install.sh --list-skipped | grep -qx "Off unless you add them: docker glab psql muse-plugin (use --with-<name>)"   # off by default
           [ "$(bash install.sh --no-muse --no-gemini --list-skipped | head -1)" = "Left out: muse antigravity" ]
           [ "$(bash install.sh --list-skipped | head -1)" = "Left out: muse antigravity" ]          # remembered
           [ "$(bash install.sh --with-muse --list-skipped | head -1)" = "Left out: antigravity" ]   # --with- undoes it
@@ -335,6 +351,12 @@ jobs:
         shell: bash
         run: |
           bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+      - name: The optional Muse Code plugin installs when turned on (--with-muse-plugin)
+        shell: bash
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+        run: |
+          bash -ic 'set -e; AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,cf,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub,agent-setup,signin,github-signin AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh --with-muse-plugin; claude plugin list --json | jq -e "any(.[]; .id == \"muse@meta-muse-code\")" >/dev/null; echo "plugin   muse@meta-muse-code"'
       - name: hub doctor spots every app as not signed in (nothing is signed in here)
         shell: bash
         run: |

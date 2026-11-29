@@ -10,8 +10,8 @@
 #   --with-<name>         include a tool again after an earlier --no-<name>
 #   --list-skipped        show which tools you've chosen to leave out, then stop
 #   names: system build-tools ripgrep fd gh gcloud docker glab psql node uv cf claude codex grok
-#          antigravity muse claude-plugins agy-plugins hub agent-setup signin github-signin
-#   off by default (add with --with-<name>): docker glab psql (PostgreSQL client)
+#          antigravity muse claude-plugins muse-plugin agy-plugins hub agent-setup signin github-signin
+#   off by default (add with --with-<name>): docker glab psql (PostgreSQL client) muse-plugin (community Claude Code plugin for Muse)
 #
 # Tools: git, curl, jq, tar, unzip, Python 3 + pip, GitHub CLI, Google Cloud CLI,
 #        Node.js (LTS, via nvm), uv, Cloudflare cf, Claude Code, OpenAI Codex, Grok Build,
@@ -391,10 +391,12 @@ declared_marketplace_source() { # $1 = catalog name
   done
   return 1
 }
-t_claude_plugins() {
+# Community plugins: optional, off unless you turn them on (hub tools on muse-plugin).
+MUSE_PLUGIN=("rtravellin/muse-code-plugin-cc|meta-muse-code|muse@meta-muse-code") # community (not Meta): /muse:review
+install_cc_plugins() { # entries: source|marketplace|plugin id
   have claude || { warn "Needs Claude Code first."; return 1; }
   local entry src mkt id rc=0
-  for entry in "${CC_PLUGINS[@]}"; do
+  for entry in "$@"; do
     IFS='|' read -r src mkt id <<<"$entry"
     note "Plugin $id"
     if ! claude plugin marketplace add "$src" </dev/null >/dev/null; then
@@ -415,6 +417,11 @@ t_claude_plugins() {
     claude plugin update "$id" </dev/null || true
   done
   return $rc
+}
+t_claude_plugins() { install_cc_plugins "${CC_PLUGINS[@]}"; }
+t_muse_plugin() { install_cc_plugins "${MUSE_PLUGIN[@]}"; }
+v_muse_plugin() {
+  claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="muse@meta-muse-code") | "muse \(.version)"] | join(", ")'
 }
 v_claude_plugins() {
   claude plugin list --json 2>/dev/null | jq -r '[.[] | select(.id=="codex@openai-codex" or .id=="grok-build@xai-grok-build" or .id=="second-opinion@trailofbits" or .id=="conductor@conductor") | "\(.id | split("@")[0]) \(.version)"] | join(", ")'
