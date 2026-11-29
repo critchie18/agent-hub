@@ -70,6 +70,7 @@ Reviews (a different AI checks every phase's work before the task moves on: plan
 The automated loop (after each change, the hub starts the next AI job: a review, rework, the next phase):
   hub run [--all]                              start the next jobs now, and see why other tasks are waiting
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
+  hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
   Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex). Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
@@ -878,6 +879,7 @@ async function runCommand(argv, ctx) {
     case 'run': {
       // Start the next AI jobs now, and say why the others are waiting.
       const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await dispatch(hub(), { now });
+      if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
       const queue = await explainQueue(hub(), { project: values.all ? null : project(), now });
       const lines = [
         ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}); log: ${j.log}`) : ['Nothing new to start.']),
@@ -886,6 +888,17 @@ async function runCommand(argv, ctx) {
       const waiting = queue.filter((q) => q.why && q.why !== 'closed');
       if (waiting.length) lines.push('', 'Waiting:', ...waiting.map((q) => `  ${q.id}  ${q.title}: ${q.why}`));
       return emit({ ...r, queue }, lines.join('\n'));
+    }
+
+    case 'pause':
+    case 'resume': {
+      // Stop (or restart) the automated loop on this computer. Jobs already running finish.
+      const config = readConfig() || {};
+      const paused = cmd === 'pause';
+      writeConfig({ ...config, paused, ...(paused ? { pausedReason: args.join(' ') || values.note || '' } : { pausedReason: null }) });
+      return emit({ paused }, paused
+        ? 'The automated loop is paused on this computer: no new AI jobs start. Jobs already running finish. Restart it with  hub resume'
+        : 'The automated loop is running again on this computer. It starts the next jobs after the next hub command (or now: hub run).');
     }
 
     case 'deployed': {

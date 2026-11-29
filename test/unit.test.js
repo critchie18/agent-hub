@@ -1122,6 +1122,7 @@ test('dispatch does nothing on the online hub, or when switched off', async () =
   const hub = { now: () => NOW, openTasks: () => { throw new Error('should not be called'); } };
   assert.deepEqual(await dispatch(hub, { env: { HUB_CLOUD: '1' } }), { started: [], notes: [] });
   assert.deepEqual(await dispatch(hub, { env: { HUB_NO_DISPATCH: '1' } }), { started: [], notes: [] });
+  assert.deepEqual(await dispatch(hub, { env: {}, config: { paused: true } }), { started: [], notes: [], paused: true }, 'paused by hub pause');
 });
 
 test('isLive: a lease is live while its process runs, briefly before it starts, and from another computer until stale', async () => {

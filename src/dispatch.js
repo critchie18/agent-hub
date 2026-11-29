@@ -83,6 +83,8 @@ export async function dispatch(hub, { project = null, now = hub.now(), env = pro
   const notes = [];
   const tried = new Set();
   if (env.HUB_CLOUD === '1' || env.HUB_NO_DISPATCH === '1') return { started, notes };
+  // Paused by the user (hub pause): no new jobs on this computer until hub resume.
+  if (config.paused) return { started, notes, paused: true };
   try {
     const folders = config.projectFolders || {};
     const maxJobs = Number(config.maxJobs) || DEFAULT_MAX_JOBS;
