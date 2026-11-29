@@ -1,0 +1,213 @@
+import readline from 'node:readline';
+import { explain } from './explain.js';
+import { hubVersion } from './version.js';
+
+/**
+ * hub as an MCP server (stdio, newline-delimited JSON-RPC 2.0), so every AI tool can use the
+ * hub through real tools instead of shell commands. Each tool call runs the same code as the
+ * matching hub command, so the two always behave alike.
+ *
+ * Started by each AI tool as:  hub mcp --agent <its name>   (registered by hub setup-agents)
+ */
+
+export const SERVER_NAME = 'agent-hub';
+const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+
+const str = (description) => ({ type: 'string', description });
+const bool = (description) => ({ type: 'boolean', description });
+const list = (description) => ({ type: 'array', items: { type: 'string' }, description });
+const oneOf = (values, description) => ({ type: 'string', enum: values, description });
+
+const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
+const NOTE_TYPES = ['note', 'decision', 'fact', 'howto', 'gotcha', 'runbook', 'reference', 'finding', 'question'];
+
+// Every tool also takes these: which project (default: from the folder) and the folder itself.
+const COMMON = {
+  project: str('Project name. Leave it out to use the project of the folder you are working in.'),
+  folder: str('Full path of the folder you are working in (used to work out the project). Recommended.'),
+};
+
+/** Builds hub's argv: options first, then "--" so nothing typed by an AI is read as an option. */
+function argv(words, flags = {}) {
+  const out = [];
+  for (const [k, v] of Object.entries(flags)) {
+    if (v === undefined || v === null || v === '' || v === false) continue;
+    if (Array.isArray(v)) {
+      if (v.length) out.push(`--${k}`, v.join(','));
+    } else if (v === true) out.push(`--${k}`);
+    else out.push(`--${k}`, String(v));
+  }
+  return [...out, '--', ...words.filter((w) => w !== undefined && w !== null && w !== '').map(String)];
+}
+
+/** The tools: name, what it does (for the AI), its inputs, and the hub command it runs. */
+export const TOOLS = [
+  {
+    name: 'hub_start',
+    description: 'Run this first when you start work in a project (or the user says "continue"). Shows the last handoff, the project memory (decisions, gotchas, open findings and questions) and gives you a task with its phase and your role.',
+    props: {},
+    cmd: () => argv(['start']),
+  },
+  { name: 'hub_status', description: 'Everything about this project right now: agents, claimed and open tasks, last handoff.', props: {}, cmd: () => argv(['status']) },
+  {
+    name: 'hub_task_new',
+    description: 'Add a task. It gets an ID like AH-0042.',
+    props: { title: str('Short title'), details: str('What needs doing, in a few lines'), priority: { type: 'integer', enum: [1, 2, 3], description: '1 high, 2 normal, 3 low' }, phase: oneOf(PHASES, 'Starting phase (default planning)') },
+    required: ['title'],
+    cmd: (a) => argv(['add', a.title], { details: a.details, priority: a.priority, phase: a.phase }),
+  },
+  { name: 'hub_task_board', description: 'Tasks by phase.', props: { all: bool('All projects') }, cmd: (a) => argv(['task', 'board'], { all: a.all }) },
+  { name: 'hub_tasks', description: 'The to-do list (or finished tasks with done: true).', props: { done: bool('Finished tasks instead'), all: bool('All projects') }, cmd: (a) => argv(['tasks'], { done: a.done, all: a.all }) },
+  { name: 'hub_task_show', description: 'A task in full: details, links, reviews and history.', props: { id: str('Task ID, e.g. AH-0042') }, required: ['id'], cmd: (a) => argv(['task', 'show', a.id]) },
+  {
+    name: 'hub_claim',
+    description: 'Claim a task to work on (the next one if no id is given). hub_start already does this.',
+    props: { id: str('Task ID (optional)'), role: str('Your role, if not the usual one for the phase'), force: bool('Take it even though another AI has it claimed (only if it has stopped)') },
+    cmd: (a) => argv(['claim', a.id], { role: a.role, force: a.force }),
+  },
+  {
+    name: 'hub_task_phase',
+    description: "Move a task to another phase when your phase's work is finished (it can skip phases or go back). If the project's review gates are on, it waits for a review by another AI first.",
+    props: { id: str('Task ID'), phase: oneOf(PHASES, 'The phase to move it to'), note: str('What you did'), role: str('Your role, if not the usual one'), keep: bool('Keep it claimed by you for the next phase'), force: bool('Move on without the review the gate asks for') },
+    required: ['id', 'phase'],
+    cmd: (a) => argv(['task', 'phase', a.id, a.phase], { note: a.note, role: a.role, keep: a.keep, force: a.force }),
+  },
+  {
+    name: 'hub_task_review',
+    description: "Give your verdict on another AI's work for a task (you can't review your own). pass: accepted. changes: accepted once these changes are made (back to its author). fail: back to its author to redo, then another review.",
+    props: { id: str('Task ID'), verdict: oneOf(['pass', 'changes', 'fail'], 'Your verdict'), note: str('What must change (needed for changes and fail)'), then: oneOf(PHASES, 'On pass, the phase to move it to') },
+    required: ['id', 'verdict'],
+    cmd: (a) => argv(['task', 'review', a.id, a.verdict], { note: a.note, then: a.then }),
+  },
+  { name: 'hub_task_note', description: "Add a line to a task's history (what you found or did).", props: { id: str('Task ID'), note: str('What happened'), role: str('Your role') }, required: ['id', 'note'], cmd: (a) => argv(['task', 'note', a.id], { note: a.note, role: a.role }) },
+  { name: 'hub_task_link', description: 'Attach a link to a task: spec, pr, runbook, deploy, or any name.', props: { id: str('Task ID'), kind: str('Link name, e.g. pr'), url: str('URL or path') }, required: ['id', 'kind', 'url'], cmd: (a) => argv(['task', 'link', a.id, a.kind, a.url]) },
+  { name: 'hub_done', description: 'Mark a task finished.', props: { id: str('Task ID'), summary: str('What was done') }, required: ['id', 'summary'], cmd: (a) => argv(['done', a.id], { summary: a.summary }) },
+  { name: 'hub_release', description: 'Put a task you claimed back in the queue.', props: { id: str('Task ID') }, required: ['id'], cmd: (a) => argv(['release', a.id]) },
+  {
+    name: 'hub_handoff',
+    description: 'Record where you left off, so another AI can continue. Do this before you stop mid-task or when you are near a usage limit (commit and push first).',
+    props: { summary: str('What you did'), next: str('The exact next step'), task: str('Task ID (default: your claimed tasks)'), files: list('Files that matter') },
+    required: ['summary'],
+    cmd: (a) => argv(['handoff'], { summary: a.summary, next: a.next, task: a.task, files: a.files }),
+  },
+  {
+    name: 'hub_note',
+    description: 'Save something every AI should know in the shared knowledge base. Search first (hub_search) and edit an existing entry rather than adding a duplicate.',
+    props: {
+      title: str('Short title'), body: str('The details: what and why'), type: oneOf(NOTE_TYPES, 'Kind of entry (default note)'), tags: list('Tags'),
+      source: str('Where it came from (URL)'), tasks: list('Related task IDs'), global: bool('Applies to every project'),
+      confidence: oneOf(['confirmed', 'proposed', 'unknown'], "How sure: confirmed only if you checked it"), evidence: str('What showed it'), method: str('How: tested, read-code, docs, observed'),
+      severity: oneOf(['high', 'medium', 'low'], 'For a finding'), replaces: str('For a decision: the note ID of the decision it amends'),
+    },
+    required: ['title'],
+    cmd: (a) => argv(['note', a.title], { body: a.body, type: a.type, tags: a.tags, source: a.source, task: a.tasks, global: a.global, confidence: a.confidence, evidence: a.evidence, method: a.method, severity: a.severity, replaces: a.replaces }),
+  },
+  {
+    name: 'hub_note_edit',
+    description: 'Correct or update a knowledge-base entry (the old version is kept): wording, status (e.g. a finding fixed, a decision reversed), confidence, or more evidence.',
+    props: { id: str('Note ID, e.g. n-abc12'), title: str('New title'), body: str('New body'), type: oneOf(NOTE_TYPES, 'New type'), tags: list('New tags'), status: str('decision: active, amended, reversed, expired; finding: open, fixed, wontfix'), confidence: oneOf(['confirmed', 'proposed', 'unknown'], 'How sure'), evidence: str('More evidence'), method: str('How it was found'), severity: oneOf(['high', 'medium', 'low'], 'For a finding') },
+    required: ['id'],
+    cmd: (a) => argv(['note', 'edit', a.id], { title: a.title, body: a.body, type: a.type, tags: a.tags, status: a.status, confidence: a.confidence, evidence: a.evidence, method: a.method, severity: a.severity }),
+  },
+  { name: 'hub_note_answer', description: 'Answer an open question in the knowledge base.', props: { id: str('Note ID of the question'), answer: str('The answer'), settled_by: str('Note ID of the decision or fact that settles it') }, required: ['id', 'answer'], cmd: (a) => argv(['note', 'answer', a.id], { note: a.answer, 'settled-by': a.settled_by }) },
+  { name: 'hub_search', description: 'Search the shared knowledge base (every project). Do this before researching or deciding something.', props: { query: str('A few words') }, required: ['query'], cmd: (a) => argv(['search', a.query]) },
+  { name: 'hub_memory', description: "The project's decisions in force, gotchas, open findings and open questions.", props: {}, cmd: () => argv(['memory']) },
+  { name: 'hub_kb', description: "This project's knowledge-base entries (and global ones).", props: { type: oneOf(NOTE_TYPES, 'Only this type'), status: str('Only this status, e.g. open'), all: bool('All projects') }, cmd: (a) => argv(['kb'], { type: a.type, status: a.status, all: a.all }) },
+  { name: 'hub_show', description: 'A knowledge-base entry (n-...) or task (AH-0042) in full.', props: { id: str('Note or task ID') }, required: ['id'], cmd: (a) => argv(['show', a.id]) },
+  { name: 'hub_last', description: 'Recent handoffs in this project.', props: {}, cmd: () => argv(['last']) },
+  { name: 'hub_agents', description: 'Which AIs are available and which are out of usage.', props: {}, cmd: () => argv(['agents']) },
+  { name: 'hub_out', description: 'Mark yourself out of usage (near your limit), optionally until a time.', props: { until: str('e.g. 3pm, 2h, "tomorrow 9am"'), note: str('Why') }, cmd: (a, agent) => argv(['out', agent], { until: a.until, note: a.note }) },
+  { name: 'hub_back', description: 'Mark yourself available again.', props: {}, cmd: (a, agent) => argv(['back', agent]) },
+  { name: 'hub_github_sync', description: "Bring the project's tasks and its GitHub issues up to date (if the project is linked to GitHub).", props: {}, cmd: () => argv(['github', 'sync']) },
+];
+
+export function toolList() {
+  return TOOLS.map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: { type: 'object', properties: { ...t.props, ...COMMON }, required: t.required || [], additionalProperties: false },
+  }));
+}
+
+/** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
+export async function callTool({ name, args = {}, run, ctx, agent }) {
+  const tool = TOOLS.find((t) => t.name === name);
+  if (!tool) return { content: [{ type: 'text', text: `There's no hub tool called ${name}.` }], isError: true };
+  for (const r of tool.required || []) {
+    if (args[r] === undefined || args[r] === null || args[r] === '') return { content: [{ type: 'text', text: `Missing ${r}.` }], isError: true };
+  }
+  const out = [];
+  const flags = [];
+  if (agent) flags.push('--agent', agent);
+  if (args.project) flags.push('--project', String(args.project));
+  try {
+    await run([...flags, ...tool.cmd(args, agent)], { ...ctx, cwd: args.folder || ctx.cwd, print: (s) => out.push(s) });
+    return { content: [{ type: 'text', text: out.join('\n') || 'Done.' }] };
+  } catch (e) {
+    return { content: [{ type: 'text', text: [out.join('\n'), explain(e)].filter(Boolean).join('\n') }], isError: true };
+  }
+}
+
+/**
+ * Serves MCP over stdin/stdout until stdin closes. Nothing but protocol messages may reach
+ * stdout, so anything else printed goes to stderr.
+ */
+export function serveMcp({ run, ctx, agent, input = process.stdin, output = process.stdout }) {
+  console.log = (...a) => console.error(...a);
+  const send = (msg) => output.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
+  const pending = new Set();
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+
+  async function handle(msg) {
+    const { id, method, params = {} } = msg;
+    const reply = (result) => id !== undefined && send({ id, result });
+    const fail = (code, message) => id !== undefined && send({ id, error: { code, message } });
+    switch (method) {
+      case 'initialize': {
+        const want = params.protocolVersion;
+        return reply({
+          protocolVersion: PROTOCOLS.includes(want) ? want : PROTOCOLS[0],
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: SERVER_NAME, title: 'Agent Hub', version: hubVersion().version || '0' },
+          instructions:
+            `Agent Hub: shared tasks, handoffs and knowledge for several AI tools${agent ? `; you are the agent "${agent}"` : ''}. ` +
+            'Call hub_start when you begin work in a project, hub_search before researching or deciding, hub_note to record what others must know, ' +
+            'and hub_handoff (after committing and pushing) before you stop mid-task. Pass folder (the full path you are working in) on every call.',
+        });
+      }
+      case 'ping':
+        return reply({});
+      case 'tools/list':
+        return reply({ tools: toolList() });
+      case 'tools/call':
+        return reply(await callTool({ name: params.name, args: params.arguments || {}, run, ctx, agent }));
+      case 'resources/list':
+        return reply({ resources: [] });
+      case 'prompts/list':
+        return reply({ prompts: [] });
+      default:
+        if (typeof method === 'string' && method.startsWith('notifications/')) return undefined;
+        return fail(-32601, `Method not found: ${method}`);
+    }
+  }
+
+  return new Promise((resolve) => {
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        send({ id: null, error: { code: -32700, message: 'Parse error' } });
+        return;
+      }
+      const p = handle(msg).catch((e) => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: e.message } }));
+      pending.add(p);
+      p.finally(() => pending.delete(p));
+    });
+    rl.on('close', async () => {
+      await Promise.allSettled([...pending]);
+      resolve();
+    });
+  });
+}

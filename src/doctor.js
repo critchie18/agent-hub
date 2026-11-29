@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
-import { enableCodexNetwork, globalInstructionFiles, installClaudeHooks } from './agents.js';
+import { enableCodexNetwork, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { hubDir } from './config.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
@@ -253,6 +253,33 @@ export async function runDoctor({
       return fix(G, 'Claude Code hooks', 'not installed', 'hub setup-agents');
     })());
   }
+  jobs.push((async () => {
+    const G = 'Setup';
+    // Where each tool saves its MCP servers (null: not known for certain, so not checked).
+    const claudeDir = env.CLAUDE_CONFIG_DIR;
+    const where = {
+      claude: claudeDir ? path.join(claudeDir, '.claude.json') : path.join(home, '.claude.json'),
+      codex: path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml'),
+      agy: path.join(home, '.gemini', 'config', 'mcp_config.json'),
+      grok: path.join(home, '.grok', 'config.toml'),
+      muse: null,
+    };
+    const have = [];
+    const missing = [];
+    for (const c of MCP_CLIENTS) {
+      if (!has(c.cmd) || !where[c.cmd]) continue;
+      let text = null;
+      try { text = fs.readFileSync(where[c.cmd], 'utf8'); } catch { /* none */ }
+      if (text && text.includes('agent-hub')) have.push(c.tool);
+      else if (text !== null || ['claude', 'codex'].includes(c.cmd)) missing.push(c.tool);
+    }
+    const skills = skillFiles({ home, env }).filter((f) => fs.existsSync(f.file)).length;
+    if (!have.length && !missing.length) return info(G, 'Hub tools (MCP) and skill', 'no AI tools found to check');
+    if (missing.length || skills < skillFiles({ home, env }).length) {
+      return fix(G, 'Hub tools (MCP) and skill', `${missing.length ? `not added to: ${missing.join(', ')}` : 'skill missing'}`, 'hub setup-agents');
+    }
+    return ok(G, 'Hub tools (MCP) and skill', `in ${have.join(', ')}`);
+  })());
   if (has('codex')) {
     jobs.push((async () => {
       const G = 'Setup';

@@ -62,6 +62,23 @@ jobs:
           if ((Get-Content (Join-Path $HOME '.codex\config.toml') -Raw) -notmatch 'network_access = true') { throw 'Codex network access not set' } else { Write-Host 'codex    network_access = true' }
           exit 0
 
+      - name: Every AI tool has the hub tools (MCP server) and the agent-hub skill
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          $ErrorActionPreference = 'Continue'
+          $bad = @()
+          $lists = @{ 'claude' = @('mcp','get','agent-hub'); 'codex' = @('mcp','list'); 'agy' = @('mcp','list'); 'grok' = @('mcp','list'); 'muse' = @('mcp','list','--user') }
+          foreach ($c in 'claude','codex','agy','grok','muse') {
+            $out = (& $c @($lists[$c]) 2>&1 | Out-String)
+            Write-Host "--- $c"; Write-Host $out
+            if ($out -notmatch 'agent-hub') { $bad += $c }
+          }
+          $claude = (claude mcp get agent-hub 2>&1 | Out-String)
+          if ($claude -notmatch 'Connected') { $bad += 'claude (not connected)' }
+          foreach ($f in '.claude\skills\agent-hub\SKILL.md','.codex\skills\agent-hub\SKILL.md','.gemini\skills\agent-hub\SKILL.md') { if (-not (Test-Path (Join-Path $HOME $f))) { $bad += "skill $f" } }
+          if ($bad.Count) { throw "hub tools missing in: $($bad -join ', ')" }
+          exit 0
       - name: The optional Muse Code plugin installs when turned on (--with-muse-plugin)
         shell: powershell
         env:
@@ -351,6 +368,10 @@ jobs:
         shell: bash
         run: |
           bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+      - name: Every AI tool has the hub tools (MCP server) and the agent-hub skill
+        shell: bash
+        run: |
+          bash -ic 'bad=""; for c in "claude mcp get agent-hub" "codex mcp list" "agy mcp list" "grok mcp list" "muse mcp list --user"; do echo "--- $c"; out="$($c 2>&1)"; echo "$out"; echo "$out" | grep -q agent-hub || bad="$bad ${c%% *}"; done; claude mcp get agent-hub 2>&1 | grep -q Connected || bad="$bad claude-not-connected"; for f in .claude/skills/agent-hub/SKILL.md .codex/skills/agent-hub/SKILL.md .gemini/skills/agent-hub/SKILL.md; do [ -f ~/$f ] || bad="$bad skill:$f"; done; [ -z "$bad" ] || { echo "hub tools missing in:$bad"; exit 1; }'
       - name: The optional Muse Code plugin installs when turned on (--with-muse-plugin)
         shell: bash
         env:

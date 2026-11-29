@@ -10,7 +10,7 @@ import { resolveProject } from './project.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig, readConfig } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
-import { setupAgents } from './agents.js';
+import { setupAgents, registerMcp } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
 import { TOPICS, topicList } from './guides.js';
 import { hubVersion, ROOT } from './version.js';
@@ -18,6 +18,7 @@ import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, in
 import { which, launch } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
+import { serveMcp } from './mcp.js';
 import { linkProject, unlinkProject, pushTasks, syncProject } from './sync.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
@@ -107,6 +108,8 @@ Overview and setup:
   hub setup-agents                             set up every AI tool on this computer: hub rules in
                                                every folder, internet access for Codex's sandbox, Claude Code hooks
   hub protocol [--agent <name>]                print the rules agents follow
+  hub mcp [--agent <name>]                     the hub as an MCP server (tools like hub_start, hub_handoff,
+                                               hub_search); hub setup-agents adds it to every AI tool
   hub hook session-start|stop                  run by Claude Code (installed by hub setup-agents): project
                                                memory when a session starts; a reminder to hand off or finish
                                                a claimed task before stopping (once per session)
@@ -550,8 +553,8 @@ export async function run(argv, ctx) {
     }
 
     case 'setup-agents': {
-      const results = setupAgents();
-      const label = { created: 'created', updated: 'updated', added: 'added', unchanged: 'already set' };
+      const results = [...setupAgents(), ...(ctx.registerMcp ? await ctx.registerMcp() : await registerMcp())];
+      const label = { created: 'created', updated: 'updated', added: 'added', unchanged: 'already set', 'not installed': 'skipped (not installed)' };
       const lines = results.map((r) =>
         r.result === 'manual'
           ? /hooks/.test(r.what)
@@ -960,6 +963,11 @@ export async function run(argv, ctx) {
         return emit({ project: p, unlinked: was }, was ? `"${p}" is no longer linked to GitHub. Its tasks and issues are kept as they are.` : `"${p}" wasn't linked to GitHub.`);
       }
       throw new HubError(`Unknown: hub github ${sub}. Use: hub github link | sync | status | unlink`);
+    }
+
+    case 'mcp': {
+      // An MCP server on stdin/stdout for the AI tools (registered by hub setup-agents).
+      return serveMcp({ run, ctx: { ...ctx, cwd }, agent: values.agent || process.env.HUB_AGENT || null });
     }
 
     case 'hook': {

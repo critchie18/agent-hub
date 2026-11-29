@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { writeInstructionFile } from './protocol.js';
+import { runCmd, which } from './doctor.js';
+import { SERVER_NAME } from './mcp.js';
+import { ROOT } from './version.js';
 
 /**
  * The always-on rules for every AI tool, in every folder (global instruction files).
@@ -13,6 +16,7 @@ export function globalProtocolText() {
 
 You are one of several AI tools that share notes and hand work to each other through the \`hub\` command, so the user can switch tools when one runs out of usage. Your agent name is the tool you are: \`claude\` (Claude Code), \`codex\` (OpenAI Codex), \`antigravity\` (Google Antigravity), \`grok\` (Grok Build) or \`muse\` (Meta Muse Code). Put \`--agent <your-name>\` on hub commands that need it.
 
+- **Hub tools:** if you have the \`agent-hub\` MCP tools (\`hub_start\`, \`hub_handoff\`, \`hub_search\`, \`hub_note\`, \`hub_task_phase\`...), use them instead of typing \`hub\` commands, and pass \`folder\` (the full path you're working in) on each call. The \`agent-hub\` skill explains the routine.
 - **Shared memory:** before researching or deciding something, run \`hub search "a few words"\` (and \`hub memory\` in a project) and reuse what other agents found. Record what they must know, with a type: \`hub note "title" --type decision --body "what and why"\` (types: decision, fact, howto, gotcha, runbook, reference, finding, question, note; say how sure you are with \`--confidence confirmed|proposed\` and \`--evidence \"...\"\`; add \`--global\` if it applies to every project, \`--source <url>\` for research). Correct an entry with \`hub note edit <id>\` rather than adding a duplicate.
 - **Tasks:** work is tracked as tasks with IDs like AH-0042 that move through phases (planning, spec, design, dev, review, runbook, deploy, done); your role follows the phase, and a different AI reviews each phase's work (\`hub task review\`). See \`hub task board\` and \`hub help\`.
 - **Picking up work:** if the user says "continue", "pick up where we left off" or similar, run \`hub start --agent <your-name>\` and follow the last handoff.
@@ -123,6 +127,84 @@ export function installClaudeHooks(jsonText) {
   return { text: JSON.stringify(settings, null, 2).replace(/\n/g, eol) + eol, result: had ? 'updated' : 'added' };
 }
 
+/** The agent-hub skill: the routine, loaded by an AI when it's relevant. */
+export function skillText() {
+  return `---
+name: agent-hub
+description: Agent Hub, the shared tasks, handoffs and knowledge base for the user's AI tools (Claude Code, Codex, Antigravity, Grok Build, Muse Code). Use when starting or continuing work in a project ("continue", "pick up where we left off"), before stopping mid-task or near a usage limit, when recording or looking up a decision, fact, gotcha or finding, when moving a task through its phases (planning, spec, design, dev, review, runbook, deploy), or when reviewing another AI's work.
+---
+
+# Agent Hub
+
+Several AI tools take turns on the same work, so the user can switch when one runs out of usage. The hub is their shared database: tasks with IDs like AH-0042, handoffs, and a knowledge base. Your agent name is the tool you are: claude, codex, antigravity, grok or muse.
+
+Use the \`agent-hub\` MCP tools if you have them (pass \`folder\`, the full path of the folder you're working in, on every call); otherwise run the \`hub\` command with \`--agent <your-name>\`. If a project's own instructions name its own knowledge base or task tracker, use that instead.
+
+## Starting
+1. In a git repository, pull first.
+2. \`hub_start\` (or \`hub start --agent <name>\`): it shows the last handoff, the project's memory (decisions in force, gotchas, open findings and questions: follow them) and gives you a task with its phase and your role.
+3. If it gives you a review, check the work and give a verdict; don't redo it. If it gives you back your own work with review notes, make those changes first.
+
+## While working
+- Search before researching or deciding: \`hub_search\`. Record what others must know with \`hub_note\` (type decision, fact, gotcha, howto, runbook, reference, finding or question; say how sure you are with confidence, and what showed it with evidence). Correct an entry with \`hub_note_edit\` instead of duplicating it.
+- Add progress to the task's history: \`hub_task_note\`. Attach links (spec, pr, runbook): \`hub_task_link\`.
+- Commit and push in small steps. Start the subject with the task ID and end the message with a line \`Agent: <your-name>@<computer name>\`.
+
+## Phases and reviews
+- When your phase's work is done: \`hub_task_phase\` to the next phase, with a note. Tasks can skip phases or go back.
+- Spec, design, dev and runbook work is reviewed by a different AI: \`hub_task_review\` with pass, changes (pass once these changes are made) or fail (redo, then review again). You can't review your own work.
+- Finished: \`hub_done\` with a summary.
+
+## Stopping (when done, or as soon as you're near a usage limit: early, not late)
+1. Commit and push.
+2. \`hub_handoff\` with a summary of what you did and the exact next step. Optionally \`hub_out\` with when you'll be back.
+`;
+}
+
+/** Where the skill goes: Claude Code's folder (also read by Grok Build and Muse Code), Codex's, and Antigravity's. */
+export function skillFiles({ home = os.homedir(), env = process.env } = {}) {
+  const codexHome = env.CODEX_HOME || path.join(home, '.codex');
+  const claudeDir = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
+  return [
+    { tool: 'Claude Code (also read by Grok Build and Muse Code)', file: path.join(claudeDir, 'skills', 'agent-hub', 'SKILL.md') },
+    { tool: 'OpenAI Codex', file: path.join(codexHome, 'skills', 'agent-hub', 'SKILL.md') },
+    { tool: 'Google Antigravity', file: path.join(home, '.gemini', 'skills', 'agent-hub', 'SKILL.md') },
+  ];
+}
+
+/** How each AI tool's own command adds an MCP server for every project (and removes an old entry first). */
+export const MCP_CLIENTS = [
+  { tool: 'Claude Code', cmd: 'claude', agent: 'claude', remove: ['mcp', 'remove', '--scope', 'user', SERVER_NAME], add: (c) => ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', ...c] },
+  { tool: 'OpenAI Codex', cmd: 'codex', agent: 'codex', remove: ['mcp', 'remove', SERVER_NAME], add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
+  { tool: 'Google Antigravity', cmd: 'agy', agent: 'antigravity', remove: null, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] }, // add also updates
+  { tool: 'Grok Build', cmd: 'grok', agent: 'grok', remove: null, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] }, // add also updates
+  { tool: 'Meta Muse Code', cmd: 'muse', agent: 'muse', remove: ['mcp', 'remove', SERVER_NAME, '--user'], add: (c) => ['mcp', 'add', SERVER_NAME, '--user', '--', ...c] },
+];
+
+/** The command that starts hub's MCP server for one agent: node and hub's script by full path, so no shell or PATH is needed. */
+export function mcpCommand(agent, { node = process.execPath, script = path.join(ROOT, 'bin', 'hub.js') } = {}) {
+  return [node, script, 'mcp', '--agent', agent];
+}
+
+/**
+ * Adds hub's MCP server to every AI tool installed on this computer, each with its own agent name.
+ * Never throws; returns one result per tool.
+ */
+export async function registerMcp({ run = runCmd, has = (c) => Boolean(which(c)), node, script } = {}) {
+  const results = [];
+  for (const c of MCP_CLIENTS) {
+    const what = `${c.tool}: hub tools (MCP server "${SERVER_NAME}")`;
+    if (!has(c.cmd)) {
+      results.push({ what, file: '', result: 'not installed' });
+      continue;
+    }
+    if (c.remove) await run(c.cmd, c.remove, { timeout: 60000 });
+    const r = await run(c.cmd, c.add(mcpCommand(c.agent, { node, script })), { timeout: 60000 });
+    results.push({ what, file: `${c.cmd} mcp`, result: r.code === 0 ? 'added' : `failed: ${String(r.out || '').split('\n').find((l) => l.trim()) || `exit code ${r.code}`}` });
+  }
+  return results;
+}
+
 /** Where each tool reads its global (every-folder) instructions. */
 export function globalInstructionFiles({ home = os.homedir(), env = process.env } = {}) {
   const codexHome = env.CODEX_HOME || path.join(home, '.codex');
@@ -159,5 +241,16 @@ export function setupAgents({ home = os.homedir(), env = process.env } = {}) {
     fs.writeFileSync(claudeSettings, hooked.text);
   }
   results.push({ what: 'Claude Code: hooks (project memory at start, reminder before stopping)', file: claudeSettings, result: hooked.result });
+  const skill = skillText();
+  for (const { tool, file } of skillFiles({ home, env })) {
+    const had = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    if (had === skill) {
+      results.push({ what: `${tool}: agent-hub skill`, file, result: 'unchanged' });
+      continue;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, skill);
+    results.push({ what: `${tool}: agent-hub skill`, file, result: had === null ? 'created' : 'updated' });
+  }
   return results;
 }

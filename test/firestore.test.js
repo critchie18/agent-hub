@@ -654,3 +654,33 @@ test('Claude Code hooks: memory at session start; one reminder before stopping w
     else process.env.HUB_HOME = prev;
   }
 });
+
+test('MCP tools work end to end: start, new task, phase, note, search, handoff', { skip }, async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const h = hub();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hubmcp-'));
+  const proj = path.join(dir, 'shop');
+  fs.mkdirSync(proj);
+  const ctx = { getHub: () => h, cwd: os.tmpdir(), now };
+  const call = async (name, args = {}, agent = 'codex') => {
+    const r = await callTool({ name, args: { folder: proj, ...args }, run, ctx, agent });
+    return { ...r, text: r.content[0].text };
+  };
+  let r = await call('hub_task_new', { title: 'Cart page', details: 'Show items', priority: 1 });
+  assert.match(r.text, /Added SHO-0001 to shop/);
+  r = await call('hub_start');
+  assert.match(r.text, /Your task \(codex\):\n  SHO-0001  Cart page/);
+  r = await call('hub_task_phase', { id: 'SHO-0001', phase: 'dev', note: 'plan is simple' });
+  assert.match(r.text, /SHO-0001: planning -> dev/);
+  r = await call('hub_note', { title: 'Prices in cents', type: 'decision', body: 'Avoids rounding', tasks: ['SHO-0001'] });
+  assert.match(r.text, /Saved decision n-\w+ \(shop\): Prices in cents/);
+  r = await call('hub_search', { query: 'cents' }, 'grok');
+  assert.match(r.text, /\[decision\] Prices in cents/);
+  r = await call('hub_handoff', { summary: 'half the cart', next: 'totals', task: 'SHO-0001' });
+  assert.match(r.text, /Handoff saved for shop/);
+  r = await call('hub_task_review', { id: 'SHO-0001', verdict: 'fail' }, 'grok');
+  assert.equal(r.isError, true);
+  assert.match(r.text, /Say what must change/);
+  const events = await h.taskEvents('SHO-0001');
+  assert.deepEqual(events.map((e) => `${e.agent}:${e.action}`).slice(0, 3), ['codex:created', 'codex:claimed', 'codex:phase']);
+});

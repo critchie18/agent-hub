@@ -333,7 +333,8 @@ test('setupAgents: writes every global rules file and Codex config; safe to repe
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(home, '.claude', 'CLAUDE.md'), '# My own rules\nBe brief.\n');
   const first = setupAgents({ home, env });
-  assert.deepEqual(first.map((r) => r.result), ['added', 'created', 'created', 'created', 'added', 'added']);
+  assert.deepEqual(first.map((r) => r.result), ['added', 'created', 'created', 'created', 'added', 'added', 'created', 'created', 'created']);
+  for (const f of ['.claude/skills/agent-hub/SKILL.md', '.codex/skills/agent-hub/SKILL.md', '.gemini/skills/agent-hub/SKILL.md']) assert.match(fs.readFileSync(path.join(home, f), 'utf8'), /^---\nname: agent-hub\ndescription: /);
   assert.match(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'), /"command": "hub hook session-start"/);
   const claudeMd = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8');
   assert.match(claudeMd, /^# My own rules\nBe brief\.\n\n<!-- agent-hub:start -->/);
@@ -342,7 +343,7 @@ test('setupAgents: writes every global rules file and Codex config; safe to repe
   }
   assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /\[sandbox_workspace_write\]\nnetwork_access = true/);
   const second = setupAgents({ home, env });
-  assert.deepEqual(second.map((r) => r.result), ['unchanged', 'unchanged', 'unchanged', 'unchanged', 'unchanged', 'unchanged']);
+  assert.deepEqual(second.map((r) => r.result), Array(9).fill('unchanged'));
   assert.equal(fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8').split('agent-hub:start').length, 2);
 });
 
@@ -433,6 +434,12 @@ test('doctor: API keys count as signed in; unclear answers say so; left-out apps
 test('doctor: everything ready', async () => {
   const home = tmp('doc-home-');
   setupAgents({ home, env: {} });
+  // what hub setup-agents' MCP step leaves behind
+  fs.writeFileSync(path.join(home, '.claude.json'), '{"mcpServers":{"agent-hub":{"command":"node"}}}');
+  fs.appendFileSync(path.join(home, '.codex', 'config.toml'), '\n[mcp_servers.agent-hub]\ncommand = "node"\n');
+  for (const d of ['.gemini/config', '.grok']) fs.mkdirSync(path.join(home, d), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), '{"mcpServers":{"agent-hub":{}}}');
+  fs.writeFileSync(path.join(home, '.grok', 'config.toml'), '[mcp_servers.agent-hub]\n');
   fs.writeFileSync(path.join(home, 'AGENTS.md'), '<!-- agent-hub:start -->\nx\n<!-- agent-hub:end -->\n');
   const run = fakeRun([
     ['claude auth status', { code: 0, out: '{"loggedIn": true}' }],
@@ -642,4 +649,68 @@ test('doctor: an app installed where this window can\'t see it is reported as th
   const by = (label) => checks.find((c) => c.label.startsWith(label));
   assert.match(by('Google Antigravity').detail, /installed in \/home\/me\/\.local\/bin, but this window can't find the "agy" command/);
   assert.equal(by('Meta Muse Code').detail, 'not installed');
+});
+
+test('MCP: every AI tool installed gets hub tools under its own agent name; missing ones are skipped', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  const calls = [];
+  const run = async (cmd, args) => { calls.push([cmd, ...args].join(' ')); return cmd === 'grok' && args[1] === 'add' ? { code: 1, out: 'grok: not signed in\nmore' } : { code: 0, out: '' }; };
+  const results = await registerMcp({ run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js' });
+  assert.deepEqual(results.map((r) => r.result), ['added', 'added', 'added', 'failed: grok: not signed in', 'not installed']);
+  assert.deepEqual(calls, [
+    'claude mcp remove --scope user agent-hub',
+    'claude mcp add --scope user agent-hub -- /n/node /h/bin/hub.js mcp --agent claude',
+    'codex mcp remove agent-hub',
+    'codex mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent codex',
+    'agy mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent antigravity',
+    'grok mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent grok',
+  ]);
+});
+
+test('MCP: tool calls run the matching hub command; text typed by an AI is never read as an option', async () => {
+  const { callTool, toolList } = await import('../src/mcp.js');
+  const seen = [];
+  const run = async (argv, ctx) => { seen.push({ argv, cwd: ctx.cwd }); ctx.print('ok'); };
+  const r = await callTool({ name: 'hub_task_phase', args: { id: 'AH-0001', phase: 'review', note: '--done early', folder: '/w/app' }, run, ctx: { cwd: '/x' }, agent: 'codex' });
+  assert.deepEqual(r, { content: [{ type: 'text', text: 'ok' }] });
+  assert.deepEqual(seen[0], { argv: ['--agent', 'codex', '--note', '--done early', '--', 'task', 'phase', 'AH-0001', 'review'], cwd: '/w/app' });
+  await callTool({ name: 'hub_task_new', args: { title: '--all', priority: 1 }, run, ctx: { cwd: '/x' }, agent: 'codex' });
+  assert.deepEqual(seen[1].argv, ['--agent', 'codex', '--priority', '1', '--', 'add', '--all']);
+  await callTool({ name: 'hub_note', args: { title: 't', tags: ['a', 'b'], global: true, project: 'web' }, run, ctx: { cwd: '/x' }, agent: 'grok' });
+  assert.deepEqual(seen[2].argv, ['--agent', 'grok', '--project', 'web', '--tags', 'a,b', '--global', '--', 'note', 't']);
+  assert.equal((await callTool({ name: 'hub_done', args: { id: 'AH-1' }, run, ctx: {}, agent: 'x' })).isError, true, 'missing summary');
+  assert.equal((await callTool({ name: 'nope', args: {}, run, ctx: {}, agent: 'x' })).isError, true);
+  const failing = async () => { throw new Error('boom'); };
+  assert.match((await callTool({ name: 'hub_status', args: {}, run: failing, ctx: {}, agent: 'x' })).content[0].text, /boom/);
+  for (const t of toolList()) {
+    assert.match(t.name, /^hub_[a-z_]+$/);
+    assert.ok(t.description.length > 10);
+    assert.equal(t.inputSchema.type, 'object');
+    for (const req of t.inputSchema.required) assert.ok(req in t.inputSchema.properties, `${t.name}: ${req}`);
+  }
+});
+
+test('real command: hub mcp speaks MCP over stdin/stdout and prints nothing else there', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const home = tmp('mcp-home-');
+  const msgs = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hub_search', arguments: { query: 'x' } } },
+    { jsonrpc: '2.0', id: 4, method: 'no/such' },
+  ];
+  const r = spawnSync(process.execPath, [BIN, 'mcp', '--agent', 'claude'], {
+    input: msgs.map((m) => JSON.stringify(m)).join('\n') + '\n', env: { ...process.env, HUB_HOME: home, FIRESTORE_EMULATOR_HOST: '' }, encoding: 'utf8', timeout: 30000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  // answers may come in any order (each carries its request's id)
+  const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l)).sort((a, b) => a.id - b.id);
+  assert.deepEqual(lines.map((l) => l.id), [1, 2, 3, 4], 'one answer per request, nothing for the notification');
+  assert.equal(lines[0].result.protocolVersion, '2025-06-18');
+  assert.equal(lines[0].result.serverInfo.name, 'agent-hub');
+  assert.ok(lines[1].result.tools.some((t) => t.name === 'hub_start'));
+  assert.equal(lines[2].result.isError, true);
+  assert.match(lines[2].result.content[0].text, /isn't connected to the hub database/);
+  assert.equal(lines[3].error.code, -32601);
 });

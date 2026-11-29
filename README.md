@@ -194,6 +194,13 @@ This adds the hub rules to `CLAUDE.md` (read by Claude Code) and `AGENTS.md` (re
 network_access = true
 ```
 
+### Hub tools inside every AI (MCP server and skill)
+
+`hub setup-agents` (run by the installer) gives every AI tool on the computer (Claude Code, Codex, Antigravity, Grok Build and Muse Code) the hub as **tools** it can call directly, through hub's built-in MCP server: `hub_start`, `hub_task_new`, `hub_task_phase`, `hub_task_review`, `hub_note`, `hub_search`, `hub_memory`, `hub_handoff`, `hub_done` and more. Each tool is registered under its own agent name, so the hub always knows which AI did what, and nothing has to be typed into a shell (no quoting trouble in PowerShell, and it works inside Codex's sandbox). It also installs an **`agent-hub` skill** that explains the routine (start, phases and reviews, handing off before a usage limit), which each AI loads when it's relevant.
+
+- See what's registered: `claude mcp list`, `codex mcp list`, `agy mcp list`, `grok mcp list`, `muse mcp list`. `hub doctor` checks it too.
+- To run the server yourself (for any other MCP-capable tool): `hub mcp --agent <name>`.
+
 ### Claude Code hooks
 
 `hub setup-agents` (run by the installer) also adds two small hooks to Claude Code's settings (`~/.claude/settings.json`; your own settings and hooks are kept):
