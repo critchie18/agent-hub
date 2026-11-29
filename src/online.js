@@ -131,8 +131,12 @@ export async function onlineDeploy(hub, { region = null, print, setup = true }) 
   const h = await health(url);
   print('');
   print(h ? `The online hub is running (hub ${h.version}).` : 'The online hub was deployed but isn\'t answering yet; give it a minute, then run  hub online status.');
-  print('');
-  print(connectInstructions(url, passcode));
+  if (setup || passcode) {
+    print('');
+    print(connectInstructions(url, passcode));
+  } else {
+    print(`Address: ${url}/mcp   (how to connect apps:  hub online status)`);
+  }
   return { url, region, passcode: Boolean(passcode) };
 }
 
