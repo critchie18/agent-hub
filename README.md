@@ -214,6 +214,14 @@ Apps that can't run anything on your computer, such as the ChatGPT app and Grok 
 
 Later: `hub online update` after updating hub, `hub online status`, `hub online passcode` (new passcode; signs every app out), `hub online signout`, `hub online off` (removes the service; your data stays). Changes made online reach GitHub issues the next time a computer runs `hub start` or `hub github sync`.
 
+### When Claude runs out of usage
+
+Tell the hub who takes over, once: `hub agents order claude grok-bot codex antigravity muse`.
+
+- **Near the limit:** hub's Claude Code status line shows your 5-hour and weekly usage. At 90% (95% weekly), Claude is told once to commit, push and hand off, and to tell you who's next.
+- **Cut off anyway:** when Claude Code stops because of the usage limit, the hub marks Claude out until the limit resets and records a handoff, including any files it hadn't committed yet.
+- **In the next AI**, just say **continue**: it takes over Claude's task with the handoff. (In apps without these hooks, such as a Claude Desktop chat, say "Claude ran out of usage, continue" and the AI marks it out first, or run `hub out claude` yourself.)
+
 ### Claude Code hooks
 
 `hub setup-agents` (run by the installer) also adds two small hooks to Claude Code's settings (`~/.claude/settings.json`; your own settings and hooks are kept):

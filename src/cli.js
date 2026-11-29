@@ -112,6 +112,7 @@ Usage limits:
   hub out <name> [--until 3pm|2h|"tomorrow 9am"] [--note "..."]
   hub back <name>
   hub agents
+  hub agents order claude grok-bot ...         who takes over when one runs out of usage, in order
 
 Overview and setup:
   hub status                                   everything about this project
@@ -125,7 +126,8 @@ Overview and setup:
   hub protocol [--agent <name>]                print the rules agents follow
   hub mcp [--agent <name>]                     the hub as an MCP server (tools like hub_start, hub_handoff,
                                                hub_search); hub setup-agents adds it to every AI tool
-  hub hook session-start|stop                  run by Claude Code (installed by hub setup-agents): project
+  hub statusline                               Claude Code's status line (shows usage; installed by hub setup-agents)
+  hub hook session-start|stop|stop-failure     run by Claude Code (installed by hub setup-agents): project
                                                memory when a session starts; a reminder to hand off or finish
                                                a claimed task before stopping (once per session)
 
@@ -359,6 +361,37 @@ function withTimeout(promise, ms) {
   let timer;
   return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ms); timer.unref?.(); })])
     .finally(() => clearTimeout(timer));
+}
+
+const usagePath = () => path.join(hubDir(), 'claude-usage.json');
+/** Claude's usage as last seen by the status line, or null if unknown or older than maxAgeMs. */
+export function readUsage(now = new Date(), maxAgeMs = 15 * 60e3) {
+  try {
+    const u = JSON.parse(fs.readFileSync(usagePath(), 'utf8'));
+    if (now - new Date(u.at) > maxAgeMs) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+/** The usage limit Claude is closest to hitting, if it's high: { pct, window, resetsAt }. */
+export function usageAlert(u, { fiveHour = 90, week = 95 } = {}) {
+  if (!u) return null;
+  const five = u.five_hour?.used_percentage;
+  const seven = u.seven_day?.used_percentage;
+  if (typeof five === 'number' && five >= fiveHour) return { pct: Math.round(five), window: '5-hour', resetsAt: u.five_hour.resets_at };
+  if (typeof seven === 'number' && seven >= week) return { pct: Math.round(seven), window: 'weekly', resetsAt: u.seven_day.resets_at };
+  return null;
+}
+const resetTime = (epoch) => (epoch ? new Date(epoch * 1000) : null);
+
+function gitChanges(dir) {
+  try {
+    const out = execFileSync('git', ['status', '--porcelain'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).toString();
+    return out.split('\n').filter((l) => l.trim()).map((l) => l.slice(3));
+  } catch {
+    return null;
+  }
 }
 
 const hookStatePath = () => path.join(hubDir(), 'hook-state.json');
@@ -690,7 +723,7 @@ export async function run(argv, ctx) {
           r.task.resumed
             ? `You (${r.agent}) are continuing your task:`
             : r.task.tookOverFrom
-              ? `You (${r.agent}) are taking over this task from ${t.tookOverFrom} (it looked abandoned):`
+              ? `You (${r.agent}) are taking over this task from ${t.tookOverFrom} (${t.fromOut ? 'it ran out of usage' : 'it looked abandoned'}):`
               : `Your task (${r.agent}):`
         );
         lines.push(`  ${t.id}  ${t.title}`);
@@ -1068,6 +1101,33 @@ export async function run(argv, ctx) {
       return serveMcp({ run, ctx: { ...ctx, cwd }, agent: values.agent || process.env.HUB_AGENT || null, desktop: values.desktop });
     }
 
+    case 'statusline': {
+      // Claude Code's status line: shows usage, and saves it so the hub can warn before Claude runs out.
+      // Never fails: whatever happens, print a line.
+      let input = {};
+      try {
+        input = parseHookInput(ctx.stdin !== undefined ? ctx.stdin : await readStdin(1500));
+      } catch {
+        // keep going
+      }
+      const rl = input.rate_limits || {};
+      try {
+        if (rl.five_hour || rl.seven_day) {
+          fs.mkdirSync(hubDir(), { recursive: true });
+          fs.writeFileSync(usagePath(), JSON.stringify({ at: now.toISOString(), five_hour: rl.five_hour || null, seven_day: rl.seven_day || null }));
+        }
+      } catch {
+        // not important
+      }
+      const bits = [input.model?.display_name, input.workspace?.current_dir ? path.basename(input.workspace.current_dir) : null].filter(Boolean);
+      const pct = (w) => (typeof w?.used_percentage === 'number' ? `${Math.round(w.used_percentage)}%` : null);
+      if (pct(rl.five_hour)) bits.push(`5h ${pct(rl.five_hour)}`);
+      if (pct(rl.seven_day)) bits.push(`week ${pct(rl.seven_day)}`);
+      const alert = usageAlert({ five_hour: rl.five_hour, seven_day: rl.seven_day });
+      if (alert) bits.push('near the limit: hand off');
+      return print(bits.join(' · ') || 'Claude Code');
+    }
+
     case 'hook': {
       // Run by Claude Code (see hub setup-agents). Never fails and never prints errors:
       // a broken hook must not get in the way of the session.
@@ -1078,6 +1138,30 @@ export async function run(argv, ctx) {
         const p = resolveProject(values.project, where);
         const agent = values.agent || 'claude';
         const h = hub();
+        if (kind === 'stop-failure') {
+          // Claude hit its usage limit mid-turn. Mark it out until the limit resets, and leave a
+          // handoff (with any unsaved files) so the next AI picks the work up with "continue".
+          if (input.error && input.error !== 'rate_limit') return;
+          const u = readUsage(now, 24 * 3600e3);
+          const resets = [u?.five_hour, u?.seven_day].filter((w) => w?.used_percentage >= 80 && w.resets_at).map((w) => resetTime(w.resets_at)).filter((d) => d > now);
+          const until = resets.length ? new Date(Math.max(...resets.map((d) => d.getTime()))) : null;
+          await withTimeout(h.setOut({ agent, until, note: 'usage limit reached (noticed by the hub)' }), 12000);
+          const proj0 = await withTimeout(h.getProject(p), 12000);
+          if (!proj0) return;
+          const changed = gitChanges(where);
+          const next = await withTimeout(h.nextAgent(agent), 12000).catch(() => null);
+          const last = String(input.last_assistant_message || '').replace(/\s+/g, ' ').slice(0, 300);
+          await withTimeout(h.handoff({
+            agent, project: p,
+            summary: `${agent} hit its usage limit mid-task${until ? ` (back ${when(until)})` : ''}. ${last ? `Its last message: "${last}"` : ''}`.trim(),
+            next: changed && changed.length
+              ? `Unsaved work in the folder (not committed): ${changed.slice(0, 15).join(', ')}${changed.length > 15 ? ', ...' : ''}. Review it, commit it, then continue the task.`
+              : 'Pull, then continue the task from its history.',
+            files: changed ? changed.slice(0, 15) : [],
+          }), 12000);
+          if (next) print(`Agent Hub: handed off; next in your order: ${next}`);
+          return;
+        }
         const proj = await withTimeout(h.getProject(p), 12000);
         if (!proj) return; // not a hub project
         if (kind === 'session-start') {
@@ -1090,10 +1174,30 @@ export async function run(argv, ctx) {
           lines.push(`Open tasks: ${st.claimed.length + st.todo.length}.`);
           const m = fmtMemory(mem);
           if (m) lines.push('', m);
+          const alert = usageAlert(readUsage(now));
+          if (alert) lines.push('', `Your ${alert.window} usage is at ${alert.pct}%: keep commits small and pushed, and hand off (hub handoff) before you run out.`);
           return print(lines.join('\n').slice(0, 9000));
         }
         if (kind === 'stop') {
           if (input.stop_hook_active) return;
+          // Nearly out of usage: hand off now, while there's still room to do it (once per session and limit window).
+          const alert = usageAlert(readUsage(now));
+          if (alert) {
+            const state = readHookState();
+            const key = `usage:${input.session_id || 'session'}:${alert.window}:${alert.resetsAt || ''}`;
+            if (!state.reminded?.[key]) {
+              state.reminded = { ...Object.fromEntries(Object.entries(state.reminded || {}).slice(-50)), [key]: now.toISOString() };
+              writeHookState(state);
+              const next = await withTimeout(h.nextAgent(agent), 12000).catch(() => null);
+              const reset = resetTime(alert.resetsAt);
+              return print(JSON.stringify({
+                decision: 'block',
+                reason: `Agent Hub: your ${alert.window} usage is at ${alert.pct}%${reset ? ` (it resets ${when(reset)})` : ''}. Before you run out: commit and push your work, ` +
+                  `then  hub handoff --agent ${agent} --summary "what you did" --next "the exact next step"  and  hub out ${agent}${reset ? ` --until "${reset.toISOString()}"` : ''}. ` +
+                  `Then tell the user it's handed off${next ? ` and they can continue in ${next}` : ''}.`,
+              }));
+            }
+          }
           const st = await withTimeout(h.status(p), 12000);
           // Only for real work: a task claimed for a while. Once per session and task, so it never nags.
           const mine = st.claimed.filter((t) => t.claimedBy === agent && now - (t.claimedAt?.getTime?.() ?? now) > 15 * 60e3);
@@ -1144,6 +1248,14 @@ export async function run(argv, ctx) {
     }
 
     case 'agents': {
+      if (args[0] === 'order') {
+        if (args.length > 1) {
+          const order = await hub().setAgentOrder(args.slice(1));
+          return emit(order, `When an AI runs out of usage, the next one is the first available in this order: ${order.join(' -> ')}`);
+        }
+        const order = await hub().agentOrder();
+        return emit(order, order.length ? `Order: ${order.join(' -> ')}` : 'No order set. Set one, e.g.:  hub agents order claude grok-bot codex antigravity muse');
+      }
       const [seen, accounts] = await Promise.all([hub().agents(), hub().agentAccounts()]);
       // every AI tool hub knows about, plus any other agent that has checked in
       const names = [...new Set([...AGENT_PROFILES.map((p) => p.agent), ...seen.map((a) => a.name)])];

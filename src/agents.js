@@ -21,7 +21,7 @@ You are one of several AI tools that share notes and hand work to each other thr
 - **Shared memory:** before researching or deciding something, run \`hub search "a few words"\` (and \`hub memory\` in a project) and reuse what other agents found. Record what they must know, with a type: \`hub note "title" --type decision --body "what and why"\` (types: decision, fact, howto, gotcha, runbook, reference, finding, question, note; say how sure you are with \`--confidence confirmed|proposed\` and \`--evidence \"...\"\`; add \`--global\` if it applies to every project, \`--source <url>\` for research). Correct an entry with \`hub note edit <id>\` rather than adding a duplicate.
 - **The other AIs:** the knowledge base has an entry for each AI tool (how it's installed and signed in, how to get a review from it, its plan and usage limits): \`hub search "AI agent"\`, and \`hub agents\` shows which are available.
 - **Tasks:** work is tracked as tasks with IDs like AH-0042 that move through phases (planning, spec, design, dev, review, runbook, deploy, done); your role follows the phase, and a different AI reviews each phase's work (\`hub task review\`). See \`hub task board\` and \`hub help\`.
-- **Picking up work:** if the user says "continue", "pick up where we left off" or similar, run \`hub start --agent <your-name>\` and follow the last handoff.
+- **Picking up work:** if the user says "continue", "pick up where we left off" or similar, run \`hub start --agent <your-name>\` and follow the last handoff. If the user says another AI ran out of usage, first mark it out (\`hub out <its-name>\`), so its unfinished task comes to you.
 - **Projects with their own system:** if a folder's own instructions (its CLAUDE.md, AGENTS.md or similar) name its own knowledge base, task tracker or handoff process, use that for the project's facts, tasks and handoffs, and follow its rules where they differ from these. Use the hub there only for what that system doesn't cover, such as usage limits.
 - **Projects using the hub:** if the folder's AGENTS.md or CLAUDE.md has a "Shared hub" section, follow it fully (claiming tasks, handoffs).
 - **Commits:** put the task ID in the subject (e.g. \`AH-0042: add reset link\`) and end the message with a line \`Agent: <your-name>@<computer name>\` (the computer name is what \`hostname\` prints), so everyone can see which AI made each change.
@@ -86,7 +86,11 @@ export function enableCodexNetwork(toml) {
 export const CLAUDE_HOOKS = {
   SessionStart: { hooks: [{ type: 'command', command: 'hub hook session-start', timeout: 20 }] },
   Stop: { hooks: [{ type: 'command', command: 'hub hook stop', timeout: 20 }] },
+  // Claude ran out of usage mid-turn: record the handoff and mark Claude out, so the next AI just continues.
+  StopFailure: { matcher: 'rate_limit', hooks: [{ type: 'command', command: 'hub hook stop-failure', timeout: 20 }] },
 };
+/** Claude Code's status line: shows usage, and lets the hub warn Claude before it runs out. */
+export const CLAUDE_STATUS_LINE = { type: 'command', command: 'hub statusline' };
 const isHubHook = (h) => typeof h?.command === 'string' && /^hub hook /.test(h.command.trim());
 
 /**
@@ -123,6 +127,15 @@ export function installClaudeHooks(jsonText) {
     }
     hooks[event] = groups;
   }
+  // The status line, only if there isn't one already (yours is never replaced).
+  if (!settings.statusLine) {
+    settings.statusLine = { ...CLAUDE_STATUS_LINE };
+    changed = true;
+  } else if (/^hub statusline/.test(String(settings.statusLine.command || '').trim()) && JSON.stringify(settings.statusLine) !== JSON.stringify(CLAUDE_STATUS_LINE)) {
+    settings.statusLine = { ...CLAUDE_STATUS_LINE };
+    changed = true;
+    had = true;
+  }
   if (!changed) return { text, result: 'unchanged' };
   settings.hooks = hooks;
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
@@ -143,6 +156,7 @@ Several AI tools take turns on the same work, so the user can switch when one ru
 Use the \`agent-hub\` MCP tools if you have them (pass \`folder\`, the full path of the folder you're working in, on every call); otherwise run the \`hub\` command with \`--agent <your-name>\`. If a project's own instructions name its own knowledge base or task tracker, use that instead.
 
 ## Starting
+If the user says another AI ran out of usage, mark it out first (\`hub_out\` can only mark yourself, so run \`hub out <its-name>\`, or tell the user to): its unfinished task then comes to you.
 1. In a git repository, pull first.
 2. \`hub_start\` (or \`hub start --agent <name>\`): it shows the last handoff, the project's memory (decisions in force, gotchas, open findings and questions: follow them) and gives you a task with its phase and your role.
 3. If it gives you a review, check the work and give a verdict; don't redo it. If it gives you back your own work with review notes, make those changes first.

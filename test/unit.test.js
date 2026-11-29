@@ -794,3 +794,23 @@ test('online passcodes: hashed, checked in constant time, easy to type', async (
   assert.equal(checkPasscode(p.toUpperCase(), stored), false);
   assert.equal(checkPasscode(p, null), false);
 });
+
+test('status line: shows usage, saves it for the hub, warns near the limit; never replaces your own status line', async () => {
+  const { installClaudeHooks } = await import('../src/agents.js');
+  const home = tmp('sl-home-');
+  const out = [];
+  const input = { model: { display_name: 'Opus' }, workspace: { current_dir: '/w/shop' }, rate_limits: { five_hour: { used_percentage: 91.6, resets_at: 1900000000 }, seven_day: { used_percentage: 40 } } };
+  await withEnv({ HUB_HOME: home }, () => run(['statusline'], { getHub: () => { throw new Error('no db needed'); }, print: (s) => out.push(s), stdin: JSON.stringify(input) }));
+  assert.equal(out[0], 'Opus · shop · 5h 92% · week 40% · near the limit: hand off');
+  const saved = JSON.parse(fs.readFileSync(path.join(home, 'claude-usage.json'), 'utf8'));
+  assert.equal(saved.five_hour.used_percentage, 91.6);
+  out.length = 0;
+  await withEnv({ HUB_HOME: home }, () => run(['statusline'], { getHub: () => null, print: (s) => out.push(s), stdin: 'not json' }));
+  assert.equal(out[0], 'Claude Code', 'never fails');
+
+  const fresh = JSON.parse(installClaudeHooks('{}').text);
+  assert.deepEqual(fresh.statusLine, { type: 'command', command: 'hub statusline' });
+  assert.equal(fresh.hooks.StopFailure[0].matcher, 'rate_limit');
+  const mine = JSON.parse(installClaudeHooks(JSON.stringify({ statusLine: { type: 'command', command: 'my-line.sh' } })).text);
+  assert.equal(mine.statusLine.command, 'my-line.sh');
+});

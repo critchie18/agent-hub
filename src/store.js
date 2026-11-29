@@ -449,10 +449,13 @@ export class Hub {
   }
 
   /** Picks what `agent` should work on next from a list of open tasks. */
-  pickNext(tasks, agent, project, now = this.now()) {
+  pickNext(tasks, agent, project, now = this.now(), out = new Set()) {
     const inScope = project ? tasks.filter((t) => t.project === project) : tasks;
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
+    // Work left claimed by an AI that ran out of usage comes first: that's what "continue" means.
+    const stranded = inScope.filter((t) => t.status === 'claimed' && t.claimedBy !== agent && out.has(t.claimedBy)).sort(compareTasks);
+    if (stranded.length) return stranded[0];
     const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
     const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !ownWork(t)).sort((a, b) => {
       const ra = a.returnedTo === agent ? 0 : 1;
@@ -470,6 +473,7 @@ export class Hub {
   async claim({ agent, project, taskId, force = false, role = null }) {
     agent = normalizeName(agent, 'agent name');
     const now = this.now();
+    const out = await this.outAgents(now);
     return this.db.runTransaction(async (tx) => {
       let ref;
       let task;
@@ -479,7 +483,7 @@ export class Hub {
         if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
         task = fromDoc(snap);
         if (task.status === 'done') throw new HubError(`Task ${task.id} is already done.`);
-        if (task.status === 'claimed' && task.claimedBy !== agent && !this.isStale(task, now) && !force) {
+        if (task.status === 'claimed' && task.claimedBy !== agent && !this.isStale(task, now) && !out.has(task.claimedBy) && !force) {
           throw new HubError(
             `Task ${task.id} is being worked on by ${task.claimedBy} (claimed ${task.claimedAt?.toISOString()}).\n` +
               'Pick another task, or add --force if you are sure that agent has stopped.'
@@ -487,12 +491,13 @@ export class Hub {
         }
       } else {
         const snap = await tx.get(this.col('tasks').where('status', 'in', OPEN));
-        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now);
+        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out);
         if (!task) return null;
         ref = this.col('tasks').doc(task.id);
       }
       const resumed = task.status === 'claimed' && task.claimedBy === agent;
       const tookOverFrom = task.status === 'claimed' && task.claimedBy !== agent ? task.claimedBy : null;
+      const fromOut = tookOverFrom && out.has(tookOverFrom);
       const phase = phaseOf(task);
       const reviewing = Boolean(task.review);
       const asRole = role || (resumed && task.claimedRole) || (reviewing ? 'reviewer' : PHASE_ROLES[phase]);
@@ -502,11 +507,11 @@ export class Hub {
       if (!resumed && task.returnedTo === agent) update.returnedTo = null;
       tx.update(ref, update);
       if (!resumed) {
-        this.logEvent(ref, { agent, role: asRole, action: tookOverFrom ? 'took-over' : 'claimed', note: tookOverFrom ? `from ${tookOverFrom}` : '' }, tx);
+        this.logEvent(ref, { agent, role: asRole, action: tookOverFrom ? 'took-over' : 'claimed', note: tookOverFrom ? `from ${tookOverFrom}${fromOut ? ' (out of usage)' : ''}` : '' }, tx);
       }
       const workedBy = { ...(task.workedBy || {}), ...(resumed || reviewing ? {} : { [phase]: agent }) };
       const { [`workedBy.${phase}`]: _drop, ...plain } = update;
-      return { ...task, ...plain, workedBy, phase, resumed, tookOverFrom };
+      return { ...task, ...plain, workedBy, phase, resumed, tookOverFrom, fromOut };
     });
   }
 
@@ -739,6 +744,31 @@ export class Hub {
   async agentAccounts() {
     const snap = await this.col('meta').doc('accounts').get();
     return (snap.exists && snap.data().agents) || {};
+  }
+
+  /** The order to fall back through when an AI runs out of usage, e.g. ['claude', 'grok-bot']. */
+  async agentOrder() {
+    const snap = await this.col('meta').doc('accounts').get();
+    return (snap.exists && snap.data().order) || [];
+  }
+
+  async setAgentOrder(order) {
+    const list = order.map((a) => normalizeName(a, 'agent name'));
+    await this.col('meta').doc('accounts').set({ order: list, updatedAt: this.now() }, { merge: true });
+    return list;
+  }
+
+  /** Names of the agents marked out of usage right now. */
+  async outAgents(now = this.now()) {
+    const snap = await this.col('agents').where('status', '==', 'out').get();
+    return new Set(snap.docs.map(fromDoc).filter((a) => !a.until || toDate(a.until) > now).map((a) => a.name));
+  }
+
+  /** The first agent in the fallback order after `agent` that isn't out of usage. */
+  async nextAgent(agent) {
+    const [order, out] = await Promise.all([this.agentOrder(), this.outAgents()]);
+    const i = order.indexOf(agent);
+    return [...order.slice(i + 1), ...order.slice(0, Math.max(i, 0))].find((a) => a !== agent && !out.has(a)) || null;
   }
 
   /** Saves plans ({ claude: 'Pro' }) and/or one account for the given (or all) agents. */
