@@ -68,8 +68,12 @@ jobs:
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $ErrorActionPreference = 'Continue'
           $bad = @()
-          $lists = @{ 'claude' = @('mcp','get','agent-hub'); 'codex' = @('mcp','list'); 'agy' = @('mcp','list'); 'grok' = @('mcp','list'); 'muse' = @('mcp','list','--user') }
-          foreach ($c in 'claude','codex','agy','grok','muse') {
+          $lists = @{ 'claude' = @('mcp','get','agent-hub'); 'agy' = @('mcp','list'); 'grok' = @('mcp','list'); 'muse' = @('mcp','list','--user') }
+          # Codex's npm launcher refuses "codex mcp list" without a terminal here, so read its settings file.
+          $cx = Get-Content (Join-Path $HOME '.codex\config.toml') -Raw
+          Write-Host "--- codex"; Write-Host $cx
+          if ($cx -notmatch '\[mcp_servers\.agent-hub\]') { $bad += 'codex' }
+          foreach ($c in 'claude','agy','grok','muse') {
             $out = (& $c @($lists[$c]) 2>&1 | Out-String)
             Write-Host "--- $c"; Write-Host $out
             if ($out -notmatch 'agent-hub') { $bad += $c }
