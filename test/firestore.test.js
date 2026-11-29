@@ -836,7 +836,7 @@ test('online hub: OAuth sign-in with the passcode, then MCP over HTTP as the cho
     assert.equal(r.status, 401);
     r = await j('/mcp', post({ jsonrpc: '2.0', id: 8, method: 'ping' }, fixed));
     assert.equal(r.status, 401);
-    r = await j('/healthz');
+    r = await j('/health');
     assert.equal(r.body.ok, true);
   } finally {
     if (prevGh === undefined) delete process.env.HUB_GITHUB;

@@ -213,7 +213,7 @@ export async function runDoctor({
     if (online) {
       jobs.push((async () => {
         try {
-          const r = await fetch(`${online}/healthz`, { signal: AbortSignal.timeout(15000) });
+          const r = await fetch(`${online}/health`, { signal: AbortSignal.timeout(15000) });
           const h = r.ok ? await r.json() : null;
           if (h?.ok) {
             const mine = hubVersion().version;

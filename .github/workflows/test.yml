@@ -82,8 +82,8 @@ jobs:
       - name: Run it and check it answers like the real service
         run: |
           docker run -d --name hub -p 8080:8080 -e PORT=8080 agent-hub-online:ci
-          for i in $(seq 1 30); do curl -sf localhost:8080/healthz && break; sleep 1; done; echo
-          curl -sf localhost:8080/healthz | grep -q '"ok":true'
+          for i in $(seq 1 30); do curl -sf localhost:8080/health && break; sleep 1; done; echo
+          curl -sf localhost:8080/health | grep -q '"ok":true'
           curl -sf localhost:8080/.well-known/oauth-authorization-server | grep -q '"registration_endpoint":"http://localhost:8080/register"'
           code=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/mcp -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
           [ "$code" = 401 ] || { echo "expected 401 without sign-in, got $code"; docker logs hub; exit 1; }

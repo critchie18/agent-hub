@@ -66,7 +66,7 @@ async function serviceUrl(project, region) {
 
 async function health(url) {
   try {
-    const r = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(20000) });
+    const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(20000) });
     return r.ok ? await r.json() : null;
   } catch {
     return null;

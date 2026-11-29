@@ -223,8 +223,9 @@ ${message ? `<p class="err">${esc(message)}</p>` : ''}
           scopes_supported: ['hub'],
         });
       }
-      if (req.method === 'GET' && (p === '/' || p === '/healthz')) {
-        if (p === '/healthz') return send(res, 200, { ok: true, version: hubVersion().version });
+      // /health, not /healthz: Cloud Run keeps paths ending in "z" for itself and never passes them on.
+      if (req.method === 'GET' && (p === '/' || p === '/health' || p === '/healthz')) {
+        if (p !== '/') return send(res, 200, { ok: true, version: hubVersion().version });
         return send(res, 200, page('Agent Hub', `<h1>Agent Hub</h1><p>This is your hub online. AI apps connect to <code>${esc(base)}/mcp</code>.</p>`));
       }
 
