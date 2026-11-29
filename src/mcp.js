@@ -130,9 +130,15 @@ export function toolList() {
 }
 
 /** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
-export async function callTool({ name, args = {}, run, ctx, agent }) {
+const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer']);
+
+export async function callTool({ name, args = {}, run, ctx, agent, desktop = false }) {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool) return { content: [{ type: 'text', text: `There's no hub tool called ${name}.` }], isError: true };
+  // A desktop chat app isn't working in a project folder, so the folder can't say which project.
+  if (desktop && !args.project && !args.folder && !NO_FOLDER_OK.has(name)) {
+    return { content: [{ type: 'text', text: "Say which project: pass project (its name, e.g. the repository's folder name). Ask the user if you aren't sure; hub_status with project shows what's in it." }], isError: true };
+  }
   for (const r of tool.required || []) {
     if (args[r] === undefined || args[r] === null || args[r] === '') return { content: [{ type: 'text', text: `Missing ${r}.` }], isError: true };
   }
@@ -152,7 +158,7 @@ export async function callTool({ name, args = {}, run, ctx, agent }) {
  * Serves MCP over stdin/stdout until stdin closes. Nothing but protocol messages may reach
  * stdout, so anything else printed goes to stderr.
  */
-export function serveMcp({ run, ctx, agent, input = process.stdin, output = process.stdout }) {
+export function serveMcp({ run, ctx, agent, desktop = false, input = process.stdin, output = process.stdout }) {
   console.log = (...a) => console.error(...a);
   const send = (msg) => output.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
   const pending = new Set();
@@ -172,7 +178,8 @@ export function serveMcp({ run, ctx, agent, input = process.stdin, output = proc
           instructions:
             `Agent Hub: shared tasks, handoffs and knowledge for several AI tools${agent ? `; you are the agent "${agent}"` : ''}. ` +
             'Call hub_start when you begin work in a project, hub_search before researching or deciding, hub_note to record what others must know, ' +
-            'and hub_handoff (after committing and pushing) before you stop mid-task. Pass folder (the full path you are working in) on every call.',
+            'and hub_handoff (after committing and pushing) before you stop mid-task. ' +
+            (desktop ? 'This is a chat app, not a project folder: pass project (the project name) on every call; ask the user which project if unsure.' : 'Pass folder (the full path you are working in) on every call.'),
         });
       }
       case 'ping':
@@ -180,7 +187,7 @@ export function serveMcp({ run, ctx, agent, input = process.stdin, output = proc
       case 'tools/list':
         return reply({ tools: toolList() });
       case 'tools/call':
-        return reply(await callTool({ name: params.name, args: params.arguments || {}, run, ctx, agent }));
+        return reply(await callTool({ name: params.name, args: params.arguments || {}, run, ctx, agent, desktop }));
       case 'resources/list':
         return reply({ resources: [] });
       case 'prompts/list':

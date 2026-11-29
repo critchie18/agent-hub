@@ -81,6 +81,14 @@ jobs:
           $claude = (claude mcp get agent-hub 2>&1 | Out-String)
           if ($claude -notmatch 'Connected') { $bad += 'claude (not connected)' }
           foreach ($f in '.claude\skills\agent-hub\SKILL.md','.codex\skills\agent-hub\SKILL.md','.gemini\skills\agent-hub\SKILL.md') { if (-not (Test-Path (Join-Path $HOME $f))) { $bad += "skill $f" } }
+          # Claude Desktop keeps its own settings (and a private copy under Packages when installed with winget)
+          $desk = @(Get-ChildItem "$env:LOCALAPPDATA\Packages" -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache\Roaming\Claude\claude_desktop_config.json' }) + @("$env:APPDATA\Claude\claude_desktop_config.json")
+          $found = @($desk | Where-Object { Test-Path $_ })
+          Write-Host "--- Claude Desktop settings: $($found -join '; ')"
+          foreach ($f in $found) { Get-Content $f -Raw | Write-Host }
+          if ($found.Count -and -not ($found | Where-Object { (Get-Content $_ -Raw) -match 'agent-hub' })) { $bad += 'Claude Desktop' }
+          if (-not $found.Count) { Write-Host 'Claude Desktop settings not found (app not detected on this machine)' }
+          if ($found.Count -and -not (Test-Path "$HOME\.agent-hub\agent-hub-skill.zip")) { $bad += 'Claude Desktop skill zip' }
           if ($bad.Count) { throw "hub tools missing in: $($bad -join ', ')" }
           exit 0
       - name: The optional Muse Code plugin installs when turned on (--with-muse-plugin)

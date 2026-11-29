@@ -174,6 +174,7 @@ const OPTIONS = {
   'settled-by': { type: 'string' },
   account: { type: 'string' },
   plan: { type: 'string', multiple: true },
+  desktop: { type: 'boolean' },
 };
 
 const list = (s) =>
@@ -578,11 +579,16 @@ export async function run(argv, ctx) {
       const label = { created: 'created', updated: 'updated', added: 'added', unchanged: 'already set', 'not installed': 'skipped (not installed)' };
       const lines = results.map((r) =>
         r.result === 'manual'
-          ? /hooks/.test(r.what)
+          ? /hooks|Desktop/.test(r.what)
             ? `${r.what}: skipped, because ${r.file} isn't valid JSON. Fix that file, then run  hub setup-agents  again`
             : `${r.what}: please set  network_access = true  under [sandbox_workspace_write] in ${r.file} yourself`
           : `${r.what}: ${label[r.result] || r.result}  (${r.file})`
       );
+      const zip = results.find((r) => r.upload);
+      if (zip) {
+        lines.push('', 'Claude Desktop: restart it to load the hub tools. To add the agent-hub skill there, once (and again after it changes):',
+          '  Claude Desktop > Customize > Skills > Upload a skill, and choose:', `  ${zip.file}`);
+      }
       // Best effort: the knowledge-base entry for each AI tool (needs the database).
       try {
         const added = await addAgentProfiles(hub());
@@ -1017,7 +1023,7 @@ export async function run(argv, ctx) {
 
     case 'mcp': {
       // An MCP server on stdin/stdout for the AI tools (registered by hub setup-agents).
-      return serveMcp({ run, ctx: { ...ctx, cwd }, agent: values.agent || process.env.HUB_AGENT || null });
+      return serveMcp({ run, ctx: { ...ctx, cwd }, agent: values.agent || process.env.HUB_AGENT || null, desktop: values.desktop });
     }
 
     case 'hook': {

@@ -724,3 +724,45 @@ test('every AI tool entry links to its official docs', async () => {
     assert.ok(profileBody(p, { plan: 'Pro' }).startsWith('**Docs:**'), p.agent);
   }
 });
+
+test('Claude Desktop: hub tools added to its own settings (both Windows locations), others kept; skill zip written', async () => {
+  const { claudeDesktopConfigFiles, addDesktopServer } = await import('../src/desktop.js');
+  const home = tmp('desk-home-');
+  const env = { APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'), HUB_HOME: path.join(home, '.agent-hub') };
+  assert.deepEqual(claudeDesktopConfigFiles({ home, env, platform: 'win32' }), [], 'not installed: nothing');
+  assert.deepEqual(claudeDesktopConfigFiles({ home, env, platform: 'linux' }), []);
+  fs.mkdirSync(path.join(env.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc'), { recursive: true });
+  const files = claudeDesktopConfigFiles({ home, env, platform: 'win32' });
+  assert.deepEqual(files, [
+    path.join(env.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude', 'claude_desktop_config.json'),
+    path.join(env.APPDATA, 'Claude', 'claude_desktop_config.json'),
+  ]);
+  fs.mkdirSync(path.dirname(files[1]), { recursive: true });
+  fs.writeFileSync(files[1], JSON.stringify({ mcpServers: { other: { command: 'x' } }, preferences: { a: 1 } }));
+
+  const results = setupAgents({ home, env, platform: 'win32' });
+  const desk = results.filter((r) => /Claude Desktop/.test(r.what));
+  assert.deepEqual(desk.map((r) => r.result), ['added', 'added', 'created']);
+  const cfg = JSON.parse(fs.readFileSync(files[1], 'utf8'));
+  assert.deepEqual(Object.keys(cfg.mcpServers), ['other', 'agent-hub']);
+  assert.deepEqual(cfg.preferences, { a: 1 });
+  assert.deepEqual(cfg.mcpServers['agent-hub'].args.slice(-3), ['--agent', 'claude', '--desktop']);
+  const zip = fs.readFileSync(path.join(env.HUB_HOME, 'agent-hub-skill.zip'));
+  assert.equal(zip.readUInt32LE(0), 0x04034b50, 'a zip file');
+  assert.ok(zip.includes(Buffer.from('agent-hub/SKILL.md')));
+  const again = setupAgents({ home, env, platform: 'win32' }).filter((r) => /Claude Desktop/.test(r.what));
+  assert.deepEqual(again.map((r) => r.result), ['unchanged', 'unchanged', 'unchanged']);
+  assert.equal(addDesktopServer('{ broken', ['n']).result, 'manual');
+});
+
+test('MCP in a desktop chat app: tools that need a project ask for one instead of guessing from a folder', async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const seen = [];
+  const run = async (argv, ctx) => { seen.push(argv); ctx.print('ok'); };
+  const r = await callTool({ name: 'hub_start', args: {}, run, ctx: { cwd: 'C:\\Program Files\\Claude' }, agent: 'claude', desktop: true });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /Say which project/);
+  assert.equal(seen.length, 0);
+  assert.equal((await callTool({ name: 'hub_start', args: { project: 'shop' }, run, ctx: {}, agent: 'claude', desktop: true })).isError, undefined);
+  assert.equal((await callTool({ name: 'hub_search', args: { query: 'x' }, run, ctx: {}, agent: 'claude', desktop: true })).isError, undefined, 'search works everywhere');
+});

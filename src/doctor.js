@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
+import { claudeDesktopConfigFiles } from './desktop.js';
 import { hubDir } from './config.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
@@ -272,6 +273,11 @@ export async function runDoctor({
       try { text = fs.readFileSync(where[c.cmd], 'utf8'); } catch { /* none */ }
       if (text && text.includes('agent-hub')) have.push(c.tool);
       else if (text !== null || ['claude', 'codex'].includes(c.cmd)) missing.push(c.tool);
+    }
+    const desktopFiles = claudeDesktopConfigFiles({ home, env });
+    if (desktopFiles.length) {
+      const any = desktopFiles.some((f) => { try { return fs.readFileSync(f, 'utf8').includes('agent-hub'); } catch { return false; } });
+      (any ? have : missing).push('Claude Desktop');
     }
     const skills = skillFiles({ home, env }).filter((f) => fs.existsSync(f.file)).length;
     if (!have.length && !missing.length) return info(G, 'Hub tools (MCP) and skill', 'no AI tools found to check');

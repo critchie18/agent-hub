@@ -5,6 +5,7 @@ import { writeInstructionFile } from './protocol.js';
 import { runCmd, which } from './doctor.js';
 import { SERVER_NAME } from './mcp.js';
 import { ROOT } from './version.js';
+import { setupClaudeDesktop, writeSkillZip } from './desktop.js';
 
 /**
  * The always-on rules for every AI tool, in every folder (global instruction files).
@@ -186,9 +187,13 @@ export const MCP_CLIENTS = [
 ];
 
 /** The command that starts hub's MCP server for one agent: node and hub's script by full path, so no shell or PATH is needed. */
-export function mcpCommand(agent, { node = process.execPath, script = path.join(ROOT, 'bin', 'hub.js') } = {}) {
-  return [node, script, 'mcp', '--agent', agent];
+export function mcpCommand(agent, { node = process.execPath, script = path.join(ROOT, 'bin', 'hub.js'), desktop = false } = {}) {
+  return [node, script, 'mcp', '--agent', agent, ...(desktop ? ['--desktop'] : [])];
 }
+
+/** Where hub keeps the Claude Desktop skill zip. */
+export const skillZipPath = ({ home = os.homedir(), env = process.env } = {}) =>
+  path.join(env.HUB_HOME || env.AGENT_HUB_HOME || path.join(home, '.agent-hub'), 'agent-hub-skill.zip');
 
 /**
  * Adds hub's MCP server to every AI tool installed on this computer, each with its own agent name.
@@ -225,7 +230,7 @@ export function globalInstructionFiles({ home = os.homedir(), env = process.env 
  * Sets up every AI tool on this computer: global hub rules for each tool, and network
  * access for Codex's sandbox. Safe to run again (it only updates its own sections).
  */
-export function setupAgents({ home = os.homedir(), env = process.env } = {}) {
+export function setupAgents({ home = os.homedir(), env = process.env, platform = process.platform } = {}) {
   const results = [];
   const block = `<!-- agent-hub:start -->\n${globalProtocolText()}\n<!-- agent-hub:end -->\n`;
   for (const { tool, file } of globalInstructionFiles({ home, env })) {
@@ -255,6 +260,13 @@ export function setupAgents({ home = os.homedir(), env = process.env } = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, skill);
     results.push({ what: `${tool}: agent-hub skill`, file, result: had === null ? 'created' : 'updated' });
+  }
+  // Claude Desktop (Windows/Mac app): its own MCP settings, and the skill as a zip to upload once.
+  const desktop = setupClaudeDesktop({ command: mcpCommand('claude', { desktop: true }), home, env, platform });
+  if (desktop.length) {
+    results.push(...desktop);
+    const zip = skillZipPath({ home, env });
+    results.push({ what: 'Claude Desktop: agent-hub skill (upload once: Customize > Skills)', file: zip, result: writeSkillZip(zip, skill), upload: true });
   }
   return results;
 }
