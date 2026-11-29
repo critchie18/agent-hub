@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { HubError } from './errors.js';
 import { toDate } from './time.js';
+import { isLive } from './runs.js';
 
 export const COLLECTIONS = {
   tasks: 'tasks',
@@ -137,8 +138,15 @@ export function fromDoc(doc) {
     if (k in out) out[k] = toDate(out[k]);
   }
   if (out.lastHandoff) out.lastHandoff = { ...out.lastHandoff, at: toDate(out.lastHandoff.at) };
+  if (out.run) out.run = { ...out.run, startedAt: toDate(out.run.startedAt) };
+  if (out.runFailures) out.runFailures = { ...out.runFailures, at: toDate(out.runFailures.at) };
   return out;
 }
+
+/** Fields that end a run lease and its failure count: any step that moves a task on clears them (AH-0013). */
+const END_RUN = { run: null, runFailures: null };
+/** Fail verdicts on one phase before the hub stops and asks the user. */
+export const LOOP_CAP = 3;
 
 /** Order open tasks: your own claimed task first, then priority, then half-done (handed-off) work, then oldest. */
 export function compareTasks(a, b) {
@@ -164,6 +172,70 @@ export class Hub {
 
   col(name) {
     return this.db.collection(COLLECTIONS[name]);
+  }
+
+  /** Is this run lease live (see runs.js)? */
+  liveRun(run, now = this.now(), opts = {}) {
+    return isLive(run, { now: now.getTime(), staleMs: this.staleMs, ...opts });
+  }
+
+  /**
+   * Takes a run lease on a task for the job about to start: only if no other live lease is on it and
+   * it's still in the state dispatch saw (status and phase). Returns the task, or null if it changed.
+   */
+  async takeRun(taskId, { agent, kind, computer, expect }, liveOpts = {}) {
+    const ref = this.col('tasks').doc(taskId);
+    const now = this.now();
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return null;
+      const task = fromDoc(snap);
+      if (this.liveRun(task.run, now, liveOpts)) return null;
+      if (expect && (task.status !== expect.status || phaseOf(task) !== expect.phase || Boolean(task.review) !== expect.review)) return null;
+      const run = { agent, kind, computer, pid: null, log: null, startedAt: now };
+      tx.update(ref, { run, updatedAt: now });
+      return { ...task, run };
+    });
+  }
+
+  /** The job started: its process and log. */
+  async runStarted(taskId, { pid, log }) {
+    await this.col('tasks').doc(taskId).update({ 'run.pid': pid ?? null, 'run.log': log || null });
+  }
+
+  /**
+   * A job ended without moving its task on (or couldn't start): one more failed run, the AI that
+   * failed is remembered (so the retry goes to another), and a claim it left behind is released.
+   */
+  async runFailed(taskId, run, why = '') {
+    const ref = this.col('tasks').doc(taskId);
+    const now = this.now();
+    await this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      const task = fromDoc(snap);
+      if (!task.run || task.run.agent !== run.agent || toDate(task.run.startedAt)?.getTime() !== toDate(run.startedAt)?.getTime()) return; // a newer lease
+      const update = { run: null, runFailures: { count: (task.runFailures?.count || 0) + 1, lastAgent: run.agent, at: now, why: String(why || '') }, updatedAt: now };
+      if (task.status === 'claimed' && task.claimedBy === run.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
+      tx.update(ref, update);
+      this.logEvent(ref, { agent: 'hub', role: null, action: 'note', note: `${run.agent}'s ${run.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}` }, tx);
+    });
+  }
+
+  /** Records that a task's work went live: an event on the task and the project's latest deploys. */
+  async deployed({ taskId, agent, what }) {
+    agent = normalizeName(agent, 'agent name');
+    const task = await this.getTask(taskId);
+    const now = this.now();
+    const entry = { task: task.id, what: String(what || '').trim() || task.title, by: agent, at: now };
+    await this.logEvent(this.col('tasks').doc(task.id), { agent, role: 'deployer', action: 'deployed', note: entry.what });
+    const ref = this.col('projects').doc(task.project);
+    await this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const list = [entry, ...((snap.exists && snap.data().deploys) || [])].slice(0, 20);
+      tx.set(ref, { name: task.project, deploys: list, updatedAt: now }, { merge: true });
+    });
+    return entry;
   }
 
   isStale(task, now = this.now()) {
@@ -198,7 +270,7 @@ export class Hub {
 
   // ---------- tasks ----------
 
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null }) {
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
     priority = Number(priority);
@@ -223,6 +295,7 @@ export class Hub {
       workedBy: {},
       links: {},
       assignee: assignee ? normalizeName(assignee, 'agent name') : null,
+      ...(askedBy ? { askedBy: String(askedBy) } : {}),
     };
     const projectRef = this.col('projects').doc(project);
     const id = await this.db.runTransaction(async (tx) => {
@@ -291,7 +364,7 @@ export class Hub {
       }
       const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
       const review = { phase: gate, next: to, author, requestedBy: agent, at: now, note };
-      const update = { review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, [`workedBy.${from}`]: task.workedBy?.[from] || agent };
+      const update = { review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, [`workedBy.${from}`]: task.workedBy?.[from] || agent, ...END_RUN };
       if (summary !== undefined) update.summary = summary || task.summary || '';
       tx.update(ref, update);
       this.logEvent(ref, { agent, role, action: 'review-requested', from: gate, to, note }, tx);
@@ -335,7 +408,7 @@ export class Hub {
         warnings.push(`The review was done by the same AI that developed it (${workedBy.dev}). A review by a different AI catches more.`);
       }
       const closed = CLOSED_PHASES.includes(phase);
-      const update = { phase, workedBy, updatedAt: now, review: null };
+      const update = { phase, workedBy, updatedAt: now, review: null, ...END_RUN };
       // Coming back to a phase means its work changes, so it needs a fresh review.
       if (from !== phase && GATED.includes(phase) && task.reviews?.[phase] && !keepReview) update[`reviews.${phase}`] = FieldValue.delete();
       if (closed) Object.assign(update, { status: 'done', doneBy: agent, doneAt: now, claimedBy: null, claimedAt: null, claimedRole: null });
@@ -388,17 +461,31 @@ export class Hub {
       }
       const entry = { verdict, by: agent, at: now, note, author };
       const lastReview = { ...entry, phase: work };
-      const update = { [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null };
+      const update = { [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null, ...END_RUN };
+      // Fails are counted per phase (reviews.<phase> is replaced each time); a pass clears the count.
+      const fails = verdict === 'fail' ? (task.failCount?.[work] || 0) + 1 : verdict === 'pass' ? 0 : task.failCount?.[work] || 0;
+      update[`failCount.${work}`] = fails ? fails : FieldValue.delete();
       // The author picks it up again unless it passed.
       if (verdict !== 'pass') Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, returnedTo: author });
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: 'reviewer', action: 'review', from: work, verdict, note }, tx);
-      return { task, pending, work, phase, warnings };
+      return { task, pending, work, phase, warnings, fails };
     });
-    const { task, pending, work, phase, warnings } = r;
+    const { task, pending, work, phase, warnings, fails } = r;
+    // Three fails on one phase: the loop stops and the user decides (AH-0013).
+    if (fails >= LOOP_CAP) {
+      await this.addNote({
+        title: `${task.id}'s ${work} work failed review ${fails} times: keep going, change the approach, or drop it?`,
+        body: `"${task.title}" failed its ${work} review ${fails} times (latest by ${agent}: ${note}). Answer starting with "keep going" to try again, "drop it" to cancel the task, or say what to change.`,
+        type: 'question', project: task.project, agent: 'hub', taskIds: [task.id], loop: { task: task.id, phase: work },
+      });
+      warnings.push(`${task.id} has failed its ${work} review ${fails} times, so the hub stopped working on it and asked the user what to do.`);
+    }
     let moved = null;
     if (verdict === 'pass') {
-      const to = pending?.next || then;
+      // A passed code review moves on by itself: to runbook, or deploy if the project skips runbooks.
+      const skipRunbook = phase === 'review' && !pending?.next && !then ? Boolean((await this.getProject(task.project))?.skipRunbook) : false;
+      const to = pending?.next || then || (phase === 'review' ? (skipRunbook ? 'deploy' : 'runbook') : null);
       if (to && to !== phase) moved = await this.setPhase({ taskId: task.id, phase: to, agent, role: 'reviewer', note: 'review passed', byReviewer: true });
     } else if (phase !== work) {
       // e.g. a code review (review phase) that isn't a pass sends the task back to dev.
@@ -504,7 +591,9 @@ export class Hub {
 
   /** Picks what `agent` should work on next from a list of open tasks. */
   pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}) {
-    const inScope = project ? tasks.filter((t) => t.project === project) : tasks;
+    // Not offered: a task another AI's job was started on (run lease), or one waiting on the user.
+    const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
+      .filter((t) => !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)));
     // Reviewing your own work doesn't count, so it's never offered to its author (by any route below).
     const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent && !ownWork(t)).sort(compareTasks);
@@ -560,6 +649,9 @@ export class Hub {
         if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
         task = fromDoc(snap);
         if (task.status === 'done') throw new HubError(`Task ${task.id} is already done.`);
+        if (task.run && task.run.agent !== agent && this.liveRun(task.run, now) && !force) {
+          throw new HubError(`The hub started ${task.run.agent} on ${task.id} (${task.run.kind || 'work'}) and it's still running. Pick another task, or add --force if you're sure it has stopped.`);
+        }
         if (task.status === 'claimed' && task.claimedBy !== agent && !this.isStale(task, now) && !out.has(task.claimedBy) && !force) {
           throw new HubError(
             `Task ${task.id} is being worked on by ${task.claimedBy} (claimed ${task.claimedAt?.toISOString()}).\n` +
@@ -619,7 +711,7 @@ export class Hub {
       const workedBy = { ...(task.workedBy || {}) };
       if (!CLOSED_PHASES.includes(from)) workedBy[from] = agent;
       const update = { status: 'done', phase: 'done', doneBy: agent, doneAt: now, summary, updatedAt: now,
-        claimedBy: null, claimedAt: null, claimedRole: null, workedBy, review: null };
+        claimedBy: null, claimedAt: null, claimedRole: null, workedBy, review: null, ...END_RUN };
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from], action: 'done', from, to: 'done', note: summary }, tx);
       return { ...task, ...update, from, warnings };
@@ -636,7 +728,7 @@ export class Hub {
       if (!snap.exists) throw new HubError(`There's no task "${taskId}".`);
       const task = fromDoc(snap);
       if (task.status !== 'claimed') throw new HubError(`Task ${task.id} isn't claimed (it's ${task.status}).`);
-      const update = { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, updatedAt: now };
+      const update = { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, updatedAt: now, ...END_RUN };
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: task.claimedRole || null, action: 'released', note: '' }, tx);
       return { ...task, ...update, releasedBy: agent };
@@ -672,7 +764,7 @@ export class Hub {
       const out = [];
       for (const doc of taskDocs) {
         const t = fromDoc(doc);
-        const update = { lastHandoff: entry, updatedAt: now };
+        const update = { lastHandoff: entry, updatedAt: now, ...END_RUN };
         if (t.status === 'claimed') Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
         tx.update(doc.ref, update);
         this.logEvent(doc.ref, { agent, role: t.claimedRole || PHASE_ROLES[phaseOf(t)], action: 'handoff', note: [summary, next && `next: ${next}`].filter(Boolean).join(' / ') }, tx);
@@ -710,7 +802,7 @@ export class Hub {
   // ---------- notes ----------
 
   async addNote({ title, body = '', tags = [], source = '', project = null, agent = null, type = 'note', taskIds = [],
-    confidence = null, evidence = null, method = null, status = null, severity = null, replaces = null, key = null }) {
+    confidence = null, evidence = null, method = null, status = null, severity = null, replaces = null, key = null, loop = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A note needs a title, e.g. hub note "Competitor pricing" --body "...".');
     type = String(type || 'note').toLowerCase();
@@ -733,6 +825,7 @@ export class Hub {
       ...(type === 'finding' ? { severity: checkChoice(severity, SEVERITIES, 'severity') || 'medium' } : {}),
       ...(old ? { replaces: old.id } : {}),
       ...(key ? { key: String(key) } : {}),
+      ...(loop ? { loop } : {}),
     };
     if (extra.evidence.length && !extra.confidence) extra.confidence = 'confirmed';
     const data = {
@@ -754,9 +847,30 @@ export class Hub {
     if (old) await this.editNote({ id: old.id, status: 'amended', supersededBy: id, agent: agent || 'user' });
     for (const t of data.taskIds) {
       const ref = this.col('tasks').doc(t);
-      if ((await ref.get()).exists) await this.logEvent(ref, { agent: agent || 'user', role: null, action: 'note', note: `knowledge: ${id} ${title}` });
+      if (!(await ref.get()).exists) continue;
+      await this.logEvent(ref, { agent: agent || 'user', role: null, action: 'note', note: `knowledge: ${id} ${title}` });
+      // An open question on a task is for the user: the task waits until every one is answered.
+      if (type === 'question' && data.status === 'open') await ref.update({ waitingOn: FieldValue.arrayUnion(id), updatedAt: now });
     }
     return { id, ...data };
+  }
+
+  /** A question was answered: its tasks stop waiting on it, and a loop question acts on the answer. */
+  async questionAnswered(note, agent, now = this.now()) {
+    const answer = String(note.answer || '').trim().toLowerCase();
+    for (const t of note.taskIds || []) {
+      const ref = this.col('tasks').doc(t);
+      const snap = await ref.get();
+      if (!snap.exists) continue;
+      const update = { waitingOn: FieldValue.arrayRemove(note.id), updatedAt: now };
+      if (note.loop?.task === t && /^keep going/.test(answer)) update[`failCount.${note.loop.phase}`] = FieldValue.delete();
+      await ref.update(update);
+      if (note.loop?.task === t && /^drop it/.test(answer) && !['done', 'cancelled'].includes(phaseOf(fromDoc(snap)))) {
+        await this.setPhase({ taskId: t, phase: 'cancelled', agent, role: 'person', note: `the user said: ${note.answer}` });
+      } else if (note.loop?.task === t && !/^keep going/.test(answer)) {
+        await this.logEvent(ref, { agent, role: 'person', action: 'note', note: `the user said what to change: ${note.answer}` });
+      }
+    }
   }
 
   /**
@@ -767,7 +881,7 @@ export class Hub {
     const ref = this.col('notes').doc(String(id).trim());
     const now = this.now();
     if (settledBy) await this.getNote(settledBy); // must exist
-    return this.db.runTransaction(async (tx) => {
+    const edited = await this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HubError(`There's no note "${id}".`);
       const n = fromDoc(snap);
@@ -809,8 +923,12 @@ export class Hub {
         keywords: tokenize(`${next.title} ${next.body} ${next.tags.join(' ')} ${next.type} ${next.answer || ''}`).slice(0, 300),
       };
       tx.update(ref, update);
-      return { ...n, ...update };
+      return { ...n, ...update, wasOpen: n.status !== 'answered' };
     });
+    // Answered (by note answer or note edit --status answered): its tasks stop waiting on it.
+    if (edited.type === 'question' && edited.status === 'answered' && edited.wasOpen) await this.questionAnswered(edited, agent, now);
+    const { wasOpen: _o, ...result } = edited;
+    return result;
   }
 
   /**
