@@ -1067,7 +1067,7 @@ test('status line: shows usage, saves it for the hub, warns near the limit; neve
 test('hub ask runners: each AI in its no-questions mode, limited to the folder', async () => {
   const { RUNNERS, jobPrompt, canRun } = await import('../src/delegate.js');
   const a = (n) => RUNNERS[n].args({ prompt: 'P', file: '/f.md', dir: '/w' });
-  assert.deepEqual(a('claude'), ['-p', 'P', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(hub:*)', 'Bash(git:*)', 'mcp__agent-hub__*']);
+  assert.deepEqual(a('claude'), ['-p', 'P', '--model', 'sonnet', '--effort', 'medium', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(hub:*)', 'Bash(git:*)', 'mcp__agent-hub__*'], 'Claude jobs run on Sonnet, medium');
   assert.deepEqual(a('codex'), ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', '/w', 'P']);
   assert.deepEqual(a('antigravity'), ['-p', 'P'], 'no --mode auto (needs Windows 11 24H2)');
   assert.deepEqual(a('grok'), ['--prompt-file', '/f.md', '--permission-mode', 'auto']);
