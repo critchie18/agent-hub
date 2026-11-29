@@ -828,3 +828,15 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
   assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
 });
+
+test('doctor: Muse command sandbox on Windows', async () => {
+  const home = tmp('doc-home-');
+  const label = 'Muse command sandbox';
+  const check = async (out) => (await runDoctor({ run: fakeRun([['muse sandbox windows check', { code: 0, out }]]), has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p', platform: 'win32' }))
+    .find((c) => c.label === label);
+  assert.equal((await check('backend=windows_elevated\nstatus=ready')).status, 'ok');
+  const bad = await check('status=needs_setup');
+  assert.deepEqual([bad.status, bad.fix], ['fix', 'in PowerShell opened as administrator:  muse sandbox windows setup']);
+  const linux = await runDoctor({ run: fakeRun([]), has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p', platform: 'linux' });
+  assert.ok(!linux.some((c) => c.label === label), 'only on Windows');
+});

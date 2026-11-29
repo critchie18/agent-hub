@@ -154,6 +154,7 @@ export async function runDoctor({
   pingHub = null, // async () => projectId ; throws on failure
   project = path.basename(cwd),
   offPath = (cmd) => findOffPath(cmd, { home, env }),
+  platform = process.platform,
 } = {}) {
   const leftOut = leftOutByChoice(env);
   const jobs = [];
@@ -306,6 +307,16 @@ export async function runDoctor({
     }
     return ok(G, 'Hub tools (MCP) and skill', `in ${have.join(', ')}`);
   })());
+  if (has('muse') && (platform === 'win32')) {
+    jobs.push((async () => {
+      const G = 'Setup';
+      // Muse runs commands in a Windows sandbox that needs a one-time setup as administrator.
+      const r = await run('muse', ['sandbox', 'windows', 'check'], { timeout: 20000 });
+      if (/status=ready/.test(r.out)) return ok(G, 'Muse command sandbox', 'ready');
+      if (leftOut.includes('muse')) return info(G, 'Muse command sandbox', 'left out (your choice)');
+      return fix(G, 'Muse command sandbox', 'not set up, so Muse can\'t run commands (git, tests)', 'in PowerShell opened as administrator:  muse sandbox windows setup');
+    })());
+  }
   if (has('codex')) {
     jobs.push((async () => {
       const G = 'Setup';
