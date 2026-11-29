@@ -660,8 +660,9 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
     const config = { projectFolders: { loop: home }, maxJobs: 2, devRunner: 'codex' };
     const spawned = [];
     let nextPid = 100;
-    const spawnFn = (f, a) => { spawned.push(a.join(' ')); return { pid: nextPid++, on() {}, unref() {} }; };
     const alivePids = new Set();
+    // Like a real start: the process is running until the test says it ended.
+    const spawnFn = (f, a) => { spawned.push(a.join(' ')); const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
     const opts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
     const t = await h.addTask({ title: 'Build search', project: 'loop', phase: 'dev', priority: 1 });
 
@@ -671,6 +672,13 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
     assert.equal(starts[0].agent, 'codex');
     let cur = await h.getTask(t.id);
     assert.deepEqual([cur.run.agent, cur.run.kind, cur.run.computer], ['codex', 'work', 'pc1']);
+    // A job that ends at once is not started again in the same dispatch.
+    alivePids.clear();
+    const t9 = await h.addTask({ title: 'Quick one', project: 'loop', phase: 'dev', priority: 3 });
+    const quick = { ...opts, spawnFn: (f, a) => ({ pid: nextPid++, on() {}, unref() {} }) };
+    assert.equal((await dispatch(h, quick)).started.filter((j) => j.task === t9.id).length, 1);
+    await h.setPhase({ taskId: t9.id, phase: 'cancelled', agent: 'claude' });
+    await h.col('tasks').doc(t.id).update({ run: cur.run, runFailures: null, status: 'todo' }); // put the first job's lease back, running
     alivePids.add(cur.run.pid);
 
     // While it runs: another AI can't claim it, and dispatch doesn't start another.

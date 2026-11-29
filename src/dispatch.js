@@ -81,6 +81,7 @@ export async function dispatch(hub, { project = null, now = hub.now(), env = pro
   canRun = (a) => canRunHere(a, { env }), spawnFn, alive = pidAlive } = {}) {
   const started = [];
   const notes = [];
+  const tried = new Set();
   if (env.HUB_CLOUD === '1' || env.HUB_NO_DISPATCH === '1') return { started, notes };
   try {
     const folders = config.projectFolders || {};
@@ -102,10 +103,14 @@ export async function dispatch(hub, { project = null, now = hub.now(), env = pro
         .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind }));
       const reviewers = {};
       for (const p of new Set(tasks.map((t) => t.project))) reviewers[p] = (await hub.getProject(p))?.reviewers || {};
-      const candidates = project ? tasks.filter((t) => t.project === project) : tasks;
+      // A task started in this call is never started again in it, even if its job ended at once
+      // (that's a failed run for the next dispatch to count, not a reason to try again now).
+      const done = new Set([...started.map((j) => j.task), ...tried]);
+      const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
       const job = nextJob(candidates, { out, order, reviewers, canRun, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now) });
       if (!job) break;
       const { task, agent, kind } = job;
+      tried.add(task.id);
       const leased = await hub.takeRun(task.id, { agent, kind, computer, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
       if (!leased) continue; // someone else got there first; look again
       try {
