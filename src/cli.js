@@ -31,6 +31,7 @@ Guides (start here):
   hub doctor                                   check this computer: what's ready, what to do
   hub version                                  which version of hub you have (also: hub --version)
   hub update                                   update just hub to the latest version
+  hub update all                               update hub and then your online hub
 
 Start and stop (what agents run):
   hub start --agent <name>                     the last handoff, project memory, and a task to work on
@@ -575,8 +576,20 @@ export async function run(argv, ctx) {
       ];
       if (rules) lines.push(rules);
       if (after.commit !== before.commit) lines.push('Projects pick up new hub rules when you run  hub setup-project  in them again.');
-      if (after.commit !== before.commit && (readConfig() || {}).onlineUrl) lines.push('Your online hub still runs the earlier version. Update it too:  hub online update');
-      return emit({ before, after }, lines.join('\n'));
+      const updateOnline = (args[0] || '').toLowerCase() === 'all' || values.all;
+      const onlineUrl = (readConfig() || {}).onlineUrl;
+      if (!updateOnline && after.commit !== before.commit && onlineUrl) lines.push('Your online hub still runs the earlier version. Update it too:  hub online update   (or next time:  hub update all)');
+      if (!updateOnline) return emit({ before, after }, lines.join('\n'));
+      print(lines.join('\n'));
+      if (!onlineUrl) return print('No online hub to update (set one up with  hub online setup).');
+      print('', 'Updating the online hub...');
+      // Run the freshly updated hub (this process is still the old one).
+      try {
+        execFileSync(process.execPath, [path.join(ROOT, 'bin', 'hub.js'), 'online', 'update'], { stdio: 'inherit', timeout: 1800000 });
+      } catch {
+        throw new HubError('Updating the online hub didn\'t work; the messages above say why. Try again with  hub online update');
+      }
+      return undefined;
     }
 
     case 'tools': {

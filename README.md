@@ -212,7 +212,7 @@ Apps that can't run anything on your computer, such as the ChatGPT app and Grok 
    - **ChatGPT:** Settings > Apps & Connectors > Advanced settings > Developer mode on, then add a custom connector with the URL `hub online setup` printed (it ends in `/mcp`) and OAuth sign-in. Choose `chatgpt` on the hub's sign-in page. (On ChatGPT Plus, custom connectors may be read-only.)
    - **Grok Bot:** ask it in chat to add a remote MCP server named `agent-hub` with that URL; choose `grok-bot` when it signs in, or give it a fixed token from `hub online token --agent grok-bot`.
 
-Later: `hub online update` after updating hub, `hub online status`, `hub online passcode` (new passcode; signs every app out), `hub online signout`, `hub online off` (removes the service; your data stays). Changes made online reach GitHub issues the next time a computer runs `hub start` or `hub github sync`.
+Later: `hub update all` updates hub on your computer and then the online hub (or `hub online update` for just the online one), `hub online status`, `hub online passcode` (new passcode; signs every app out), `hub online signout`, `hub online off` (removes the service; your data stays). Changes made online reach GitHub issues the next time a computer runs `hub start` or `hub github sync`.
 
 ### Sending a job to another AI
 
