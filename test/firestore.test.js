@@ -717,3 +717,130 @@ test('knowledge base: an entry for each AI tool, with plans and account; re-runn
   assert.match(text, /^codex .*\[ChatGPT Plus\]$/m);
   assert.match(text, /^muse {8} hasn't used the hub yet$/m);
 });
+
+test('online hub: OAuth sign-in with the passcode, then MCP over HTTP as the chosen AI', { skip }, async () => {
+  const http = await import('node:http');
+  const crypto = await import('node:crypto');
+  const { createRemoteHandler, setPasscode, makeStaticToken, revokeAll } = await import('../src/remote.js');
+  const h = hub();
+  const server = http.createServer(createRemoteHandler({ getHub: () => h, run }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const prevGh = process.env.HUB_GITHUB;
+  process.env.HUB_GITHUB = 'defer';
+  try {
+    const j = async (path, opts = {}) => {
+      const r = await fetch(base + path, { redirect: 'manual', ...opts });
+      const text = await r.text();
+      let body = text;
+      try { body = JSON.parse(text); } catch { /* html */ }
+      return { status: r.status, headers: r.headers, body };
+    };
+    const form = (o) => ({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(o).toString() });
+    const post = (o, token) => ({ method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(o) });
+
+    // Not signed in: 401 pointing at the sign-in metadata.
+    let r = await j('/mcp', post({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
+    assert.equal(r.status, 401);
+    assert.match(r.headers.get('www-authenticate'), new RegExp(`resource_metadata="${base}/.well-known/oauth-protected-resource"`));
+    r = await j('/.well-known/oauth-protected-resource');
+    assert.deepEqual(r.body.authorization_servers, [base]);
+    r = await j('/.well-known/oauth-authorization-server');
+    assert.equal(r.body.registration_endpoint, `${base}/register`);
+    assert.deepEqual(r.body.code_challenge_methods_supported, ['S256']);
+
+    // The app registers itself.
+    r = await j('/register', post({ redirect_uris: ['ftp://bad'], client_name: 'x' }));
+    assert.equal(r.status, 400);
+    r = await j('/register', post({ redirect_uris: ['https://chatgpt.com/connector/oauth/cb'], client_name: 'ChatGPT' }));
+    assert.equal(r.status, 201);
+    const clientId = r.body.client_id;
+
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const q = { client_id: clientId, redirect_uri: 'https://chatgpt.com/connector/oauth/cb', response_type: 'code', state: 'st8', code_challenge: challenge, code_challenge_method: 'S256' };
+
+    // No passcode yet, then the sign-in page; it guesses the AI from the app's name.
+    r = await j(`/authorize?${new URLSearchParams(q)}`);
+    assert.equal(r.status, 200);
+    assert.match(r.body, /<option value="chatgpt" selected>/);
+    assert.match(r.body, /<b>ChatGPT<\/b> wants to use your hub/);
+    r = await j('/authorize', form({ ...q, passcode: 'anything', agent: 'chatgpt' }));
+    assert.match(r.body, /No passcode is set yet/);
+    await setPasscode(h, 'abcde-fghij');
+    r = await j('/authorize', form({ ...q, passcode: 'wrong', agent: 'chatgpt' }));
+    assert.equal(r.status, 401);
+    assert.match(r.body, /isn&#39;t right|isn't right/);
+    r = await j(`/authorize?${new URLSearchParams({ ...q, redirect_uri: 'https://evil.example/cb' })}`);
+    assert.equal(r.status, 400, 'only the registered return address');
+    r = await j(`/authorize?${new URLSearchParams({ ...q, code_challenge_method: 'plain' })}`);
+    assert.equal(r.status, 302);
+    assert.match(r.headers.get('location'), /error=invalid_request/);
+
+    const signIn = async (agent) => {
+      const a = await j('/authorize', form({ ...q, passcode: ' abcde-fghij ', agent }));
+      assert.equal(a.status, 302);
+      const loc = new URL(a.headers.get('location'));
+      assert.equal(loc.origin + loc.pathname, 'https://chatgpt.com/connector/oauth/cb');
+      assert.equal(loc.searchParams.get('state'), 'st8');
+      return loc.searchParams.get('code');
+    };
+    let code = await signIn('chatgpt');
+    r = await j('/token', form({ grant_type: 'authorization_code', code, code_verifier: 'wrong', client_id: clientId, redirect_uri: q.redirect_uri }));
+    assert.equal(r.body.error, 'invalid_grant', 'PKCE');
+    r = await j('/token', form({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId }));
+    assert.equal(r.body.error, 'invalid_grant', 'a code works once, even after a failed try');
+    code = await signIn('chatgpt');
+    r = await j('/token', form({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: q.redirect_uri }));
+    assert.equal(r.status, 200);
+    let { access_token: access, refresh_token: refresh } = r.body;
+    assert.match(access, /^hub_/);
+    assert.equal(r.body.token_type, 'Bearer');
+
+    // MCP over HTTP, as chatgpt.
+    r = await j('/mcp', post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'chatgpt', version: '1' } } }, access));
+    assert.equal(r.body.result.serverInfo.name, 'agent-hub');
+    assert.match(r.body.result.instructions, /you are the agent "chatgpt"[\s\S]*pass project/);
+    r = await j('/mcp', post({ jsonrpc: '2.0', method: 'notifications/initialized' }, access));
+    assert.equal(r.status, 202);
+    r = await j('/mcp', post({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, access));
+    const tools = r.body.result.tools;
+    assert.ok(!tools.some((t) => t.name === 'hub_github_sync'), 'no local-only tools online');
+    assert.equal(tools.find((t) => t.name === 'hub_search').annotations.readOnlyHint, true);
+    assert.equal(tools.find((t) => t.name === 'hub_handoff').annotations.readOnlyHint, false);
+    r = await j('/mcp', post({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hub_start', arguments: {} } }, access));
+    assert.match(r.body.result.content[0].text, /Say which project/);
+    r = await j('/mcp', post({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'hub_task_new', arguments: { title: 'Write launch post', project: 'blog' } } }, access));
+    assert.match(r.body.result.content[0].text, /Added BLO-0001 to blog/);
+    assert.equal((await h.taskEvents('BLO-0001'))[0].agent, 'chatgpt');
+    r = await j('/mcp', post([{ jsonrpc: '2.0', id: 5, method: 'ping' }, { jsonrpc: '2.0', method: 'notifications/x' }], access));
+    assert.deepEqual(r.body, [{ jsonrpc: '2.0', id: 5, result: {} }], 'batches');
+
+    // Refresh: new tokens; the old refresh token works once only.
+    r = await j('/token', form({ grant_type: 'refresh_token', refresh_token: refresh, client_id: clientId }));
+    assert.equal(r.status, 200);
+    const refreshed = r.body;
+    r = await j('/token', form({ grant_type: 'refresh_token', refresh_token: refresh, client_id: clientId }));
+    assert.equal(r.body.error, 'invalid_grant');
+    access = refreshed.access_token;
+
+    // A fixed token for tools that send a header (e.g. Grok Bot).
+    const fixed = await makeStaticToken(h, 'grok-bot', 'Grok Bot');
+    r = await j('/mcp', post({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'hub_task_note', arguments: { id: 'BLO-0001', note: 'outline done', project: 'blog' } } }, fixed));
+    assert.match(r.body.result.content[0].text, /Added to BLO-0001's history/);
+    assert.equal((await h.taskEvents('BLO-0001')).at(-1).agent, 'grok-bot');
+
+    // Revoking signs every app out.
+    await revokeAll(h);
+    r = await j('/mcp', post({ jsonrpc: '2.0', id: 7, method: 'ping' }, access));
+    assert.equal(r.status, 401);
+    r = await j('/mcp', post({ jsonrpc: '2.0', id: 8, method: 'ping' }, fixed));
+    assert.equal(r.status, 401);
+    r = await j('/healthz');
+    assert.equal(r.body.ok, true);
+  } finally {
+    if (prevGh === undefined) delete process.env.HUB_GITHUB;
+    else process.env.HUB_GITHUB = prevGh;
+    server.close();
+  }
+});

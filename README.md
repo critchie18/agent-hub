@@ -202,6 +202,18 @@ network_access = true
 - See what's registered: `claude mcp list`, `codex mcp list`, `agy mcp list`, `grok mcp list`, `muse mcp list`. `hub doctor` checks it too.
 - To run the server yourself (for any other MCP-capable tool): `hub mcp --agent <name>`.
 
+### The hub online (for the ChatGPT app, Grok Bot and other apps)
+
+Apps that can't run anything on your computer, such as the ChatGPT app and Grok Bot, can use the hub online: the same tools, served from **Google Cloud Run in your own Firebase project**, reaching the database with the service's own identity (no key files). Each app signs in once with your **hub passcode** and says which AI it is, so the hub always knows who did what.
+
+1. Turn on billing for the Firebase project (Google requires it to run a service; the hub stays within the monthly free amounts). Set a $1 budget alert while you're there: [Google Cloud console > Billing](https://console.cloud.google.com/billing).
+2. On your computer: `hub online setup`. It turns on the Google services needed, creates the online hub's identities, builds and starts it (one small instance at most, nothing running while idle), and shows **your passcode (once: keep it in your password manager)** and how to connect each app.
+3. Connect the apps:
+   - **ChatGPT:** Settings > Apps & Connectors > Advanced settings > Developer mode on, then add a custom connector with the URL `hub online setup` printed (it ends in `/mcp`) and OAuth sign-in. Choose `chatgpt` on the hub's sign-in page. (On ChatGPT Plus, custom connectors may be read-only.)
+   - **Grok Bot:** ask it in chat to add a remote MCP server named `agent-hub` with that URL; choose `grok-bot` when it signs in, or give it a fixed token from `hub online token --agent grok-bot`.
+
+Later: `hub online update` after updating hub, `hub online status`, `hub online passcode` (new passcode; signs every app out), `hub online signout`, `hub online off` (removes the service; your data stays). Changes made online reach GitHub issues the next time a computer runs `hub start` or `hub github sync`.
+
 ### Claude Code hooks
 
 `hub setup-agents` (run by the installer) also adds two small hooks to Claude Code's settings (`~/.claude/settings.json`; your own settings and hooks are kept):

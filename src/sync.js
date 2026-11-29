@@ -256,3 +256,18 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
   await hub.col('projects').doc(project).set({ github: { ...link, pulledAt: startedAt } }, { merge: true });
   return summary;
 }
+
+/**
+ * For the online hub, which has no GitHub sign-in: marks changed tasks of linked projects so the
+ * next  hub github sync  (or hub start) on a computer sends the changes to their issues.
+ */
+export async function markForGitHub(hub, taskIds) {
+  for (const id of [...new Set(taskIds.filter(Boolean))]) {
+    try {
+      const t = await hub.getTask(id);
+      if (await repoFor(hub, t.project)) await hub.col('tasks').doc(t.id).update({ githubDirty: true });
+    } catch {
+      // not important here
+    }
+  }
+}

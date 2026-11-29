@@ -1,0 +1,6 @@
+# What hub online setup uploads to build the online hub
+.git
+.github
+node_modules
+test
+*.log

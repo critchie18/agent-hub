@@ -207,6 +207,26 @@ export async function runDoctor({
     return fix(G, 'Git', 'doesn\'t know your name/email yet, so it can\'t save work', 'git config --global user.name "Your Name"   and   git config --global user.email "you@example.com"');
   })());
 
+  {
+    let online = null;
+    try { online = (await import('./config.js')).readConfig()?.onlineUrl || null; } catch { /* none */ }
+    if (online) {
+      jobs.push((async () => {
+        try {
+          const r = await fetch(`${online}/healthz`, { signal: AbortSignal.timeout(15000) });
+          const h = r.ok ? await r.json() : null;
+          if (h?.ok) {
+            const mine = hubVersion().version;
+            return h.version === mine ? ok('Hub', 'Online hub', `running at ${online}/mcp`) : fix('Hub', 'Online hub', `running hub ${h.version}; this computer has ${mine}`, 'hub online update');
+          }
+          return fix('Hub', 'Online hub', `not answering at ${online}`, 'hub online status');
+        } catch {
+          return fix('Hub', 'Online hub', `not answering at ${online}`, 'hub online status');
+        }
+      })());
+    }
+  }
+
   // ---- AI apps ----
   for (const app of APPS) {
     jobs.push((async () => {

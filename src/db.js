@@ -72,6 +72,10 @@ export function connectionPlan() {
   if (process.env.FIRESTORE_EMULATOR_HOST) {
     return { mode: 'emulator', projectId: process.env.HUB_PROJECT_ID || 'demo-agent-hub' };
   }
+  if (process.env.HUB_CLOUD === '1') {
+    // The online hub on Cloud Run: the service's own identity, no key files.
+    return { mode: 'cloud', projectId: process.env.HUB_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || undefined };
+  }
   if (process.env.HUB_CREDENTIALS) {
     const key = readKey(process.env.HUB_CREDENTIALS);
     return { mode: 'key', projectId: key.project_id, key, keyFile: process.env.HUB_CREDENTIALS };
@@ -101,6 +105,7 @@ export function getDb() {
     const plan = connectionPlan();
     if (plan.mode === 'emulator') app = initializeApp({ projectId: plan.projectId });
     else if (plan.mode === 'key') app = initializeApp({ credential: cert(plan.key), projectId: plan.projectId });
+    else if (plan.mode === 'cloud') app = initializeApp({ credential: applicationDefault(), ...(plan.projectId ? { projectId: plan.projectId } : {}) });
     else {
       const login = checkGoogleLogin(plan.projectId);
       // Point Google's library at exactly the sign-in file we checked (it doesn't

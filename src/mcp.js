@@ -158,20 +158,24 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
  * Serves MCP over stdin/stdout until stdin closes. Nothing but protocol messages may reach
  * stdout, so anything else printed goes to stderr.
  */
-export function serveMcp({ run, ctx, agent, desktop = false, input = process.stdin, output = process.stdout }) {
-  console.log = (...a) => console.error(...a);
-  const send = (msg) => output.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
-  const pending = new Set();
-  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+/** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
+const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents']);
+/** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
+const LOCAL_ONLY = new Set(['hub_github_sync']);
 
-  async function handle(msg) {
-    const { id, method, params = {} } = msg;
-    const reply = (result) => id !== undefined && send({ id, result });
-    const fail = (code, message) => id !== undefined && send({ id, error: { code, message } });
+/**
+ * Answers one JSON-RPC message. Returns the response object, or null for a notification.
+ * Shared by the local (stdio) server and the online (HTTP) one.
+ */
+export async function handleRpc(msg, { run, ctx, agent, desktop = false, online = false }) {
+  const { id, method, params = {} } = msg || {};
+  const result = (r) => (id === undefined ? null : { jsonrpc: '2.0', id, result: r });
+  const error = (code, message) => (id === undefined ? null : { jsonrpc: '2.0', id, error: { code, message } });
+  try {
     switch (method) {
       case 'initialize': {
         const want = params.protocolVersion;
-        return reply({
+        return result({
           protocolVersion: PROTOCOLS.includes(want) ? want : PROTOCOLS[0],
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, title: 'Agent Hub', version: hubVersion().version || '0' },
@@ -183,21 +187,38 @@ export function serveMcp({ run, ctx, agent, desktop = false, input = process.std
         });
       }
       case 'ping':
-        return reply({});
+        return result({});
       case 'tools/list':
-        return reply({ tools: toolList() });
+        return result({
+          tools: toolList()
+            .filter((t) => !(online && LOCAL_ONLY.has(t.name)))
+            .map((t) => ({ ...t, annotations: { readOnlyHint: READ_ONLY.has(t.name), destructiveHint: false, openWorldHint: false } })),
+        });
       case 'tools/call':
-        return reply(await callTool({ name: params.name, args: params.arguments || {}, run, ctx, agent, desktop }));
+        if (online && LOCAL_ONLY.has(params.name)) return result({ content: [{ type: 'text', text: `${params.name} only works on a computer, not in the online hub.` }], isError: true });
+        return result(await callTool({ name: params.name, args: params.arguments || {}, run, ctx, agent, desktop }));
       case 'resources/list':
-        return reply({ resources: [] });
+        return result({ resources: [] });
       case 'prompts/list':
-        return reply({ prompts: [] });
+        return result({ prompts: [] });
       default:
-        if (typeof method === 'string' && method.startsWith('notifications/')) return undefined;
-        return fail(-32601, `Method not found: ${method}`);
+        if (typeof method === 'string' && method.startsWith('notifications/')) return null;
+        return error(-32601, `Method not found: ${method}`);
     }
+  } catch (e) {
+    return error(-32603, e.message);
   }
+}
 
+/**
+ * Serves MCP over stdin/stdout until stdin closes. Nothing but protocol messages may reach
+ * stdout, so anything else printed goes to stderr.
+ */
+export function serveMcp({ run, ctx, agent, desktop = false, input = process.stdin, output = process.stdout }) {
+  console.log = (...a) => console.error(...a);
+  const send = (msg) => output.write(`${JSON.stringify(msg)}\n`);
+  const pending = new Set();
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
   return new Promise((resolve) => {
     rl.on('line', (line) => {
       if (!line.trim()) return;
@@ -205,10 +226,10 @@ export function serveMcp({ run, ctx, agent, desktop = false, input = process.std
       try {
         msg = JSON.parse(line);
       } catch {
-        send({ id: null, error: { code: -32700, message: 'Parse error' } });
+        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
         return;
       }
-      const p = handle(msg).catch((e) => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: e.message } }));
+      const p = handleRpc(msg, { run, ctx, agent, desktop }).then((r) => r && send(r));
       pending.add(p);
       p.finally(() => pending.delete(p));
     });

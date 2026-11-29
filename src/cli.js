@@ -20,7 +20,7 @@ import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
 import { serveMcp } from './mcp.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
-import { linkProject, unlinkProject, pushTasks, syncProject } from './sync.js';
+import { linkProject, unlinkProject, pushTasks, syncProject, markForGitHub } from './sync.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -83,6 +83,17 @@ GitHub issues (each task gets an issue; changes are posted as comments; closing 
   hub github status                            which repository, and anything waiting to be sent
   hub github unlink                            stop (issues and tasks are kept)
   Add --no-github to any command to leave GitHub alone that time.
+
+Online hub (for apps that can't run hub on your computer: the ChatGPT app, Grok Bot):
+  hub online setup [--region us-central1]      put the hub online (Google Cloud Run in your project;
+                                               needs billing on, stays in the free amounts); shows your
+                                               passcode and how to connect each app
+  hub online update                            update it to this computer's hub version
+  hub online status                            its address and how to connect apps
+  hub online passcode [--keep]                 a new passcode (signs every app out, unless --keep)
+  hub online token --agent grok-bot            a fixed token for apps that send a header
+  hub online signout                           sign every app out
+  hub online off                               remove it (your hub data stays)
 
 Export to GitHub (Markdown files: knowledge base + task boards):
   hub export setup <owner/repo>                once: link an (empty, private) GitHub repository
@@ -175,6 +186,7 @@ const OPTIONS = {
   account: { type: 'string' },
   plan: { type: 'string', multiple: true },
   desktop: { type: 'boolean' },
+  region: { type: 'string' },
 };
 
 const list = (s) =>
@@ -416,6 +428,10 @@ export async function run(argv, ctx) {
   // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
   const toGitHub = async (ids) => {
     if (githubOff()) return [];
+    if (process.env.HUB_GITHUB === 'defer') {
+      await markForGitHub(hub(), [].concat(ids));
+      return [];
+    }
     try {
       return await pushTasks(hub(), gh(), [].concat(ids));
     } catch (e) {
@@ -518,6 +534,7 @@ export async function run(argv, ctx) {
       ];
       if (rules) lines.push(rules);
       if (after.commit !== before.commit) lines.push('Projects pick up new hub rules when you run  hub setup-project  in them again.');
+      if (after.commit !== before.commit && (readConfig() || {}).onlineUrl) lines.push('Your online hub still runs the earlier version. Update it too:  hub online update');
       return emit({ before, after }, lines.join('\n'));
     }
 
@@ -647,7 +664,7 @@ export async function run(argv, ctx) {
     case 'start': {
       const agent = requireAgent(values);
       const ghLines = [];
-      if (!githubOff()) {
+      if (!githubOff() && process.env.HUB_GITHUB !== 'defer') {
         try {
           const p = await hub().getProject(project());
           if (p?.github?.repo) {
@@ -1019,6 +1036,31 @@ export async function run(argv, ctx) {
         return emit({ project: p, unlinked: was }, was ? `"${p}" is no longer linked to GitHub. Its tasks and issues are kept as they are.` : `"${p}" wasn't linked to GitHub.`);
       }
       throw new HubError(`Unknown: hub github ${sub}. Use: hub github link | sync | status | unlink`);
+    }
+
+    case 'online': {
+      const o = await import('./online.js');
+      const sub = (args[0] || 'status').toLowerCase();
+      if (sub === 'setup' || sub === 'update') {
+        const r = await o.onlineDeploy(hub(), { region: values.region, print, setup: sub === 'setup' });
+        return values.json ? print(JSON.stringify(r, null, 2)) : undefined;
+      }
+      if (sub === 'status') {
+        const r = await o.onlineStatus();
+        return emit(r, r.text);
+      }
+      if (sub === 'passcode') return print(await o.onlinePasscode(hub(), { keep: values.keep }));
+      if (sub === 'token') return print(await o.onlineToken(hub(), needArg(values.agent, 'hub online token --agent grok-bot'), values.note));
+      if (sub === 'signout') return print(await o.onlineSignout(hub()));
+      if (sub === 'off') return print(await o.onlineOff());
+      throw new HubError(`Unknown: hub online ${sub}. Use: hub online setup | update | status | passcode | token | signout | off`);
+    }
+
+    case 'serve': {
+      // The online hub (Google Cloud Run runs this). Keeps running until stopped.
+      const { startRemote } = await import('./remote.js');
+      await startRemote({ getHub: ctx.getHub, run });
+      return new Promise(() => {});
     }
 
     case 'mcp': {

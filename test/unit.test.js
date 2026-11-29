@@ -766,3 +766,31 @@ test('MCP in a desktop chat app: tools that need a project ask for one instead o
   assert.equal((await callTool({ name: 'hub_start', args: { project: 'shop' }, run, ctx: {}, agent: 'claude', desktop: true })).isError, undefined);
   assert.equal((await callTool({ name: 'hub_search', args: { query: 'x' }, run, ctx: {}, agent: 'claude', desktop: true })).isError, undefined, 'search works everywhere');
 });
+
+test('hub online: deploy runs one small instance, uses its own identities, never key files', async () => {
+  const { deployArgs, setupSteps, connectInstructions } = await import('../src/online.js');
+  const a = deployArgs({ project: 'agent-hub-rsc', region: 'us-central1', root: '/h' });
+  const at = (flag) => a[a.indexOf(flag) + 1];
+  assert.deepEqual(a.slice(0, 5), ['run', 'deploy', 'agent-hub', '--source', '/h']);
+  assert.equal(at('--max-instances'), '1');
+  assert.equal(at('--min-instances'), '0', 'costs nothing while idle');
+  assert.equal(at('--service-account'), 'agent-hub-online@agent-hub-rsc.iam.gserviceaccount.com');
+  assert.ok(a.includes('--no-invoker-iam-check'));
+  assert.match(at('--set-env-vars'), /HUB_CLOUD=1,HUB_GITHUB=defer,HUB_PROJECT_ID=agent-hub-rsc/);
+  const steps = setupSteps({ project: 'p1' });
+  assert.ok(steps.every((s) => !s.args.some((x) => /keys/.test(x))), 'no key files are created');
+  assert.ok(steps.some((s) => s.args.includes('roles/datastore.user')));
+  assert.match(connectInstructions('https://x.run.app', 'abc'), /https:\/\/x\.run\.app\/mcp[\s\S]*passcode[\s\S]*abc[\s\S]*Developer mode/);
+  assert.doesNotMatch(connectInstructions('https://x.run.app', null), /passcode \(shown only now/);
+});
+
+test('online passcodes: hashed, checked in constant time, easy to type', async () => {
+  const { newPasscode, hashPasscode, checkPasscode } = await import('../src/remote.js');
+  const p = newPasscode();
+  assert.match(p, /^[a-z2-9]{5}(-[a-z2-9]{5}){4}$/);
+  const stored = hashPasscode(p);
+  assert.ok(!JSON.stringify(stored).includes(p), 'never stored as is');
+  assert.equal(checkPasscode(p, stored), true);
+  assert.equal(checkPasscode(p.toUpperCase(), stored), false);
+  assert.equal(checkPasscode(p, null), false);
+});
