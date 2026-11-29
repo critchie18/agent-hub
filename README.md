@@ -264,7 +264,7 @@ hub task phase AH-0001 review --agent claude --note "ready for review"
 hub task link AH-0001 pr https://github.com/you/app/pull/12
 ```
 
-**Reviews.** Spec, design, dev and runbook work is checked by a *different* AI before the task moves on (an AI can't review its own work, and isn't handed it to review). The reviewer gives a verdict:
+**Reviews.** Every phase's work (planning, spec, design, dev, runbook and deploy) is checked by a *different* AI before the task moves on (an AI can't review its own work, and isn't handed it to review). The reviewer gives a verdict:
 
 - `pass`: accepted. A task waiting for review moves on by itself.
 - `changes` (pass with changes): it goes back to its author to make the listed changes, then it moves on without a second review.

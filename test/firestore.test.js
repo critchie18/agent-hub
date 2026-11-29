@@ -574,6 +574,39 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   assert.match(out.join('\n'), /Done: APP-0005[\s\S]*Note: Finished without a review of the dev work \(--force\)/);
 });
 
+test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its phases', { skip }, async () => {
+  const h = hub();
+  await h.setGates('shop', true);
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now };
+  await run(['task', 'reviewers', 'planning=Antigravity', 'spec=antigravity', '--project', 'shop'], ctx);
+  assert.match(out.join('\n'), /planning {2}antigravity\n {2}spec {6}antigravity/);
+  await assert.rejects(h.setReviewers('shop', { review: 'codex' }), /review phase has no work of its own/);
+  await assert.rejects(h.setReviewers('shop', { testing: 'codex' }), /testing/);
+
+  const t = await h.addTask({ title: 'Wishlist', project: 'shop' });
+  await h.claim({ agent: 'claude', project: 'shop', taskId: t.id });
+  const m = await h.setPhase({ taskId: t.id, phase: 'spec', agent: 'claude', note: 'plan ready' });
+  assert.deepEqual([m.waitingReview, m.review.phase], [true, 'planning'], 'planning is reviewed now');
+  assert.equal(await h.claim({ agent: 'codex', project: 'shop' }), null, 'the plan review is antigravity\'s');
+  const r = await h.claim({ agent: 'antigravity', project: 'shop' });
+  assert.deepEqual([r.id, r.claimedRole], [t.id, 'reviewer']);
+  const v = await h.review({ taskId: t.id, agent: 'antigravity', verdict: 'pass' });
+  assert.equal(v.movedTo, 'spec');
+
+  // Deploy work is reviewed before done, by any other AI here.
+  const d = await h.addTask({ title: 'Ship wishlist', project: 'shop', phase: 'deploy' });
+  await h.claim({ agent: 'claude', project: 'shop', taskId: d.id });
+  assert.equal((await h.done({ taskId: d.id, agent: 'claude', summary: 'deployed' })).waitingReview, true);
+  assert.equal((await h.claim({ agent: 'codex', project: 'shop' })).id, d.id);
+
+  // Clearing a phase's reviewer.
+  out.length = 0;
+  await run(['task', 'reviewers', 'planning=', '--project', 'shop'], ctx);
+  assert.deepEqual((await h.getProject('shop')).reviewers, { spec: 'antigravity' });
+  assert.equal((await h.getProject('shop')).gates, true, 'other project settings stay');
+});
+
 test('agent plans and accounts: editing them keeps the fallback order', { skip }, async () => {
   const h = hub();
   await h.setAgentOrder(['claude', 'grok-bot', 'codex', 'antigravity', 'muse']);

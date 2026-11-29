@@ -214,7 +214,8 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
     if (!task.githubDirty) {
       if (issue.state === 'closed' && !CLOSED.includes(phase)) {
         const to = ['not_planned', 'duplicate'].includes(issue.state_reason) ? 'cancelled' : 'done';
-        await hub.setPhase({ taskId: task.id, phase: to, agent: 'github', role: 'person', note: `issue #${issue.number} closed on GitHub` });
+        // A person closed it, so it closes (review gates are for the AIs' work).
+        await hub.setPhase({ taskId: task.id, phase: to, agent: 'github', role: 'person', note: `issue #${issue.number} closed on GitHub`, force: true });
         summary.closed.push(task.id);
         touched.add(task.id);
       } else if (issue.state === 'open' && CLOSED.includes(phase)) {

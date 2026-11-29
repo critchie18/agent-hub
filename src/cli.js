@@ -56,13 +56,15 @@ Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> 
   Roles by phase: planning=planner, spec=spec-writer, design=designer, dev=developer, review=reviewer,
                   runbook=runbook-writer, deploy=deployer
 
-Reviews (a different AI checks spec, design, dev and runbook work before the task moves on):
+Reviews (a different AI checks every phase's work before the task moves on: planning, spec, design, dev, runbook, deploy):
   hub task review <id> pass|changes|fail --agent <name> [--note "what must change"] [--then <phase>] [--force]
                                                pass: accepted (a task waiting for review moves on by itself)
                                                changes: back to its author to make the changes, then it moves on
                                                fail: back to its author to redo, then another review
   hub task gates on|off                        on: a task can't move on until its work passes a review
                                                (it waits, and moves on once passed); off: just a warning
+  hub task reviewers [phase=agent ...]         who reviews a phase's work, e.g. planning=antigravity spec=antigravity
+                                               (others: any other AI; phase= clears it)
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
@@ -879,8 +881,27 @@ export async function run(argv, ctx) {
         }
         const on = await hub().setGates(p, want === 'on');
         return emit({ project: p, gates: on }, on
-          ? `Review gates ON for "${p}": spec, design, dev and runbook work must pass a review by a different AI before the task moves on.`
+          ? `Review gates ON for "${p}": every phase's work (planning, spec, design, dev, runbook, deploy) must pass a review by a different AI before the task moves on.`
           : `Review gates OFF for "${p}": moving on without a review gives a warning only.`);
+      }
+      if (sub === 'reviewers') {
+        const p = project();
+        const pairs = rest.filter(Boolean);
+        const fmt = (r) => (Object.keys(r).length ? Object.entries(r).map(([ph, a]) => `  ${ph.padEnd(9)} ${a}`).join('\n') : '  (none: any other AI reviews every phase)');
+        if (!pairs.length) {
+          const pr = await hub().getProject(p);
+          const r = pr?.reviewers || {};
+          return emit({ project: p, reviewers: r }, `Who reviews each phase's work in "${p}":\n${fmt(r)}\nChange:  hub task reviewers planning=antigravity spec=antigravity   (planning= clears it)`);
+        }
+        const map = {};
+        for (const pair of pairs) {
+          const m = pair.match(/^([a-z]+)=(.*)$/i);
+          if (!m) throw new HubError(`Use phase=agent, e.g. hub task reviewers spec=antigravity (got "${pair}")`);
+          map[m[1].toLowerCase()] = m[2];
+        }
+        const r = await hub().setReviewers(p, map);
+        return emit({ project: p, reviewers: r }, `Who reviews each phase's work in "${p}":\n${fmt(r)}\n` +
+          'Only that AI is handed those reviews, unless it did the work itself or is out of usage; then any other AI is.');
       }
       if (sub === 'board' || sub === 'list') {
         const groups = await hub().board({ project: project(), all: values.all });
@@ -893,7 +914,7 @@ export async function run(argv, ctx) {
         if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
         return emit(groups, lines.join('\n'));
       }
-      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | phase | review | gates | note | link`);
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | phase | review | gates | reviewers | note | link`);
     }
 
     case 'tasks': {

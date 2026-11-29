@@ -89,6 +89,30 @@ test('pickNext: own task first, then todo, stale claims are fair game', () => {
   assert.equal(hub.pickNext(tasks.filter((x) => x.id === 'b'), 'claude', 'p'), null);
 });
 
+test('gateFor: every phase\'s work needs a review, except going back, cancelling and dev -> review', async () => {
+  const { gateFor } = await import('../src/store.js');
+  for (const from of ['planning', 'spec', 'design', 'dev', 'runbook', 'deploy']) assert.equal(gateFor({ phase: from }, 'done'), from);
+  assert.equal(gateFor({ phase: 'review' }, 'deploy'), 'dev', 'the review phase is the review of the dev work');
+  assert.equal(gateFor({ phase: 'planning', reviews: { planning: { verdict: 'pass' } } }, 'spec'), null);
+  assert.equal(gateFor({ phase: 'dev' }, 'review'), null);
+  assert.equal(gateFor({ phase: 'deploy' }, 'dev'), null);
+  assert.equal(gateFor({ phase: 'planning' }, 'cancelled'), null);
+});
+
+test('pickNext: a phase with a chosen reviewer goes only to that AI, unless it did the work or is out', () => {
+  const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
+  const reviewers = { p: { planning: 'antigravity', spec: 'antigravity' } };
+  const plan = { id: 'pl', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', review: { phase: 'planning', next: 'spec', author: 'claude' } };
+  const code = { id: 'dv', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', review: { phase: 'dev', next: 'review', author: 'claude' } };
+  assert.equal(hub.pickNext([plan], 'codex', 'p', NOW, new Set(), reviewers), null, 'not for codex');
+  assert.equal(hub.pickNext([plan], 'antigravity', 'p', NOW, new Set(), reviewers).id, 'pl');
+  assert.equal(hub.pickNext([code], 'codex', 'p', NOW, new Set(), reviewers).id, 'dv', 'dev has no chosen reviewer');
+  assert.equal(hub.pickNext([plan], 'codex', 'p', NOW, new Set(['antigravity']), reviewers).id, 'pl', 'antigravity is out of usage');
+  const byAgy = { ...plan, review: { ...plan.review, author: 'antigravity' } };
+  assert.equal(hub.pickNext([byAgy], 'codex', 'p', NOW, new Set(), reviewers).id, 'pl', 'antigravity wrote the plan');
+  assert.equal(hub.pickNext([byAgy], 'antigravity', 'p', NOW, new Set(), reviewers), null);
+});
+
 test('pickNext: a review on a job sent to one AI goes to the other AIs, never to its author', () => {
   const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
   const waiting = { id: 'r', project: 'p', status: 'todo', priority: 2, createdAt: NOW, assignee: 'claude', workedBy: { dev: 'claude' },

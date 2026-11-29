@@ -23,7 +23,8 @@ export const PHASE_ROLES = {
 /** Review verdicts: pass; pass with changes (fix these, no second review needed); fail (redo, then review again). */
 export const VERDICTS = ['pass', 'changes', 'fail'];
 /** Phases whose work another AI reviews before the task moves on (dev is reviewed in the review phase). */
-export const GATED = ['spec', 'design', 'dev', 'runbook'];
+/** Every phase's work is reviewed by a different AI (the review phase is the review of the dev work). */
+export const GATED = ['planning', 'spec', 'design', 'dev', 'runbook', 'deploy'];
 const CLOSED_PHASES = ['done', 'cancelled'];
 
 /** The work a review in this phase looks at: in the review phase, that's the dev work. */
@@ -273,7 +274,7 @@ export class Hub {
   /**
    * Moves a task to any phase (forward, back, or skipping some). The task is handed back
    * (unclaimed) so the right AI can pick up the next phase, unless keep is true.
-   * Review gates: moving on from spec/design/dev/runbook work that no other AI has reviewed
+   * Review gates: moving on from any phase's work that no other AI has reviewed
    * gives a warning; with the project's gates on, the task instead waits for a review and
    * moves on by itself once it passes (force skips the gate).
    * Returns the task plus from, warnings, and waitingReview when it's waiting.
@@ -388,6 +389,38 @@ export class Hub {
   }
 
   /** Turns a project's review gates on or off. */
+  /**
+   * Which AI reviews which phase's work in a project, e.g. { planning: 'antigravity', spec: 'antigravity' }.
+   * An empty name clears that phase (any other AI reviews it). Returns the project's reviewers.
+   */
+  async setReviewers(project, map) {
+    project = normalizeName(project, 'project');
+    const ref = this.col('projects').doc(project);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = snap.exists ? snap.data() : {};
+      const cur = { ...(data.reviewers || {}) };
+      for (const [ph, who] of Object.entries(map)) {
+        const p = checkPhase(ph);
+        if (!GATED.includes(p)) throw new HubError(`The ${p} phase has no work of its own to review. Phases with reviews: ${GATED.join(', ')}.`);
+        if (String(who || '').trim()) cur[p] = normalizeName(who, 'agent name');
+        else delete cur[p];
+      }
+      tx.set(ref, { ...data, name: project, reviewers: cur, updatedAt: this.now() });
+      return cur;
+    });
+  }
+
+  /** The chosen reviewers of one project (or every project), as { project: { phase: agent } }. */
+  async reviewerMap(tx, project) {
+    if (project) {
+      const snap = await tx.get(this.col('projects').doc(project));
+      return { [project]: (snap.exists && snap.data().reviewers) || {} };
+    }
+    const snap = await tx.get(this.col('projects'));
+    return Object.fromEntries(snap.docs.map((d) => [d.id, d.data().reviewers || {}]));
+  }
+
   async setGates(project, on) {
     project = normalizeName(project, 'project');
     await this.col('projects').doc(project).set({ name: project, gates: Boolean(on), updatedAt: this.now() }, { merge: true });
@@ -450,16 +483,29 @@ export class Hub {
   }
 
   /** Picks what `agent` should work on next from a list of open tasks. */
-  pickNext(tasks, agent, project, now = this.now(), out = new Set()) {
+  pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}) {
     const inScope = project ? tasks.filter((t) => t.project === project) : tasks;
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
     // Reviewing your own work doesn't count, so it's never offered to its author.
     const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
-    // A review is for any other AI, even on a job that was sent to one particular AI.
+    // A review is for any other AI, even on a job that was sent to one particular AI...
     const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review';
+    // ...unless the project chose who reviews that phase (and that AI didn't do the work and isn't out of usage).
+    const chosenReviewer = (t) => {
+      const work = t.review ? t.review.phase : 'dev';
+      const author = t.review ? t.review.author : t.workedBy?.dev;
+      const who = reviewers[t.project]?.[work];
+      return who && who !== author && !out.has(who) ? who : null;
+    };
     // A job sent to a particular AI is only for it (unless it's out of usage).
-    const forOthers = (t) => t.assignee && t.assignee !== agent && !out.has(t.assignee) && !needsReviewer(t);
+    const forOthers = (t) => {
+      if (needsReviewer(t)) {
+        const who = chosenReviewer(t);
+        return Boolean(who && who !== agent);
+      }
+      return t.assignee && t.assignee !== agent && !out.has(t.assignee);
+    };
     const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && t.assignee === agent && !ownWork(t)).sort(compareTasks);
     if (assigned.length) return assigned[0];
     // Work left claimed by an AI that ran out of usage comes first: that's what "continue" means.
@@ -499,7 +545,8 @@ export class Hub {
         }
       } else {
         const snap = await tx.get(this.col('tasks').where('status', 'in', OPEN));
-        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out);
+        const reviewers = await this.reviewerMap(tx, project);
+        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out, reviewers);
         if (!task) return null;
         ref = this.col('tasks').doc(task.id);
       }
@@ -525,7 +572,7 @@ export class Hub {
 
   /**
    * Finishes a task. Review gates apply as for any move to done: with the project's gates on,
-   * unreviewed spec/design/dev/runbook work waits for a review instead (the summary is kept, and
+   * unreviewed work waits for a review instead (the summary is kept, and
    * the task is done by itself once the review passes; force skips the gate). Returns the task
    * plus warnings, and waitingReview when it's waiting.
    */
