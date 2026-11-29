@@ -650,6 +650,115 @@ test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its 
   assert.equal((await h.getProject('shop')).gates, true, 'other project settings stay');
 });
 
+test('dispatch: one job per task even when two dispatches race; dead jobs are reaped; leases block other claims', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubdisp-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const config = { projectFolders: { loop: home }, maxJobs: 2, devRunner: 'codex' };
+    const spawned = [];
+    let nextPid = 100;
+    const spawnFn = (f, a) => { spawned.push(a.join(' ')); return { pid: nextPid++, on() {}, unref() {} }; };
+    const alivePids = new Set();
+    const opts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+    const t = await h.addTask({ title: 'Build search', project: 'loop', phase: 'dev', priority: 1 });
+
+    const [a, b] = await Promise.all([dispatch(h, opts), dispatch(h, opts)]);
+    const starts = [...a.started, ...b.started].filter((j) => j.task === t.id);
+    assert.equal(starts.length, 1, 'two dispatches at once start one job for the task');
+    assert.equal(starts[0].agent, 'codex');
+    let cur = await h.getTask(t.id);
+    assert.deepEqual([cur.run.agent, cur.run.kind, cur.run.computer], ['codex', 'work', 'pc1']);
+    alivePids.add(cur.run.pid);
+
+    // While it runs: another AI can't claim it, and dispatch doesn't start another.
+    await assert.rejects(h.claim({ agent: 'claude', project: 'loop', taskId: t.id }), /The hub started codex on .* still running/);
+    assert.equal(await h.claim({ agent: 'claude', project: 'loop' }), null);
+    assert.equal((await dispatch(h, opts)).started.length, 0);
+    // Its own AI claims it; then the job dies without moving the task on.
+    await h.claim({ agent: 'codex', project: 'loop', taskId: t.id });
+    alivePids.clear();
+    const r = await dispatch(h, opts);
+    assert.match(r.notes.join(), /codex's job on .* ended without moving it on/);
+    cur = await h.getTask(t.id);
+    assert.deepEqual([cur.runFailures.count, cur.runFailures.lastAgent], [1, 'codex']);
+    assert.deepEqual([r.started[0]?.agent, r.started[0]?.task], ['claude', t.id], 'the retry goes to another AI (and the dead claim was released)');
+    alivePids.add((await h.getTask(t.id)).run.pid);
+    // Moving the task on ends the lease and the failure count.
+    await h.claim({ agent: 'claude', project: 'loop', taskId: t.id });
+    await h.setPhase({ taskId: t.id, phase: 'review', agent: 'claude' });
+    cur = await h.getTask(t.id);
+    assert.deepEqual([cur.run, cur.runFailures], [null, null]);
+    // ...and dispatch starts the code review, by an AI that didn't write it.
+    const rv = await dispatch(h, opts);
+    assert.deepEqual(rv.started.map((j) => `${j.agent}:${j.kind}`), ['codex:review']);
+    assert.match(spawned.at(-1), /Read your instructions in this file/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+  }
+});
+
+test('the loop stops after 3 failed reviews and asks the user; answers resume, cancel or redirect it', { skip }, async () => {
+  const h = hub();
+  const t = await h.addTask({ title: 'Export', project: 'loop', phase: 'dev' });
+  const failOnce = async (n) => {
+    await h.claim({ agent: 'claude', project: 'loop', taskId: t.id });
+    await h.setPhase({ taskId: t.id, phase: 'review', agent: 'claude' });
+    await h.claim({ agent: 'codex', project: 'loop', taskId: t.id });
+    return h.review({ taskId: t.id, agent: 'codex', verdict: 'fail', note: `problem ${n}` });
+  };
+  await failOnce(1);
+  await failOnce(2);
+  assert.equal((await h.getTask(t.id)).failCount.dev, 2);
+  const third = await failOnce(3);
+  assert.match(third.warnings.join(), /failed its dev review 3 times, so the hub stopped/);
+  let cur = await h.getTask(t.id);
+  assert.equal(cur.waitingOn.length, 1);
+  const q = await h.getNote(cur.waitingOn[0]);
+  assert.deepEqual([q.type, q.status, q.agent, q.loop], ['question', 'open', 'hub', { task: t.id, phase: 'dev' }]);
+  assert.equal(await h.claim({ agent: 'claude', project: 'loop' }), null, 'waiting on the user');
+  await h.editNote({ id: q.id, answer: 'Keep going, but simplify the format', agent: 'user' });
+  cur = await h.getTask(t.id);
+  assert.deepEqual([cur.waitingOn, cur.failCount?.dev], [[], undefined], 'keep going: back in the queue, count reset');
+  assert.equal((await h.claim({ agent: 'claude', project: 'loop' })).id, t.id);
+
+  // "Drop it" cancels the task.
+  const t2 = await h.addTask({ title: 'Old idea', project: 'loop', phase: 'planning' });
+  const q2 = await h.addNote({ title: 'Is this still wanted?', type: 'question', project: 'loop', taskIds: [t2.id], loop: { task: t2.id, phase: 'planning' } });
+  assert.deepEqual((await h.getTask(t2.id)).waitingOn, [q2.id]);
+  await h.editNote({ id: q2.id, answer: 'Drop it', agent: 'user' });
+  assert.equal((await h.getTask(t2.id)).phase, 'cancelled');
+  // Any open question on a task pauses it, until all are answered.
+  const t3 = await h.addTask({ title: 'Pricing page', project: 'loop', phase: 'spec', priority: 1 });
+  const a1 = await h.addNote({ title: 'Which plans do we show?', type: 'question', project: 'loop', taskIds: [t3.id] });
+  const a2 = await h.addNote({ title: 'Monthly or yearly first?', type: 'question', project: 'loop', taskIds: [t3.id] });
+  await h.editNote({ id: a1.id, answer: 'Free and Pro', agent: 'user' });
+  assert.deepEqual((await h.getTask(t3.id)).waitingOn, [a2.id], 'still waiting on the other');
+  await h.editNote({ id: a2.id, status: 'answered', agent: 'user' });
+  assert.deepEqual((await h.getTask(t3.id)).waitingOn, []);
+});
+
+test('a passed code review moves on to runbook, or to deploy when the project skips runbooks', { skip }, async () => {
+  const h = hub();
+  const t = await h.addTask({ title: 'Login', project: 'rb', phase: 'review', priority: 1 });
+  await h.claim({ agent: 'codex', project: 'rb', taskId: t.id });
+  let v = await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass' });
+  assert.equal(v.movedTo, 'runbook');
+  assert.equal((await h.getTask(t.id)).status, 'todo', 'the reviewer\'s claim ends');
+  await h.col('projects').doc('rb').set({ skipRunbook: true }, { merge: true });
+  const t2 = await h.addTask({ title: 'Logout', project: 'rb', phase: 'review', priority: 1 });
+  v = await h.review({ taskId: t2.id, agent: 'codex', verdict: 'pass' });
+  assert.equal(v.movedTo, 'deploy');
+  // hub deployed records it for the user.
+  await h.deployed({ taskId: t2.id, agent: 'codex', what: 'login v2' });
+  const p = await h.getProject('rb');
+  assert.deepEqual([p.deploys[0].task, p.deploys[0].what, p.deploys[0].by], [t2.id, 'login v2', 'codex']);
+  assert.equal((await h.taskEvents(t2.id)).at(-1).action, 'deployed');
+});
+
 test('agent plans and accounts: editing them keeps the fallback order', { skip }, async () => {
   const h = hub();
   await h.setAgentOrder(['claude', 'grok-bot', 'codex', 'antigravity', 'muse']);
