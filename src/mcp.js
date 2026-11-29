@@ -56,6 +56,17 @@ export const TOOLS = [
     required: ['title'],
     cmd: (a) => argv(['add', a.title], { details: a.details, priority: a.priority, phase: a.phase }),
   },
+  {
+    name: 'hub_ask',
+    description: 'Send a job to another AI when the user asks (e.g. "ask muse to create a web page"). It becomes a task for that AI; if that AI is installed on this computer and you pass folder, it starts on it right away in the background. Otherwise it gets the job the next time it starts.',
+    props: {
+      agent: oneOf(['claude', 'codex', 'antigravity', 'grok', 'muse', 'grok-bot', 'chatgpt'], 'Which AI should do it (grok = Grok Build on this computer, grok-bot = the Grok Bot app)'),
+      job: str('What to do, in a sentence'), details: str('More detail: what done looks like, files, constraints'),
+      priority: { type: 'integer', enum: [1, 2, 3], description: '1 high, 2 normal, 3 low' }, run: bool('Start it now if possible (default true)'),
+    },
+    required: ['agent', 'job'],
+    cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, 'no-run': a.run === false || !a.folder }),
+  },
   { name: 'hub_task_board', description: 'Tasks by phase.', props: { all: bool('All projects') }, cmd: (a) => argv(['task', 'board'], { all: a.all }) },
   { name: 'hub_tasks', description: 'The to-do list (or finished tasks with done: true).', props: { done: bool('Finished tasks instead'), all: bool('All projects') }, cmd: (a) => argv(['tasks'], { done: a.done, all: a.all }) },
   { name: 'hub_task_show', description: 'A task in full: details, links, reviews and history.', props: { id: str('Task ID, e.g. AH-0042') }, required: ['id'], cmd: (a) => argv(['task', 'show', a.id]) },

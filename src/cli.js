@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf } from './store.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
@@ -19,6 +19,7 @@ import { which, launch } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
 import { serveMcp } from './mcp.js';
+import { RUNNERS, canRun, startJob } from './delegate.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, markForGitHub } from './sync.js';
 
@@ -39,6 +40,10 @@ Start and stop (what agents run):
 Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done, or cancelled;
        tasks can skip phases or go back, and every change is logged with who and in what role):
   hub task new "title" [--details "..."] [--priority 1|2|3] [--phase planning]   (also: hub add)
+  hub ask <ai> "job" [--details "..."]         send a job to another AI (e.g. hub ask muse "create a web page"):
+                                               it starts now in the background if that AI is on this computer
+                                               (--no-run: just leave it for that AI); otherwise it gets the
+                                               job first the next time it starts
   hub task board [--all]                       tasks by phase
   hub task show <id>                           details, links and full history
   hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
@@ -189,6 +194,7 @@ const OPTIONS = {
   plan: { type: 'string', multiple: true },
   desktop: { type: 'boolean' },
   region: { type: 'string' },
+  'no-run': { type: 'boolean' },
 };
 
 const list = (s) =>
@@ -212,6 +218,8 @@ export function fmtTask(t, now) {
     s += t.stale || t.isStale ? '; looks abandoned, any agent may take it)' : ')';
   } else if (t.status === 'done') {
     s += `  (${t.phase === 'cancelled' ? 'cancelled' : 'done'} by ${t.doneBy} ${relTime(t.doneAt, now)})`;
+  } else if (t.assignee && t.status === 'todo') {
+    s += `  (for ${t.assignee})`;
   } else if (t.review) {
     s += `  (waiting for a review of the ${t.review.phase} work by an AI other than ${t.review.author})`;
   } else if (t.returnedTo) {
@@ -755,6 +763,32 @@ export async function run(argv, ctx) {
     case 'status': {
       const s = await hub().status(project());
       return emit(s, fmtStatus(s, now));
+    }
+
+    case 'ask': {
+      // Send a job to another AI: a task for it, started right away if it's on this computer.
+      const aliases = { agy: 'antigravity', gemini: 'antigravity', 'claude-code': 'claude', 'grokbot': 'grok-bot', openai: 'codex' };
+      const raw = normalizeName(needArg(args[0], 'hub ask muse "create a web page"'), 'AI name');
+      const target = aliases[raw] || raw;
+      const job = needArg(args.slice(1).join(' ').trim(), `hub ask ${target} "what to do"`);
+      const from = values.agent || process.env.HUB_AGENT || 'user';
+      const t = await hub().addTask({
+        title: job, details: values.details, project: project(), priority: values.priority ?? 2,
+        agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target,
+      });
+      const ref = hub().col('tasks').doc(t.id);
+      const lines = [`${t.id} is for ${target}: ${job}`];
+      if (!values['no-run'] && canRun(target)) {
+        const r = startJob({ agent: target, task: t, dir: cwd, now });
+        await ref.update({ run: { agent: target, pid: r.pid ?? null, log: r.log, computer: r.computer, startedAt: now } });
+        await hub().logEvent(ref, { agent: from, role: 'requester', action: 'note', note: `started ${target} on it in the background on ${r.computer}` });
+        lines.push(`${target} is working on it now, in the background in ${cwd}.`, `Follow it: hub task show ${t.id}    Its output: ${r.log}`);
+      } else if (RUNNERS[target] && !values['no-run'] && process.env.HUB_CLOUD !== '1') {
+        lines.push(`${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);
+      } else {
+        lines.push(`${target} gets this task first the next time you open it in this project and say "start".`);
+      }
+      return emitTask(t, lines.join('\n'), t.id);
     }
 
     case 'add': {

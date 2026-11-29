@@ -197,7 +197,7 @@ export class Hub {
 
   // ---------- tasks ----------
 
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning' }) {
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
     priority = Number(priority);
@@ -221,6 +221,7 @@ export class Hub {
       claimedRole: null,
       workedBy: {},
       links: {},
+      assignee: assignee ? normalizeName(assignee, 'agent name') : null,
     };
     const projectRef = this.col('projects').doc(project);
     const id = await this.db.runTransaction(async (tx) => {
@@ -453,11 +454,15 @@ export class Hub {
     const inScope = project ? tasks.filter((t) => t.project === project) : tasks;
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
+    // A job sent to a particular AI is only for it (unless it's out of usage).
+    const forOthers = (t) => t.assignee && t.assignee !== agent && !out.has(t.assignee);
+    const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && t.assignee === agent).sort(compareTasks);
+    if (assigned.length) return assigned[0];
     // Work left claimed by an AI that ran out of usage comes first: that's what "continue" means.
     const stranded = inScope.filter((t) => t.status === 'claimed' && t.claimedBy !== agent && out.has(t.claimedBy)).sort(compareTasks);
     if (stranded.length) return stranded[0];
     const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
-    const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !ownWork(t)).sort((a, b) => {
+    const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !ownWork(t) && !forOthers(t)).sort((a, b) => {
       const ra = a.returnedTo === agent ? 0 : 1;
       const rb = b.returnedTo === agent ? 0 : 1;
       return ra - rb || compareTasks(a, b);

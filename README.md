@@ -214,6 +214,13 @@ Apps that can't run anything on your computer, such as the ChatGPT app and Grok 
 
 Later: `hub online update` after updating hub, `hub online status`, `hub online passcode` (new passcode; signs every app out), `hub online signout`, `hub online off` (removes the service; your data stays). Changes made online reach GitHub issues the next time a computer runs `hub start` or `hub github sync`.
 
+### Sending a job to another AI
+
+Tell any AI "**ask muse to create a web page**" (or codex, antigravity, grok, claude, grok-bot, chatgpt). It becomes a hub task for that AI (`hub ask muse "create a web page"` does the same):
+
+- **If that AI is installed on this computer**, it starts on the job right away, in the background, in the project's folder, and marks it done in the hub when finished. Follow it with `hub task show <id>`; its output is saved under `~/.agent-hub/runs/`. Each runs in its own no-questions mode, limited to the folder: Claude Code may edit files and run only `hub` and `git`; Codex stays in its workspace sandbox; Muse keeps its sandbox on; Antigravity and Grok Build use their automatic-approval mode.
+- **Otherwise** (Grok Bot, ChatGPT, or asked from the online hub), the job waits for that AI: no other AI takes it, and it gets it first the next time you open it in the project and say "start".
+
 ### When Claude runs out of usage
 
 Tell the hub who takes over, once: `hub agents order claude grok-bot codex antigravity muse`.

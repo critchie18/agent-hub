@@ -814,3 +814,17 @@ test('status line: shows usage, saves it for the hub, warns near the limit; neve
   const mine = JSON.parse(installClaudeHooks(JSON.stringify({ statusLine: { type: 'command', command: 'my-line.sh' } })).text);
   assert.equal(mine.statusLine.command, 'my-line.sh');
 });
+
+test('hub ask runners: each AI in its no-questions mode, limited to the folder', async () => {
+  const { RUNNERS, jobPrompt, canRun } = await import('../src/delegate.js');
+  const a = (n) => RUNNERS[n].args({ prompt: 'P', file: '/f.md', dir: '/w' });
+  assert.deepEqual(a('claude'), ['-p', 'P', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(hub:*)', 'Bash(git:*)', 'mcp__agent-hub__*']);
+  assert.deepEqual(a('codex'), ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', '/w', 'P']);
+  assert.deepEqual(a('antigravity'), ['-p', 'P', '--mode', 'auto']);
+  assert.deepEqual(a('grok'), ['--prompt-file', '/f.md', '--permission-mode', 'auto']);
+  assert.deepEqual(a('muse').slice(0, 3), ['exec', '--prompt-file', '/f.md']);
+  for (const n of Object.keys(RUNNERS)) assert.ok(!a(n).some((x) => /dangerously|bypass/i.test(x)), `${n}: no bypass flags`);
+  assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
+  assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
+  assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
+});

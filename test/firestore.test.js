@@ -904,3 +904,52 @@ test('Claude runs out of usage: warned near the limit, handed off when cut off, 
     else process.env.HUB_HOME = prev;
   }
 });
+
+test('hub ask: a job for another AI; started in the background when it is on this computer, otherwise waiting for it', { skip: skip || (process.platform === 'win32' && 'uses a shell script stand-in') }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubask-'));
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  // A stand-in for the muse command: records how it was started.
+  fs.writeFileSync(path.join(bin, 'muse'), `#!/bin/sh\nprintf '%s\\n' "$PWD" "$@" > "${home}/muse-called.txt"\necho "pretend muse ran"\n`, { mode: 0o755 });
+  const prev = { HUB_HOME: process.env.HUB_HOME, PATH: process.env.PATH };
+  process.env.HUB_HOME = home;
+  process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+  try {
+    const h = hub();
+    const dir = path.join(home, 'site');
+    fs.mkdirSync(dir);
+    const out = [];
+    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: dir, now };
+    const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
+
+    let text = await cli('ask', 'muse', 'Create a web page', '--details', 'One page, Beer CSS', '--agent', 'claude');
+    assert.match(text, /SIT-0001 is for muse: Create a web page\nmuse is working on it now, in the background/);
+    const called = path.join(home, 'muse-called.txt');
+    for (let i = 0; i < 50 && !fs.existsSync(called); i++) await new Promise((r) => setTimeout(r, 100));
+    const lines = fs.readFileSync(called, 'utf8').trim().split('\n');
+    assert.equal(fs.realpathSync(lines[0]), fs.realpathSync(dir), 'runs in the project folder');
+    assert.deepEqual(lines.slice(1, 3), ['exec', '--prompt-file']);
+    assert.ok(lines.includes('--trust-workspace'));
+    const prompt = fs.readFileSync(lines[3], 'utf8');
+    assert.match(prompt, /You are muse[\s\S]*Your task is SIT-0001: Create a web page\.\nDetails: One page, Beer CSS[\s\S]*hub claim SIT-0001 --agent muse[\s\S]*hub done SIT-0001 --agent muse/);
+    const t = await h.getTask('SIT-0001');
+    assert.deepEqual([t.assignee, t.phase, t.run.agent], ['muse', 'dev', 'muse']);
+    assert.match(fs.readFileSync(t.run.log, 'utf8'), /pretend muse ran/);
+    const ev = await h.taskEvents('SIT-0001');
+    assert.match(ev.at(-1).note, /started muse on it in the background/);
+
+    // Left for an AI that isn't here: others don't take it; it does, first.
+    text = await cli('ask', 'grok-bot', 'Research competitor pricing', '--agent', 'claude');
+    assert.match(text, /SIT-0002 is for grok-bot[\s\S]*gets this task first the next time/);
+    await cli('ask', 'codex', 'Write tests', '--no-run', '--agent', 'claude');
+    assert.equal(await h.claim({ agent: 'antigravity', project: 'site' }), null, 'jobs for other AIs are left for them');
+    assert.equal((await h.claim({ agent: 'grok-bot', project: 'site' })).id, 'SIT-0002');
+    assert.equal((await h.claim({ agent: 'codex', project: 'site' })).id, 'SIT-0003');
+    assert.match(await cli('tasks'), /SIT-0001 .*\(for muse\)/);
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
