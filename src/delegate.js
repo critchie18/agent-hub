@@ -16,7 +16,8 @@ import { hubDir } from './config.js';
 export const RUNNERS = {
   // Hub jobs are coding and review work, so Claude runs them on Sonnet (the newest, by its alias) at
   // medium effort, not the Opus orchestrator model a person's sessions use (user decision n-addhs).
-  claude: { cmd: 'claude', args: ({ prompt }) => ['-p', prompt, '--model', 'sonnet', '--effort', 'medium', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(hub:*)', 'Bash(git:*)', 'mcp__agent-hub__*'] },
+  // --add-dir: the job's instructions file is in the hub's runs folder, outside the project.
+  claude: { cmd: 'claude', args: ({ prompt, file }) => ['-p', prompt, '--add-dir', path.dirname(file), '--model', 'sonnet', '--effort', 'medium', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(hub:*)', 'Bash(git:*)', 'mcp__agent-hub__*'] },
   codex: { cmd: 'codex', args: ({ prompt, dir }) => ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', dir, prompt] },
   // No --mode auto: it needs Windows 11 24H2 and falls back to the default mode anyway. Unattended,
   // Antigravity uses the allow rules in its settings (the hub's tools; reading the project folder).
