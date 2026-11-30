@@ -211,7 +211,7 @@ test('phases: forward, skip, back; roles and history logged; review-by-same-AI w
   assert.equal(d.claimedRole, 'developer');
   advance(1);
   await h.setPhase({ taskId: t.id, phase: 'review', agent: 'claude' });
-  await h.claim({ agent: 'claude', project: 'app', taskId: t.id, role: 'reviewer' });
+  await assert.rejects(h.claim({ agent: 'claude', project: 'app', taskId: t.id, role: 'reviewer' }), /a different AI should review it/);
   advance(1);
   r = await h.setPhase({ taskId: t.id, phase: 'dev', agent: 'claude', note: 'review found a bug' });
   assert.match(r.warnings[0], /same AI that developed it \(claude\)/);
@@ -233,8 +233,8 @@ test('phases: forward, skip, back; roles and history logged; review-by-same-AI w
   const task = await h.getTask(t.id);
   assert.equal(task.links.pr, 'https://github.com/x/y/pull/1');
   const ev = await h.taskEvents(t.id);
-  assert.deepEqual(ev.map((e) => e.action), ['created', 'claimed', 'phase', 'claimed', 'phase', 'claimed', 'phase', 'claimed', 'phase', 'link', 'note', 'claimed', 'phase', 'done', 'phase']);
-  assert.deepEqual(ev.filter((e) => e.action === 'claimed').map((e) => `${e.agent}:${e.role}`), ['claude:planner', 'claude:developer', 'claude:reviewer', 'codex:developer', 'grok:deployer'].slice(0, 4).concat(['grok:reviewer']));
+  assert.deepEqual(ev.map((e) => e.action), ['created', 'claimed', 'phase', 'claimed', 'phase', 'phase', 'claimed', 'phase', 'link', 'note', 'claimed', 'phase', 'done', 'phase']);
+  assert.deepEqual(ev.filter((e) => e.action === 'claimed').map((e) => `${e.agent}:${e.role}`), ['claude:planner', 'claude:developer', 'codex:developer', 'grok:reviewer']);
   assert.ok(ev.every((e) => e.at instanceof Date));
   const board = await h.board({ project: 'app' });
   assert.deepEqual(board.dev.map((x) => x.id), [t.id]);
@@ -617,6 +617,33 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   assert.match(out.join('\n'), new RegExp(`Done: ${t4.id}[\\s\\S]*Note: Finished without a review of the dev work \\(--force\\)`));
 });
 
+test('GitHub issue close and reopen bypass the review gate', { skip }, async () => {
+  const { linkProject, syncProject } = await import('../src/sync.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  await h.setGates('app', true);
+  await linkProject(h, 'app', 'me/app');
+  const t = await h.addTask({ title: 'Update the runbook', project: 'app', phase: 'runbook' });
+  await h.claim({ agent: 'claude', taskId: t.id });
+  const held = await h.setPhase({ taskId: t.id, phase: 'deploy', agent: 'claude' });
+  assert.equal(held.waitingReview, true);
+  await syncProject(h, gh, 'app');
+  const issue = (await h.getTask(t.id)).github.issue;
+
+  advance(0.1);
+  gh.personCloses(issue);
+  assert.deepEqual((await syncProject(h, gh, 'app')).closed, [t.id]);
+  const closed = await h.getTask(t.id);
+  assert.deepEqual([closed.phase, closed.status, closed.review], ['done', 'done', null]);
+  assert.equal(closed.reviews?.runbook, undefined);
+
+  advance(0.1);
+  gh.personReopens(issue);
+  assert.deepEqual((await syncProject(h, gh, 'app')).reopened, [t.id]);
+  const reopened = await h.getTask(t.id);
+  assert.deepEqual([reopened.phase, reopened.status, reopened.review], ['runbook', 'todo', null]);
+});
+
 test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its phases', { skip }, async () => {
   const h = hub();
   await h.setGates('shop', true);
@@ -632,6 +659,9 @@ test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its 
   const m = await h.setPhase({ taskId: t.id, phase: 'spec', agent: 'claude', note: 'plan ready' });
   assert.deepEqual([m.waitingReview, m.review.phase], [true, 'planning'], 'planning is reviewed now');
   assert.equal(await h.claim({ agent: 'codex', project: 'shop' }), null, 'the plan review is antigravity\'s');
+  await assert.rejects(h.claim({ agent: 'codex', taskId: t.id }), /antigravity is the configured reviewer/);
+  await assert.rejects(h.review({ taskId: t.id, agent: 'codex', verdict: 'pass' }), /antigravity is the configured reviewer/);
+  await assert.rejects(h.claim({ agent: 'claude', taskId: t.id }), /a different AI should review it/);
   const r = await h.claim({ agent: 'antigravity', project: 'shop' });
   assert.deepEqual([r.id, r.claimedRole], [t.id, 'reviewer']);
   const v = await h.review({ taskId: t.id, agent: 'antigravity', verdict: 'pass' });
@@ -648,6 +678,35 @@ test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its 
   await run(['task', 'reviewers', 'planning=', '--project', 'shop'], ctx);
   assert.deepEqual((await h.getProject('shop')).reviewers, { spec: 'antigravity' });
   assert.equal((await h.getProject('shop')).gates, true, 'other project settings stay');
+});
+
+test('reviews: explicit claims and verdicts accept eligible fallback reviewers', { skip }, async () => {
+  const h = hub();
+  await h.setReviewers('shop', { dev: 'antigravity' });
+  const openReview = async (author) => {
+    const t = await h.addTask({ title: 'Build search', project: 'shop', phase: 'dev' });
+    return h.setPhase({ taskId: t.id, phase: 'review', agent: author });
+  };
+
+  const byChosen = await openReview('antigravity');
+  const r = await h.claim({ agent: 'codex', taskId: byChosen.id });
+  assert.deepEqual([r.claimedRole, r.workedBy.dev], ['reviewer', 'antigravity']);
+  await h.review({ taskId: byChosen.id, agent: 'codex', verdict: 'pass' });
+
+  const out = await openReview('claude');
+  await h.claim({ agent: 'antigravity', taskId: out.id });
+  await h.setOut({ agent: 'antigravity' });
+  await assert.rejects(h.claim({ agent: 'claude', taskId: out.id }), /a different AI should review it/);
+  assert.equal((await h.claim({ agent: 'codex', taskId: out.id })).tookOverFrom, 'antigravity');
+  await h.review({ taskId: out.id, agent: 'codex', verdict: 'pass' });
+
+  await h.setReviewers('shop', { dev: 'grok' });
+  const leased = await openReview('claude');
+  await h.takeRun(leased.id, { agent: 'codex', kind: 'review', computer: os.hostname() });
+  await assert.rejects(h.review({ taskId: leased.id, agent: 'claude', verdict: 'pass' }), /a different AI should review it/);
+  await assert.rejects(h.review({ taskId: leased.id, agent: 'muse', verdict: 'pass' }), /grok is the configured reviewer/);
+  assert.equal((await h.claim({ agent: 'codex', taskId: leased.id })).claimedRole, 'reviewer');
+  await h.review({ taskId: leased.id, agent: 'codex', verdict: 'pass' });
 });
 
 test('dispatch: one job per task even when two dispatches race; dead jobs are reaped; leases block other claims', { skip }, async () => {

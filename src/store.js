@@ -33,6 +33,16 @@ export function reviewedPhase(phase) {
   return phase === 'review' ? 'dev' : phase;
 }
 
+export function reviewWork(task) {
+  const work = task.review?.phase || reviewedPhase(phaseOf(task));
+  return { work, author: task.review?.author || task.workedBy?.[work] || null };
+}
+
+export function preferredReviewer({ work, author }, reviewers, out) {
+  const chosen = reviewers?.[work];
+  return chosen && chosen !== author && !out.has(chosen) ? chosen : null;
+}
+
 /**
  * The phase whose review is missing if the task moves to `to`, or null if the move is fine.
  * Going back, cancelling, or moving dev -> review never needs a review first.
@@ -439,6 +449,7 @@ export class Hub {
     if (verdict !== 'pass' && !note) throw new HubError(`Say what must change: --note "..." (the author sees it when it picks the task up).`);
     if (then) then = checkPhase(then);
     const now = this.now();
+    const out = await this.outAgents(now);
     const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
     const r = await this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
@@ -447,17 +458,15 @@ export class Hub {
       const phase = phaseOf(task);
       if (CLOSED_PHASES.includes(phase)) throw new HubError(`Task ${task.id} is already ${phase}.`);
       const pending = task.review || null;
-      const work = pending?.phase || reviewedPhase(phase);
-      const author = pending?.author || task.workedBy?.[work] || null;
+      const { work, author } = reviewWork(task);
+      const reviewers = await this.reviewerMap(tx, task.project);
+      const restriction = this.reviewRestriction(task, agent, reviewers, out, now);
       const warnings = [];
+      if (restriction && !force) throw new HubError(`${restriction}\nIf no other AI is available, add --force.`);
       if (author === agent) {
-        if (!force) {
-          throw new HubError(
-            `${agent} did the ${work} work on ${task.id}, so a different AI should review it (it catches more).\n` +
-              'If no other AI is available, add --force.'
-          );
-        }
         warnings.push(`${agent} reviewed its own ${work} work (--force).`);
+      } else if (restriction) {
+        warnings.push(`${restriction} ${agent} recorded the verdict with --force.`);
       }
       const entry = { verdict, by: agent, at: now, note, author };
       const lastReview = { ...entry, phase: work };
@@ -589,41 +598,42 @@ export class Hub {
     return tasks.slice(0, limit);
   }
 
+  reviewRestriction(task, agent, reviewers, out, now) {
+    const info = reviewWork(task);
+    if (info.author === agent) {
+      return `${agent} did the ${info.work} work on ${task.id}, so a different AI should review it.`;
+    }
+    const chosen = preferredReviewer(info, reviewers[task.project], out);
+    if (!chosen || chosen === agent) return null;
+    // Dispatch can assign a fallback when the chosen reviewer cannot run on this computer.
+    const run = task.run;
+    if (run?.kind === 'review' && run.agent === agent && this.liveRun(run, now)) return null;
+    return `${chosen} is the configured reviewer for the ${info.work} work on ${task.id}.`;
+  }
+
   /** Picks what `agent` should work on next from a list of open tasks. */
-  pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}) {
+  pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}, role = null) {
+    const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review' || role === 'reviewer';
     // Not offered: a task another AI's job was started on (run lease), or one waiting on the user.
     const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
-      .filter((t) => !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)));
-    // Reviewing your own work doesn't count, so it's never offered to its author (by any route below).
-    const ownWork = (t) => (t.review && t.review.author === agent) || (phaseOf(t) === 'review' && !t.review && t.workedBy?.dev === agent);
-    const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent && !ownWork(t)).sort(compareTasks);
+      .filter((t) => !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)))
+      .filter((t) => !needsReviewer(t) || !this.reviewRestriction(t, agent, reviewers, out, now));
+    const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
-    // A review is for any other AI, even on a job that was sent to one particular AI...
-    const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review';
-    // ...unless the project chose who reviews that phase (and that AI didn't do the work and isn't out of usage).
-    const chosenReviewer = (t) => {
-      const work = t.review ? t.review.phase : 'dev';
-      const author = t.review ? t.review.author : t.workedBy?.dev;
-      const who = reviewers[t.project]?.[work];
-      return who && who !== author && !out.has(who) ? who : null;
-    };
     // Whose work it is: the AI a review sent it back to, else the AI the job was sent to.
     const workerOf = (t) => t.returnedTo || t.assignee || null;
     // Work for a particular AI is only for it (unless it's out of usage).
     const forOthers = (t) => {
-      if (needsReviewer(t)) {
-        const who = chosenReviewer(t);
-        return Boolean(who && who !== agent);
-      }
+      if (needsReviewer(t)) return false;
       const who = workerOf(t);
       return Boolean(who && who !== agent && !out.has(who));
     };
     const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !needsReviewer(t) && workerOf(t) === agent).sort(compareTasks);
     if (assigned.length) return assigned[0];
     // Work left claimed by an AI that ran out of usage comes first: that's what "continue" means.
-    const stranded = inScope.filter((t) => t.status === 'claimed' && t.claimedBy !== agent && out.has(t.claimedBy) && !ownWork(t) && !forOthers(t)).sort(compareTasks);
+    const stranded = inScope.filter((t) => t.status === 'claimed' && t.claimedBy !== agent && out.has(t.claimedBy) && !forOthers(t)).sort(compareTasks);
     if (stranded.length) return stranded[0];
-    const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !ownWork(t) && !forOthers(t)).sort((a, b) => {
+    const available = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !forOthers(t)).sort((a, b) => {
       const ra = a.returnedTo === agent ? 0 : 1;
       const rb = b.returnedTo === agent ? 0 : 1;
       return ra - rb || compareTasks(a, b);
@@ -649,6 +659,11 @@ export class Hub {
         if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
         task = fromDoc(snap);
         if (task.status === 'done') throw new HubError(`Task ${task.id} is already done.`);
+        if (task.review || phaseOf(task) === 'review' || role === 'reviewer') {
+          const reviewers = await this.reviewerMap(tx, task.project);
+          const restriction = this.reviewRestriction(task, agent, reviewers, out, now);
+          if (restriction) throw new HubError(restriction);
+        }
         if (task.run && task.run.agent !== agent && this.liveRun(task.run, now) && !force) {
           throw new HubError(`The hub started ${task.run.agent} on ${task.id} (${task.run.kind || 'work'}) and it's still running. Pick another task, or add --force if you're sure it has stopped.`);
         }
@@ -661,7 +676,7 @@ export class Hub {
       } else {
         const snap = await tx.get(this.col('tasks').where('status', 'in', OPEN));
         const reviewers = await this.reviewerMap(tx, project);
-        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out, reviewers);
+        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out, reviewers, role);
         if (!task) return null;
         ref = this.col('tasks').doc(task.id);
       }
@@ -669,7 +684,7 @@ export class Hub {
       const tookOverFrom = task.status === 'claimed' && task.claimedBy !== agent ? task.claimedBy : null;
       const fromOut = tookOverFrom && out.has(tookOverFrom);
       const phase = phaseOf(task);
-      const reviewing = Boolean(task.review);
+      const reviewing = Boolean(task.review) || (role === 'reviewer' && phase !== 'review');
       const asRole = role || (resumed && task.claimedRole) || (reviewing ? 'reviewer' : PHASE_ROLES[phase]);
       const update = resumed
         ? { updatedAt: now, claimedRole: asRole }

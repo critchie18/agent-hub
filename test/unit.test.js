@@ -104,7 +104,7 @@ test('gateFor: every phase\'s work needs a review, except going back, cancelling
 test('pickNext: a phase with a chosen reviewer goes only to that AI, unless it did the work or is out', () => {
   const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
   const reviewers = { p: { planning: 'antigravity', spec: 'antigravity' } };
-  const plan = { id: 'pl', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', review: { phase: 'planning', next: 'spec', author: 'claude' } };
+  const plan = { id: 'pl', project: 'p', status: 'todo', assignee: 'codex', priority: 2, createdAt: NOW, phase: 'planning', review: { phase: 'planning', next: 'spec', author: 'claude' } };
   const code = { id: 'dv', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', review: { phase: 'dev', next: 'review', author: 'claude' } };
   assert.equal(hub.pickNext([plan], 'codex', 'p', NOW, new Set(), reviewers), null, 'not for codex');
   assert.equal(hub.pickNext([plan], 'antigravity', 'p', NOW, new Set(), reviewers).id, 'pl');
@@ -113,6 +113,12 @@ test('pickNext: a phase with a chosen reviewer goes only to that AI, unless it d
   const byAgy = { ...plan, review: { ...plan.review, author: 'antigravity' } };
   assert.equal(hub.pickNext([byAgy], 'codex', 'p', NOW, new Set(), reviewers).id, 'pl', 'antigravity wrote the plan');
   assert.equal(hub.pickNext([byAgy], 'antigravity', 'p', NOW, new Set(), reviewers), null);
+
+  const held = { ...plan, status: 'claimed', claimedAt: NOW, claimedBy: 'antigravity' };
+  const out = new Set(['antigravity']);
+  assert.equal(hub.pickNext([held], 'claude', 'p', NOW, out, reviewers), null, 'the author cannot take over');
+  assert.equal(hub.pickNext([held], 'codex', 'p', NOW, out, reviewers).id, 'pl', 'a different AI can take over');
+  assert.equal(hub.pickNext([{ ...held, claimedBy: 'codex' }], 'codex', 'p', NOW, new Set(), reviewers), null, 'a legacy claim cannot override the configured reviewer');
 });
 
 test('pickNext: a review on a job sent to one AI goes to the other AIs, never to its author', () => {

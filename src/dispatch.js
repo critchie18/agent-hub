@@ -1,5 +1,5 @@
 import os from 'node:os';
-import { phaseOf, compareTasks, LOOP_CAP } from './store.js';
+import { phaseOf, reviewWork, preferredReviewer, compareTasks, LOOP_CAP } from './store.js';
 import { canRun as canRunHere, startJob } from './delegate.js';
 import { readConfig } from './config.js';
 import { isLive, pidAlive } from './runs.js';
@@ -43,13 +43,12 @@ export function nextJob(tasks, c) {
     if (skipReason(t, c)) continue;
     const ph = phaseOf(t);
     if (t.review || ph === 'review') {
-      const work = t.review ? t.review.phase : 'dev';
-      const author = t.review ? t.review.author : t.workedBy?.dev;
-      const ok = (a) => usable(a, t) && a !== author;
-      const chosen = c.reviewers?.[t.project]?.[work];
+      const info = reviewWork(t);
+      const ok = (a) => usable(a, t) && a !== info.author;
+      const chosen = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       // The chosen reviewer gets it; if it's busy, the review waits for it. Only if it can't do it
       // at all (out, not on this computer, did the work, or just failed) does another AI.
-      if (chosen && chosen !== author && !c.out.has(chosen) && c.canRun(chosen) && chosen !== t.runFailures?.lastAgent) {
+      if (chosen && c.canRun(chosen) && chosen !== t.runFailures?.lastAgent) {
         if (ok(chosen)) return { task: t, agent: chosen, kind: 'review' };
         continue;
       }
