@@ -1171,12 +1171,13 @@ test('job prompts: reviews only review; phase work names the next phase; the com
   assert.match(r, /do not run hub done, do not edit files, commit or push/);
   const w = phasePrompt({ agent: 'claude', task: { ...task, review: null, returnedTo: 'claude' }, dir: '/w', kind: 'rework' });
   assert.match(w, /in the dev phase[\s\S]*Make exactly these changes: add a test for empty input[\s\S]*hub task phase X-0002 review --agent claude/);
+  assert.match(w, /branch for X-0002[\s\S]*never push directly to main\/master[\s\S]*pull request/);
   assert.doesNotMatch(w, /hub done X-0002/, 'dev work moves on to review, not straight to done');
   assert.match(phasePrompt({ agent: 'codex', task: { id: 'X-3', title: 'Ship', phase: 'deploy' }, dir: '/w' }), /hub deployed X-3[\s\S]*hub done X-3/);
   assert.match(phasePrompt({ agent: 'codex', task: { id: 'X-4', title: 'P', phase: 'planning' }, dir: '/w' }), /hub task phase X-4 spec/);
   assert.match(w, /--type question --task X-0002[\s\S]*never wait for an answer/);
   // hub ask jobs keep their own prompt for their first step.
-  assert.match(promptFor({ agent: 'muse', task: { id: 'X-5', title: 'Page', phase: 'dev', askedBy: 'user' }, dir: '/w' }), /The user asked for this job to be done by you/);
+  assert.match(promptFor({ agent: 'muse', task: { id: 'X-5', title: 'Page', phase: 'dev', askedBy: 'user' }, dir: '/w' }), /The user asked for this job to be done by you[\s\S]*branch for X-5[\s\S]*pull request/);
   assert.match(promptFor({ agent: 'codex', task, dir: '/w', kind: 'review' }), /reviewer of the dev work/);
   // The command line only points at the instructions file.
   const prev = process.env.HUB_HOME;

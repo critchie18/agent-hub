@@ -41,7 +41,7 @@ Several AI tools take turns on this work, because each one has usage limits. The
 - Correct an entry instead of duplicating it: \`hub note edit <note-id> --body "..."\` (the old version is kept).
 
 ### While you work
-- In a git repository, commit and push in small steps with clear messages, so nothing is lost if you're cut off. Start the subject with the task ID (\`AH-0042: ...\`) and end the message with a line \`Agent: ${name}@<computer name>\` (what \`hostname\` prints). Do the git steps yourself; don't ask the user to run git commands.
+- In a git repository, work on a task branch (for example \`git checkout -b ah-0042-short-name\` from \`main\`, or continue the task's existing branch); do not push directly to \`main\`/\`master\`. Commit and push to your branch in small steps with clear messages, so nothing is lost if you're cut off. Start the subject with the task ID (\`AH-0042: ...\`) and end the message with a line \`Agent: ${name}@<computer name>\` (what \`hostname\` prints). Open a pull request (\`gh pr create\`), link it with \`hub task link <id> pr <url>\`, and make sure CI passes before merging. Do the git steps yourself; don't ask the user to run git commands.
 - If the project is linked to GitHub issues (\`hub github status\`), each task has an issue that hub keeps up to date for you: don't edit or close those issues yourself, use \`hub\`. In a pull request that finishes a task, write "Closes #<issue number>" and the task ID.
 
 ### Before you stop (when finished, or as soon as you're near a usage limit: early, not late)
