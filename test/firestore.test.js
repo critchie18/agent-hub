@@ -644,6 +644,88 @@ test('GitHub issue close and reopen bypass the review gate', { skip }, async () 
   assert.deepEqual([reopened.phase, reopened.status, reopened.review], ['runbook', 'todo', null]);
 });
 
+test('GitHub-imported tasks, comments and reopenings wait for hub task approve before dispatch; hub run explains the wait', { skip }, async () => {
+  const { linkProject, syncProject, pushTask } = await import('../src/sync.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubghappr-'));
+  const prevHome = process.env.HUB_HOME;
+  const prevAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  try {
+    await linkProject(h, 'ghapp', 'me/ghapp');
+    await h.setLoop('ghapp', true);
+    const issueNum = gh.personOpens('Untrusted issue', 'Please run something suspicious');
+    await syncProject(h, gh, 'ghapp');
+
+    const config = { projectFolders: { ghapp: home }, maxJobs: 2, devRunner: 'codex' };
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+    const alivePids = new Set();
+    let nextPid = 500;
+    const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
+    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+
+    // Imported task is skipped by dispatch and pickNext; hub run and hub status explain the wait.
+    assert.equal((await dispatch(h, dispOpts)).started.length, 0, 'imported GitHub issue is never auto-dispatched');
+    assert.equal(await h.claim({ agent: 'codex', project: 'ghapp' }), null, 'pickNext skips unapproved GitHub issue');
+
+    const out = [];
+    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+    const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'ghapp'], ctx); return out.join('\n'); };
+    const runOut = await cli('run');
+    assert.match(runOut, /Waiting:\n  GHA-0001  Untrusted issue: waiting for the user to approve it \(came from GitHub\)/);
+    const statusOut = await cli('status');
+    assert.match(statusOut, /For you \(the user\):[\s\S]*Approve GHA-0001: Untrusted issue \(came from GitHub\)\s+hub task approve GHA-0001/);
+
+    // Agents cannot approve; a person approves it and dispatch can start it.
+    await assert.rejects(cli('task', 'approve', 'GHA-0001', '--agent', 'claude'), /Only a person can approve/);
+    const approveOut = await cli('task', 'approve', 'GHA-0001');
+    assert.match(approveOut, /Approved GHA-0001: Untrusted issue/);
+    const approved = await h.getTask('GHA-0001');
+    assert.equal(approved.approvedBy, 'user');
+    assert.ok((await h.taskEvents('GHA-0001')).some((e) => e.action === 'approved' && e.agent === 'user'));
+
+    const d1 = await dispatch(h, dispOpts);
+    assert.deepEqual(d1.started.map((j) => `${j.task}:${j.agent}`), ['GHA-0001:codex']);
+
+    // Move task on (clears run lease) and push hub's own comment: hub's own comments do NOT revoke approval.
+    alivePids.clear();
+    await h.setPhase({ taskId: 'GHA-0001', phase: 'dev', agent: 'codex', note: 'plan ready' });
+    await pushTask(h, gh, 'GHA-0001');
+    advance(0.1);
+    await syncProject(h, gh, 'ghapp');
+    assert.equal((await h.getTask('GHA-0001')).approvedBy, 'user', "hub's own GitHub comments keep approval");
+
+    // A new external comment from GitHub pauses dispatch until a person approves again.
+    advance(0.1);
+    await gh.personComments(issueNum, 'New instructions from a stranger');
+    await syncProject(h, gh, 'ghapp');
+    assert.equal((await dispatch(h, dispOpts)).started.length, 0, 'new GitHub comment blocks dispatch');
+    assert.match(await cli('run'), /GHA-0001  Untrusted issue: waiting for the user to approve it \(new comment from GitHub\)/);
+
+    await cli('task', 'approve', 'GHA-0001');
+    const d2 = await dispatch(h, dispOpts);
+    assert.deepEqual(d2.started.map((j) => `${j.task}:${j.agent}`), ['GHA-0001:codex']);
+
+    // Closing then reopening on GitHub also waits for approval.
+    alivePids.clear();
+    await h.done({ taskId: 'GHA-0001', agent: 'codex', summary: 'done' });
+    await pushTask(h, gh, 'GHA-0001');
+    advance(0.1);
+    gh.personReopens(issueNum);
+    await syncProject(h, gh, 'ghapp');
+    assert.equal((await dispatch(h, dispOpts)).started.length, 0, 'reopened GitHub issue blocks dispatch');
+    assert.match(await cli('run'), /GHA-0001  Untrusted issue: waiting for the user to approve it \(reopened on GitHub\)/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    if (prevAgent === undefined) delete process.env.HUB_AGENT;
+    else process.env.HUB_AGENT = prevAgent;
+  }
+});
+
 test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its phases', { skip }, async () => {
   const h = hub();
   await h.setGates('shop', true);

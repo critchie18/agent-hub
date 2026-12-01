@@ -1129,6 +1129,40 @@ test('nextJob: who is started on what, within the limits', async () => {
   assert.equal(pick([t('low', { priority: 3 }), t('high', { priority: 1 })]), 'high:codex:work');
 });
 
+test('GitHub approval: unapproved GitHub tasks, comments and reopenings are skipped until a person approves them', async () => {
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const { toolList } = await import('../src/mcp.js');
+  const base = {
+    out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']), canRun: () => true, running: [],
+    maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+  };
+  const ghTask = { id: 'P-0001', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', createdBy: 'github', workedBy: {} };
+  assert.equal(skipReason(ghTask, base), 'waiting for the user to approve it (came from GitHub)');
+  assert.equal(nextJob([ghTask], base), null);
+  assert.equal(skipReason({ ...ghTask, approvedBy: 'user' }, base), null);
+  assert.equal(nextJob([{ ...ghTask, approvedBy: 'user' }], base).agent, 'codex');
+
+  // External comment or reopening on GitHub requires re-approval, even for locally-created tasks.
+  const commented = { id: 'P-0002', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', createdBy: 'user', githubNeedsApproval: 'comment', workedBy: {} };
+  assert.equal(skipReason(commented, base), 'waiting for the user to approve it (new comment from GitHub)');
+  assert.equal(nextJob([commented], base), null);
+  const reopened = { ...commented, githubNeedsApproval: 'reopened' };
+  assert.equal(skipReason(reopened, base), 'waiting for the user to approve it (reopened on GitHub)');
+  assert.equal(nextJob([reopened], base), null);
+
+  // pickNext also leaves unapproved GitHub tasks alone until approved.
+  const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
+  assert.equal(hub.pickNext([ghTask, commented], 'claude', 'p'), null);
+  assert.equal(hub.pickNext([{ ...ghTask, approvedBy: 'user' }], 'claude', 'p').id, 'P-0001');
+
+  // Only a person can run hub task approve (not --agent, HUB_AGENT, or MCP).
+  const ctx = { getHub: () => assert.fail('should reject before touching db'), print: () => {} };
+  await assert.rejects(run(['task', 'approve', 'P-0001', '--agent', 'claude'], ctx), /Only a person can approve/);
+  await assert.rejects(run(['task', 'approve', 'P-0001'], { ...ctx, viaMcp: true }), /Only a person can approve/);
+  await withEnv({ HUB_AGENT: 'codex' }, () => assert.rejects(run(['task', 'approve', 'P-0001'], ctx), /Only a person can approve/));
+  assert.ok(!toolList().some((x) => /approve/.test(x.name)), 'no MCP tool to approve tasks');
+});
+
 test('dispatch does nothing on the online hub, or when switched off', async () => {
   const { dispatch } = await import('../src/dispatch.js');
   const hub = { now: () => NOW, openTasks: () => { throw new Error('should not be called'); } };

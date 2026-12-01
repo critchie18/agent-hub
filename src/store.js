@@ -144,13 +144,26 @@ export function tokenize(text) {
 export function fromDoc(doc) {
   const d = doc.data();
   const out = { id: doc.id, ...d };
-  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'lastSeen', 'at', 'editedAt']) {
+  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'lastSeen', 'at', 'editedAt', 'approvedAt']) {
     if (k in out) out[k] = toDate(out[k]);
   }
   if (out.lastHandoff) out.lastHandoff = { ...out.lastHandoff, at: toDate(out.lastHandoff.at) };
   if (out.run) out.run = { ...out.run, startedAt: toDate(out.run.startedAt) };
   if (out.runFailures) out.runFailures = { ...out.runFailures, at: toDate(out.runFailures.at) };
   return out;
+}
+
+/** Why a task needs a person's approval before the hub works on it, or null. */
+export function approvalReason(task) {
+  if (task.githubNeedsApproval === 'comment') return 'new comment from GitHub';
+  if (task.githubNeedsApproval === 'reopened') return 'reopened on GitHub';
+  if (task.githubNeedsApproval || (task.createdBy === 'github' && !task.approvedBy)) return 'came from GitHub';
+  return null;
+}
+
+/** True when a task has unapproved content from GitHub and must wait for a person. */
+export function needsApproval(task) {
+  return Boolean(approvalReason(task));
 }
 
 /** Fields that end a run lease and its failure count: any step that moves a task on clears them (AH-0013). */
@@ -618,12 +631,32 @@ export class Hub {
     return `${chosen} is the configured reviewer for the ${info.work} work on ${task.id}.`;
   }
 
+  /** A person approves a task (e.g. one imported from GitHub) so the hub can work on it. */
+  async approveTask({ taskId, by = 'user', note = '' }) {
+    by = normalizeName(by, 'name');
+    note = String(note || '').trim();
+    const now = this.now();
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      const phase = phaseOf(task);
+      if (CLOSED_PHASES.includes(phase)) throw new HubError(`Task ${task.id} is already ${phase}.`);
+      const alreadyApproved = !approvalReason(task);
+      const update = { approvedBy: by, approvedAt: now, githubNeedsApproval: null, updatedAt: now };
+      tx.update(ref, update);
+      this.logEvent(ref, { agent: by, role: 'person', action: 'approved', note }, tx);
+      return { ...task, ...update, alreadyApproved };
+    });
+  }
+
   /** Picks what `agent` should work on next from a list of open tasks. */
   pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}, role = null) {
     const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review' || role === 'reviewer';
-    // Not offered: a task another AI's job was started on (run lease), or one waiting on the user.
+    // Not offered: an unapproved task from GitHub, a task another AI's job was started on (run lease), or one waiting on the user.
     const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
-      .filter((t) => !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)))
+      .filter((t) => !needsApproval(t) && !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)))
       .filter((t) => !needsReviewer(t) || !this.reviewRestriction(t, agent, reviewers, out, now));
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
