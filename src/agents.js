@@ -243,7 +243,7 @@ The knowledge base has an entry for each AI tool: how it's installed and signed 
 - When your phase's work is done: \`hub_task_phase\` to the next phase, with a note. Tasks can skip phases or go back.
 - Every phase's work (planning, spec, design, dev, runbook, deploy) is reviewed by a different AI: \`hub_task_review\` with pass, changes (pass once these changes are made) or fail (redo, then review again). You can't review your own work.
 - Finished: \`hub_done\` with a summary. After a deploy that you checked is working: \`hub_deployed\`.
-- The hub runs the loop itself: after each change it starts the next AI on the next step (a review, rework, the next phase). \`hub_run\` starts it now and says why tasks are waiting.
+- Automated loop (opt-in per project with \`hub loop on\`; off by default): when on, after each change the hub starts the next AI on the next step (a review, rework, the next phase). \`hub_run\` starts it now and says why tasks are waiting.
 - Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys are approved), legal and privacy. Record each with \`hub_note\` (type question, linked to the task) and carry on; never wait for an answer. Everything else you decide, and the reviewer checks it.
 
 ## Stopping (when done, or as soon as you're near a usage limit: early, not late)

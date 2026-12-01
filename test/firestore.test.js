@@ -724,6 +724,8 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
     const spawnFn = (f, a) => { spawned.push(a.join(' ')); const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
     const opts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
     const t = await h.addTask({ title: 'Build search', project: 'loop', phase: 'dev', priority: 1 });
+    assert.equal((await dispatch(h, opts)).started.length, 0, 'a project without loop on is never dispatched');
+    await h.setLoop('loop', true);
 
     const [a, b] = await Promise.all([dispatch(h, opts), dispatch(h, opts)]);
     const starts = [...a.started, ...b.started].filter((j) => j.task === t.id);
@@ -762,6 +764,56 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
     const rv = await dispatch(h, opts);
     assert.deepEqual(rv.started.map((j) => `${j.agent}:${j.kind}`), ['codex:review']);
     assert.match(spawned.at(-1), /Read your instructions in this file/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+  }
+});
+
+test('automated loop is opt-in per project: hub loop on|off, hub run explains how to turn it on', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubloop-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const dirA = path.join(home, 'optin');
+    const dirB = path.join(home, 'quiet');
+    fs.mkdirSync(dirA);
+    fs.mkdirSync(dirB);
+    const config = { projectFolders: { optin: dirA, quiet: dirB }, maxJobs: 2, devRunner: 'codex' };
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+    const alivePids = new Set();
+    let nextPid = 700;
+    const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
+    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+
+    const tA = await h.addTask({ title: 'Opt-in work', project: 'optin', phase: 'dev', priority: 1 });
+    const tB = await h.addTask({ title: 'Quiet work', project: 'quiet', phase: 'dev', priority: 1 });
+    assert.equal((await dispatch(h, dispOpts)).started.length, 0, 'neither project has the loop on');
+
+    const out = [];
+    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: dirA, now, dispatch: false };
+    const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
+    assert.match(await cli('loop', '--project', 'optin'), /Automated loop for "optin" is OFF/);
+    const runOff = await cli('run', '--project', 'optin');
+    assert.match(runOff, /The automated loop is off for "optin"\. Turn it on: {2}hub loop on/);
+    assert.match(runOff, new RegExp(`${tA.id}  Opt-in work: the automated loop is off for project "optin" \\(turn it on: hub loop on\\)`));
+    await assert.rejects(cli('loop', 'maybe', '--project', 'optin'), /Unknown: hub loop maybe/);
+
+    // Turning the loop on for optin dispatches only optin; quiet stays untouched.
+    assert.match(await cli('loop', 'on', '--project', 'optin'), /Automated loop ON for "optin"/);
+    assert.equal((await h.getProject('optin')).loop, true);
+    assert.match(await cli('loop', '--project', 'optin'), /Automated loop for "optin" is ON/);
+    const d1 = await dispatch(h, dispOpts);
+    assert.deepEqual(d1.started.map((j) => `${j.task}:${j.agent}`), [`${tA.id}:codex`]);
+    assert.equal((await h.getTask(tB.id)).run, undefined, 'project without loop on is never dispatched');
+
+    // Turning it back off stops new dispatches for optin.
+    assert.match(await cli('loop', 'off', '--project', 'optin'), /Automated loop OFF for "optin"/);
+    assert.equal((await h.getProject('optin')).loop, false);
+    await h.addTask({ title: 'Later work', project: 'optin', phase: 'dev', priority: 1 });
+    assert.equal((await dispatch(h, dispOpts)).started.length, 0);
   } finally {
     if (prevHome === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = prevHome;

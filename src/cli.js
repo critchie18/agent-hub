@@ -67,7 +67,8 @@ Reviews (a different AI checks every phase's work before the task moves on: plan
   hub task reviewers [phase=agent ...]         who reviews a phase's work, e.g. planning=antigravity spec=antigravity
                                                (others: any other AI; phase= clears it)
 
-The automated loop (after each change, the hub starts the next AI job: a review, rework, the next phase):
+The automated loop (opt-in per project; when on, after each change the hub starts the next AI job):
+  hub loop on|off                              turn the automated loop on or off for this project (off by default)
   hub run [--all]                              start the next jobs now, and see why other tasks are waiting
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
@@ -486,7 +487,7 @@ export async function forYou(hub, project, now, { person = false, read = readCon
 /** Commands after which the hub starts the next AI job (AH-0013): anything that changes a task or who can work. */
 const DISPATCH_AFTER = {
   add: true, ask: true, done: true, claim: true, start: true, handoff: true, release: true, out: true, back: true,
-  task: ['new', 'phase', 'review'], note: ['answer', 'edit'], github: ['sync'], hook: ['stop-failure'],
+  loop: ['on'], task: ['new', 'phase', 'review'], note: ['answer', 'edit'], github: ['sync'], hook: ['stop-failure'],
 };
 
 /**
@@ -496,8 +497,9 @@ const DISPATCH_AFTER = {
  * @param {{ getHub: () => Hub, print?: (s: string) => void, cwd?: string, now?: () => Date, dispatch?: boolean }} ctx
  */
 export async function run(argv, ctx) {
-  const result = await runCommand(argv, ctx);
-  if (ctx.dispatch) await afterCommand(argv, ctx);
+  const state = {};
+  const result = await runCommand(argv, ctx, state);
+  if (ctx.dispatch) await afterCommand(argv, ctx, state);
   return result;
 }
 
@@ -513,7 +515,7 @@ export function rememberFolder(values, cwd, { env = process.env, read = readConf
   return project;
 }
 
-async function afterCommand(argv, ctx) {
+async function afterCommand(argv, ctx, state = {}) {
   let values;
   let positionals;
   try {
@@ -529,7 +531,7 @@ async function afterCommand(argv, ctx) {
   }
   const when = DISPATCH_AFTER[cmd];
   if (!when || (Array.isArray(when) && !when.includes(sub)) || (cmd === 'ask' && values['no-run'])) return;
-  const { started, notes } = await dispatch(ctx.getHub(), { now: (ctx.now || (() => new Date()))() });
+  const { started, notes } = await dispatch(ctx.getHub(), { now: (ctx.now || (() => new Date()))(), allowTask: state.allowTask || null });
   if (values.json || cmd === 'hook') return; // keep machine-readable output clean
   const print = ctx.print || ((s) => console.log(s));
   const lines = [
@@ -540,7 +542,7 @@ async function afterCommand(argv, ctx) {
 }
 
 /** Runs one hub command (without the after-command steps). */
-async function runCommand(argv, ctx) {
+async function runCommand(argv, ctx, state = {}) {
   const print = ctx.print || ((s) => console.log(s));
   const cwd = ctx.cwd || process.cwd();
   let parsed;
@@ -876,11 +878,36 @@ async function runCommand(argv, ctx) {
       return emit({ ...s, forYou: you.data }, [fmtStatus(s, now), ...(you.lines.length ? ['', ...you.lines] : [])].join('\n'));
     }
 
+    case 'loop': {
+      const p = project();
+      const want = (args[0] || '').toLowerCase();
+      if (!want || want === 'status') {
+        const pr = await hub().getProject(p);
+        const on = Boolean(pr?.loop);
+        const paused = Boolean((readConfig() || {}).paused);
+        return emit({ project: p, loop: on, paused },
+          `Automated loop for "${p}" is ${on ? 'ON: after each change, the hub starts the next AI job (review, rework, next phase)' : 'OFF: the hub does not start background AI jobs for this project'}.` +
+          (on && paused ? '\nNote: the loop is paused on this computer (restart with  hub resume).' : '') +
+          '\nChange:  hub loop on|off');
+      }
+      if (!['on', 'off'].includes(want)) throw new HubError(`Unknown: hub loop ${args[0]}. Use: hub loop on|off`);
+      const on = await hub().setLoop(p, want === 'on');
+      const paused = Boolean((readConfig() || {}).paused);
+      return emit({ project: p, loop: on }, on
+        ? `Automated loop ON for "${p}": after each change, the hub starts the next AI job.${paused ? '\nNote: the loop is paused on this computer (restart with  hub resume).' : ''}`
+        : `Automated loop OFF for "${p}": no new automated jobs will start for this project (running jobs finish).`);
+    }
+
     case 'run': {
       // Start the next AI jobs now, and say why the others are waiting.
       const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await dispatch(hub(), { now });
       if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
-      const queue = await explainQueue(hub(), { project: values.all ? null : project(), now });
+      const p = values.all ? null : project();
+      if (p) {
+        const pr = await hub().getProject(p);
+        if (!pr?.loop) r.notes.push(`The automated loop is off for "${p}". Turn it on:  hub loop on`);
+      }
+      const queue = await explainQueue(hub(), { project: p, now });
       const lines = [
         ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}); log: ${j.log}`) : ['Nothing new to start.']),
         ...r.notes.map((n) => `Note: ${n}`),
@@ -920,6 +947,7 @@ async function runCommand(argv, ctx) {
         title: job, details: values.details, project: project(), priority: values.priority ?? 2,
         agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from,
       });
+      if (!values['no-run']) state.allowTask = t.id;
       const lines = [`${t.id} is for ${target}: ${job}`];
       // The job is started by the hub's dispatch step right after this command, with the same
       // limits as every other job (one per AI, two at once, one writer per folder).
