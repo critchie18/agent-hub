@@ -1519,7 +1519,10 @@ test('usage: on Windows a hanging .cmd launcher (run through cmd.exe) and what i
   const { runCommandOut } = await import('../src/usage.js');
   const dir = tmp('usage-win-');
   const mark = path.join(dir, 'left.txt');
-  fs.writeFileSync(path.join(dir, 'agy.cmd'), `@echo off\r\nping -n 4 127.0.0.1 >nul\r\necho x > "${mark}"\r\n`);
+  // the command cmd.exe runs (a child of the launcher) writes the marker itself, after 3 s
+  const child = path.join(dir, 'child.js');
+  fs.writeFileSync(child, `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(mark)}, 'x'), 3000);`);
+  fs.writeFileSync(path.join(dir, 'agy.cmd'), `@echo off\r\n"${process.execPath}" "${child}"\r\n`);
   await withPath(dir, async () => {
     const t0 = Date.now();
     const r = await runCommandOut('agy', ['usage', '--json'], { timeout: 500 });
