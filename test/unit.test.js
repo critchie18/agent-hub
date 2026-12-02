@@ -1335,6 +1335,7 @@ test('usage: Muse allowance (milliseconds, as observed from Muse Code 1.4.25), a
   const none = parseMuse({ allowance: null, hint: 'anything the server says', reason: 'server_sent_no_usage', schemaVersion: 1 });
   assert.deepEqual([none.status, none.reason], ['unavailable', 'Muse sent no usage numbers (normal before your first use in a new window)']);
   assert.equal(parseMuse({ allowance: null, hint: 'token sk-secret', reason: 'weird' }).reason, 'Muse sent no usage numbers', 'hints are never passed on');
+  for (const reason of ['constructor', '__proto__', 'toString', 42]) assert.equal(parseMuse({ allowance: null, reason }).reason, 'Muse sent no usage numbers', String(reason));
 });
 
 test('usage: Grok plan usage is best effort: read only if grok gives a usage percentage', () => {
@@ -1466,7 +1467,8 @@ test('usage: a command that hangs, or leaves something holding its output open, 
     assert.equal(r.timedOut, true);
   });
   // a child that exits at once but leaves a background process holding the pipes
-  const dir2 = fakeCommand('muse', `echo '{"allowance":null,"reason":"no_allowance"}'; (sleep 3) & exit 0`);
+  const mark2 = path.join(tmp('usage-mark-'), 'left');
+  const dir2 = fakeCommand('muse', `echo '{"allowance":null,"reason":"no_allowance"}'; (sleep 2; touch "${mark2}") & exit 0`);
   await withPath(dir2, async () => {
     const t0 = Date.now();
     const u = await READERS.muse();
@@ -1475,6 +1477,7 @@ test('usage: a command that hangs, or leaves something holding its output open, 
   });
   await new Promise((r) => setTimeout(r, 2300));
   assert.ok(!fs.existsSync(mark), 'what it started was stopped too');
+  assert.ok(!fs.existsSync(mark2), 'what it left running after it exited was stopped too');
 });
 
 test('usage: codex app-server that exits early, closes stdin, answers garbage or nothing: a fixed reason, no crash', unix, async () => {
@@ -1485,6 +1488,8 @@ test('usage: codex app-server that exits early, closes stdin, answers garbage or
     [`read a; echo '{"id":0,"result":{}}'; read b; read c; echo '{"id":1,"result":null}'; sleep 3`, "Codex couldn't read your rate limits (is it signed in with ChatGPT?)"],
     ['read a; sleep 3', 'Codex took too long to answer'],
   ];
+  const mark = path.join(tmp('usage-mark-'), 'left');
+  cases.push([`(sleep 1; touch "${mark}") & exit 0`, 'Codex stopped before answering']);
   for (const [script, want] of cases) {
     await withPath(fakeCommand('codex', script), async () => {
       const t0 = Date.now();
@@ -1495,16 +1500,32 @@ test('usage: codex app-server that exits early, closes stdin, answers garbage or
       assert.ok(!/SECRET/.test(r.error));
     });
   }
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.ok(!fs.existsSync(mark), 'what codex left running was stopped');
+});
+
+test('usage: stderr written just before a quick exit is still read', unix, async () => {
+  const { runCommandOut } = await import('../src/usage.js');
+  for (let i = 0; i < 20; i++) {
+    await withPath(fakeCommand('agy', `echo 'error: not signed in' >&2; exit 1`), async () => {
+      const r = await runCommandOut('agy', ['usage']);
+      assert.match(r.stderr, /not signed in/);
+      assert.equal(r.code, 1);
+    });
+  }
 });
 
 test('usage: on Windows a hanging .cmd launcher (run through cmd.exe) and what it started are stopped at the deadline', { skip: process.platform !== 'win32' }, async () => {
   const { runCommandOut } = await import('../src/usage.js');
   const dir = tmp('usage-win-');
-  fs.writeFileSync(path.join(dir, 'agy.cmd'), '@echo off\r\nping -n 6 127.0.0.1 >nul\r\necho {}\r\n');
+  const mark = path.join(dir, 'left.txt');
+  fs.writeFileSync(path.join(dir, 'agy.cmd'), `@echo off\r\nping -n 4 127.0.0.1 >nul\r\necho x > "${mark}"\r\n`);
   await withPath(dir, async () => {
     const t0 = Date.now();
     const r = await runCommandOut('agy', ['usage', '--json'], { timeout: 500 });
     assert.ok(Date.now() - t0 < 3000, `settled in ${Date.now() - t0} ms`);
     assert.equal(r.timedOut, true);
   });
+  await new Promise((r) => setTimeout(r, 4500));
+  assert.ok(!fs.existsSync(mark), 'the command under cmd.exe was stopped too');
 });

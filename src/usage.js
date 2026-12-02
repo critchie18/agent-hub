@@ -118,7 +118,8 @@ const MUSE_REASONS = {
 /** Muse Code: `muse usage --json` (schema 1, as observed). */
 export function parseMuse(out) {
   const a = out?.allowance;
-  if (!a) return unavailable(MUSE_REASONS[out?.reason] || 'Muse sent no usage numbers');
+  const known = typeof out?.reason === 'string' && Object.hasOwn(MUSE_REASONS, out.reason);
+  if (!a) return unavailable(known ? MUSE_REASONS[out.reason] : 'Muse sent no usage numbers');
   const windows = [];
   if (a.window && pct(a.window.usedPercent) !== null) windows.push({ name: a.window.windowDurationMins ? windowName(a.window.windowDurationMins) : '5-hour', usedPercent: pct(a.window.usedPercent), resetsAt: date(a.window.resetsAtMs) });
   if (a.weekly && pct(a.weekly.usedPercent) !== null) windows.push({ name: 'weekly', usedPercent: pct(a.weekly.usedPercent), resetsAt: date(a.weekly.resetsAtMs) });
@@ -140,17 +141,26 @@ export function parseGrok(out, now = new Date()) {
   return ok({ windows: [{ name, usedPercent: used, resetsAt: date(period.end ?? cfg.resetsAt ?? cfg.resets_at) }], asOf: now, plan: out?.subscription_tier || out?.subscriptionTier || null });
 }
 
-/** Stops a command and anything it started (a Windows .cmd shim runs the real one under cmd.exe). */
+/**
+ * Stops a command and anything it started. On Linux/macOS it runs in a process group of its own,
+ * so this also stops what it left running after it exited. On Windows (where a .cmd shim runs
+ * the real command under cmd.exe) the tree is stopped with taskkill while the launcher runs.
+ */
 export function killTree(child, platform = process.platform) {
-  if (!child || child.exitCode !== null || child.killed) return;
-  try {
-    if (platform === 'win32') {
+  if (!child || !child.pid) return;
+  if (platform === 'win32') {
+    if (child.exitCode !== null) return;
+    try {
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
-    } else {
-      process.kill(-child.pid, 'SIGKILL'); // its own process group (started detached)
+    } catch {
+      child.kill();
     }
+    return;
+  }
+  try {
+    process.kill(-child.pid, 'SIGKILL');
   } catch {
-    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    // the group is already gone
   }
 }
 
@@ -192,8 +202,13 @@ export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS } = {}) {
     child.stdout.on('data', (d) => out.push(d));
     child.stderr.on('data', (d) => err.push(d));
     child.on('error', () => finish({ code: null }));
-    // 'exit', not 'close': a grandchild holding the pipes mustn't keep us waiting
-    child.on('exit', (code) => setImmediate(() => finish({ code })));
+    // Normally 'close' comes once the output is read to the end. If something the command left
+    // running holds the pipes open, stop waiting shortly after the command itself has exited.
+    child.on('close', (code) => finish({ code }));
+    child.on('exit', (code) => {
+      const grace = setTimeout(() => finish({ code }), 300);
+      grace.unref?.();
+    });
   });
 }
 
@@ -224,7 +239,10 @@ export function codexRateLimits({ timeout = TIMEOUT_MS } = {}) {
     };
     child.stdin.on('error', () => finish({ error: 'Codex stopped before answering' }));
     child.on('error', () => finish({ error: "Codex couldn't be started" }));
-    child.on('exit', () => setImmediate(() => finish({ error: 'Codex stopped before answering' })));
+    child.on('exit', () => {
+      const grace = setTimeout(() => finish({ error: 'Codex stopped before answering' }), 300);
+      grace.unref?.();
+    });
     child.stdout.on('data', (d) => {
       buf += d;
       let i;
