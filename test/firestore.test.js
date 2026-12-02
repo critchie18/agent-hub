@@ -646,10 +646,9 @@ test('GitHub markers: only trusted authors bind a task; the bind waits for appro
   const { taskMarker } = await import('../src/github.js');
   const h = hub();
   const gh = new FakeGitHub(now);
+  gh.canMaintain = async (_repo, login) => login === 'lisa';
   await linkProject(h, 'trustapp', 'me/app');
   const victim = await h.addTask({ title: 'Made online', project: 'trustapp' });
-  const real = await h.addTask({ title: 'Also made online', project: 'trustapp' });
-  const own = await h.addTask({ title: 'Opened by the signed-in user', project: 'trustapp' });
 
   // A stranger guesses a task ID and puts its marker in their issue.
   const evil = gh.personOpens('Hello', taskMarker(victim.id), { login: 'mallory', assoc: 'NONE' });
@@ -660,6 +659,8 @@ test('GitHub markers: only trusted authors bind a task; the bind waits for appro
 
   // A collaborator's issue binds, and the signed-in gh user's issue binds even without an association.
   advance(0.1);
+  const real = await h.addTask({ title: 'Also made online', project: 'trustapp' });
+  const own = await h.addTask({ title: 'Opened by the signed-in user', project: 'trustapp' });
   const good = gh.personOpens('Real', taskMarker(real.id), { assoc: 'COLLABORATOR' });
   const mine = gh.personOpens('Mine', taskMarker(own.id), { login: 'hubuser' });
   await syncProject(h, gh, 'trustapp');
@@ -677,11 +678,20 @@ test('GitHub markers: only trusted authors bind a task; the bind waits for appro
   assert.ok(s1.warnings.some((w) => w.includes(real.id) && w.includes('@mallory')));
   assert.notEqual((await h.getTask(real.id)).phase, 'done');
   advance(0.1);
+  gh.personCloses(good, 'completed', 'hubuser');
+  assert.deepEqual((await syncProject(h, gh, 'trustapp')).closed, []);
+  assert.notEqual((await h.getTask(real.id)).phase, 'done');
+  advance(0.1);
   gh.personCloses(good, 'completed', 'lisa');
   assert.deepEqual((await syncProject(h, gh, 'trustapp')).closed, [real.id]);
 
   advance(0.1);
   gh.personReopens(good, 'mallory');
+  assert.deepEqual((await syncProject(h, gh, 'trustapp')).reopened, []);
+  assert.equal((await h.getTask(real.id)).phase, 'done');
+
+  advance(0.1);
+  gh.personReopens(good, 'hubuser');
   assert.deepEqual((await syncProject(h, gh, 'trustapp')).reopened, []);
   assert.equal((await h.getTask(real.id)).phase, 'done');
 });

@@ -202,13 +202,6 @@ function trustedAuthor(issue, me) {
   return Boolean(me && login && login === me);
 }
 
-/** Can this person's close or reopen be applied to the task? Unknown people can't. */
-async function trustedActor(gh, repo, login, me) {
-  if (!login) return false;
-  if (me && login.toLowerCase() === me) return true;
-  return gh.canMaintain(repo, login);
-}
-
 function issueActions(tasks, issues, repo, importIssues, me = null) {
   const byIssue = new Map(tasks.filter((t) => t.github?.repo === repo && t.github?.issue).map((t) => [t.github.issue, t]));
   const unbound = new Map(tasks.filter((t) => !t.github?.issue).map((t) => [t.id, t]));
@@ -292,7 +285,7 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
       let allowed = true;
       if (wantsClose || wantsReopen) {
         const login = (wantsClose ? issue.closed_by?.login : null) || await gh.lastActor(repo, issue.number, wantsClose ? 'closed' : 'reopened');
-        allowed = await trustedActor(gh, repo, login, me);
+        allowed = Boolean(login) && await gh.canMaintain(repo, login);
         if (!allowed) {
           summary.warnings.push(`${task.id}: issue #${issue.number} was ${wantsClose ? 'closed' : 'reopened'} on GitHub by ${login ? `@${login}` : 'someone unknown'}, who isn't a trusted maintainer, so the task was left as it is`);
         }
