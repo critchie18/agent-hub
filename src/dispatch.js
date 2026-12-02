@@ -127,29 +127,47 @@ export function nextJob(tasks, c) {
  * Starts the next jobs (up to the limit) and returns { started, notes }. Never throws: problems
  * become notes for the command that called it. Does nothing on the online hub.
  */
-export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config = readConfig() || {},
-  canRun = (a) => canRunHere(a, { env }), spawnFn, alive = pidAlive, readUsage = readAllUsage } = {}) {
+export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
+  canRun = (a) => canRunHere(a, { env }), spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage } = {}) {
   const started = [];
   const notes = [];
+  const reaped = [];
   const tried = new Set();
-  if (env.HUB_CLOUD === '1' || env.HUB_NO_DISPATCH === '1') return { started, notes };
-  // Paused by the user (hub pause): no new jobs on this computer until hub resume.
-  if (config.paused) return { started, notes, paused: true };
+  const result = { started, notes, ...(maintenance ? { reaped } : {}) };
+  const read = () => config || readConfig() || {};
+  const disabled = env.HUB_NO_DISPATCH === '1';
+  if (env.HUB_CLOUD === '1' || (disabled && !maintenance)) return result;
+  if (read().paused && !maintenance) return { ...result, paused: true };
+  let unlock;
   try {
-    const folders = config.projectFolders || {};
-    const maxJobs = Number(config.maxJobs) || DEFAULT_MAX_JOBS;
-    const devRunner = config.devRunner || DEFAULT_DEV_RUNNER;
+    unlock = await hub.takeDispatchLock(computer, pidAlive);
+    if (!unlock) {
+      notes.push('Another dispatch is in progress on this computer.');
+      return result;
+    }
     const liveOpts = { computer, alive };
     const live = (run) => hub.liveRun(run, now, liveOpts);
-    const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
-    // Jobs on this computer that ended without moving their task on: failed runs.
+    const shouldReap = (run) => (maintenance || (run.computer || computer) === computer) && !live(run);
     for (const t of await hub.openTasks()) {
-      if (t.run && (t.run.computer || computer) === computer && !live(t.run)) {
-        await hub.runFailed(t.id, t.run, t.run.pid ? 'its process ended' : "it didn't start");
+      if (!t.run || !shouldReap(t.run)) continue;
+      const remote = t.run.computer && t.run.computer !== computer;
+      const reason = remote || alive(t.run.pid) ? 'its run lease expired' : t.run.pid ? 'its process ended' : "it didn't start";
+      if (await hub.runFailed(t.id, t.run, reason, shouldReap)) {
+        reaped.push(t.id);
         notes.push(`${t.run.agent}'s job on ${t.id} ended without moving it on; it will go to another AI.`);
       }
     }
-    const routing = config.routing && typeof config.routing === 'object' ? config.routing : null;
+    const settings = read();
+    if (settings.paused) {
+      result.paused = true;
+      return result;
+    }
+    if (disabled) return result;
+    const folders = settings.projectFolders || {};
+    const maxJobs = Number(settings.maxJobs) || DEFAULT_MAX_JOBS;
+    const devRunner = settings.devRunner || DEFAULT_DEV_RUNNER;
+    const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
+    const routing = settings.routing && typeof settings.routing === 'object' ? settings.routing : null;
     let usage;
     const waiting = new Map();
     for (let round = 0; round < maxJobs + 3 && started.length < maxJobs; round++) {
@@ -178,7 +196,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
         }
       }
       const job = nextJob(candidates, { ...context, usage, waiting });
-      if (!job) break;
+      if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
       const leased = await hub.takeRun(task.id, { agent, kind, computer, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
@@ -189,6 +207,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
         started.push({ task: task.id, agent, kind, reason, log: r.log });
       } catch (e) {
         await hub.runFailed(task.id, leased.run, `couldn't start: ${e.message}`);
+        if (maintenance) result.failed = true;
         notes.push(`Couldn't start ${agent} on ${task.id}: ${e.message}`);
       }
     }
@@ -196,9 +215,17 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       if (!tried.has(id)) notes.push(`${id} is waiting on usage: ${why}`);
     }
   } catch (e) {
+    if (maintenance) result.failed = true;
     notes.push(`The hub couldn't start the next AI job: ${e.message}`);
+  } finally {
+    if (unlock) {
+      try { await unlock(); } catch (e) {
+        if (maintenance) result.failed = true;
+        notes.push(`Couldn't release the dispatch lock: ${e.message}`);
+      }
+    }
   }
-  return { started, notes };
+  return result;
 }
 
 /** Why each open task isn't being started (for hub run). */

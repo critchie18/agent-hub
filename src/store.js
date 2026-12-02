@@ -213,6 +213,23 @@ export class Hub {
     return this.db.collection(COLLECTIONS[name]);
   }
 
+  /** One dispatcher at a time per computer, including interactive commands and daemon ticks. */
+  async takeDispatchLock(computer, alive) {
+    const key = crypto.createHash('sha256').update(computer).digest('hex');
+    const ref = this.col('meta').doc(`dispatch-${key}`);
+    const token = crypto.randomUUID();
+    const acquired = await this.db.runTransaction(async (tx) => {
+      const lock = (await tx.get(ref)).data();
+      if (lock && alive(lock.pid)) return false;
+      tx.set(ref, { pid: process.pid, token });
+      return true;
+    });
+    if (!acquired) return null;
+    return () => this.db.runTransaction(async (tx) => {
+      if ((await tx.get(ref)).data()?.token === token) tx.delete(ref);
+    });
+  }
+
   /** Is this run lease live (see runs.js)? */
   liveRun(run, now = this.now(), opts = {}) {
     return isLive(run, { now: now.getTime(), staleMs: this.staleMs, ...opts });
@@ -246,18 +263,19 @@ export class Hub {
    * A job ended without moving its task on (or couldn't start): one more failed run, the AI that
    * failed is remembered (so the retry goes to another), and a claim it left behind is released.
    */
-  async runFailed(taskId, run, why = '') {
+  async runFailed(taskId, run, why = '', stillFailed = () => true) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
-    await this.db.runTransaction(async (tx) => {
+    return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      if (!snap.exists) return;
+      if (!snap.exists) return false;
       const task = fromDoc(snap);
-      if (!task.run || task.run.agent !== run.agent || toDate(task.run.startedAt)?.getTime() !== toDate(run.startedAt)?.getTime()) return; // a newer lease
+      if (!task.run || !stillFailed(task.run) || task.run.agent !== run.agent || toDate(task.run.startedAt)?.getTime() !== toDate(run.startedAt)?.getTime()) return false; // a newer or now-live lease
       const update = { run: null, runFailures: { count: (task.runFailures?.count || 0) + 1, lastAgent: run.agent, at: now, why: String(why || '') }, updatedAt: now };
       if (task.status === 'claimed' && task.claimedBy === run.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
       this.logEvent(ref, { agent: 'hub', role: null, action: 'note', note: `${run.agent}'s ${run.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}` }, tx);
+      return true;
     });
   }
 

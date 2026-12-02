@@ -1367,6 +1367,7 @@ test('dispatch reads usage for a busy assignment and hub run prints the fallback
     agentOrder: async () => ['claude', 'codex'],
     liveRun: (lease) => Boolean(lease),
     getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
     takeRun: async (id) => tasks.find((item) => item.id === id),
     runStarted: async (id, run) => {
       tasks.find((item) => item.id === id).run = { ...run, agent: 'codex', kind: 'work' };
@@ -1413,6 +1414,7 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
     agentOrder: async () => ['codex'],
     liveRun: () => false,
     getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
     takeRun: async (id, { agent }) => { leased.push([id, agent]); },
   };
   const options = {
@@ -1819,4 +1821,100 @@ test('usage: on Windows, stopping only cmd.exe leaves the child running (the che
   assert.ok(await waitFor(started, 5000), 'child started');
   p.kill(); // the launcher only
   assert.ok(await waitFor(mark, 6000), 'its child survived and wrote the marker');
+});
+
+test('tick syncs linked local projects, continues after an error, and records a dated heartbeat', async (t) => {
+  const { tick, readHeartbeat, formatHeartbeat } = await import('../src/daemon.js');
+  const home = tmp('hub-tick-');
+  const previousHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previousHome;
+  });
+  const calls = [];
+  let current = NOW;
+  const now = () => current;
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+    projectFolders: { linked: home, failing: home, unlinked: home },
+  }));
+  assert.equal(readHeartbeat(now()), null);
+  const hub = { getProject: async (project) => project === 'unlinked' ? {} : { github: { repo: 'owner/repo' } } };
+  const github = {};
+  const result = await tick({
+    getHub: () => hub, getGitHub: () => github, projects: ['linked'], now, interval: 10,
+    sync: async (db, gh, project) => {
+      assert.equal(db, hub);
+      assert.equal(gh, github);
+      calls.push(project);
+      if (project === 'failing') throw new Error('offline');
+      return { warnings: [] };
+    },
+    dispatchJobs: async (db, opts) => {
+      assert.equal(db, hub);
+      assert.equal(opts.maintenance, true);
+      assert.equal(opts.now, NOW);
+      calls.push('dispatch');
+      current = new Date(NOW.getTime() + 1000);
+      return { notes: [], reaped: ['AH-1'], started: [] };
+    },
+  });
+  assert.deepEqual(calls, ['linked', 'failing', 'dispatch']);
+  assert.deepEqual(result.synced, ['linked']);
+  assert.deepEqual(result.reaped, ['AH-1']);
+  assert.deepEqual(result.notes, ['GitHub (failing): offline']);
+  assert.equal(result.heartbeat.at, now().toISOString());
+  assert.equal(readHeartbeat(now()).stale, false);
+  assert.match(formatHeartbeat(readHeartbeat(now())), /last tick had errors/);
+  current = new Date(current.getTime() + 30e3);
+  assert.equal(readHeartbeat(now()).stale, true);
+});
+
+test('tick command writes a heartbeat even when the database is unavailable', async () => {
+  const home = tmp('hub-tick-cli-');
+  const output = [];
+  await withEnv({ HUB_HOME: home }, async () => {
+    await run(['tick', '--no-github', '--json'], {
+      getHub: () => { throw new Error('database offline'); },
+      print: (line) => output.push(line),
+      now: () => NOW,
+      dispatch: false,
+    });
+    const result = JSON.parse(output[0]);
+    assert.deepEqual(result.notes, ['database offline']);
+    assert.deepEqual(result.heartbeat, { at: NOW.toISOString(), interval: 60, ok: false });
+  });
+});
+
+test('daemon starts one local worker, records a heartbeat, and stops', async (t) => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const env = { HUB_HOME: tmp('hub-daemon-'), HUB_CREDENTIALS: '', HUB_CLOUD: '', HUB_NO_DISPATCH: '1' };
+  const command = (...args) => {
+    const result = hubCmd(['daemon', ...args, '--json'], env);
+    assert.equal(result.status, 0, result.stderr || String(result.error || ''));
+    return JSON.parse(result.stdout);
+  };
+  t.after(() => command('stop'));
+
+  const stopped = command('status');
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.heartbeat, null);
+  const worker = command('start', '--interval', '1', '--no-github');
+  assert.equal(worker.running, true);
+  assert.equal(worker.interval, 1);
+  assert.equal(command('start', '--interval', '2').pid, worker.pid);
+
+  const until = async (condition) => {
+    const deadline = Date.now() + 10000;
+    do {
+      const status = command('status');
+      if (condition(status)) return status;
+      await delay(100);
+    } while (Date.now() < deadline);
+    assert.fail('The daemon did not reach the expected state');
+  };
+  const ticking = await until((status) => status.heartbeat);
+  assert.equal(ticking.heartbeat.interval, 1);
+  assert.equal(command('stop').stopping, true);
+  await until((status) => !status.running);
 });
