@@ -2,8 +2,13 @@ name: Tests
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -89,3 +94,16 @@ jobs:
           [ "$code" = 401 ] || { echo "expected 401 without sign-in, got $code"; docker logs hub; exit 1; }
           docker exec hub id -un | grep -qx node   # runs as a normal user, not root
           docker logs hub
+
+  ci:
+    name: CI
+    needs: [test, online-container]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all required jobs succeeded
+        run: |
+          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.online-container.result }}" != "success" ]; then
+            echo "Required jobs did not succeed: test=${{ needs.test.result }}, online-container=${{ needs.online-container.result }}"
+            exit 1
+          fi

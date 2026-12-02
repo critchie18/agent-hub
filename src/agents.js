@@ -25,7 +25,7 @@ You are one of several AI tools that share notes and hand work to each other thr
 - **Picking up work:** if the user says "continue", "pick up where we left off" or similar, run \`hub start --agent <your-name>\` and follow the last handoff. If the user says another AI ran out of usage, first mark it out (\`hub out <its-name>\`), so its unfinished task comes to you.
 - **Projects with their own system:** if a folder's own instructions (its CLAUDE.md, AGENTS.md or similar) name its own knowledge base, task tracker or handoff process, use that for the project's facts, tasks and handoffs, and follow its rules where they differ from these. Use the hub there only for what that system doesn't cover, such as usage limits.
 - **Projects using the hub:** if the folder's AGENTS.md or CLAUDE.md has a "Shared hub" section, follow it fully (claiming tasks, handoffs).
-- **Commits:** put the task ID in the subject (e.g. \`AH-0042: add reset link\`) and end the message with a line \`Agent: <your-name>@<computer name>\` (the computer name is what \`hostname\` prints), so everyone can see which AI made each change.
+- **Branches, commits and PRs:** work on a feature branch (don't push directly to \`main\`/\`master\`), put the task ID in the commit subject (e.g. \`AH-0042: add reset link\`), end the message with a line \`Agent: <your-name>@<computer name>\` (the computer name is what \`hostname\` prints), and open a pull request (\`hub task link <id> pr <url>\`) so CI runs before merge.
 - **Stopping mid-task or near a usage limit:** save your work (commit and push if it's a git repository), then record \`hub handoff --agent <your-name> --summary "what you did" --next "the exact next step"\` so another AI can continue.
 - **PowerShell:** a \`$\` inside double quotes is replaced, so use single quotes for text containing \`$\`.
 - \`hub help\` lists all commands. If \`hub\` isn't installed or can't connect, carry on normally.`;
@@ -231,7 +231,7 @@ If the user says another AI ran out of usage, mark it out first (\`hub_out\` can
 ## While working
 - Search before researching or deciding: \`hub_search\`. Record what others must know with \`hub_note\` (type decision, fact, gotcha, howto, runbook, reference, finding or question; say how sure you are with confidence, and what showed it with evidence). Correct an entry with \`hub_note_edit\` instead of duplicating it.
 - Add progress to the task's history: \`hub_task_note\`. Attach links (spec, pr, runbook): \`hub_task_link\`.
-- Commit and push in small steps. Start the subject with the task ID and end the message with a line \`Agent: <your-name>@<computer name>\`.
+- Work on a task branch (don't push directly to \`main\`/\`master\`). Commit and push in small steps with the task ID in the subject and a trailing line \`Agent: <your-name>@<computer name>\`, then open a pull request and link it with \`hub_task_link\`.
 
 ## Sending a job to another AI
 When the user says "ask muse to create a web page" (or codex, antigravity, grok, claude, grok-bot, chatgpt), call \`hub_ask\` with that AI, the job and \`folder\`. If that AI is installed on this computer it starts right away in the background; tell the user the task ID so they can follow it (\`hub_task_show\`). Otherwise it gets the job first the next time it starts.

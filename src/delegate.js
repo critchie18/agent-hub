@@ -35,7 +35,7 @@ export function jobPrompt({ agent, task, dir }) {
     `Work in this folder: ${dir}`,
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or the hub_claim tool).`,
     '2. Do the job. Check your work.',
-    `3. If this folder is a git repository, commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@<computer name>") and push.`,
+    `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@<computer name>"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. Finish: hub done ${task.id} --agent ${agent} --summary "what you did and where"   (or hub_done).`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
   ].filter(Boolean).join('\n');
@@ -46,7 +46,7 @@ const PHASE_WORK = {
   planning: ['Write the plan: the goal, what changes, what is out of scope, and how it will be tested. Keep it short. Save it in the repository (docs/plans/<task id>-<short name>.md), commit it and link it: hub task link <id> plan <path>.', 'spec'],
   spec: ['Write the spec from the plan: the data, functions, commands and tests, precise enough to build from. Save it (docs/specs/<task id>-<short name>.md), commit it and link it: hub task link <id> spec <path>.', 'dev'],
   design: ['Design what people will see or use (screens, commands, messages), from the spec. Save it in the repository, commit it and link it: hub task link <id> design <path>.', 'dev'],
-  dev: ['Build it from the spec, with tests. Run the tests. Commit and push in small steps.', 'review'],
+  dev: ['Build it from the spec, with tests. Run the tests. Commit and push to the task branch in small steps.', 'review'],
   runbook: ['Write the runbook: how to deploy it, how to check it is working, and how to undo it. Save it (docs/runbooks/), commit it and link it: hub task link <id> runbook <path>.', 'deploy'],
   deploy: ['Deploy it by following the project\'s runbook (its runbook link, or docs/runbooks/deploy.md). Check that CI is green for the commit first. Check that it works once it is live, then record it: hub deployed <id> "what went live".', 'done'],
 };
@@ -79,7 +79,7 @@ export function reviewPrompt({ agent, task, dir }) {
     task.lastReview ? `The last review (${task.lastReview.by}, ${task.lastReview.verdict}): ${task.lastReview.note || '(no note)'}` : '',
     `Work in this folder: ${dir}`,
     `1. Claim it as reviewer: hub claim ${task.id} --agent ${agent} --role reviewer   (or hub_claim).`,
-    `2. Read the ${work} work: its linked documents, the commits for ${task.id} (git log --grep ${task.id}) and their tests. Check that it is complete, correct and safe.`,
+    `2. Read the ${work} work: its linked documents or pull request, the commits for ${task.id} (git log --grep ${task.id}), CI checks and tests. Check that it is complete, correct and safe.`,
     `3. Record your verdict on ${task.id}: hub task review ${task.id} pass --agent ${agent}, or changes or fail with --note saying exactly what must change.`,
     'Review only: do not run hub done, do not edit files, commit or push.',
     jobRules(agent, task)[0],
@@ -100,7 +100,7 @@ export function phasePrompt({ agent, task, dir, kind = 'work' }) {
     `Work in this folder: ${dir}`,
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or hub_claim).`,
     `2. ${what.replace(/<task id>|<id>/g, task.id)}`,
-    `3. Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@<computer name>", and push.`,
+    `3. Work on a branch for ${task.id} (never push directly to main/master). Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@<computer name>", push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. ${finish}`,
     ...jobRules(agent, task),
   ].filter(Boolean).join('\n');
