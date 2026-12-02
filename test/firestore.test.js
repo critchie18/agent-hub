@@ -401,13 +401,23 @@ class FakeGitHub {
     return (this.comments.get(number) || []).filter((c) => !since || c.updated_at >= since);
   }
   // what a person does on github.com
-  personOpens(title, body = '') {
+  personOpens(title, body = '', { login = 'lisa', assoc } = {}) {
     const number = this.nextIssue++;
-    this.issues.set(number, { number, title, body, labels: [], state: 'open', comments: 0, html_url: `https://github.com/me/app/issues/${number}`, user: { login: 'lisa' }, updated_at: this.stamp() });
+    this.issues.set(number, { number, title, body, labels: [], state: 'open', comments: 0, html_url: `https://github.com/me/app/issues/${number}`, user: { login }, ...(assoc ? { author_association: assoc } : {}), updated_at: this.stamp() });
     return number;
   }
-  personCloses(number, reason = 'completed') { Object.assign(this.issues.get(number), { state: 'closed', state_reason: reason, updated_at: this.stamp() }); }
-  personReopens(number) { Object.assign(this.issues.get(number), { state: 'open', state_reason: 'reopened', updated_at: this.stamp() }); }
+  // who is signed in to gh, who can write to the repository, and who closed or reopened what
+  async me() { return 'hubuser'; }
+  async canMaintain(repo, login) { return ['lisa', 'hubuser'].includes(login); }
+  async lastActor(repo, number, event) { return this.actors?.get(`${number}:${event}`) || null; }
+  personCloses(number, reason = 'completed', by = 'lisa') {
+    (this.actors ||= new Map()).set(`${number}:closed`, by);
+    Object.assign(this.issues.get(number), { state: 'closed', state_reason: reason, updated_at: this.stamp() });
+  }
+  personReopens(number, by = 'lisa') {
+    (this.actors ||= new Map()).set(`${number}:reopened`, by);
+    Object.assign(this.issues.get(number), { state: 'open', state_reason: 'reopened', updated_at: this.stamp() });
+  }
   personComments(number, body) { return this.comment('me/app', number, body, 'lisa'); }
 }
 
@@ -670,6 +680,61 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   assert.match(out.join('\n'), new RegExp(`Done: ${t4.id}[\\s\\S]*Note: Finished without a review of the dev work \\(--force\\)`));
 });
 
+test('GitHub markers: only trusted authors bind a task; the bind waits for approval; only maintainers close or reopen', { skip }, async () => {
+  const { linkProject, syncProject, planLink } = await import('../src/sync.js');
+  const { taskMarker } = await import('../src/github.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  gh.canMaintain = async (_repo, login) => login === 'lisa';
+  await linkProject(h, 'trustapp', 'me/app');
+  const victim = await h.addTask({ title: 'Made online', project: 'trustapp' });
+
+  // A stranger guesses a task ID and puts its marker in their issue.
+  const evil = gh.personOpens('Hello', taskMarker(victim.id), { login: 'mallory', assoc: 'NONE' });
+  const contributor = gh.personOpens('Hi', taskMarker(victim.id), { login: 'carol', assoc: 'CONTRIBUTOR' });
+  assert.deepEqual((await planLink(h, gh, 'trustapp', 'me/app')).bound, []);
+  await syncProject(h, gh, 'trustapp');
+  assert.equal((await h.getTask(victim.id)).github?.issue === evil || (await h.getTask(victim.id)).github?.issue === contributor, false);
+
+  // A collaborator's issue binds, and the signed-in gh user's issue binds even without an association.
+  advance(0.1);
+  const real = await h.addTask({ title: 'Also made online', project: 'trustapp' });
+  const own = await h.addTask({ title: 'Opened by the signed-in user', project: 'trustapp' });
+  const good = gh.personOpens('Real', taskMarker(real.id), { assoc: 'COLLABORATOR' });
+  const mine = gh.personOpens('Mine', taskMarker(own.id), { login: 'hubuser' });
+  await syncProject(h, gh, 'trustapp');
+  const bound = await h.getTask(real.id);
+  assert.equal(bound.github.issue, good);
+  assert.equal(bound.githubNeedsApproval, 'bound');
+  assert.equal(bound.approvedBy ?? null, null);
+  assert.equal((await h.getTask(own.id)).github.issue, mine);
+
+  // A stranger closing a bound issue does not close the task; a maintainer's close does.
+  advance(0.1);
+  gh.personCloses(good, 'completed', 'mallory');
+  const s1 = await syncProject(h, gh, 'trustapp');
+  assert.deepEqual(s1.closed, []);
+  assert.ok(s1.warnings.some((w) => w.includes(real.id) && w.includes('@mallory')));
+  assert.notEqual((await h.getTask(real.id)).phase, 'done');
+  advance(0.1);
+  gh.personCloses(good, 'completed', 'hubuser');
+  assert.deepEqual((await syncProject(h, gh, 'trustapp')).closed, []);
+  assert.notEqual((await h.getTask(real.id)).phase, 'done');
+  advance(0.1);
+  gh.personCloses(good, 'completed', 'lisa');
+  assert.deepEqual((await syncProject(h, gh, 'trustapp')).closed, [real.id]);
+
+  advance(0.1);
+  gh.personReopens(good, 'mallory');
+  assert.deepEqual((await syncProject(h, gh, 'trustapp')).reopened, []);
+  assert.equal((await h.getTask(real.id)).phase, 'done');
+
+  advance(0.1);
+  gh.personReopens(good, 'hubuser');
+  assert.deepEqual((await syncProject(h, gh, 'trustapp')).reopened, []);
+  assert.equal((await h.getTask(real.id)).phase, 'done');
+});
+
 test('GitHub link preview matches marker bindings and imports without changing either service', { skip }, async () => {
   const { pushTask } = await import('../src/sync.js');
   const { taskMarker } = await import('../src/github.js');
@@ -677,7 +742,7 @@ test('GitHub link preview matches marker bindings and imports without changing e
   const gh = new FakeGitHub(now);
   const marked = await h.addTask({ title: 'Existing task', project: 'labelapp' });
   const newIssue = await h.addTask({ title: 'Needs an issue', project: 'labelapp', priority: 0 });
-  const issue = gh.personOpens('Existing issue', taskMarker(marked.id));
+  const issue = gh.personOpens('Existing issue', taskMarker(marked.id), { assoc: 'COLLABORATOR' });
   const imported = gh.personOpens('New issue');
   gh.issues.get(issue).labels = ['bug', 'owner:codex', 'P0', 'phase: spec', 'needs review'];
   gh.issues.get(imported).labels = ['documentation', 'P1'];
