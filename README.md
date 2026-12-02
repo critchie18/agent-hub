@@ -93,6 +93,48 @@ The review plugins use your existing Codex, Grok and Antigravity sign-ins and co
 
 **Prefer to do it by hand?** Steps 2 to 4 below do the same for just what Agent Hub needs.
 
+### A Linux server or cloud VM (no screen)
+
+The Linux installer works on a VM you reach over SSH (Ubuntu 22.04/24.04, Debian 12 and Fedora are tested). Everything happens in the terminal; each sign-in gives you a link or a code to open on another device, such as your phone or PC.
+
+1. **Use a normal user with sudo**, not root (the installer refuses to run as root). On a fresh VM, as root:
+   ```bash
+   adduser hubuser
+   ```
+   ```bash
+   usermod -aG sudo hubuser
+   ```
+   (on Fedora: `usermod -aG wheel hubuser`), then log in as that user: `su - hubuser`.
+2. **Start a `tmux` session** so the install (and later the AIs) keep running if your SSH connection drops: `tmux new -s hub` (reconnect later with `tmux attach -t hub`). Install it first if it's missing: `sudo apt install -y tmux` (or `sudo dnf install -y tmux`).
+3. **Run the installer** (it asks for your password for system packages):
+   ```bash
+   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh)
+   ```
+   Leave out what you don't want on a server, e.g. `... install.sh) --no-muse --no-docker`.
+4. **Google sign-in** (asked during the install). With no screen, `gcloud` prints a command to run on a computer that has a browser and `gcloud` (for example your Windows PC); run it there, sign in with the account that owns the Firebase project, and paste back what it prints. If you don't have such a computer at hand, skip it for now (Ctrl+C at that step) and later run:
+   ```bash
+   gcloud auth application-default login --no-launch-browser
+   ```
+   (open the link it prints on any device, then paste the code back), then:
+   ```bash
+   gcloud auth application-default set-quota-project agent-hub-rsc
+   ```
+   ```bash
+   hub init agent-hub-rsc
+   ```
+5. **GitHub sign-in:** `gh auth login`, choose *Login with a web browser*, open the link on another device and enter the code; then `gh auth setup-git`.
+6. **The AIs' sign-ins**, each with a link or code for another device:
+   - `claude` (open the link it prints)
+   - `codex login --device-auth`
+   - `grok login --device-auth`
+   - `agy` (follow the prompt)
+   - `muse login`
+   - `cf auth login --no-browser`
+7. **Check it:** log out and back in (or `source ~/.bashrc`) so the new commands are found, then `hub doctor`.
+8. **Clone your projects** on the VM (`git clone https://github.com/you/project`), run `hub setup-project` in each, and start an AI there as on any computer (`claude "start"`).
+
+The automated loop can start AI jobs on this VM too. To keep it from doing that, run `hub pause` (and `hub resume` to turn it back on).
+
 ### 2. Install the tools (by hand)
 
 Works on **Windows, Linux and Mac**. You need three programs. To check whether you already have each one, open a terminal (on Windows: PowerShell) and type the command shown:
@@ -211,6 +253,36 @@ Apps that can't run anything on your computer, such as the ChatGPT app and Grok 
 3. Connect the apps:
    - **ChatGPT:** Settings > Apps & Connectors > Advanced settings > Developer mode on, then add a custom connector with the URL `hub online setup` printed (it ends in `/mcp`) and OAuth sign-in. Choose `chatgpt` on the hub's sign-in page. (On ChatGPT Plus, custom connectors may be read-only.)
    - **Grok Bot:** ask it in chat to add a remote MCP server named `agent-hub` with that URL; choose `grok-bot` when it signs in, or give it a fixed token from `hub online token --agent grok-bot`.
+   - **Antigravity** (the app or `agy`, on any computer, including one without hub installed): see below.
+
+#### Antigravity and the online hub
+
+Antigravity takes a remote MCP server with a fixed token. Name it `agent-hub-online`, so it doesn't clash with the `agent-hub` tools that `hub setup-agents` adds on a computer where hub is installed.
+
+1. **Make a token** on the computer where hub is installed (it's shown only once; copy it):
+   ```bash
+   hub online token --agent antigravity
+   ```
+   It starts with `hubs_`. Keep it like a password; `hub online signout` cancels it (and signs every app out).
+2. **Add the server** on the computer where you use Antigravity, either way:
+   - With the `agy` command (replace `YOUR-TOKEN`; your address is in `hub online status`):
+     ```bash
+     agy mcp add --header "Authorization: Bearer YOUR-TOKEN" agent-hub-online https://YOUR-HUB.run.app/mcp
+     ```
+   - Or by hand: open `%USERPROFILE%\.gemini\config\mcp_config.json` on Windows (`~/.gemini/config/mcp_config.json` on Mac and Linux), create it if it isn't there, and add the server inside `mcpServers` (keep any servers already listed):
+     ```json
+     {
+       "mcpServers": {
+         "agent-hub-online": {
+           "serverUrl": "https://YOUR-HUB.run.app/mcp",
+           "headers": { "Authorization": "Bearer YOUR-TOKEN" }
+         }
+       }
+     }
+     ```
+3. **Restart Antigravity** and check: `agy mcp list` (or the MCP panel in the app, `/mcp` in `agy`) shows `agent-hub-online`. Ask it: *"Use agent-hub-online to search for AI agent."*
+
+The app and `agy` share this settings file, so it's set up for both at once.
 
 Later: `hub update all` updates hub on your computer and then the online hub (or `hub online update` for just the online one), `hub online status`, `hub online passcode` (new passcode; signs every app out), `hub online signout`, `hub online off` (removes the service; your data stays). Changes made online reach GitHub issues the next time a computer runs `hub start` or `hub github sync`.
 
