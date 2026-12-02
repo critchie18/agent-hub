@@ -135,7 +135,7 @@ Usage limits:
   hub agents
   hub usage [<name> ...] [--json]              how much of each AI's 5-hour/weekly limit is used and when it
                                                resets (from each AI's own usage command; spends no usage)
-  hub agents order claude grok-bot ...         who takes over when one runs out of usage, in order
+  hub agents order claude grok ...         who takes over when one runs out of usage, in order
 
 Overview and setup:
   hub status                                   everything about this project
@@ -634,7 +634,10 @@ async function runCommand(argv, ctx, state = {}) {
         const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('ETIMEDOUT')), 25000).unref());
         await Promise.race([hub().ping(), timeout]);
       };
-      const checks = await runDoctor({ pingHub, cwd, project: project() });
+      const checks = await runDoctor({
+        pingHub, cwd, project: project(),
+        invalidAgentOrder: async () => (await withTimeout(hub().agentOrder(), 25000)).filter((agent) => !Object.hasOwn(RUNNERS, agent)),
+      });
       return emit(checks, formatDoctor(checks));
     }
 
@@ -925,7 +928,7 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'run': {
       // Start the next AI jobs now, and say why the others are waiting.
-      const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await dispatch(hub(), { now });
+      const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await (ctx.dispatchJob || dispatch)(hub(), { now });
       if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
       const p = values.all ? null : project();
       if (p) {
@@ -934,7 +937,7 @@ async function runCommand(argv, ctx, state = {}) {
       }
       const queue = await explainQueue(hub(), { project: p, now });
       const lines = [
-        ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}); log: ${j.log}`) : ['Nothing new to start.']),
+        ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`) : ['Nothing new to start.']),
         ...r.notes.map((n) => `Note: ${n}`),
       ];
       const waiting = queue.filter((q) => q.why && q.why !== 'closed');
@@ -1558,11 +1561,14 @@ async function runCommand(argv, ctx, state = {}) {
     case 'agents': {
       if (args[0] === 'order') {
         if (args.length > 1) {
-          const order = await hub().setAgentOrder(args.slice(1));
+          const names = args.slice(1).map((agent) => agent.trim().toLowerCase());
+          const invalid = names.filter((agent) => !Object.hasOwn(RUNNERS, agent));
+          if (invalid.length) throw new HubError(`No runner for ${invalid.join(', ')}. Choose from ${Object.keys(RUNNERS).join(', ')}.`);
+          const order = await hub().setAgentOrder(names);
           return emit(order, `When an AI runs out of usage, the next one is the first available in this order: ${order.join(' -> ')}`);
         }
         const order = await hub().agentOrder();
-        return emit(order, order.length ? `Order: ${order.join(' -> ')}` : 'No order set. Set one, e.g.:  hub agents order claude grok-bot codex antigravity muse');
+        return emit(order, order.length ? `Order: ${order.join(' -> ')}` : 'No order set. Set one, e.g.:  hub agents order claude grok codex antigravity muse');
       }
       const [seen, accounts] = await Promise.all([hub().agents(), hub().agentAccounts()]);
       // every AI tool hub knows about, plus any other agent that has checked in
