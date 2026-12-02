@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
@@ -1021,6 +1022,18 @@ async function runCommand(argv, ctx, state = {}) {
         const id = needArg(rest[0], 'hub task approve AH-0042 [deploy]');
         const isDeploy = (rest[1] || '').toLowerCase() === 'deploy';
         const note = values.note ?? rest.slice(isDeploy ? 2 : 1).join(' ');
+        const input = ctx.stdin ?? process.stdin;
+        const output = ctx.stderr ?? process.stderr;
+        if (!input.isTTY || !output.isTTY) throw new HubError('Task approval requires an interactive terminal.');
+        const terminal = createInterface({ input, output });
+        terminal.setPrompt(`Approve ${id}${isDeploy ? ' for deployment' : ' for work'}? Type yes to confirm: `);
+        terminal.prompt();
+        let confirmed = false;
+        for await (const answer of terminal) {
+          confirmed = answer.trim().toLowerCase() === 'yes';
+          break;
+        }
+        if (!confirmed) throw new HubError('Task approval cancelled.');
         const t = await hub().approveTask({ taskId: id, scope: isDeploy ? 'deploy' : null, by: 'user', note });
         if (isDeploy) {
           return emit(t, t.alreadyApproved
