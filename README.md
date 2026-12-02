@@ -329,9 +329,9 @@ One line per AI: how much of each usage window is used (5-hour, weekly...), when
 | OpenAI Codex | `codex app-server`, `account/rateLimits/read` ([docs](https://developers.openai.com/codex/app-server)) |
 | Google Antigravity | `agy usage --json`, agy 1.5.22 or later ([docs](https://antigravity.google/docs/cli/commands/usage/)) |
 | Meta Muse Code | `muse usage --json`, Muse Code 1.4.13 or later ([docs](https://dev.meta.ai/docs/muse-code/subscriptions)). Muse sends nothing before your first use in a new window. |
-| Grok Build | `grok usage --json`. Grok answers it only when it runs through its background service; otherwise use `/usage` inside grok, or grok.com > Settings > Usage ([docs](https://docs.x.ai/grok/faq)). |
+| Grok Build | Best effort: `grok usage --json`, which Grok's guide documents only for its background-service ("daemon") setup. In the usual setup Grok says to use `/usage` inside grok, so hub shows it as not available and points there, or to grok.com > Settings > Usage ([docs](https://docs.x.ai/grok/faq)). |
 
-When an AI's numbers aren't available, the line says why and where to look instead.
+When an AI's numbers aren't available, the line says why and where to look instead. (The reason is a fixed text, never the tool's own error output, which could contain a sign-in token.) The Antigravity and Muse JSON shapes are as seen from agy 1.5.22 and Muse Code 1.4.25.
 
 ### Claude Code hooks
 

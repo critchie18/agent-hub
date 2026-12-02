@@ -15,8 +15,13 @@ import { relTime } from './time.js';
  *   https://developers.openai.com/codex/app-server
  * - Google Antigravity: `agy usage --json` (agy 1.5.22+). https://antigravity.google/docs/cli/commands/usage/
  * - Meta Muse Code: `muse usage --json` (Muse Code 1.4.13+). https://dev.meta.ai/docs/muse-code/subscriptions
- * - Grok Build: `grok usage --json`. It only works when Grok runs through its background service
- *   (the "daemon route"); otherwise Grok says to use /usage inside grok.
+ * - Grok Build: `grok usage --json`, best effort. Grok's guide documents it for the "daemon route"
+ *   only (through Grok's background service); on the default shell route Grok 1.0.98 says to use
+ *   /usage inside grok, which is the verified way to see it. Its JSON fields aren't documented.
+ *
+ * The Antigravity and Muse JSON shapes are as observed from agy 1.5.22 and Muse Code 1.4.25.
+ * Reasons shown to the user are fixed texts chosen here, never a tool's raw output, so an error
+ * message can't carry a token or account ID into the terminal or an MCP answer.
  */
 
 // check: where you can see it yourself when hub can't read it.
@@ -104,10 +109,16 @@ export function parseAgy(out, now = new Date()) {
   return ok({ windows, asOf: now });
 }
 
-/** Muse Code: `muse usage --json` (schema 1). */
+const MUSE_REASONS = {
+  server_sent_no_usage: 'Muse sent no usage numbers (normal before your first use in a new window)',
+  api_key: 'Muse is signed in with an API key, which has no subscription allowance',
+  no_allowance: 'this Muse sign-in has no subscription allowance',
+};
+
+/** Muse Code: `muse usage --json` (schema 1, as observed). */
 export function parseMuse(out) {
   const a = out?.allowance;
-  if (!a) return unavailable(`Muse sent no usage numbers${out?.hint ? ` (${String(out.hint).replace(/[.\s]+$/, '')})` : out?.reason ? ` (${out.reason})` : ''}`);
+  if (!a) return unavailable(MUSE_REASONS[out?.reason] || 'Muse sent no usage numbers');
   const windows = [];
   if (a.window && pct(a.window.usedPercent) !== null) windows.push({ name: a.window.windowDurationMins ? windowName(a.window.windowDurationMins) : '5-hour', usedPercent: pct(a.window.usedPercent), resetsAt: date(a.window.resetsAtMs) });
   if (a.weekly && pct(a.weekly.usedPercent) !== null) windows.push({ name: 'weekly', usedPercent: pct(a.weekly.usedPercent), resetsAt: date(a.weekly.resetsAtMs) });
@@ -129,75 +140,107 @@ export function parseGrok(out, now = new Date()) {
   return ok({ windows: [{ name, usedPercent: used, resetsAt: date(period.end ?? cfg.resetsAt ?? cfg.resets_at) }], asOf: now, plan: out?.subscription_tier || out?.subscriptionTier || null });
 }
 
-/** Runs a command and collects its output. Never rejects. */
+/** Stops a command and anything it started (a Windows .cmd shim runs the real one under cmd.exe). */
+export function killTree(child, platform = process.platform) {
+  if (!child || child.exitCode !== null || child.killed) return;
+  try {
+    if (platform === 'win32') {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
+    } else {
+      process.kill(-child.pid, 'SIGKILL'); // its own process group (started detached)
+    }
+  } catch {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  }
+}
+
+function startChild(cmd, args, stdio) {
+  const exe = which(cmd);
+  if (!exe) return { missing: true };
+  const [file, fileArgs, extra] = launch(exe, args);
+  try {
+    // detached on Linux/macOS: a group of its own, so a deadline can stop everything it started
+    const child = spawn(file, fileArgs, { ...extra, windowsHide: true, detached: process.platform !== 'win32', stdio, env: { ...process.env, NO_COLOR: '1' } });
+    return { child };
+  } catch {
+    return { failed: true };
+  }
+}
+
+/**
+ * Runs a command and collects its output. Never rejects, and always settles by the deadline,
+ * even if something it started keeps the output pipes open.
+ */
 export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    const exe = which(cmd);
-    if (!exe) return resolve({ missing: true, code: null, stdout: '', stderr: '' });
-    const [file, fileArgs, extra] = launch(exe, args);
-    let child;
-    try {
-      child = spawn(file, fileArgs, { ...extra, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1' } });
-    } catch (e) {
-      return resolve({ code: null, stdout: '', stderr: e.message });
-    }
+    const { child, missing, failed } = startChild(cmd, args, ['ignore', 'pipe', 'pipe']);
+    if (missing) return resolve({ missing: true, code: null, stdout: '', stderr: '' });
+    if (failed) return resolve({ code: null, stdout: '', stderr: '' });
     const out = [];
     const err = [];
-    const timer = setTimeout(() => child.kill(), timeout);
+    let done = false;
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      killTree(child);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), ...r });
+    };
+    const timer = setTimeout(() => finish({ code: null, timedOut: true }), timeout);
     child.stdout.on('data', (d) => out.push(d));
     child.stderr.on('data', (d) => err.push(d));
-    child.on('error', (e) => { clearTimeout(timer); resolve({ code: null, stdout: '', stderr: e.message }); });
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code, timedOut: signal === 'SIGTERM' && code === null, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
-    });
+    child.on('error', () => finish({ code: null }));
+    // 'exit', not 'close': a grandchild holding the pipes mustn't keep us waiting
+    child.on('exit', (code) => setImmediate(() => finish({ code })));
   });
 }
 
 /**
  * Asks `codex app-server` (JSON-RPC over stdio) for account/rateLimits/read, then stops it.
- * Resolves { result } or { error }. Never rejects.
+ * Resolves { result } or { error } (a fixed message). Never rejects; settles by the deadline.
  */
 export function codexRateLimits({ timeout = TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    const exe = which('codex');
-    if (!exe) return resolve({ missing: true });
-    const [file, fileArgs, extra] = launch(exe, ['app-server']);
-    let child;
-    try {
-      child = spawn(file, fileArgs, { ...extra, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    } catch (e) {
-      return resolve({ error: e.message });
-    }
+    const { child, missing, failed } = startChild('codex', ['app-server'], ['pipe', 'pipe', 'ignore']);
+    if (missing) return resolve({ missing: true });
+    if (failed) return resolve({ error: "Codex couldn't be started" });
     let done = false;
     let buf = '';
     const finish = (r) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      try { child.stdin.end(); } catch { /* already closed */ }
-      child.kill();
+      killTree(child);
+      child.stdin.destroy();
+      child.stdout.destroy();
       resolve(r);
     };
     const timer = setTimeout(() => finish({ error: 'Codex took too long to answer' }), timeout);
-    const send = (m) => { try { child.stdin.write(JSON.stringify(m) + '\n'); } catch { /* closed */ } };
-    child.on('error', (e) => finish({ error: e.message }));
-    child.on('close', () => finish({ error: 'Codex stopped before answering' }));
+    const send = (m) => {
+      if (done || !child.stdin.writable) return;
+      child.stdin.write(JSON.stringify(m) + '\n', () => {});
+    };
+    child.stdin.on('error', () => finish({ error: 'Codex stopped before answering' }));
+    child.on('error', () => finish({ error: "Codex couldn't be started" }));
+    child.on('exit', () => setImmediate(() => finish({ error: 'Codex stopped before answering' })));
     child.stdout.on('data', (d) => {
       buf += d;
       let i;
-      while ((i = buf.indexOf('\n')) >= 0) {
+      while (!done && (i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
-        if (!line) continue;
         let m;
         try { m = JSON.parse(line); } catch { continue; }
+        if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
         if (m.id === 0) {
-          if (m.error) return finish({ error: m.error.message || 'Codex refused to start' });
+          if (m.error) return finish({ error: 'Codex refused the connection' });
           send({ method: 'initialized', params: {} });
           send({ method: 'account/rateLimits/read', id: 1 });
         } else if (m.id === 1) {
-          return finish(m.error ? { error: m.error.message || 'Codex refused' } : { result: m.result });
+          if (m.error || !m.result || typeof m.result !== 'object') return finish({ error: "Codex couldn't read your rate limits (is it signed in with ChatGPT?)" });
+          return finish({ result: m.result });
         }
       }
     });
@@ -205,17 +248,32 @@ export function codexRateLimits({ timeout = TIMEOUT_MS } = {}) {
   });
 }
 
-const firstLine = (s) => (String(s || '').trim().split('\n').map((l) => l.replace(/^error:\s*/i, '').trim()).find(Boolean) || '').replace(/[.\s]+$/, '');
 const json = (s) => {
   try { return JSON.parse(String(s).trim()); } catch { return null; }
 };
 
-/** Turns a command's output into a usage reading with a parser; "not available" with the tool's own reason if it fails. */
+/**
+ * Known answers from the tools, mapped to fixed texts. Anything else gets a generic reason:
+ * a tool's own output is never passed on, in case it carries a token or account ID.
+ */
+const KNOWN_ERRORS = [
+  [/can't show your plan's usage here yet/i, "Grok reports plan usage only through its background service, not in this setup"],
+  [/background service can't report usage/i, "Grok's background service is too old to report usage; update Grok"],
+  [/not (signed|logged) in|sign in|log in|login required|unauthori[sz]ed/i, 'not signed in'],
+  [/unknown (sub)?command|unexpected argument|unrecognized/i, 'this version has no usage command; update it'],
+];
+export function cliReason(name, r) {
+  const text = `${r.stderr || ''}\n${r.stdout || ''}`;
+  for (const [re, reason] of KNOWN_ERRORS) if (re.test(text)) return `${name}: ${reason}`;
+  return `${name} couldn't report usage${r.code !== null && r.code !== undefined ? ` (exit code ${r.code})` : ''}`;
+}
+
+/** Turns a command's output into a usage reading with a parser; "not available" with a fixed reason if it fails. */
 function fromCli(name, r, parse) {
   if (r.missing) return unavailable(`${name} isn't installed on this computer`);
   if (r.timedOut) return unavailable(`${name} took too long to answer`);
   const data = json(r.stdout);
-  if (r.code !== 0 || !data) return unavailable(`${name} said: ${firstLine(r.stderr) || firstLine(r.stdout) || `exit code ${r.code}`}`);
+  if (r.code !== 0 || !data || typeof data !== 'object') return unavailable(cliReason(name, r));
   return parse(data);
 }
 
@@ -231,7 +289,7 @@ export const READERS = {
   codex: async ({ now }) => {
     const r = await codexRateLimits();
     if (r.missing) return unavailable("codex isn't installed on this computer");
-    if (r.error) return unavailable(`codex said: ${r.error}`);
+    if (r.error) return unavailable(`codex: ${r.error}`);
     return parseCodex(r.result, now);
   },
   grok: async ({ now }) => {
@@ -244,7 +302,7 @@ export const READERS = {
     const r = await runCommandOut('muse', ['usage', '--json']);
     // muse prints a JSON answer even when it has no numbers
     const data = json(r.stdout);
-    if (data && 'allowance' in data) return parseMuse(data);
+    if (data && typeof data === 'object' && 'allowance' in data) return parseMuse(data);
     return fromCli('muse', r, parseMuse);
   },
 };
@@ -257,7 +315,7 @@ export async function readAllUsage({ now = new Date(), only = [], readers = READ
     try {
       u = await readers[a.agent]({ now });
     } catch (e) {
-      u = unavailable(`couldn't read it: ${e.message}`);
+      u = unavailable("hub couldn't read it");
     }
     return { agent: a.agent, label: a.label, check: a.check, plan: null, asOf: null, reason: null, ...u };
   }));

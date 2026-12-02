@@ -1315,7 +1315,7 @@ test('usage: Codex rate limits (account/rateLimits/read), never the account ID',
   assert.deepEqual([windowName(300), windowName(10080), windowName(45), windowName(null)], ['5-hour', 'weekly', '45-minute', 'limit']);
 });
 
-test('usage: Antigravity quota is remaining, so it is turned into used; unused families are skipped', () => {
+test('usage: Antigravity (agy 1.5.22 output as observed) quota is remaining, so it is turned into used; unused families are skipped', () => {
   const out = { status: 'SUCCESS', command: { data: { groups: [
     { name: 'Gemini Models', buckets: [
       { window: 'weekly', remaining_fraction: 0.9018, reset_time: '2026-12-08T22:27:47Z' },
@@ -1328,15 +1328,16 @@ test('usage: Antigravity quota is remaining, so it is turned into used; unused f
   assert.equal(parseAgy({ status: 'SUCCESS', command: { data: { groups: [out.command.data.groups[1]] } } }).reason, 'agy reported no quota in use yet');
 });
 
-test('usage: Muse allowance (milliseconds), and its "no data" answer', () => {
+test('usage: Muse allowance (milliseconds, as observed from Muse Code 1.4.25), and its "no data" answer', () => {
   const u = parseMuse({ schemaVersion: 1, allowance: { tier: 'Muse Code Everyday Usage', window: { usedPercent: 9, resetsAtMs: 1793961242000 }, weekly: { usedPercent: 3, resetsAtMs: 1794182400000 }, asOfMs: 1793948472512 } });
   assert.deepEqual(u.windows.map((x) => [x.name, x.usedPercent, x.resetsAt.getTime()]), [['5-hour', 9, 1793961242000], ['weekly', 3, 1794182400000]]);
   assert.equal(u.plan, 'Muse Code Everyday Usage');
-  const none = parseMuse({ allowance: null, hint: 'the server sent no usage data.', reason: 'server_sent_no_usage', schemaVersion: 1 });
-  assert.deepEqual([none.status, none.reason], ['unavailable', 'Muse sent no usage numbers (the server sent no usage data)']);
+  const none = parseMuse({ allowance: null, hint: 'anything the server says', reason: 'server_sent_no_usage', schemaVersion: 1 });
+  assert.deepEqual([none.status, none.reason], ['unavailable', 'Muse sent no usage numbers (normal before your first use in a new window)']);
+  assert.equal(parseMuse({ allowance: null, hint: 'token sk-secret', reason: 'weird' }).reason, 'Muse sent no usage numbers', 'hints are never passed on');
 });
 
-test('usage: Grok plan usage, if grok gives it', () => {
+test('usage: Grok plan usage is best effort: read only if grok gives a usage percentage', () => {
   const u = parseGrok({ config: { creditUsagePercent: 37.5, currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: '2026-12-05T00:00:00Z' } } }, NOW);
   assert.deepEqual(u.windows.map((x) => [x.name, x.usedPercent, x.resetsAt.toISOString()]), [['weekly', 37.5, '2026-12-05T00:00:00.000Z']]);
   assert.equal(parseGrok({ something: 'else' }).status, 'unavailable', 'no made-up numbers');
@@ -1360,7 +1361,8 @@ test('usage: one line per AI with reset times, age, plan and hub status; --json;
   assert.equal(lines[0], `Claude Code   5-hour 92% used, resets ${at(11, 30)} · weekly 40% used, has reset since  (as of 5m ago)  [available in hub]`);
   assert.equal(lines[1], "OpenAI Codex  5-hour 1% used  (as of just now)  [plan plus, hasn't used the hub yet]");
   assert.match(lines[2], /^Grok Build {4}not available: grok said: .* Check: \/usage inside grok, or https:\/\/grok\.com/);
-  assert.match(lines[3], new RegExp(`^Antigravity +not available: couldn't read it: boom\\. .*\\[OUT in hub until ${at(11, 0)}\\]$`));
+  assert.match(lines[3], new RegExp(`^Antigravity +not available: hub couldn't read it\\. .*\\[OUT in hub until ${at(11, 0)}\\]$`));
+  assert.ok(!out[0].includes('boom'), 'thrown errors are not passed on');
   assert.match(lines[4], /^Muse Code +not available/);
 
   out.length = 0;
@@ -1419,4 +1421,90 @@ test('usage: hub_usage MCP tool runs hub usage, works without a folder, and is l
   assert.ok(!online.result.tools.some((t) => t.name === 'hub_usage'));
   const local = await handleRpc({ id: 1, method: 'tools/list' }, { run: fake, ctx: {} });
   assert.equal(local.result.tools.find((t) => t.name === 'hub_usage').annotations.readOnlyHint, true);
+});
+
+// Fake AI commands for the tests below (shell scripts; Linux and macOS only).
+function fakeCommand(name, script) {
+  const dir = tmp(`usage-fake-${name}-`);
+  fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return dir;
+}
+async function withPath(dir, fn) {
+  const saved = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${saved}`;
+  try { return await fn(); } finally { process.env.PATH = saved; }
+}
+const unix = { skip: process.platform === 'win32' };
+
+test('usage: a tool\'s own error output never reaches the terminal, --json or MCP (it could carry a token)', unix, async () => {
+  const secret = '{"accountId":"acct-SECRET-123","token":"tok-SECRET-456"}';
+  const dir = fakeCommand('grok', `echo '${secret}'; echo 'boom tok-SECRET-456' >&2; exit 1`);
+  fs.writeFileSync(path.join(dir, 'agy'), `#!/bin/sh\necho 'error: not signed in (token tok-SECRET-456)' >&2; exit 1\n`, { mode: 0o755 });
+  await withPath(dir, async () => {
+    const ctx = (out) => ({ getHub: () => ({ agents: async () => [] }), print: (s) => out.push(s), now: () => NOW });
+    for (const flags of [[], ['--json']]) {
+      const out = [];
+      await run(['usage', 'grok', 'antigravity', ...flags], ctx(out));
+      assert.ok(!/SECRET/.test(out.join('\n')), out.join('\n'));
+      assert.match(out.join('\n'), /grok couldn't report usage \(exit code 1\)/);
+      assert.match(out.join('\n'), /agy: not signed in/);
+    }
+    const { callTool } = await import('../src/mcp.js');
+    const r = await callTool({ name: 'hub_usage', args: { agents: ['grok'] }, run, ctx: ctx([]), agent: 'claude' });
+    assert.ok(!/SECRET/.test(r.content[0].text));
+  });
+});
+
+test('usage: a command that hangs, or leaves something holding its output open, is stopped at the deadline', unix, async () => {
+  const { runCommandOut } = await import('../src/usage.js');
+  const mark = path.join(tmp('usage-mark-'), 'left');
+  const dir = fakeCommand('agy', `(sleep 2; touch "${mark}") & sleep 3`);
+  await withPath(dir, async () => {
+    const t0 = Date.now();
+    const r = await runCommandOut('agy', ['usage'], { timeout: 200 });
+    assert.ok(Date.now() - t0 < 900, `settled in ${Date.now() - t0} ms`);
+    assert.equal(r.timedOut, true);
+  });
+  // a child that exits at once but leaves a background process holding the pipes
+  const dir2 = fakeCommand('muse', `echo '{"allowance":null,"reason":"no_allowance"}'; (sleep 3) & exit 0`);
+  await withPath(dir2, async () => {
+    const t0 = Date.now();
+    const u = await READERS.muse();
+    assert.ok(Date.now() - t0 < 900, `settled in ${Date.now() - t0} ms`);
+    assert.equal(u.reason, 'this Muse sign-in has no subscription allowance');
+  });
+  await new Promise((r) => setTimeout(r, 2300));
+  assert.ok(!fs.existsSync(mark), 'what it started was stopped too');
+});
+
+test('usage: codex app-server that exits early, closes stdin, answers garbage or nothing: a fixed reason, no crash', unix, async () => {
+  const cases = [
+    ['exit 0', 'Codex stopped before answering'],
+    ['exec 0<&-; sleep 1', null], // closed stdin: either "stopped" or a timeout, but never a crash
+    [`read a; echo null; echo '[]'; echo 'not json'; echo '{"id":0,"result":{}}'; read b; read c; echo '{"id":1,"error":{"message":"secret tok-SECRET"}}'; sleep 3`, "Codex couldn't read your rate limits (is it signed in with ChatGPT?)"],
+    [`read a; echo '{"id":0,"result":{}}'; read b; read c; echo '{"id":1,"result":null}'; sleep 3`, "Codex couldn't read your rate limits (is it signed in with ChatGPT?)"],
+    ['read a; sleep 3', 'Codex took too long to answer'],
+  ];
+  for (const [script, want] of cases) {
+    await withPath(fakeCommand('codex', script), async () => {
+      const t0 = Date.now();
+      const r = await codexRateLimits({ timeout: 400 });
+      assert.ok(Date.now() - t0 < 1200, `${script}: settled in ${Date.now() - t0} ms`);
+      assert.ok(r.error, script);
+      if (want) assert.equal(r.error, want, script);
+      assert.ok(!/SECRET/.test(r.error));
+    });
+  }
+});
+
+test('usage: on Windows a hanging .cmd launcher (run through cmd.exe) and what it started are stopped at the deadline', { skip: process.platform !== 'win32' }, async () => {
+  const { runCommandOut } = await import('../src/usage.js');
+  const dir = tmp('usage-win-');
+  fs.writeFileSync(path.join(dir, 'agy.cmd'), '@echo off\r\nping -n 6 127.0.0.1 >nul\r\necho {}\r\n');
+  await withPath(dir, async () => {
+    const t0 = Date.now();
+    const r = await runCommandOut('agy', ['usage', '--json'], { timeout: 500 });
+    assert.ok(Date.now() - t0 < 3000, `settled in ${Date.now() - t0} ms`);
+    assert.equal(r.timedOut, true);
+  });
 });
