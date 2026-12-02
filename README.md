@@ -238,7 +238,7 @@ network_access = true
 
 ### Hub tools inside every AI (MCP server and skill)
 
-`hub setup-agents` (run by the installer) gives every AI tool on the computer (Claude Code, Codex, Antigravity, Grok Build and Muse Code) the hub as **tools** it can call directly, through hub's built-in MCP server: `hub_start`, `hub_task_new`, `hub_task_phase`, `hub_task_review`, `hub_note`, `hub_search`, `hub_memory`, `hub_handoff`, `hub_done` and more. Each tool is registered under its own agent name, so the hub always knows which AI did what, and nothing has to be typed into a shell (no quoting trouble in PowerShell, and it works inside Codex's sandbox). It also installs an **`agent-hub` skill** that explains the routine (start, phases and reviews, handing off before a usage limit), which each AI loads when it's relevant.
+`hub setup-agents` (run by the installer) gives every AI tool on the computer (Claude Code, Codex, Antigravity, Grok Build and Muse Code) the hub as **tools** it can call directly, through hub's built-in MCP server: `hub_start`, `hub_task_new`, `hub_task_phase`, `hub_task_review`, `hub_note`, `hub_search`, `hub_memory`, `hub_handoff`, `hub_done`, `hub_usage` and more. Each tool is registered under its own agent name, so the hub always knows which AI did what, and nothing has to be typed into a shell (no quoting trouble in PowerShell, and it works inside Codex's sandbox). It also installs an **`agent-hub` skill** that explains the routine (start, phases and reviews, handing off before a usage limit), which each AI loads when it's relevant.
 
 - **Desktop apps:** the Codex app reads the same settings as the `codex` command, and the Antigravity app shares `agy`'s, so they get the tools and skill too. **Claude Desktop** keeps its own settings: hub adds its tools there as well (restart Claude Desktop after setup). Claude Desktop only takes skills by upload, so hub writes `~/.agent-hub/agent-hub-skill.zip`: in Claude Desktop, go to **Customize > Skills > Upload a skill** and choose it (once, and again after an update changes it). Claude Desktop chats aren't in a project folder, so there the AI names the project on each hub call.
 - See what's registered: `claude mcp list`, `codex mcp list`, `agy mcp list`, `grok mcp list`, `muse mcp list`. `hub doctor` checks it too.
@@ -314,6 +314,24 @@ Tell the hub who takes over, once: `hub agents order claude grok-bot codex antig
 - **Near the limit:** hub's Claude Code status line shows your 5-hour and weekly usage. At 90% (95% weekly), Claude is told once to commit, push and hand off, and to tell you who's next.
 - **Cut off anyway:** when Claude Code stops because of the usage limit, the hub marks Claude out until the limit resets and records a handoff, including any files it hadn't committed yet.
 - **In the next AI**, just say **continue**: it takes over Claude's task with the handoff. (In apps without these hooks, such as a Claude Desktop chat, say "Claude ran out of usage, continue" and the AI marks it out first, or run `hub out claude` yourself.)
+
+### How much usage each AI has left
+
+```bash
+hub usage
+```
+
+One line per AI: how much of each usage window is used (5-hour, weekly...), when it resets (in your local time), how old the numbers are, and whether the hub has that AI marked out. `hub usage codex` shows one AI; `--json` gives the same as data; inside the AI tools it's the `hub_usage` tool. It never starts a model turn, so checking costs no usage. Each AI's numbers come from that AI's own supported source:
+
+| AI | Where the numbers come from |
+|---|---|
+| Claude Code | hub's Claude Code status line, which saves the 5-hour and weekly numbers Claude Code gives it ([docs](https://code.claude.com/docs/en/statusline)). Known only after you've used Claude Code on this computer; the line shows how old they are. |
+| OpenAI Codex | `codex app-server`, `account/rateLimits/read` ([docs](https://developers.openai.com/codex/app-server)) |
+| Google Antigravity | `agy usage --json`, agy 1.5.22 or later ([docs](https://antigravity.google/docs/cli/commands/usage/)) |
+| Meta Muse Code | `muse usage --json`, Muse Code 1.4.13 or later ([docs](https://dev.meta.ai/docs/muse-code/subscriptions)). Muse sends nothing before your first use in a new window. |
+| Grok Build | Best effort: `grok usage --json`, which Grok's guide documents only for its background-service ("daemon") setup. In the usual setup Grok says to use `/usage` inside grok, so hub shows it as not available and points there, or to grok.com > Settings > Usage ([docs](https://docs.x.ai/grok/faq)). |
+
+When an AI's numbers aren't available, the line says why and where to look instead. (The reason is a fixed text, never the tool's own error output, which could contain a sign-in token.) The Antigravity and Muse JSON shapes are as seen from agy 1.5.22 and Muse Code 1.4.25.
 
 ### Claude Code hooks
 
@@ -445,6 +463,11 @@ Add work for the AIs. Priorities: 1 = high, 2 = normal, 3 = low.
 hub out claude --until "tomorrow 9am"
 ```
 Note that an AI is out of usage. Also accepts `3pm`, `2h`, `90m`.
+
+```bash
+hub usage
+```
+How much of each AI's usage limit is used, and when it resets.
 
 ```bash
 hub search "pricing"

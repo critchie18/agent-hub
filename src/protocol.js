@@ -55,7 +55,7 @@ Several AI tools take turns on this work, because each one has usage limits. The
 - In **PowerShell** (Windows), a \`$\` inside double quotes is replaced, so "$20/month" would be saved as "/month". Use single quotes for text containing \`$\` or backticks: \`--body 'Costs $20/month'\`. To put a single quote inside single quotes in PowerShell, double it: \`'it''s'\`.
 
 ### Other commands
-\`hub status\` (overview), \`hub task board\`, \`hub task show <id>\` (history), \`hub kb\`, \`hub last\` (recent handoffs), \`hub agents\` (who is out of usage), \`hub help\`.`;
+\`hub status\` (overview), \`hub task board\`, \`hub task show <id>\` (history), \`hub kb\`, \`hub last\` (recent handoffs), \`hub agents\` (who is out of usage), \`hub usage\` (how much each AI has left), \`hub help\`.`;
 }
 
 /** Wraps the protocol in markers so it can be updated later without touching the rest of the file. */
