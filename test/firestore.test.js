@@ -332,8 +332,22 @@ class FakeGitHub {
     this.issues.set(number, { number, title, body, labels, state: 'open', state_reason: null, comments: 0, html_url: `https://github.com/${repo}/issues/${number}`, user: { login: 'hub' }, updated_at: this.stamp() });
     return { number, url: `https://github.com/${repo}/issues/${number}` };
   }
+  async issueLabels(repo, number) {
+    return this.issues.get(number).labels.map((name) => ({ name }));
+  }
+  async addIssueLabels(repo, number, labels) {
+    this.check('add labels');
+    const issue = this.issues.get(number);
+    issue.labels = [...new Set([...issue.labels, ...labels])];
+  }
+  async removeIssueLabel(repo, number, name) {
+    this.check('remove label');
+    const issue = this.issues.get(number);
+    issue.labels = issue.labels.filter((label) => label !== name);
+  }
   async updateIssue(repo, number, patch) {
     this.check('update');
+    assert.equal(Object.hasOwn(patch, 'labels'), false);
     Object.assign(this.issues.get(number), patch, { updated_at: this.stamp() });
   }
   async comment(repo, number, body, login = 'hub') {
@@ -346,7 +360,7 @@ class FakeGitHub {
     i.updated_at = this.stamp();
   }
   async issuesSince(repo, since) {
-    return [...this.issues.values()].filter((i) => !since || i.updated_at >= since).map((i) => ({ ...i }));
+    return [...this.issues.values()].filter((i) => !since || i.updated_at >= since).map((i) => ({ ...i, labels: i.labels.map((name) => ({ name })) }));
   }
   async commentsSince(repo, number, since) {
     return (this.comments.get(number) || []).filter((c) => !since || c.updated_at >= since);
@@ -403,7 +417,7 @@ test('GitHub issues: tasks become issues, changes are posted, and GitHub closes,
   assert.deepEqual(gh.issues.get(n3).labels, ['agent-hub', 'phase: planning', 'P1']);
   advance(0.1);
   await cli('task', 'phase', t3.id, 'dev', '--agent', 'claude', '--note', 'spec is obvious');
-  assert.deepEqual(gh.issues.get(n3).labels, ['agent-hub', 'phase: dev', 'P1']);
+  assert.deepEqual([...gh.issues.get(n3).labels].sort(), ['P1', 'agent-hub', 'phase: dev']);
   assert.match(gh.comments.get(n3).at(-1).body, /\*\*claude\*\* \(planner\) moved it `planning` → `dev`: spec is obvious/);
   assert.ok(gh.comments.get(n3).at(-1).body.includes(EVENT_MARKER));
   const commentsBefore = gh.comments.get(n3).length;
@@ -435,7 +449,7 @@ test('GitHub issues: tasks become issues, changes are posted, and GitHub closes,
   assert.ok(!hist.some((e) => e.agent === 'github' && e.note.includes('Tracked in Agent Hub')), "hub's own comments aren't copied back");
   assert.equal((await h.getTask('APP-0004')).github.issue, fresh);
   assert.equal(gh.issues.get(n3).state, 'open');
-  assert.deepEqual(gh.issues.get(n3).labels, ['agent-hub', 'phase: dev', 'P1']);
+  assert.deepEqual([...gh.issues.get(n3).labels].sort(), ['P1', 'agent-hub', 'phase: dev']);
   // The person's comment and the github-made changes aren't echoed back to GitHub.
   assert.ok(!gh.comments.get(n3).some((c) => c.user.login === 'hub' && /on GitHub/.test(c.body)));
 
@@ -615,6 +629,52 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   out.length = 0;
   await run(['done', t4.id, '--agent', 'claude', '--summary', 'copy', '--force', '--project', 'app'], ctx);
   assert.match(out.join('\n'), new RegExp(`Done: ${t4.id}[\\s\\S]*Note: Finished without a review of the dev work \\(--force\\)`));
+});
+
+test('GitHub link preview matches marker bindings and imports without changing either service', { skip }, async () => {
+  const { pushTask } = await import('../src/sync.js');
+  const { taskMarker } = await import('../src/github.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  const marked = await h.addTask({ title: 'Existing task', project: 'labelapp' });
+  const newIssue = await h.addTask({ title: 'Needs an issue', project: 'labelapp', priority: 0 });
+  const issue = gh.personOpens('Existing issue', taskMarker(marked.id));
+  const imported = gh.personOpens('New issue');
+  gh.issues.get(issue).labels = ['bug', 'owner:codex', 'P0', 'phase: spec', 'needs review'];
+  gh.issues.get(imported).labels = ['documentation', 'P1'];
+  const out = [];
+  const ctx = { getHub: () => h, getGitHub: () => gh, print: (s) => out.push(s) };
+  const cli = (...args) => run(['github', 'link', 'me/app', '--project', 'labelapp', ...args], ctx);
+  await cli('--dry-run', '--json');
+  assert.deepEqual(JSON.parse(out.at(-1)), {
+    project: 'labelapp', repo: 'me/app',
+    created: [{ task: newIssue.id, title: newIssue.title }],
+    imported: [{ issue: imported, title: 'New issue' }],
+    bound: [{ task: marked.id, issue, title: 'Existing issue' }],
+  });
+  await cli('--dry-run', '--no-import', '--json');
+  assert.deepEqual(JSON.parse(out.at(-1)).imported, []);
+  assert.equal((await h.getProject('labelapp'))?.github, undefined);
+  assert.equal((await h.getTask(marked.id)).github, undefined);
+  assert.deepEqual(gh.calls, []);
+
+  await cli();
+  const bound = await h.getTask(marked.id);
+  assert.equal(bound.github.issue, issue);
+  assert.equal(bound.priority, 0);
+  const importedTask = (await h.openTasks('labelapp')).find((t) => t.github.issue === imported);
+  assert.equal(importedTask.priority, 1);
+  assert.ok(gh.issues.get((await h.getTask(newIssue.id)).github.issue).labels.includes('P0'));
+
+  const ref = h.col('tasks').doc(marked.id);
+  await ref.update({ phase: 'design', review: { phase: 'design' }, priority: 3 });
+  await pushTask(h, gh, marked.id);
+  assert.deepEqual([...gh.issues.get(issue).labels].sort(),
+    ['P0', 'agent-hub', 'bug', 'needs review', 'owner:codex', 'phase: design']);
+  await ref.update({ phase: 'dev', review: null });
+  await pushTask(h, gh, marked.id);
+  assert.deepEqual([...gh.issues.get(issue).labels].sort(),
+    ['P0', 'agent-hub', 'bug', 'owner:codex', 'phase: dev']);
 });
 
 test('GitHub issue close and reopen bypass the review gate', { skip }, async () => {

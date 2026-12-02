@@ -301,8 +301,8 @@ export class Hub {
   async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
-    priority = Number(priority);
-    if (![1, 2, 3].includes(priority)) throw new HubError('Priority must be 1 (high), 2 (normal) or 3 (low).');
+    priority = typeof priority === 'number' || (typeof priority === 'string' && priority.trim()) ? Number(priority) : NaN;
+    if (![0, 1, 2, 3].includes(priority)) throw new HubError('Priority must be 0 (critical), 1 (high), 2 (normal) or 3 (low).');
     project = normalizeName(project, 'project');
     phase = checkPhase(phase || 'planning');
     const now = this.now();

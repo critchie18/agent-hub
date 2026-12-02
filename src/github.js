@@ -14,6 +14,7 @@ export const LABELS = [
     name: PHASE_LABEL(p), color: { planning: 'c5def5', spec: 'bfdadc', design: 'd4c5f9', dev: '0e8a16', review: 'fbca04', runbook: 'f9d0c4', deploy: 'b60205', done: 'cccccc', cancelled: 'eeeeee' }[p],
     description: `Agent Hub phase: ${p}`,
   })),
+  { name: 'P0', color: 'b60205', description: 'Agent Hub priority: critical' },
   { name: 'P1', color: 'b60205', description: 'Agent Hub priority: high' },
   { name: 'P2', color: 'fbca04', description: 'Agent Hub priority: normal' },
   { name: 'P3', color: 'c2e0c6', description: 'Agent Hub priority: low' },
@@ -85,9 +86,9 @@ export class GitHub {
 
   async ensureLabels(repo) {
     if (this.labelled.has(repo)) return;
-    const have = new Set((await this.list(`repos/${repo}/labels?per_page=100`)).map((l) => l.name));
+    const have = new Set((await this.list(`repos/${repo}/labels?per_page=100`)).map((l) => l.name.toLowerCase()));
     for (const l of LABELS) {
-      if (!have.has(l.name)) await this.api('POST', `repos/${repo}/labels`, l);
+      if (!have.has(l.name.toLowerCase())) await this.api('POST', `repos/${repo}/labels`, l);
     }
     this.labelled.add(repo);
   }
@@ -95,6 +96,24 @@ export class GitHub {
   async createIssue(repo, { title, body, labels }) {
     const r = await this.api('POST', `repos/${repo}/issues`, { title, body, labels });
     return { number: r.number, url: r.html_url };
+  }
+
+  issueLabels(repo, number) {
+    return this.list(`repos/${repo}/issues/${number}/labels?per_page=100`);
+  }
+
+  addIssueLabels(repo, number, labels) {
+    return this.api('POST', `repos/${repo}/issues/${number}/labels`, { labels });
+  }
+
+  async removeIssueLabel(repo, number, name) {
+    try {
+      await this.api('DELETE', `repos/${repo}/issues/${number}/labels/${encodeURIComponent(name)}`);
+    } catch (e) {
+      // Another writer may already have removed it. Confirm before treating a 404 as success.
+      if (!/HTTP 404\b/.test(e.stderr || '') ||
+          (await this.issueLabels(repo, number)).some((label) => label.name === name)) throw e;
+    }
   }
 
   updateIssue(repo, number, patch) {
