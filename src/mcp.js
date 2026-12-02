@@ -129,6 +129,7 @@ export const TOOLS = [
   { name: 'hub_show', description: 'A knowledge-base entry (n-...) or task (AH-0042) in full.', props: { id: str('Note or task ID') }, required: ['id'], cmd: (a) => argv(['show', a.id]) },
   { name: 'hub_last', description: 'Recent handoffs in this project.', props: {}, cmd: () => argv(['last']) },
   { name: 'hub_agents', description: 'Which AIs are available and which are out of usage.', props: {}, cmd: () => argv(['agents']) },
+  { name: 'hub_usage', description: "How much of each AI's usage limit is used (5-hour, weekly...) and when it resets, plus who is out in the hub. Read from each AI's own usage command on this computer; spends no usage.", props: { agents: list('Only these AIs, e.g. ["codex"] (default: all)') }, cmd: (a) => argv(['usage', ...(a.agents || [])]) },
   { name: 'hub_out', description: 'Mark yourself out of usage (near your limit), optionally until a time.', props: { until: str('e.g. 3pm, 2h, "tomorrow 9am"'), note: str('Why') }, cmd: (a, agent) => argv(['out', agent], { until: a.until, note: a.note }) },
   { name: 'hub_back', description: 'Mark yourself available again.', props: {}, cmd: (a, agent) => argv(['back', agent]) },
   { name: 'hub_github_sync', description: "Bring the project's tasks and its GitHub issues up to date (if the project is linked to GitHub).", props: {}, cmd: () => argv(['github', 'sync']) },
@@ -143,7 +144,7 @@ export function toolList() {
 }
 
 /** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
-const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer']);
+const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer', 'hub_usage']);
 
 export async function callTool({ name, args = {}, run, ctx, agent, desktop = false }) {
   const tool = TOOLS.find((t) => t.name === name);
@@ -172,9 +173,9 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
  * stdout, so anything else printed goes to stderr.
  */
 /** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
-const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents']);
+const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage']);
 /** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
-const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run']); // the online hub has no AI tools to start
+const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run', 'hub_usage']); // the online hub has no AI tools to start or ask
 
 /**
  * Answers one JSON-RPC message. Returns the response object, or null for a notification.

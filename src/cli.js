@@ -23,6 +23,7 @@ import { serveMcp } from './mcp.js';
 import { RUNNERS, canRun, startJob } from './delegate.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, markForGitHub } from './sync.js';
+import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS } from './usage.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -129,6 +130,8 @@ Usage limits:
   hub out <name> [--until 3pm|2h|"tomorrow 9am"] [--note "..."]
   hub back <name>
   hub agents
+  hub usage [<name> ...] [--json]              how much of each AI's 5-hour/weekly limit is used and when it
+                                               resets (from each AI's own usage command; spends no usage)
   hub agents order claude grok-bot ...         who takes over when one runs out of usage, in order
 
 Overview and setup:
@@ -1507,6 +1510,21 @@ async function runCommand(argv, ctx, state = {}) {
       const agent = needArg(args[0] || values.agent, 'hub back claude');
       const a = await hub().setBack({ agent });
       return emit(a, `${a.name} marked available.`);
+    }
+
+    case 'usage': {
+      // How much of each AI's usage limit is used, from each AI's own supported source (no model turns).
+      const known = USAGE_AGENTS.map((a) => a.agent);
+      const only = args.map((a) => a.toLowerCase());
+      const unknown = only.filter((a) => !known.includes(a));
+      if (unknown.length) throw new HubError(`hub usage knows ${known.join(', ')}; not ${unknown.join(', ')}.`);
+      const [rows, seen] = await Promise.all([
+        readAllUsage({ now, only, readers: ctx.usageReaders }),
+        withTimeout(Promise.resolve().then(() => hub().agents()), 12000).catch(() => null),
+      ]);
+      for (const r of rows) r.hub = seen ? (seen.find((a) => a.name === r.agent) || { name: r.agent, status: 'never' }) : null;
+      const note = seen ? '' : '\n(Couldn\'t reach the hub database, so out/back status isn\'t shown.)';
+      return emit(usageJson(rows), formatUsage(rows, now) + note);
     }
 
     case 'agents': {
