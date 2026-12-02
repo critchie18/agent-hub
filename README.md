@@ -233,7 +233,7 @@ hub pause            # stop starting jobs on this computer (running jobs finish)
 hub resume           # restart the loop on this computer
 ```
 
-`hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch.
+`hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch. Deploys always wait for your OK (`hub task approve <id> deploy`).
 
 ### When Claude runs out of usage
 

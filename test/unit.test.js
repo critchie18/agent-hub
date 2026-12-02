@@ -1163,6 +1163,42 @@ test('GitHub approval: unapproved GitHub tasks, comments and reopenings are skip
   assert.ok(!toolList().some((x) => /approve/.test(x.name)), 'no MCP tool to approve tasks');
 });
 
+test('deploy approval: deploy phase waits for hub task approve <id> deploy; prompts do not claim deploys are already approved', async () => {
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const { phasePrompt, reviewPrompt } = await import('../src/delegate.js');
+  const { skillText } = await import('../src/agents.js');
+  const base = {
+    out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']), canRun: () => true, running: [],
+    maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+  };
+  const dep = { id: 'P-0009', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'deploy', workedBy: {} };
+  assert.equal(skipReason(dep, base), 'ready to deploy, waiting for your OK (hub task approve P-0009 deploy)');
+  assert.equal(nextJob([dep], base), null);
+  assert.equal(skipReason({ ...dep, deployApprovedBy: 'user' }, base), null);
+  assert.equal(nextJob([{ ...dep, deployApprovedBy: 'user' }], base).agent, 'codex');
+
+  // A review of deploy work is not blocked by deploy approval.
+  const depReview = { ...dep, review: { phase: 'deploy', next: 'done', author: 'codex' } };
+  assert.equal(skipReason(depReview, base), null);
+  assert.equal(nextJob([depReview], base).agent, 'claude');
+
+  // pickNext also skips unapproved deploy work until approved.
+  const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
+  assert.equal(hub.pickNext([dep], 'claude', 'p'), null);
+  assert.equal(hub.pickNext([{ ...dep, deployApprovedBy: 'user' }], 'claude', 'p').id, 'P-0009');
+
+  // Prompts and rules no longer tell AIs that deploys are already approved.
+  for (const text of [
+    phasePrompt({ agent: 'codex', task: dep, dir: '/w' }),
+    reviewPrompt({ agent: 'claude', task: depReview, dir: '/w' }),
+    protocolText('claude'),
+    skillText(),
+  ]) {
+    assert.doesNotMatch(text, /deploys are (already )?approved/i);
+    assert.match(text, /hub task approve .* deploy/);
+  }
+});
+
 test('dispatch does nothing on the online hub, or when switched off', async () => {
   const { dispatch } = await import('../src/dispatch.js');
   const hub = { now: () => NOW, openTasks: () => { throw new Error('should not be called'); } };

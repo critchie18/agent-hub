@@ -54,7 +54,7 @@ const PHASE_WORK = {
 /** The rules every unattended job follows, at the end of its prompt. */
 function jobRules(agent, task) {
   return [
-    `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys are already approved), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
+    `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
   ];
 }

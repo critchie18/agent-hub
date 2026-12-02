@@ -726,6 +726,60 @@ test('GitHub-imported tasks, comments and reopenings wait for hub task approve b
   }
 });
 
+test('deploy phase waits for hub task approve <id> deploy; hub status and hub run explain the wait', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubdepappr-'));
+  const prevHome = process.env.HUB_HOME;
+  const prevAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  try {
+    await h.setLoop('ship', true);
+    const config = { projectFolders: { ship: home }, maxJobs: 2, devRunner: 'codex' };
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+    const alivePids = new Set();
+    let nextPid = 800;
+    const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
+    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+
+    const t = await h.addTask({ title: 'Release v2', project: 'ship', phase: 'dev', priority: 1 });
+    const out = [];
+    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+    const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'ship'], ctx); return out.join('\n'); };
+
+    // Cannot approve deploy before the task reaches the deploy phase.
+    await assert.rejects(cli('task', 'approve', t.id, 'deploy'), /in the dev phase, not deploy/);
+
+    // Move into deploy: dispatch and pickNext wait for the user's OK; hub run and hub status report it.
+    await h.setPhase({ taskId: t.id, phase: 'deploy', agent: 'codex' });
+    assert.equal((await dispatch(h, dispOpts)).started.length, 0, 'deploy waits for user approval');
+    assert.equal(await h.claim({ agent: 'codex', project: 'ship' }), null, 'pickNext skips unapproved deploy');
+    assert.match(await cli('run'), new RegExp(`Waiting:\\n  ${t.id}  Release v2: ready to deploy, waiting for your OK \\(hub task approve ${t.id} deploy\\)`));
+    assert.match(await cli('status'), new RegExp(`For you \\(the user\\):[\\s\\S]*Deploy ${t.id}: Release v2 \\(ready to deploy, waiting for your OK\\)\\s+hub task approve ${t.id} deploy`));
+
+    // Agents cannot approve deploy; a person approves and dispatch starts the deploy job.
+    await assert.rejects(cli('task', 'approve', t.id, 'deploy', '--agent', 'claude'), /Only a person can approve/);
+    assert.match(await cli('task', 'approve', t.id, 'deploy'), new RegExp(`Approved ${t.id} to deploy: Release v2`));
+    assert.equal((await h.getTask(t.id)).deployApprovedBy, 'user');
+    assert.ok((await h.taskEvents(t.id)).some((e) => e.action === 'approved' && e.note === 'deploy'));
+    const d1 = await dispatch(h, dispOpts);
+    assert.deepEqual(d1.started.map((j) => `${j.task}:${j.agent}`), [`${t.id}:codex`]);
+
+    // Going back to dev and re-entering deploy clears deploy approval so fresh work needs a fresh OK.
+    alivePids.clear();
+    await h.setPhase({ taskId: t.id, phase: 'dev', agent: 'codex' });
+    await h.setPhase({ taskId: t.id, phase: 'deploy', agent: 'codex' });
+    assert.equal((await h.getTask(t.id)).deployApprovedBy, null);
+    assert.equal((await dispatch(h, dispOpts)).started.length, 0, 're-entering deploy requires fresh approval');
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    if (prevAgent === undefined) delete process.env.HUB_AGENT;
+    else process.env.HUB_AGENT = prevAgent;
+  }
+});
+
 test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its phases', { skip }, async () => {
   const h = hub();
   await h.setGates('shop', true);

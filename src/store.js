@@ -144,7 +144,7 @@ export function tokenize(text) {
 export function fromDoc(doc) {
   const d = doc.data();
   const out = { id: doc.id, ...d };
-  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'lastSeen', 'at', 'editedAt', 'approvedAt']) {
+  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'lastSeen', 'at', 'editedAt', 'approvedAt', 'deployApprovedAt']) {
     if (k in out) out[k] = toDate(out[k]);
   }
   if (out.lastHandoff) out.lastHandoff = { ...out.lastHandoff, at: toDate(out.lastHandoff.at) };
@@ -164,6 +164,11 @@ export function approvalReason(task) {
 /** True when a task has unapproved content from GitHub and must wait for a person. */
 export function needsApproval(task) {
   return Boolean(approvalReason(task));
+}
+
+/** True when a task is ready to deploy (not awaiting a deploy review) and a person hasn't approved deploying it. */
+export function needsDeployApproval(task) {
+  return phaseOf(task) === 'deploy' && !task.review && !task.deployApprovedBy;
 }
 
 /** Fields that end a run lease and its failure count: any step that moves a task on clears them (AH-0013). */
@@ -432,8 +437,9 @@ export class Hub {
       }
       const closed = CLOSED_PHASES.includes(phase);
       const update = { phase, workedBy, updatedAt: now, review: null, ...END_RUN };
-      // Coming back to a phase means its work changes, so it needs a fresh review.
+      // Coming back to a phase means its work changes, so it needs a fresh review (and a fresh deploy OK).
       if (from !== phase && GATED.includes(phase) && task.reviews?.[phase] && !keepReview) update[`reviews.${phase}`] = FieldValue.delete();
+      if (from !== phase && phase === 'deploy') Object.assign(update, { deployApprovedBy: null, deployApprovedAt: null });
       if (closed) Object.assign(update, { status: 'done', doneBy: agent, doneAt: now, claimedBy: null, claimedAt: null, claimedRole: null });
       else if (keep && task.status === 'claimed' && task.claimedBy === agent) Object.assign(update, { claimedRole: role || PHASE_ROLES[phase] });
       else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
@@ -631,8 +637,8 @@ export class Hub {
     return `${chosen} is the configured reviewer for the ${info.work} work on ${task.id}.`;
   }
 
-  /** A person approves a task (e.g. one imported from GitHub) so the hub can work on it. */
-  async approveTask({ taskId, by = 'user', note = '' }) {
+  /** A person approves a task (e.g. one imported from GitHub, or scope='deploy' to deploy it) so the hub can work on it. */
+  async approveTask({ taskId, scope = null, by = 'user', note = '' }) {
     by = normalizeName(by, 'name');
     note = String(note || '').trim();
     const now = this.now();
@@ -643,6 +649,14 @@ export class Hub {
       const task = fromDoc(snap);
       const phase = phaseOf(task);
       if (CLOSED_PHASES.includes(phase)) throw new HubError(`Task ${task.id} is already ${phase}.`);
+      if (scope === 'deploy') {
+        if (phase !== 'deploy') throw new HubError(`Task ${task.id} is in the ${phase} phase, not deploy. Approve deploy once it is ready to deploy.`);
+        const alreadyApproved = Boolean(task.deployApprovedBy);
+        const update = { deployApprovedBy: by, deployApprovedAt: now, updatedAt: now };
+        tx.update(ref, update);
+        this.logEvent(ref, { agent: by, role: 'person', action: 'approved', note: note ? `deploy: ${note}` : 'deploy' }, tx);
+        return { ...task, ...update, scope: 'deploy', alreadyApproved };
+      }
       const alreadyApproved = !approvalReason(task);
       const update = { approvedBy: by, approvedAt: now, githubNeedsApproval: null, updatedAt: now };
       tx.update(ref, update);
@@ -654,9 +668,9 @@ export class Hub {
   /** Picks what `agent` should work on next from a list of open tasks. */
   pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}, role = null) {
     const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review' || role === 'reviewer';
-    // Not offered: an unapproved task from GitHub, a task another AI's job was started on (run lease), or one waiting on the user.
+    // Not offered: an unapproved task from GitHub, a deploy waiting for the user's OK, another AI's live lease, or one waiting on the user.
     const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
-      .filter((t) => !needsApproval(t) && !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)))
+      .filter((t) => !needsApproval(t) && !needsDeployApproval(t) && !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)))
       .filter((t) => !needsReviewer(t) || !this.reviewRestriction(t, agent, reviewers, out, now));
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];

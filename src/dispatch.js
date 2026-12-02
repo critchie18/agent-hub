@@ -1,5 +1,5 @@
 import os from 'node:os';
-import { phaseOf, reviewWork, preferredReviewer, compareTasks, LOOP_CAP, approvalReason } from './store.js';
+import { phaseOf, reviewWork, preferredReviewer, compareTasks, LOOP_CAP, approvalReason, needsDeployApproval } from './store.js';
 import { canRun as canRunHere, startJob } from './delegate.js';
 import { readConfig } from './config.js';
 import { isLive, pidAlive } from './runs.js';
@@ -23,6 +23,7 @@ export function skipReason(t, c) {
   if (!c.loops?.has(t.project) && t.id !== c.allowTask) return `the automated loop is off for project "${t.project}" (turn it on: hub loop on)`;
   const approval = approvalReason(t);
   if (approval) return `waiting for the user to approve it (${approval})`;
+  if (needsDeployApproval(t)) return `ready to deploy, waiting for your OK (hub task approve ${t.id} deploy)`;
   if (!c.folders[t.project]) return `this computer doesn't know the folder of project "${t.project}" (run any hub command in it once)`;
   if (t.waitingOn?.length) return `waiting for the user to answer ${t.waitingOn.join(', ')}`;
   if ((t.runFailures?.count || 0) >= MAX_FAILED_RUNS) return `${t.runFailures.count} jobs in a row ended without moving it on (last: ${t.runFailures.lastAgent}); it waits until someone touches it`;
