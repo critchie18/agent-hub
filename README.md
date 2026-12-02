@@ -99,12 +99,12 @@ The Linux installer works on a VM you reach over SSH (Ubuntu 22.04/24.04, Debian
 
 1. **Use a normal user with sudo**, not root (the installer refuses to run as root). On a fresh VM, as root:
    ```bash
-   adduser lisa
+   adduser hubuser
    ```
    ```bash
-   usermod -aG sudo lisa
+   usermod -aG sudo hubuser
    ```
-   (on Fedora: `usermod -aG wheel lisa`), then log in as that user: `su - lisa`.
+   (on Fedora: `usermod -aG wheel hubuser`), then log in as that user: `su - hubuser`.
 2. **Start a `tmux` session** so the install (and later the AIs) keep running if your SSH connection drops: `tmux new -s hub` (reconnect later with `tmux attach -t hub`). Install it first if it's missing: `sudo apt install -y tmux` (or `sudo dnf install -y tmux`).
 3. **Run the installer** (it asks for your password for system packages):
    ```bash
