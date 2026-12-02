@@ -1507,3 +1507,63 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     }
   }
 });
+
+test('tick reaps dead local and expired remote runs while dispatch is paused', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubtick-'));
+  await h.setLoop('tick', true);
+  const task = async (title, computer, pid) => {
+    const t = await h.addTask({ title, project: 'tick', phase: 'dev' });
+    await h.takeRun(t.id, { agent: 'codex', kind: 'work', computer });
+    await h.runStarted(t.id, { pid });
+    return t.id;
+  };
+
+  const expired = await task('Old remote job', 'remote', 123);
+  advance(7);
+  const live = await task('Recent remote job', 'remote', 123);
+  const dead = await task('Dead local job', 'local', 123);
+  const result = await dispatch(h, {
+    now: now(), env: {}, computer: 'local', alive: () => false, maintenance: true,
+    config: { paused: true, projectFolders: { tick: home } },
+    canRun: () => assert.fail('paused dispatch must not check runners'),
+  });
+  assert.equal(result.paused, true);
+  assert.deepEqual(result.reaped.sort(), [expired, dead].sort());
+  assert.equal((await h.getTask(expired)).run, null);
+  assert.equal((await h.getTask(dead)).run, null);
+  assert.equal((await h.getTask(live)).run.computer, 'remote');
+  assert.deepEqual(result.started, []);
+});
+
+test('concurrent dispatches share the per-computer job limit', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-dispatch-limit-'));
+  const previousHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const projectFolders = {};
+    for (const project of ['app', 'site']) {
+      projectFolders[project] = fs.mkdtempSync(path.join(home, project));
+      await h.addTask({ title: 'Ready work', project, phase: 'dev' });
+      await h.setLoop(project, true);
+    }
+    const opts = {
+      config: { projectFolders, maxJobs: 1 }, env: {}, computer: 'pc1',
+      canRun: () => true, alive: () => true,
+      spawnFn: () => ({ pid: 100, on() {}, unref() {} }),
+    };
+    const results = await Promise.all([
+      dispatch(h, { ...opts, project: 'app' }),
+      dispatch(h, { ...opts, project: 'site', maintenance: true }),
+    ]);
+    assert.equal(results.flatMap((result) => result.started).length, 1);
+    assert.equal((await h.openTasks()).filter((task) => task.run).length, 1);
+    assert.equal((await dispatch(h, opts)).started.length, 0, 'job limit applies after the lock is released');
+  } finally {
+    if (previousHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previousHome;
+  }
+});

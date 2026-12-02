@@ -323,6 +323,20 @@ hub resume           # restart the loop on this computer
 
 `hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch. Deploys always wait for your OK (`hub task approve <id> deploy`).
 
+### Background maintenance
+
+`hub tick` makes one pass. It syncs GitHub for linked projects known on this computer and for the current project, reaps dead or expired run leases, dispatches available work, and records a local heartbeat. `hub tick --no-github` skips GitHub sync. The heartbeat appears in `hub status` and `hub doctor`, with a warning after three tick intervals.
+
+```bash
+hub daemon start                 # start ticking locally every 60 seconds
+hub daemon start --interval 120  # choose the interval when starting
+hub daemon status                # see the process, heartbeat and log
+hub daemon stop                  # finish the current pass and exit
+hub daemon setup                 # print systemd, launchd and Task Scheduler instructions
+```
+
+The daemon is off by default. It runs with the local user's sign-ins and starts work only for projects that have enabled `hub loop`. It shares the computer's `maxJobs` limit with interactive commands. `hub pause` stops new jobs while sync, reaping and heartbeat updates continue. For login startup, follow the printed instructions for your platform.
+
 ### When Claude runs out of usage
 
 Tell the hub who takes over, once: `hub agents order claude grok-bot codex antigravity muse`.

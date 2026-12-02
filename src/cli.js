@@ -8,6 +8,7 @@ import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
 import { dispatch, explainQueue } from './dispatch.js';
+import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig, readConfig } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
@@ -138,6 +139,11 @@ Usage limits:
 
 Overview and setup:
   hub status                                   everything about this project
+  hub tick                                     sync linked projects, reap expired runs, dispatch, and record a heartbeat
+  hub daemon start [--interval <seconds>]       start local background ticks (default: 60 seconds)
+  hub daemon stop|status                        stop the daemon or check it
+  hub daemon setup                              print login/startup scheduler instructions
+  hub daemon run [--interval <seconds>]         run in the foreground for a scheduler
   hub last                                     recent handoffs here
   hub init <firebase-project-id>               connect this computer using your Google sign-in
   hub init --key <downloaded-key.json>         ...or using a downloaded key file
@@ -213,6 +219,7 @@ const OPTIONS = {
   desktop: { type: 'boolean' },
   region: { type: 'string' },
   'no-run': { type: 'boolean' },
+  interval: { type: 'string' },
 };
 
 const list = (s) =>
@@ -577,7 +584,8 @@ async function runCommand(argv, ctx, state = {}) {
     throw new HubError('--dry-run is supported by hub github link.');
   }
   state.dryRun = values['dry-run'];
-  const now = (ctx.now || (() => new Date()))();
+  const clock = ctx.now || (() => new Date());
+  const now = clock();
   const project = () => resolveProject(values.project, cwd);
   const emit = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : text);
   const hub = () => ctx.getHub();
@@ -634,6 +642,10 @@ async function runCommand(argv, ctx, state = {}) {
         await Promise.race([hub().ping(), timeout]);
       };
       const checks = await runDoctor({ pingHub, cwd, project: project() });
+      const heartbeat = readHeartbeat(clock());
+      checks.push({ group: 'Background work', label: 'Hub heartbeat',
+        status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
+        detail: formatHeartbeat(heartbeat) });
       return emit(checks, formatDoctor(checks));
     }
 
@@ -899,7 +911,9 @@ async function runCommand(argv, ctx, state = {}) {
       // A person's own look (not an AI's, not through MCP, not a job the hub started) moves "since you last looked".
       const person = !values.agent && !process.env.HUB_AGENT && !ctx.viaMcp;
       const you = await forYou(hub(), project(), now, { person });
-      return emit({ ...s, forYou: you.data }, [fmtStatus(s, now), ...(you.lines.length ? ['', ...you.lines] : [])].join('\n'));
+      const heartbeat = readHeartbeat(clock());
+      return emit({ ...s, forYou: you.data, heartbeat },
+        [fmtStatus(s, now), formatHeartbeat(heartbeat), ...(you.lines.length ? ['', ...you.lines] : [])].join('\n'));
     }
 
     case 'loop': {
@@ -920,6 +934,52 @@ async function runCommand(argv, ctx, state = {}) {
       return emit({ project: p, loop: on }, on
         ? `Automated loop ON for "${p}": after each change, the hub starts the next AI job.${paused ? '\nNote: the loop is paused on this computer (restart with  hub resume).' : ''}`
         : `Automated loop OFF for "${p}": no new automated jobs will start for this project (running jobs finish).`);
+    }
+
+    case 'tick':
+    case 'daemon': {
+      const sub = args[0] || 'status';
+      if (cmd === 'daemon' && sub === 'setup') return print(SCHEDULER_INSTRUCTIONS);
+      if (process.env.HUB_CLOUD === '1' || ctx.viaMcp) {
+        throw new HubError('Run hub tick and hub daemon locally from the command line.');
+      }
+      const interval = Number(values.interval ?? DEFAULT_INTERVAL);
+      if (!Number.isSafeInteger(interval) || interval < 1) throw new HubError('--interval must be a positive whole number of seconds.');
+      const pass = async () => {
+        const projects = cmd === 'tick' || values.project || process.env.HUB_PROJECT ? [project()] : [];
+        const result = await tick({ getHub: hub, getGitHub: gh, projects, now: clock, interval,
+          github: !githubOff(), allowDispatch: ctx.dispatch !== false });
+        return emit(result, [
+          `Tick finished. Synced ${result.synced.length} project(s), reaped ${result.reaped.length} run(s), started ${result.started.length} job(s).`,
+          ...(result.paused ? ['Dispatch is paused on this computer.'] : []),
+          ...result.started.map((job) => `Started ${job.agent} on ${job.task} (${job.kind}). Log: ${job.log}`),
+          ...result.notes.map((note) => `Note: ${note}`),
+          formatHeartbeat(result.heartbeat),
+        ].join('\n'));
+      };
+      if (cmd === 'tick') return pass();
+      if (sub === 'run') return runDaemon(interval, pass);
+      let daemon;
+      if (sub === 'start') {
+        // Capture the launch folder before detaching so it is included in the daemon's passes.
+        try { rememberFolder(values, cwd); } catch { /* remembering the folder is best effort */ }
+        const flags = ['--interval', String(interval)];
+        if (values.project || process.env.HUB_PROJECT) flags.push('--project', project());
+        if (githubOff()) flags.push('--no-github');
+        daemon = await startDaemon(flags);
+      } else if (sub === 'stop') {
+        daemon = stopDaemon();
+      } else if (sub === 'status') {
+        daemon = readDaemon();
+      } else {
+        throw new HubError('Use hub daemon start|stop|status|setup.');
+      }
+      const heartbeat = readHeartbeat(clock());
+      const state = !daemon.running ? 'Daemon is stopped.' : daemon.stopping
+        ? 'Daemon is stopping after the current pass.'
+        : `Daemon is running (PID ${daemon.pid}, every ${daemon.interval} seconds).`;
+      const { token, ...status } = daemon;
+      return emit({ ...status, heartbeat }, [state, formatHeartbeat(heartbeat), ...(status.log ? [`Log: ${status.log}`] : [])].join('\n'));
     }
 
     case 'run': {

@@ -1,0 +1,210 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { hubDir, readConfig } from './config.js';
+import { dispatch } from './dispatch.js';
+import { HubError } from './errors.js';
+import { pidAlive } from './runs.js';
+import { syncProject } from './sync.js';
+
+export const DEFAULT_INTERVAL = 60;
+const heartbeatPath = () => path.join(hubDir(), 'heartbeat.json');
+const daemonPath = () => path.join(hubDir(), 'daemon.json');
+const stopPath = (token) => path.join(hubDir(), `daemon-stop-${token}`);
+const logPath = () => path.join(hubDir(), 'daemon.log');
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function writeJson(file, data, { exclusive = false } = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(data) + '\n', { flag: 'wx', mode: 0o600 });
+    if (exclusive) fs.linkSync(temp, file);
+    else fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+export function readHeartbeat(now) {
+  const entry = readJson(heartbeatPath());
+  if (!entry) return null;
+  return { ...entry, stale: now.getTime() - Date.parse(entry.at) >= 3 * entry.interval * 1000 };
+}
+
+export function formatHeartbeat(heartbeat) {
+  if (!heartbeat) return 'No heartbeat yet. Run hub tick or hub daemon start.';
+  const warnings = [heartbeat.stale && 'stale', !heartbeat.ok && 'last tick had errors'].filter(Boolean);
+  return `Last heartbeat ${heartbeat.at}${warnings.length ? ` (warning: ${warnings.join(', ')})` : ''}.`;
+}
+
+/** One local pass, using the same sync, dispatch and lease rules as interactive commands. */
+export async function tick({ getHub, getGitHub, projects = [], github = true, allowDispatch = true,
+  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch } = {}) {
+  const notes = [];
+  const synced = [];
+  let result = { started: [], reaped: [] };
+  let ok = true;
+  try {
+    const hub = getHub();
+    if (github) {
+      const localProjects = Object.keys(readConfig()?.projectFolders || {});
+      for (const project of new Set([...localProjects, ...projects])) {
+        try {
+          if (!(await hub.getProject(project))?.github?.repo) continue;
+          const summary = await sync(hub, getGitHub(), project);
+          synced.push(project);
+          for (const warning of summary.warnings) notes.push(`GitHub (${project}): ${warning}`);
+          if (summary.warnings.length) ok = false;
+        } catch (e) {
+          ok = false;
+          notes.push(`GitHub (${project}): ${e.message}`);
+        }
+      }
+    }
+    const env = allowDispatch ? process.env : { ...process.env, HUB_NO_DISPATCH: '1' };
+    const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env, maintenance: true });
+    result = jobs;
+    notes.push(...dispatchNotes);
+    if (jobs.failed) ok = false;
+  } catch (e) {
+    ok = false;
+    notes.push(e.message);
+  }
+  const heartbeat = { at: now().toISOString(), interval, ok };
+  writeJson(heartbeatPath(), heartbeat);
+  return { ...result, synced, notes, heartbeat };
+}
+
+export function readDaemon() {
+  const entry = readJson(daemonPath());
+  if (!entry || !pidAlive(entry.pid)) return { running: false };
+  return { running: true, ...entry, stopping: fs.existsSync(stopPath(entry.token)), log: logPath() };
+}
+
+export function stopDaemon() {
+  const daemon = readDaemon();
+  if (!daemon.running) return daemon;
+  fs.writeFileSync(stopPath(daemon.token), '', { mode: 0o600 });
+  return { ...daemon, stopping: true };
+}
+
+export async function startDaemon(args) {
+  const existing = readDaemon();
+  if (existing.running) return existing;
+  fs.mkdirSync(hubDir(), { recursive: true, mode: 0o700 });
+  const log = fs.openSync(logPath(), 'a', 0o600);
+  let child;
+  try {
+    const entry = fileURLToPath(new URL('../bin/hub.js', import.meta.url));
+    child = spawn(process.execPath, [entry, 'daemon', 'run', ...args], {
+      detached: true, windowsHide: true, stdio: ['ignore', log, log, 'ipc'],
+    });
+  } finally {
+    fs.closeSync(log);
+  }
+  return new Promise((resolve, reject) => {
+    const onExit = () => reject(new HubError(`The daemon did not start. Check ${logPath()}.`));
+    child.once('error', reject);
+    child.once('exit', onExit);
+    child.once('message', () => {
+      child.removeListener('exit', onExit);
+      child.unref();
+      try {
+        const status = readDaemon();
+        if (!status.running) onExit();
+        else resolve(status);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+/** Run in the foreground for a scheduler, or in the detached child started by hub. */
+export async function runDaemon(interval, pass) {
+  const entry = { pid: process.pid, token: randomUUID(), interval };
+  let ownsState = false;
+  const controller = new AbortController();
+  const onStop = () => controller.abort();
+  const ownsEntry = () => readJson(daemonPath())?.token === entry.token;
+  try {
+    const old = readJson(daemonPath());
+    if (!old || !pidAlive(old.pid)) {
+      if (old && readJson(daemonPath())?.token === old.token) {
+        fs.rmSync(daemonPath(), { force: true });
+        fs.rmSync(stopPath(old.token), { force: true });
+      }
+      try {
+        writeJson(daemonPath(), entry, { exclusive: true });
+        ownsState = true;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
+    }
+    if (process.connected) {
+      process.send({ ready: ownsState }, () => {
+        if (process.connected) process.disconnect();
+      });
+    }
+    if (!ownsState) return;
+    process.on('SIGINT', onStop);
+    process.on('SIGTERM', onStop);
+    const running = () => !controller.signal.aborted && ownsEntry() && !fs.existsSync(stopPath(entry.token));
+    while (running()) {
+      try {
+        await pass();
+      } catch (e) {
+        console.error(e.message);
+      }
+      for (let second = 0; second < interval && running(); second++) {
+        await sleep(1000, undefined, { signal: controller.signal });
+      }
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') throw e;
+  } finally {
+    process.off('SIGINT', onStop);
+    process.off('SIGTERM', onStop);
+    if (ownsState && ownsEntry()) fs.rmSync(daemonPath(), { force: true });
+    if (ownsState) fs.rmSync(stopPath(entry.token), { force: true });
+  }
+}
+
+export const SCHEDULER_INSTRUCTIONS = `Run the daemon under your own signed-in user account. Use absolute paths and make Node, gh and your AI CLIs available on the scheduler's PATH.
+
+Linux (systemd user service)
+  Save ~/.config/systemd/user/agent-hub.service with:
+    [Service]
+    ExecStart=/absolute/path/to/hub daemon run
+    Restart=on-failure
+    [Install]
+    WantedBy=default.target
+  Run: systemctl --user daemon-reload
+  Run: systemctl --user enable --now agent-hub.service
+  To disable: systemctl --user disable --now agent-hub.service
+
+macOS (launchd user agent)
+  Save ~/Library/LaunchAgents/local.agent-hub.plist with a Label of local.agent-hub,
+  ProgramArguments of [/absolute/path/to/hub, daemon, run], and RunAtLoad set to true.
+  Run: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.agent-hub.plist
+  To unload: launchctl bootout gui/$(id -u)/local.agent-hub
+
+Windows (Task Scheduler)
+  Save a batch file that calls the full path to hub.cmd with arguments daemon run.
+  Run: schtasks /create /tn AgentHub /sc ONLOGON /it /tr "C:\\path\\to\\agent-hub-daemon.cmd"
+  Run now: schtasks /run /tn AgentHub
+  To disable future starts: schtasks /change /tn AgentHub /disable
+
+Use hub daemon status to check the daemon and hub daemon stop to finish the current pass and stop it.`;
