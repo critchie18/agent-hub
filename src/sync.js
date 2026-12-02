@@ -1,7 +1,7 @@
 import { HubError } from './errors.js';
 import { toDate } from './time.js';
 import { phaseOf, PHASES, approvalReason } from './store.js';
-import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE } from './github.js';
+import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIATIONS } from './github.js';
 
 /**
  * Keeps a project's tasks and its GitHub issues in step.
@@ -195,14 +195,29 @@ async function projectTasks(hub, project) {
   return (await hub.col('tasks').where('project', '==', project).get()).docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
-function issueActions(tasks, issues, repo, importIssues) {
+/** Did a trusted person (owner, member, collaborator, or the signed-in gh user) open this issue? */
+function trustedAuthor(issue, me) {
+  if (TRUSTED_ASSOCIATIONS.has(String(issue.author_association || '').toUpperCase())) return true;
+  const login = String(issue.user?.login || '').toLowerCase();
+  return Boolean(me && login && login === me);
+}
+
+/** Can this person's close or reopen be applied to the task? Unknown people can't. */
+async function trustedActor(gh, repo, login, me) {
+  if (!login) return false;
+  if (me && login.toLowerCase() === me) return true;
+  return gh.canMaintain(repo, login);
+}
+
+function issueActions(tasks, issues, repo, importIssues, me = null) {
   const byIssue = new Map(tasks.filter((t) => t.github?.repo === repo && t.github?.issue).map((t) => [t.github.issue, t]));
   const unbound = new Map(tasks.filter((t) => !t.github?.issue).map((t) => [t.id, t]));
   const actions = [];
   for (const issue of issues) {
     const linked = byIssue.get(issue.number);
     const marker = (issue.body || '').match(TASK_MARKER_RE);
-    const marked = marker && unbound.get(marker[1]);
+    // Task IDs are easy to guess, so only a trusted author's issue can claim a task through its marker.
+    const marked = marker && trustedAuthor(issue, me) && unbound.get(marker[1]);
     if (linked) actions.push({ issue, task: linked, action: 'sync' });
     else if (marked) {
       unbound.delete(marked.id);
@@ -216,7 +231,7 @@ function issueActions(tasks, issues, repo, importIssues) {
 
 export async function planLink(hub, gh, project, repo, { importIssues = true } = {}) {
   const tasks = await projectTasks(hub, project);
-  const actions = issueActions(tasks, await gh.issuesSince(repo, null), repo, importIssues);
+  const actions = issueActions(tasks, await gh.issuesSince(repo, null), repo, importIssues, await gh.me());
   const bound = actions.filter(({ action }) => action === 'bind')
     .map(({ issue, task }) => ({ task: task.id, issue: issue.number, title: issue.title }));
   const boundIds = new Set(bound.map(({ task }) => task));
@@ -244,14 +259,17 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
   const touched = new Set();
 
   const tasks = await projectTasks(hub, project);
-  const actions = issueActions(tasks, await gh.issuesSince(repo, since), repo, importIssues);
+  const me = await gh.me();
+  const actions = issueActions(tasks, await gh.issuesSince(repo, since), repo, importIssues, me);
   for (const { issue, task: existing, action } of actions) {
     let task = existing;
     const priority = priorityFrom(issue.labels);
     if (action === 'bind') {
       const github = { repo, issue: issue.number, url: issue.html_url, postedThrough: null };
-      await hub.col('tasks').doc(task.id).update({ github, ...(priority === undefined ? {} : { priority }) });
-      task = { ...task, github };
+      // Bound through a marker: a person approves it before the hub starts an AI on it.
+      const gate = { githubNeedsApproval: 'bound', approvedBy: null, approvedAt: null };
+      await hub.col('tasks').doc(task.id).update({ github, ...gate, ...(priority === undefined ? {} : { priority }) });
+      task = { ...task, github, ...gate };
       touched.add(task.id);
     }
     if (action === 'import') {
@@ -269,13 +287,23 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
     // GitHub is authoritative for closing and reopening, unless the hub has a change it hasn't sent yet.
     const phase = phaseOf(task);
     if (!task.githubDirty) {
-      if (issue.state === 'closed' && !CLOSED.includes(phase)) {
+      const wantsClose = issue.state === 'closed' && !CLOSED.includes(phase);
+      const wantsReopen = issue.state === 'open' && CLOSED.includes(phase);
+      let allowed = true;
+      if (wantsClose || wantsReopen) {
+        const login = (wantsClose ? issue.closed_by?.login : null) || await gh.lastActor(repo, issue.number, wantsClose ? 'closed' : 'reopened');
+        allowed = await trustedActor(gh, repo, login, me);
+        if (!allowed) {
+          summary.warnings.push(`${task.id}: issue #${issue.number} was ${wantsClose ? 'closed' : 'reopened'} on GitHub by ${login ? `@${login}` : 'someone unknown'}, who isn't a trusted maintainer, so the task was left as it is`);
+        }
+      }
+      if (allowed && wantsClose) {
         const to = ['not_planned', 'duplicate'].includes(issue.state_reason) ? 'cancelled' : 'done';
         // A person closed it, so it closes (review gates are for the AIs' work).
         await hub.setPhase({ taskId: task.id, phase: to, agent: 'github', role: 'person', note: `issue #${issue.number} closed on GitHub`, force: true });
         summary.closed.push(task.id);
         touched.add(task.id);
-      } else if (issue.state === 'open' && CLOSED.includes(phase)) {
+      } else if (allowed && wantsReopen) {
         const back = [...PHASES].reverse().find((p) => !CLOSED.includes(p) && task.workedBy?.[p]) || 'dev';
         await hub.setPhase({ taskId: task.id, phase: back, agent: 'github', role: 'person', note: `issue #${issue.number} reopened on GitHub` });
         if (!approvalReason(task)) {
