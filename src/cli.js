@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval } from './store.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
@@ -48,7 +48,7 @@ Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> 
                                                job first the next time it starts
   hub task board [--all]                       tasks by phase
   hub task show <id>                           details, links and full history
-  hub task approve <id> [--note "..."]         approve a task from GitHub so the hub can work on it (person only)
+  hub task approve <id> [deploy] [--note "..."] approve a GitHub task, or approve deploying a task (person only)
   hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
   hub task note <id> "what happened" --agent <name> [--role <role>]
   hub task link <id> <kind> <url-or-path>      e.g. spec, pr, runbook, deploy
@@ -232,6 +232,8 @@ export function fmtTask(t, now) {
     s += `  (${t.phase === 'cancelled' ? 'cancelled' : 'done'} by ${t.doneBy} ${relTime(t.doneAt, now)})`;
   } else if (approvalReason(t)) {
     s += `  (waiting for approval: ${approvalReason(t)})`;
+  } else if (needsDeployApproval(t)) {
+    s += '  (ready to deploy, waiting for your OK)';
   } else if (t.assignee && t.status === 'todo') {
     s += `  (for ${t.assignee})`;
   } else if (t.review) {
@@ -257,6 +259,8 @@ async function showTask(h, id, now) {
   const need = approvalReason(t);
   if (need && !['done', 'cancelled'].includes(phaseOf(t))) lines.push(`Approval: waiting for the user (${need}; run: hub task approve ${t.id})`);
   else if (t.approvedBy) lines.push(`Approved by: ${t.approvedBy}${t.approvedAt ? ` (${relTime(t.approvedAt, now)})` : ''}`);
+  if (needsDeployApproval(t)) lines.push(`Deploy: ready to deploy, waiting for your OK (run: hub task approve ${t.id} deploy)`);
+  else if (t.deployApprovedBy) lines.push(`Deploy approved by: ${t.deployApprovedBy}${t.deployApprovedAt ? ` (${relTime(t.deployApprovedAt, now)})` : ''}`);
   if (t.details) lines.push('', t.details);
   const links = Object.entries(t.links || {});
   if (links.length) lines.push('', 'Links:', ...links.map(([k, v]) => `  ${k}: ${v}`));
@@ -479,17 +483,19 @@ export async function forYou(hub, project, now, { person = false, read = readCon
   const asks = questions.filter((n) => n.status === 'open');
   const deploys = (proj?.deploys || []).map((d) => ({ ...d, at: d.at?.toDate ? d.at.toDate() : new Date(d.at) })).filter((d) => !since || d.at > since);
   const unapproved = open.filter((t) => needsApproval(t));
+  const readyDeploy = open.filter((t) => !needsApproval(t) && needsDeployApproval(t));
   const stopped = open.filter((t) => Object.values(t.failCount || {}).some((n) => n >= 3) || (t.runFailures?.count || 0) >= 2);
   const lines = [];
-  if (asks.length || deploys.length || unapproved.length || stopped.length) lines.push('For you (the user):');
+  if (asks.length || deploys.length || unapproved.length || readyDeploy.length || stopped.length) lines.push('For you (the user):');
   for (const n of asks) lines.push(`  Question ${n.id}: ${n.title}${n.taskIds?.length ? ` (${n.taskIds.join(', ')})` : ''}   answer: hub note answer ${n.id} "..."`);
   for (const d of deploys) lines.push(`  Deployed ${relTime(d.at, now)}: ${d.what} (${d.task}, by ${d.by})`);
   for (const t of unapproved) lines.push(`  Approve ${t.id}: ${t.title} (${approvalReason(t)})   hub task approve ${t.id}`);
+  for (const t of readyDeploy) lines.push(`  Deploy ${t.id}: ${t.title} (ready to deploy, waiting for your OK)   hub task approve ${t.id} deploy`);
   for (const t of stopped) lines.push(`  Stopped: ${t.id} ${t.title}: ${(t.runFailures?.count || 0) >= 2 ? `jobs keep ending without moving it on (last: ${t.runFailures.lastAgent})` : 'failed review 3 times; see the question above'}`);
   if (person) {
     try { write({ ...config, userLastLooked: now.toISOString() }); } catch { /* never fails the command */ }
   }
-  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, needsApproval: unapproved.map((t) => t.id), stopped: stopped.map((t) => t.id) } };
+  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, needsApproval: unapproved.map((t) => t.id), readyToDeploy: readyDeploy.map((t) => t.id), stopped: stopped.map((t) => t.id) } };
 }
 
 /** Commands after which the hub starts the next AI job (AH-0013): anything that changes a task or who can work. */
@@ -1002,8 +1008,15 @@ async function runCommand(argv, ctx, state = {}) {
         if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
           throw new HubError('Only a person can approve a task. Run  hub task approve <id>  yourself (without --agent or HUB_AGENT).');
         }
-        const id = needArg(rest[0], 'hub task approve AH-0042');
-        const t = await hub().approveTask({ taskId: id, by: 'user', note: values.note ?? rest.slice(1).join(' ') });
+        const id = needArg(rest[0], 'hub task approve AH-0042 [deploy]');
+        const isDeploy = (rest[1] || '').toLowerCase() === 'deploy';
+        const note = values.note ?? rest.slice(isDeploy ? 2 : 1).join(' ');
+        const t = await hub().approveTask({ taskId: id, scope: isDeploy ? 'deploy' : null, by: 'user', note });
+        if (isDeploy) {
+          return emit(t, t.alreadyApproved
+            ? `${t.id} was already approved to deploy (${t.title}).`
+            : `Approved ${t.id} to deploy: ${t.title}. The hub can deploy it now.`);
+        }
         return emit(t, t.alreadyApproved
           ? `${t.id} was already approved (${t.title}).`
           : `Approved ${t.id}: ${t.title}. The hub can work on it now.`);
