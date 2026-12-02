@@ -211,6 +211,36 @@ Apps that can't run anything on your computer, such as the ChatGPT app and Grok 
 3. Connect the apps:
    - **ChatGPT:** Settings > Apps & Connectors > Advanced settings > Developer mode on, then add a custom connector with the URL `hub online setup` printed (it ends in `/mcp`) and OAuth sign-in. Choose `chatgpt` on the hub's sign-in page. (On ChatGPT Plus, custom connectors may be read-only.)
    - **Grok Bot:** ask it in chat to add a remote MCP server named `agent-hub` with that URL; choose `grok-bot` when it signs in, or give it a fixed token from `hub online token --agent grok-bot`.
+   - **Antigravity** (the app or `agy`, on any computer, including one without hub installed): see below.
+
+#### Antigravity and the online hub
+
+Antigravity takes a remote MCP server with a fixed token. Name it `agent-hub-online`, so it doesn't clash with the `agent-hub` tools that `hub setup-agents` adds on a computer where hub is installed.
+
+1. **Make a token** on the computer where hub is installed (it's shown only once; copy it):
+   ```bash
+   hub online token --agent antigravity
+   ```
+   It starts with `hubs_`. Keep it like a password; `hub online signout` cancels it (and signs every app out).
+2. **Add the server** on the computer where you use Antigravity, either way:
+   - With the `agy` command (replace `YOUR-TOKEN`; your address is in `hub online status`):
+     ```bash
+     agy mcp add --header "Authorization: Bearer YOUR-TOKEN" agent-hub-online https://YOUR-HUB.run.app/mcp
+     ```
+   - Or by hand: open `%USERPROFILE%\.gemini\config\mcp_config.json` on Windows (`~/.gemini/config/mcp_config.json` on Mac and Linux), create it if it isn't there, and add the server inside `mcpServers` (keep any servers already listed):
+     ```json
+     {
+       "mcpServers": {
+         "agent-hub-online": {
+           "serverUrl": "https://YOUR-HUB.run.app/mcp",
+           "headers": { "Authorization": "Bearer YOUR-TOKEN" }
+         }
+       }
+     }
+     ```
+3. **Restart Antigravity** and check: `agy mcp list` (or the MCP panel in the app, `/mcp` in `agy`) shows `agent-hub-online`. Ask it: *"Use agent-hub-online to search for AI agent."*
+
+The app and `agy` share this settings file, so it's set up for both at once.
 
 Later: `hub update all` updates hub on your computer and then the online hub (or `hub online update` for just the online one), `hub online status`, `hub online passcode` (new passcode; signs every app out), `hub online signout`, `hub online off` (removes the service; your data stays). Changes made online reach GitHub issues the next time a computer runs `hub start` or `hub github sync`.
 
