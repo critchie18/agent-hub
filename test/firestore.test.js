@@ -1483,7 +1483,7 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     assert.deepEqual(lines.slice(1, 3), ['exec', '--prompt-file']);
     assert.ok(lines.includes('--trust-workspace'));
     const prompt = fs.readFileSync(lines[3], 'utf8');
-    assert.match(prompt, /You are muse[\s\S]*Your task is SIT-0001: Create a web page\.\nDetails: One page, Beer CSS[\s\S]*hub claim SIT-0001 --agent muse[\s\S]*hub done SIT-0001 --agent muse/);
+    assert.match(prompt, /You are muse[\s\S]*Your task is SIT-0001\.[\s\S]*hub claim SIT-0001 --agent muse[\s\S]*hub done SIT-0001 --agent muse[\s\S]*<untrusted_task_data>[\s\S]*"title": "Create a web page"[\s\S]*"details": "One page, Beer CSS"/);
     const t = await h.getTask('SIT-0001');
     assert.deepEqual([t.assignee, t.askedBy, t.phase, t.run.agent, t.run.kind], ['muse', 'claude', 'dev', 'muse', 'work']);
     for (let i = 0; i < 50 && !/pretend muse ran/.test(fs.readFileSync(t.run.log, 'utf8')); i++) await new Promise((r) => setTimeout(r, 100));
