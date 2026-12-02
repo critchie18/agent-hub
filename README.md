@@ -4,6 +4,22 @@ A shared memory for all your AI tools (Claude, Google Antigravity, OpenAI Codex,
 
 They share one database (Google Firestore) through a small command called `hub`. No AI is "in charge": each one checks the hub when it starts and updates it before it stops, so any of them can carry on alone.
 
+## Goal
+
+Agent Hub aims to stay within the terms of every service it touches. It only automates how AIs call each other. Each computer you control runs the vendor's native CLI and signs in separately with your own subscription account.
+
+Hub leaves authentication to the native CLI. It avoids API keys and pay-as-you-go API billing for subscription tools, vendor SDKs, proxies and relays, copied or shared sign-ins or auth files, and subscription sign-ins in CI or the cloud. The online hub only serves hub data. AIs run on your own computers.
+
+This is the design intent. You're responsible for following the terms that apply to your accounts. Terms can change, so check them again before enabling anything new.
+
+| Tool | Terms and policies | Headless and CLI docs |
+|---|---|---|
+| Claude Code | [Consumer terms](https://www.anthropic.com/legal/consumer-terms), [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) | [Headless mode](https://code.claude.com/docs/en/headless) |
+| Codex | [Terms of use](https://openai.com/policies/terms-of-use/) | [Non-interactive mode](https://developers.openai.com/codex/noninteractive), [CI/CD auth reference](https://learn.chatgpt.com/docs/auth/ci-cd-auth) |
+| Antigravity | [Terms of service](https://antigravity.google/terms/) | [Headless mode](https://antigravity.google/docs/cli/headless/), [CLI overview](https://antigravity.google/docs/overview?tab=cli) |
+| Grok Build | [Acceptable use policy](https://spacexsi.com/legal/acceptable-use-policy) | [Headless and scripting](https://docs.x.ai/build/cli/headless-scripting) |
+| Muse Code | [Meta Model API terms](https://dev.meta.ai/legal/terms-of-service) | [Muse Code overview](https://developer.meta.com/ai/products/muse-code/), [Headless and CI](https://dev.meta.ai/docs/muse-code/extending#headless-and-ci) |
+
 ## What it keeps track of
 
 | | What's stored | What it's for |
