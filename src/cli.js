@@ -22,7 +22,7 @@ import { GitHub, parseRepo } from './github.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, canRun, startJob } from './delegate.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
-import { linkProject, unlinkProject, pushTasks, syncProject, markForGitHub } from './sync.js';
+import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS } from './usage.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
@@ -42,7 +42,7 @@ Start and stop (what agents run):
 
 Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done, or cancelled;
        tasks can skip phases or go back, and every change is logged with who and in what role):
-  hub task new "title" [--details "..."] [--priority 1|2|3] [--phase planning]   (also: hub add)
+  hub task new "title" [--details "..."] [--priority 0|1|2|3] [--phase planning]   (also: hub add)
   hub ask <ai> "job" [--details "..."]         send a job to another AI (e.g. hub ask muse "create a web page"):
                                                it starts now in the background if that AI is on this computer
                                                (--no-run: just leave it for that AI); otherwise it gets the
@@ -95,8 +95,9 @@ Knowledge base (shared memory for every AI; types: note decision fact howto gotc
   hub notes                                    most recent notes everywhere
 
 GitHub issues (each task gets an issue; changes are posted as comments; closing an issue closes its task):
-  hub github link [owner/repo] [--no-import]   once per project (default: this folder's GitHub repository);
+  hub github link [owner/repo] [--no-import] [--dry-run]   once per project (default: this folder's GitHub repository);
                                                open issues become tasks unless --no-import (approve them with hub task approve)
+                                               --dry-run previews creations, imports and marker bindings
   hub github sync                              bring both sides up to date (hub start does this too)
   hub github status                            which repository, and anything waiting to be sent
   hub github unlink                            stop (issues and tasks are kept)
@@ -194,6 +195,7 @@ const OPTIONS = {
   title: { type: 'string' },
   'no-push': { type: 'boolean' },
   to: { type: 'string' },
+  'dry-run': { type: 'boolean' },
   'no-import': { type: 'boolean' },
   'no-github': { type: 'boolean' },
   verdict: { type: 'string' },
@@ -516,7 +518,7 @@ const DISPATCH_AFTER = {
 export async function run(argv, ctx) {
   const state = {};
   const result = await runCommand(argv, ctx, state);
-  if (ctx.dispatch) await afterCommand(argv, ctx, state);
+  if (ctx.dispatch && !state.dryRun) await afterCommand(argv, ctx, state);
   return result;
 }
 
@@ -570,6 +572,10 @@ async function runCommand(argv, ctx, state = {}) {
   }
   const { values, positionals } = parsed;
   const [cmd = 'help', ...args] = positionals;
+  if (values['dry-run'] && !(cmd === 'github' && args[0]?.toLowerCase() === 'link')) {
+    throw new HubError('--dry-run is supported by hub github link.');
+  }
+  state.dryRun = values['dry-run'];
   const now = (ctx.now || (() => new Date()))();
   const project = () => resolveProject(values.project, cwd);
   const emit = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : text);
@@ -1297,6 +1303,14 @@ async function runCommand(argv, ctx, state = {}) {
         }
         if (!(await gh().repoExists(repo))) {
           throw new HubError(`Can't reach ${repo} on GitHub. Check the name, and that you're signed in with access to it:  gh auth status`);
+        }
+        if (values['dry-run']) {
+          const plan = await planLink(hub(), gh(), p, repo, { importIssues: !values['no-import'] });
+          const lines = [`GitHub link dry run for "${p}" (${repo})`,
+            `  Issues to create (${plan.created.length}):`, ...plan.created.map(({ task, title }) => `    ${task}  ${title}`),
+            `  Issues to import (${plan.imported.length}):`, ...plan.imported.map(({ issue, title }) => `    #${issue}  ${title}`),
+            `  Issues to bind (${plan.bound.length}):`, ...plan.bound.map(({ task, issue, title }) => `    #${issue} → ${task}  ${title}`)];
+          return emit(plan, lines.join('\n'));
         }
         await linkProject(hub(), p, repo);
         const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'] });
