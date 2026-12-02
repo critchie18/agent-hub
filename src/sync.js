@@ -37,8 +37,35 @@ function issueBody(t) {
   ].join('\n');
 }
 
+const OWNED_LABELS = new Set(['agent-hub', 'needs review', ...PHASES.map(PHASE_LABEL)]);
+
+function priorityFrom(labels = []) {
+  const priorities = labels.map(({ name }) => name.match(/^P([0-3])$/i))
+    .filter(Boolean).map((match) => Number(match[1]));
+  return priorities.length ? Math.min(...priorities) : undefined;
+}
+
 function labelsFor(t) {
-  return ['agent-hub', PHASE_LABEL(phaseOf(t)), `P${t.priority ?? 2}`, ...(t.review ? ['needs review'] : [])];
+  return ['agent-hub', PHASE_LABEL(phaseOf(t)), ...(t.review ? ['needs review'] : [])];
+}
+
+function priorityLabel(t) {
+  return `P${t.priority ?? 2}`;
+}
+
+async function syncIssueLabels(gh, repo, number, task) {
+  const current = await gh.issueLabels(repo, number);
+  const desired = labelsFor(task);
+  const names = new Set(current.map(({ name }) => name.toLowerCase()));
+  const add = desired.filter((name) => !names.has(name));
+  if (priorityFrom(current) === undefined) add.push(priorityLabel(task));
+  if (add.length) await gh.addIssueLabels(repo, number, add);
+  for (const { name } of current) {
+    const normalized = name.toLowerCase();
+    if (OWNED_LABELS.has(normalized) && !desired.includes(normalized)) {
+      await gh.removeIssueLabel(repo, number, name);
+    }
+  }
 }
 
 function describe(e) {
@@ -106,22 +133,22 @@ export async function pushTask(hub, gh, taskId, repo = null) {
       if (got.busy) throw new HubError('another computer is creating its GitHub issue right now');
       if (got.issue) issue = got.issue;
       else {
-        const r = await gh.createIssue(repo, { title: issueTitle(t), body: issueBody(t), labels: labelsFor(t) });
-        issue = { repo, issue: r.number, url: r.url, postedThrough: null, state: 'open', labels: labelsFor(t).join(',') };
+        const r = await gh.createIssue(repo, { title: issueTitle(t), body: issueBody(t), labels: [...labelsFor(t), priorityLabel(t)] });
+        issue = { repo, issue: r.number, url: r.url, postedThrough: null, state: 'open' };
         await ref.update({ github: issue, githubCreating: null });
       }
     }
     t = await hub.getTask(t.id);
     const closed = CLOSED.includes(phaseOf(t));
     const state = closed ? 'closed' : 'open';
-    const labels = labelsFor(t).join(',');
-    if (issue.state !== state || issue.labels !== labels) {
+    await syncIssueLabels(gh, repo, issue.issue, t);
+    const stateReason = closed ? (phaseOf(t) === 'cancelled' ? 'not_planned' : 'completed') : null;
+    if (issue.state !== state || (closed && issue.stateReason !== stateReason)) {
       await gh.updateIssue(repo, issue.issue, {
-        labels: labelsFor(t),
         state,
-        ...(closed ? { state_reason: phaseOf(t) === 'cancelled' ? 'not_planned' : 'completed' } : {}),
+        ...(closed ? { state_reason: stateReason } : {}),
       });
-      await ref.update({ 'github.state': state, 'github.labels': labels });
+      await ref.update({ 'github.state': state, 'github.stateReason': stateReason });
     }
     // Post the history GitHub hasn't seen (not what came from GitHub itself). The
     // "posted through" mark moves first, so a second computer doesn't post the same lines.
@@ -164,6 +191,43 @@ export async function pushTasks(hub, gh, taskIds) {
   return warnings;
 }
 
+async function projectTasks(hub, project) {
+  return (await hub.col('tasks').where('project', '==', project).get()).docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+function issueActions(tasks, issues, repo, importIssues) {
+  const byIssue = new Map(tasks.filter((t) => t.github?.repo === repo && t.github?.issue).map((t) => [t.github.issue, t]));
+  const unbound = new Map(tasks.filter((t) => !t.github?.issue).map((t) => [t.id, t]));
+  const actions = [];
+  for (const issue of issues) {
+    const linked = byIssue.get(issue.number);
+    const marker = (issue.body || '').match(TASK_MARKER_RE);
+    const marked = marker && unbound.get(marker[1]);
+    if (linked) actions.push({ issue, task: linked, action: 'sync' });
+    else if (marked) {
+      unbound.delete(marked.id);
+      actions.push({ issue, task: marked, action: 'bind' });
+    } else if (importIssues && issue.state === 'open') {
+      actions.push({ issue, action: 'import' });
+    }
+  }
+  return actions;
+}
+
+export async function planLink(hub, gh, project, repo, { importIssues = true } = {}) {
+  const tasks = await projectTasks(hub, project);
+  const actions = issueActions(tasks, await gh.issuesSince(repo, null), repo, importIssues);
+  const bound = actions.filter(({ action }) => action === 'bind')
+    .map(({ issue, task }) => ({ task: task.id, issue: issue.number, title: issue.title }));
+  const boundIds = new Set(bound.map(({ task }) => task));
+  const created = tasks.filter((t) => !boundIds.has(t.id) && !(t.github?.repo === repo && t.github?.issue) &&
+    (!CLOSED.includes(phaseOf(t)) || t.githubDirty))
+    .map((t) => ({ task: t.id, title: t.title }));
+  const imported = actions.filter(({ action }) => action === 'import')
+    .map(({ issue }) => ({ issue: issue.number, title: issue.title }));
+  return { project, repo, created, imported, bound };
+}
+
 /**
  * Applies GitHub's side to the hub: new issues become tasks, closures/reopenings are applied,
  * people's comments are added to task history. Then pushes tasks that need it.
@@ -179,26 +243,20 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
   const summary = { repo, imported: [], closed: [], reopened: [], comments: 0, pushed: 0, warnings: [] };
   const touched = new Set();
 
-  const all = async () => (await hub.col('tasks').where('project', '==', project).get()).docs.map((d) => ({ id: d.id, ...d.data() }));
-  const tasks = await all();
-  const byIssue = new Map(tasks.filter((t) => t.github?.repo === repo && t.github?.issue).map((t) => [t.github.issue, t]));
-  const byId = new Map(tasks.map((t) => [t.id, t]));
-
-  for (const issue of await gh.issuesSince(repo, since)) {
-    let task = byIssue.get(issue.number);
-    if (!task) {
-      const marked = (issue.body || '').match(TASK_MARKER_RE);
-      if (marked && byId.has(marked[1]) && !byId.get(marked[1]).github?.issue) {
-        task = byId.get(marked[1]);
-        await hub.col('tasks').doc(task.id).update({ github: { repo, issue: issue.number, url: issue.html_url, postedThrough: null } });
-        task = { ...task, github: { repo, issue: issue.number } };
-        touched.add(task.id);
-      }
+  const tasks = await projectTasks(hub, project);
+  const actions = issueActions(tasks, await gh.issuesSince(repo, since), repo, importIssues);
+  for (const { issue, task: existing, action } of actions) {
+    let task = existing;
+    const priority = priorityFrom(issue.labels);
+    if (action === 'bind') {
+      const github = { repo, issue: issue.number, url: issue.html_url, postedThrough: null };
+      await hub.col('tasks').doc(task.id).update({ github, ...(priority === undefined ? {} : { priority }) });
+      task = { ...task, github };
+      touched.add(task.id);
     }
-    if (!task) {
-      if (issue.state !== 'open' || !importIssues) continue;
+    if (action === 'import') {
       const created = await hub.addTask({
-        title: issue.title, details: String(issue.body || '').slice(0, 8000), project, agent: 'github', role: 'person', phase: 'planning',
+        title: issue.title, details: String(issue.body || '').slice(0, 8000), project, priority, agent: 'github', role: 'person', phase: 'planning',
       });
       const ref = hub.col('tasks').doc(created.id);
       await ref.update({ github: { repo, issue: issue.number, url: issue.html_url, postedThrough: null, commentsThrough: 0 } });
@@ -206,7 +264,6 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
       await gh.comment(repo, issue.number, `Tracked in Agent Hub as **${created.id}**.\n\n${taskMarker(created.id)}\n${EVENT_MARKER}`);
       summary.imported.push(`${created.id} (#${issue.number})`);
       task = { ...created, github: { repo, issue: issue.number, commentsThrough: 0 } };
-      byIssue.set(issue.number, task);
       touched.add(created.id);
     }
     // GitHub is authoritative for closing and reopening, unless the hub has a change it hasn't sent yet.
@@ -258,7 +315,7 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
   }
 
   // hub -> GitHub: tasks changed above, open tasks without an issue, and anything that failed to update before.
-  for (const t of await all()) {
+  for (const t of await projectTasks(hub, project)) {
     const open = !CLOSED.includes(phaseOf(t));
     if (!(touched.has(t.id) || t.githubDirty || (open && !(t.github?.issue && t.github.repo === repo)))) continue;
     try {
