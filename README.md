@@ -93,6 +93,48 @@ The review plugins use your existing Codex, Grok and Antigravity sign-ins and co
 
 **Prefer to do it by hand?** Steps 2 to 4 below do the same for just what Agent Hub needs.
 
+### A Linux server or cloud VM (no screen)
+
+The Linux installer works on a VM you reach over SSH (Ubuntu 22.04/24.04, Debian 12 and Fedora are tested). Everything happens in the terminal; each sign-in gives you a link or a code to open on another device, such as your phone or PC.
+
+1. **Use a normal user with sudo**, not root (the installer refuses to run as root). On a fresh VM, as root:
+   ```bash
+   adduser lisa
+   ```
+   ```bash
+   usermod -aG sudo lisa
+   ```
+   (on Fedora: `usermod -aG wheel lisa`), then log in as that user: `su - lisa`.
+2. **Start a `tmux` session** so the install (and later the AIs) keep running if your SSH connection drops: `tmux new -s hub` (reconnect later with `tmux attach -t hub`). Install it first if it's missing: `sudo apt install -y tmux` (or `sudo dnf install -y tmux`).
+3. **Run the installer** (it asks for your password for system packages):
+   ```bash
+   bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh)
+   ```
+   Leave out what you don't want on a server, e.g. `... install.sh) --no-muse --no-docker`.
+4. **Google sign-in** (asked during the install). With no screen, `gcloud` prints a command to run on a computer that has a browser and `gcloud` (for example your Windows PC); run it there, sign in with the account that owns the Firebase project, and paste back what it prints. If you don't have such a computer at hand, skip it for now (Ctrl+C at that step) and later run:
+   ```bash
+   gcloud auth application-default login --no-launch-browser
+   ```
+   (open the link it prints on any device, then paste the code back), then:
+   ```bash
+   gcloud auth application-default set-quota-project agent-hub-rsc
+   ```
+   ```bash
+   hub init agent-hub-rsc
+   ```
+5. **GitHub sign-in:** `gh auth login`, choose *Login with a web browser*, open the link on another device and enter the code; then `gh auth setup-git`.
+6. **The AIs' sign-ins**, each with a link or code for another device:
+   - `claude` (open the link it prints)
+   - `codex login --device-auth`
+   - `grok login --device-auth`
+   - `agy` (follow the prompt)
+   - `muse login`
+   - `cf auth login --no-browser`
+7. **Check it:** log out and back in (or `source ~/.bashrc`) so the new commands are found, then `hub doctor`.
+8. **Clone your projects** on the VM (`git clone https://github.com/you/project`), run `hub setup-project` in each, and start an AI there as on any computer (`claude "start"`).
+
+The automated loop can start AI jobs on this VM too. To keep it from doing that, run `hub pause` (and `hub resume` to turn it back on).
+
 ### 2. Install the tools (by hand)
 
 Works on **Windows, Linux and Mac**. You need three programs. To check whether you already have each one, open a terminal (on Windows: PowerShell) and type the command shown:
