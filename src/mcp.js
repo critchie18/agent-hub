@@ -79,9 +79,11 @@ export const TOOLS = [
   {
     name: 'hub_task_phase',
     description: "Move a task to another phase when your phase's work is finished (it can skip phases or go back). If the project's review gates are on, it waits for a review by another AI first.",
-    props: { id: str('Task ID'), phase: oneOf(PHASES, 'The phase to move it to'), note: str('What you did'), role: str('Your role, if not the usual one'), keep: bool('Keep it claimed by you for the next phase'), force: bool('Move on without the review the gate asks for') },
+    props: { id: str('Task ID'), phase: oneOf(PHASES, 'The phase to move it to'), note: str('What you did'), role: str('Your role, if not the usual one'), keep: bool('Keep it claimed by you for the next phase') },
     required: ['id', 'phase'],
-    cmd: (a) => argv(['task', 'phase', a.id, a.phase], { note: a.note, role: a.role, keep: a.keep, force: a.force }),
+    cmd: (a) => String(a.phase).trim().toLowerCase() === 'done'
+      ? argv(['done', a.id], { summary: a.note })
+      : argv(['task', 'phase', a.id, a.phase], { note: a.note, role: a.role, keep: a.keep }),
   },
   {
     name: 'hub_task_review',

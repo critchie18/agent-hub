@@ -27,6 +27,9 @@ export const taskMarker = (id) => `<!-- agent-hub:task=${id} -->`;
 export const EVENT_MARKER = '<!-- agent-hub:event -->';
 export const TASK_MARKER_RE = /<!-- agent-hub:task=([A-Z][A-Z0-9]*-\d+) -->/;
 
+/** People whose issues the hub trusts to link to a task (GitHub's own word for who they are). */
+export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
 /** Runs `gh` and returns its output. Rejects with the reason gh gave. */
 export function ghRunner() {
   return (args, input) =>
@@ -132,6 +135,39 @@ export class GitHub {
 
   async commentsSince(repo, number, since) {
     return this.list(`repos/${repo}/issues/${number}/comments?per_page=100${since ? `&since=${encodeURIComponent(since)}` : ''}`);
+  }
+
+  /** The login this computer's `gh` is signed in as (asked once). */
+  async me() {
+    if (this.login === undefined) {
+      try {
+        this.login = String((await this.api('GET', 'user'))?.login || '').toLowerCase() || null;
+      } catch {
+        this.login = null;
+      }
+    }
+    return this.login;
+  }
+
+  /** Who last closed or reopened an issue ("closed" / "reopened"), from its events; null if unknown. */
+  async lastActor(repo, number, event) {
+    try {
+      const events = (await this.list(`repos/${repo}/issues/${number}/events?per_page=100`)).filter((e) => e.event === event);
+      return events.length ? events[events.length - 1].actor?.login || null : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** True if the person can write to the repository (admin, maintain or write). Any doubt means no. */
+  async canMaintain(repo, login) {
+    if (!login) return false;
+    try {
+      const r = await this.api('GET', `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`);
+      return ['admin', 'maintain', 'write'].includes(r?.permission);
+    } catch {
+      return false;
+    }
   }
 
   async repoExists(repo) {
