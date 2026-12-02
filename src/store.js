@@ -171,6 +171,17 @@ export function needsDeployApproval(task) {
   return phaseOf(task) === 'deploy' && !task.review && !task.deployApprovedBy;
 }
 
+function requireApprovals(task, { allowDeployReview = false, recordingDeploy = false } = {}) {
+  const reason = approvalReason(task);
+  if (reason) throw new HubError(`Task ${task.id} needs your approval (${reason}). Run hub task approve ${task.id}.`);
+  if ((recordingDeploy || phaseOf(task) === 'deploy') && !task.deployApprovedBy && !(allowDeployReview && task.review)) {
+    throw new HubError(`Task ${task.id} needs deploy approval. Run hub task approve ${task.id} deploy.`);
+  }
+}
+
+// Only GitHub sync can apply the issue's external close/reopen without task approval.
+const GITHUB_ISSUE_STATE = Symbol('GitHub issue state');
+
 /** Fields that end a run lease and its failure count: any step that moves a task on clears them (AH-0013). */
 const END_RUN = { run: null, runFailures: null };
 /** Fail verdicts on one phase before the hub stops and asks the user. */
@@ -253,17 +264,21 @@ export class Hub {
   /** Records that a task's work went live: an event on the task and the project's latest deploys. */
   async deployed({ taskId, agent, what }) {
     agent = normalizeName(agent, 'agent name');
-    const task = await this.getTask(taskId);
     const now = this.now();
-    const entry = { task: task.id, what: String(what || '').trim() || task.title, by: agent, at: now };
-    await this.logEvent(this.col('tasks').doc(task.id), { agent, role: 'deployer', action: 'deployed', note: entry.what });
-    const ref = this.col('projects').doc(task.project);
-    await this.db.runTransaction(async (tx) => {
+    const taskRef = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    return this.db.runTransaction(async (tx) => {
+      const taskSnap = await tx.get(taskRef);
+      if (!taskSnap.exists) throw new HubError(`There's no task "${taskId}".`);
+      const task = fromDoc(taskSnap);
+      requireApprovals(task, { recordingDeploy: true });
+      const entry = { task: task.id, what: String(what || '').trim() || task.title, by: agent, at: now };
+      const ref = this.col('projects').doc(task.project);
       const snap = await tx.get(ref);
       const list = [entry, ...((snap.exists && snap.data().deploys) || [])].slice(0, 20);
       tx.set(ref, { name: task.project, deploys: list, updatedAt: now }, { merge: true });
+      this.logEvent(taskRef, { agent, role: 'deployer', action: 'deployed', note: entry.what }, tx);
+      return entry;
     });
-    return entry;
   }
 
   isStale(task, now = this.now()) {
@@ -415,7 +430,7 @@ export class Hub {
    * moves on by itself once it passes (force skips the gate).
    * Returns the task plus from, warnings, and waitingReview when it's waiting.
    */
-  async setPhase({ taskId, phase, agent, role = null, note = '', keep = false, force = false, byReviewer = false, keepReview = false }) {
+  async setPhase({ taskId, phase, agent, role = null, note = '', keep = false, force = false, byReviewer = false, keepReview = false, [GITHUB_ISSUE_STATE]: issueState }) {
     agent = normalizeName(agent, 'agent name');
     phase = checkPhase(phase);
     const now = this.now();
@@ -424,9 +439,12 @@ export class Hub {
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
       const task = fromDoc(snap);
+      const from = phaseOf(task);
+      const githubClose = issueState === 'closed' && phase === 'done' && !CLOSED_PHASES.includes(from);
+      const githubReopen = issueState === 'open' && CLOSED_PHASES.includes(from) && !CLOSED_PHASES.includes(phase);
+      if (phase !== 'cancelled' && !githubClose && !githubReopen) requireApprovals(task);
       const proj = await tx.get(this.col('projects').doc(task.project));
       const gatesOn = Boolean(proj.exists && proj.data().gates);
-      const from = phaseOf(task);
       const warnings = [];
       const held = this.gateMove(tx, ref, task, { to: phase, agent, role: role || PHASE_ROLES[from] || null, note: String(note || ''), now, force, gatesOn, warnings, verb: 'move' });
       if (held) return held;
@@ -439,9 +457,11 @@ export class Hub {
       const update = { phase, workedBy, updatedAt: now, review: null, ...END_RUN };
       // Coming back to a phase means its work changes, so it needs a fresh review (and a fresh deploy OK).
       if (from !== phase && GATED.includes(phase) && task.reviews?.[phase] && !keepReview) update[`reviews.${phase}`] = FieldValue.delete();
-      if (from !== phase && phase === 'deploy') Object.assign(update, { deployApprovedBy: null, deployApprovedAt: null });
+      const enteringDeploy = from !== phase && phase === 'deploy';
+      if (enteringDeploy) Object.assign(update, { deployApprovedBy: null, deployApprovedAt: null });
+      if (githubReopen && !needsApproval(task)) Object.assign(update, { githubNeedsApproval: 'reopened', approvedBy: null, approvedAt: null });
       if (closed) Object.assign(update, { status: 'done', doneBy: agent, doneAt: now, claimedBy: null, claimedAt: null, claimedRole: null });
-      else if (keep && task.status === 'claimed' && task.claimedBy === agent) Object.assign(update, { claimedRole: role || PHASE_ROLES[phase] });
+      else if (keep && !enteringDeploy && task.status === 'claimed' && task.claimedBy === agent) Object.assign(update, { claimedRole: role || PHASE_ROLES[phase] });
       else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: role || (byReviewer ? 'reviewer' : PHASE_ROLES[from]) || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
@@ -450,6 +470,12 @@ export class Hub {
       if (`reviews.${phase}` in update) delete reviews[phase];
       return { ...task, ...plain, reviews, from, warnings };
     });
+  }
+
+  /** Mirrors a linked issue's close or reopen as reported by GitHub. */
+  async syncIssuePhase({ taskId, phase, issueState, note }) {
+    return this.setPhase({ taskId, phase, agent: 'github', role: 'person', note,
+      force: issueState === 'closed', [GITHUB_ISSUE_STATE]: issueState });
   }
 
   /**
@@ -713,6 +739,7 @@ export class Hub {
         if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
         task = fromDoc(snap);
         if (task.status === 'done') throw new HubError(`Task ${task.id} is already done.`);
+        requireApprovals(task, { allowDeployReview: true });
         if (task.review || phaseOf(task) === 'review' || role === 'reviewer') {
           const reviewers = await this.reviewerMap(tx, task.project);
           const restriction = this.reviewRestriction(task, agent, reviewers, out, now);
@@ -771,6 +798,7 @@ export class Hub {
       if (!snap.exists) throw new HubError(`There's no task "${taskId}".`);
       const task = fromDoc(snap);
       if (task.status === 'done') throw new HubError(`Task ${task.id} was already marked done by ${task.doneBy}.`);
+      requireApprovals(task);
       const proj = await tx.get(this.col('projects').doc(task.project));
       const gatesOn = Boolean(proj.exists && proj.data().gates);
       const from = phaseOf(task);

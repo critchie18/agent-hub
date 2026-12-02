@@ -152,6 +152,7 @@ export async function runDoctor({
   home = os.homedir(),
   cwd = process.cwd(),
   pingHub = null, // async () => projectId ; throws on failure
+  invalidAgentOrder = null,
   project = path.basename(cwd),
   offPath = (cmd) => findOffPath(cmd, { home, env }),
   platform = process.platform,
@@ -174,6 +175,16 @@ export async function runDoctor({
       return ok(G, 'Database', `connected (Firebase project ${plan.projectId}${plan.mode === 'google-login' ? ', your Google sign-in' : plan.mode === 'key' ? ', key file' : ''})`);
     } catch (e) {
       return fromError(G, 'Database', e, 'hub init');
+    }
+  })());
+  if (invalidAgentOrder) jobs.push((async () => {
+    try {
+      const invalid = await invalidAgentOrder();
+      return invalid.length
+        ? fix('Hub', 'Agent order', `no runner for ${invalid.join(', ')}`, 'hub agents order claude codex antigravity grok muse')
+        : ok('Hub', 'Agent order', 'all saved names have runners');
+    } catch (e) {
+      return fromError('Hub', 'Agent order', e, 'hub agents order');
     }
   })());
   jobs.push((async () => {
