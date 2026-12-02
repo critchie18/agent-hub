@@ -221,6 +221,20 @@ Tell any AI "**ask muse to create a web page**" (or codex, antigravity, grok, cl
 - **If that AI is installed on this computer**, it starts on the job right away, in the background, in the project's folder, and marks it done in the hub when finished. Follow it with `hub task show <id>`; its output is saved under `~/.agent-hub/runs/`. Each runs in its own no-questions mode, limited to the folder: Claude Code may edit files and run only `hub` and `git`; Codex stays in its workspace sandbox; Muse keeps its sandbox on; Antigravity and Grok Build use their automatic-approval mode.
 - **Otherwise** (Grok Bot, ChatGPT, or asked from the online hub), the job waits for that AI: no other AI takes it, and it gets it first the next time you open it in the project and say "start".
 
+### The automated loop
+
+The hub can automatically start the next AI job after each change (a review, rework after review notes, or the next phase's work), up to `maxJobs` (default `2`) at a time on a computer. It is **off by default** so background jobs never run in a project without your say-so:
+
+```bash
+hub loop on          # turn the automated loop on for this project
+hub loop off         # turn it off for this project (running jobs finish)
+hub run              # start the next jobs now, and see why other tasks are waiting
+hub pause            # stop starting jobs on this computer (running jobs finish)
+hub resume           # restart the loop on this computer
+```
+
+`hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch.
+
 ### When Claude runs out of usage
 
 Tell the hub who takes over, once: `hub agents order claude grok-bot codex antigravity muse`.

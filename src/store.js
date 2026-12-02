@@ -543,6 +543,13 @@ export class Hub {
     return Boolean(on);
   }
 
+  /** Turns the automated loop on or off for a project (off by default: opt-in). */
+  async setLoop(project, on) {
+    project = normalizeName(project, 'project');
+    await this.col('projects').doc(project).set({ name: project, loop: Boolean(on), updatedAt: this.now() }, { merge: true });
+    return Boolean(on);
+  }
+
   async addTaskNote({ taskId, agent, role = null, note }) {
     agent = normalizeName(agent, 'agent name');
     note = String(note || '').trim();

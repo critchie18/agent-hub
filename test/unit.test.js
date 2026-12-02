@@ -1085,14 +1085,20 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
 });
 
 test('nextJob: who is started on what, within the limits', async () => {
-  const { nextJob } = await import('../src/dispatch.js');
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
   const base = (over = {}) => ({
     out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: { p: { planning: 'antigravity', spec: 'antigravity' } },
-    canRun: (a) => ['claude', 'codex', 'antigravity'].includes(a), running: [], maxJobs: 2, devRunner: 'codex',
+    loops: new Set(['p', 'q']), canRun: (a) => ['claude', 'codex', 'antigravity'].includes(a), running: [], maxJobs: 2, devRunner: 'codex',
     folders: { p: '/w/p', q: '/w/q' }, live: (r) => Boolean(r?.live), stale: () => false, ...over,
   });
   const t = (id, over = {}) => ({ id, project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {}, ...over });
   const pick = (tasks, over) => { const j = nextJob(tasks, base(over)); return j && `${j.task.id}:${j.agent}:${j.kind}`; };
+
+  // Opt-in per project: a project without loop on is skipped (except an explicit allowTask from hub ask).
+  assert.equal(pick([t('wk')], { loops: new Set() }), null, 'loop off by default');
+  assert.match(skipReason(t('wk'), base({ loops: new Set() })), /automated loop is off for project "p" \(turn it on: hub loop on\)/);
+  assert.equal(pick([t('wk'), t('other')], { loops: new Set(), allowTask: 'wk' }), 'wk:codex:work', 'explicit hub ask task can run');
+  assert.equal(pick([t('other')], { loops: new Set(), allowTask: 'wk' }), null, 'other tasks stay skipped');
 
   // Reviews: the chosen reviewer; otherwise the first AI in the order that didn't do the work.
   const plan = t('pl', { phase: 'planning', review: { phase: 'planning', next: 'spec', author: 'claude' } });

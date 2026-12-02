@@ -19,8 +19,9 @@ const MAX_FAILED_RUNS = 2;
 export function skipReason(t, c) {
   const ph = phaseOf(t);
   if (['done', 'cancelled'].includes(ph)) return 'closed';
-  if (!c.folders[t.project]) return `this computer doesn't know the folder of project "${t.project}" (run any hub command in it once)`;
   if (c.live(t.run)) return `${t.run.agent} is already on it`;
+  if (!c.loops?.has(t.project) && t.id !== c.allowTask) return `the automated loop is off for project "${t.project}" (turn it on: hub loop on)`;
+  if (!c.folders[t.project]) return `this computer doesn't know the folder of project "${t.project}" (run any hub command in it once)`;
   if (t.waitingOn?.length) return `waiting for the user to answer ${t.waitingOn.join(', ')}`;
   if ((t.runFailures?.count || 0) >= MAX_FAILED_RUNS) return `${t.runFailures.count} jobs in a row ended without moving it on (last: ${t.runFailures.lastAgent}); it waits until someone touches it`;
   const capped = Object.entries(t.failCount || {}).find(([, n]) => n >= LOOP_CAP);
@@ -31,7 +32,7 @@ export function skipReason(t, c) {
 
 /**
  * Who should be started on what next, or null. Pure (no database), so it's unit tested.
- * c: { out, order, reviewers, canRun, running: [{ agent, project, kind }], maxJobs, devRunner, folders, live, stale }
+ * c: { out, order, reviewers, loops, allowTask, canRun, running: [{ agent, project, kind }], maxJobs, devRunner, folders, live, stale }
  */
 export function nextJob(tasks, c) {
   if (c.running.length >= c.maxJobs) return null;
@@ -76,7 +77,7 @@ export function nextJob(tasks, c) {
  * Starts the next jobs (up to the limit) and returns { started, notes }. Never throws: problems
  * become notes for the command that called it. Does nothing on the online hub.
  */
-export async function dispatch(hub, { project = null, now = hub.now(), env = process.env, computer = os.hostname(), config = readConfig() || {},
+export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config = readConfig() || {},
   canRun = (a) => canRunHere(a, { env }), spawnFn, alive = pidAlive } = {}) {
   const started = [];
   const notes = [];
@@ -103,12 +104,17 @@ export async function dispatch(hub, { project = null, now = hub.now(), env = pro
       const running = tasks.filter((t) => t.run && (t.run.computer || computer) === computer && live(t.run))
         .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind }));
       const reviewers = {};
-      for (const p of new Set(tasks.map((t) => t.project))) reviewers[p] = (await hub.getProject(p))?.reviewers || {};
+      const loops = new Set();
+      for (const p of new Set(tasks.map((t) => t.project))) {
+        const pr = await hub.getProject(p);
+        reviewers[p] = pr?.reviewers || {};
+        if (pr?.loop) loops.add(p);
+      }
       // A task started in this call is never started again in it, even if its job ended at once
       // (that's a failed run for the next dispatch to count, not a reason to try again now).
       const done = new Set([...started.map((j) => j.task), ...tried]);
       const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
-      const job = nextJob(candidates, { out, order, reviewers, canRun, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now) });
+      const job = nextJob(candidates, { out, order, reviewers, loops, allowTask, canRun, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now) });
       if (!job) break;
       const { task, agent, kind } = job;
       tried.add(task.id);
@@ -135,5 +141,9 @@ export async function explainQueue(hub, { project = null, now = hub.now(), compu
   const out = await hub.outAgents(now);
   const live = (run) => isLive(run, { now: now.getTime(), staleMs: hub.staleMs, computer, alive });
   const tasks = (await hub.openTasks()).filter((t) => !project || t.project === project);
-  return tasks.map((t) => ({ id: t.id, title: t.title, why: skipReason(t, { folders, out, live, stale: (x) => hub.isStale(x, now) }) }));
+  const loops = new Set();
+  for (const p of new Set(tasks.map((t) => t.project))) {
+    if ((await hub.getProject(p))?.loop) loops.add(p);
+  }
+  return tasks.map((t) => ({ id: t.id, title: t.title, why: skipReason(t, { folders, loops, out, live, stale: (x) => hub.isStale(x, now) }) }));
 }
