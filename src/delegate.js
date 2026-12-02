@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { which, launch } from './doctor.js';
 import { hubDir } from './config.js';
+import { PROCESS_RULE } from './protocol.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -30,6 +31,7 @@ export const RUNNERS = {
 export function jobPrompt({ agent, task, dir }) {
   return [
     `You are ${agent}, working through Agent Hub (the shared task list for the user's AI tools). The user asked for this job to be done by you.`,
+    PROCESS_RULE,
     `Your task is ${task.id}: ${task.title}.`,
     task.details ? `Details: ${task.details}` : '',
     `Work in this folder: ${dir}`,
@@ -55,6 +57,7 @@ const PHASE_WORK = {
 function jobRules(agent, task) {
   return [
     `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
+    PROCESS_RULE,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
   ];
 }
@@ -82,6 +85,7 @@ export function reviewPrompt({ agent, task, dir }) {
     `2. Read the ${work} work: its linked documents or pull request, the commits for ${task.id} (git log --grep ${task.id}), CI checks and tests. Check that it is complete, correct and safe.`,
     `3. Record your verdict on ${task.id}: hub task review ${task.id} pass --agent ${agent}, or changes or fail with --note saying exactly what must change.`,
     'Review only: do not run hub done, do not edit files, commit or push.',
+    PROCESS_RULE,
     jobRules(agent, task)[0],
   ].filter(Boolean).join('\n');
 }

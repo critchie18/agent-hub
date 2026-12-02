@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { writeInstructionFile } from './protocol.js';
+import { PROCESS_RULE, writeInstructionFile } from './protocol.js';
 import { runCmd, which } from './doctor.js';
 import { SERVER_NAME } from './mcp.js';
 import { ROOT } from './version.js';
@@ -16,6 +16,8 @@ export function globalProtocolText() {
   return `## Shared hub (Agent Hub): applies in every folder
 
 You are one of several AI tools that share notes and hand work to each other through the \`hub\` command, so the user can switch tools when one runs out of usage. Your agent name is the tool you are: \`claude\` (Claude Code), \`codex\` (OpenAI Codex), \`antigravity\` (Google Antigravity), \`grok\` (Grok Build) or \`muse\` (Meta Muse Code). Put \`--agent <your-name>\` on hub commands that need it.
+
+${PROCESS_RULE}
 
 - **Hub tools:** if you have the \`agent-hub\` MCP tools (\`hub_start\`, \`hub_handoff\`, \`hub_search\`, \`hub_note\`, \`hub_task_phase\`...), use them instead of typing \`hub\` commands, and pass \`folder\` (the full path you're working in) on each call. The \`agent-hub\` skill explains the routine.
 - **Shared memory:** before researching or deciding something, run \`hub search "a few words"\` (and \`hub memory\` in a project) and reuse what other agents found. Record what they must know, with a type: \`hub note "title" --type decision --body "what and why"\` (types: decision, fact, howto, gotcha, runbook, reference, finding, question, note; say how sure you are with \`--confidence confirmed|proposed\` and \`--evidence \"...\"\`; add \`--global\` if it applies to every project, \`--source <url>\` for research). Correct an entry with \`hub note edit <id>\` rather than adding a duplicate.
@@ -221,6 +223,8 @@ description: Agent Hub, the shared tasks, handoffs and knowledge base for the us
 Several AI tools take turns on the same work, so the user can switch when one runs out of usage. The hub is their shared database: tasks with IDs like AH-0042, handoffs, and a knowledge base. Your agent name is the tool you are: claude, codex, antigravity, grok or muse.
 
 Use the \`agent-hub\` MCP tools if you have them (pass \`folder\`, the full path of the folder you're working in, on every call); otherwise run the \`hub\` command with \`--agent <your-name>\`. If a project's own instructions name its own knowledge base or task tracker, use that instead.
+
+${PROCESS_RULE}
 
 ## Starting
 If the user says another AI ran out of usage, mark it out first (\`hub_out\` can only mark yourself, so run \`hub out <its-name>\`, or tell the user to): its unfinished task then comes to you.

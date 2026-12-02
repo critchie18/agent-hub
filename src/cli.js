@@ -28,6 +28,7 @@ import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS } from './usage.js';
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
 Guides (start here):
+  hub help process                             follow the hub workflow, from task to deploy
   hub help project                             turn the hub on for a project; your first handoff
   hub help signin                              sign in to each AI app, GitHub and Google
   hub doctor                                   check this computer: what's ready, what to do
