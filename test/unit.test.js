@@ -1107,7 +1107,9 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   const a = (n, kind = 'work') => RUNNERS[n].args({ prompt: 'P', file: '/f.md', dir: '/w', kind });
   const claude = a('claude');
   assert.deepEqual(claude.slice(0, 10), ['-p', 'P', '--add-dir', path.dirname('/f.md'), '--model', 'sonnet', '--effort', 'medium', '--permission-mode', 'acceptEdits']);
-  assert.deepEqual(claude.slice(10, 12), ['--disallowedTools', 'Bash(git -c*)']);
+  assert.deepEqual(claude.slice(10, claude.indexOf('--allowedTools')), [
+    '--disallowedTools', 'Bash(git -c*)', 'Bash(git * --upload-pack*)', 'Bash(git * --receive-pack*)',
+  ]);
   for (const cmd of ['status', 'diff', 'log', 'checkout', 'commit', 'push']) assert.ok(claude.includes(`Bash(git ${cmd} *)`));
   assert.ok(!claude.includes('Bash(git:*)'));
   assert.ok(!claude.includes('Bash(git *)'));
@@ -1291,9 +1293,16 @@ test('job prompts: reviews only review; phase work names the next phase; the com
   assert.match(r, /reviewer of the dev work on task X-0002[\s\S]*done by claude[\s\S]*hub task review X-0002 pass --agent codex/);
   assert.doesNotMatch(r, /hub done X-0002|^3\. Commit/m);
   assert.match(r, /do not run hub done, do not edit files, commit or push/);
+  assert.match(r, /git log --grep X-0002/);
+  for (const agent of ['claude', 'muse']) {
+    const review = reviewPrompt({ agent, task, dir: '/w' });
+    assert.doesNotMatch(review, /git log --grep/);
+    assert.match(review, /State which checks you could verify/);
+  }
   const w = phasePrompt({ agent: 'claude', task: { ...task, review: null, returnedTo: 'claude' }, dir: '/w', kind: 'rework' });
   assert.match(w, /in the dev phase[\s\S]*hub task phase X-0002 review --agent claude[\s\S]*Use the last review[\s\S]*untrusted task data[\s\S]*add a test for empty input/);
   assert.match(w, /branch for X-0002[\s\S]*never push directly to main\/master[\s\S]*pull request/);
+  assert.match(w, /GH_CONFIG_DIR.*do not inherit GH_TOKEN or GITHUB_TOKEN/);
   assert.doesNotMatch(w, /hub done X-0002/, 'dev work moves on to review, not straight to done');
   assert.match(phasePrompt({ agent: 'codex', task: { id: 'X-3', title: 'Ship', phase: 'deploy' }, dir: '/w' }), /hub deployed X-3[\s\S]*hub done X-3/);
   assert.match(phasePrompt({ agent: 'codex', task: { id: 'X-4', title: 'P', phase: 'planning' }, dir: '/w' }), /hub task phase X-4 spec/);

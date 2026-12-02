@@ -13,6 +13,8 @@ import { PROCESS_RULE } from './protocol.js';
  * and records its progress in the hub (hub done / hub handoff) like any other session.
  */
 
+const GH_SIGN_IN = 'For GitHub CLI operations, use a local gh sign-in in the default config directory or the directory set by GH_CONFIG_DIR. Delegated jobs do not inherit GH_TOKEN or GITHUB_TOKEN.';
+
 const CLAUDE_GIT_TOOLS = [
   'status', 'diff', 'log', 'show', 'rev-parse', 'branch', 'switch', 'checkout',
   'fetch', 'pull', 'add', 'commit', 'push',
@@ -31,6 +33,7 @@ export const RUNNERS = {
         '-p', prompt, '--add-dir', path.dirname(file), '--model', 'sonnet', '--effort', 'medium',
         '--permission-mode', review ? 'plan' : 'acceptEdits',
         '--disallowedTools', 'Bash(git -c*)',
+        ...(review ? [] : ['Bash(git * --upload-pack*)', 'Bash(git * --receive-pack*)']),
         ...(review
           ? ['--tools', 'Read,Grep,Glob', '--allowedTools', 'Read', 'Grep', 'Glob',
             'mcp__agent-hub__hub_claim', 'mcp__agent-hub__hub_task_show', 'mcp__agent-hub__hub_task_review']
@@ -71,6 +74,7 @@ export function jobPrompt({ agent, task, dir }) {
     `Work in this folder: ${dir}`,
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or the hub_claim tool).`,
     '2. Do the job. Check your work.',
+    GH_SIGN_IN,
     `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@<computer name>"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. Finish: hub done ${task.id} --agent ${agent} --summary "what you did and where"   (or hub_done).`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
@@ -122,7 +126,9 @@ export function reviewPrompt({ agent, task, dir }) {
     `You are ${agent}, working through Agent Hub (the shared task list for the user's AI tools). You are the reviewer of the ${work} work on task ${task.id}. It was done by ${author || 'another AI'}.`,
     `Work in this folder: ${dir}`,
     `1. Claim it as reviewer: hub claim ${task.id} --agent ${agent} --role reviewer   (or hub_claim).`,
-    `2. Read the ${work} work: its linked documents or pull request, the commits for ${task.id} (git log --grep ${task.id}), CI checks and tests. Check that it is complete, correct and safe.`,
+    agent === 'claude' || agent === 'muse'
+      ? `2. Review the ${work} work using the changed files, linked documents and any CI or test evidence available through your read-only tools. State which checks you could verify in your verdict.`
+      : `2. Read the ${work} work: its linked documents or pull request, the commits for ${task.id} (git log --grep ${task.id}), CI checks and tests. Check that it is complete, correct and safe.`,
     `3. Record your verdict on ${task.id}: hub task review ${task.id} pass --agent ${agent}, or changes or fail with --note saying exactly what must change.`,
     'Review only: do not run hub done, do not edit files, commit or push.',
     PROCESS_RULE,
@@ -143,6 +149,7 @@ export function phasePrompt({ agent, task, dir, kind = 'work' }) {
     `Work in this folder: ${dir}`,
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or hub_claim).`,
     `2. ${what.replace(/<task id>|<id>/g, task.id)}`,
+    GH_SIGN_IN,
     `3. Work on a branch for ${task.id} (never push directly to main/master). Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@<computer name>", push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. ${finish}`,
     kind === 'rework' ? 'Use the last review in the task data to identify the requested changes.' : '',
