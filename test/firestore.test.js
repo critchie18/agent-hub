@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { Hub } from '../src/store.js';
 import { run } from '../src/cli.js';
 
@@ -19,6 +20,13 @@ let clock;
 const now = () => clock;
 const hub = () => new Hub(db, { now, staleHours: 6 });
 const advance = (hours) => (clock = new Date(clock.getTime() + hours * 3600e3));
+
+function approvalTerminal() {
+  const stdin = Object.assign(new PassThrough(), { isTTY: true });
+  const stderr = Object.assign(new PassThrough(), { isTTY: true });
+  setImmediate(() => stdin.end('yes\n'));
+  return { stdin, stderr };
+}
 
 before(async () => {
   if (!HOST) return;
@@ -60,6 +68,32 @@ test('add, claim, done', { skip }, async () => {
   assert.deepEqual(open.map((t) => t.id), [t1.id]);
   const finished = await h.doneTasks({ project: 'app' });
   assert.deepEqual(finished.map((t) => t.id), [t2.id]);
+});
+
+test('store gates explicit operations even with force', { skip }, async () => {
+  const h = hub();
+  const imported = await h.addTask({ title: 'External issue', project: 'gates', agent: 'github' });
+  const deploy = await h.addTask({ title: 'Release', project: 'gates', phase: 'deploy' });
+
+  for (const [task, error] of [[imported, /needs your approval/], [deploy, /needs deploy approval/]]) {
+    const args = { taskId: task.id, agent: 'codex', force: true };
+    const history = await h.taskEvents(task.id);
+    await assert.rejects(h.claim(args), error);
+    await assert.rejects(h.setPhase({ ...args, phase: 'dev' }), error);
+    await assert.rejects(h.setPhase({ ...args, phase: 'done' }), error);
+    await assert.rejects(h.done(args), error);
+    await assert.rejects(h.deployed(args), error);
+    assert.deepEqual(await h.taskEvents(task.id), history);
+    assert.equal((await h.getTask(task.id)).status, 'todo');
+  }
+  assert.equal((await h.getProject('gates')).deploys, undefined);
+  assert.equal((await h.setPhase({ taskId: imported.id, phase: 'cancelled', agent: 'codex' })).phase, 'cancelled');
+  const notReady = await h.addTask({ title: 'Still in development', project: 'gates', phase: 'dev' });
+  await assert.rejects(h.deployed({ taskId: notReady.id, agent: 'codex' }), /needs deploy approval/);
+  await h.approveTask({ taskId: deploy.id, scope: 'deploy' });
+  assert.equal((await h.claim({ taskId: deploy.id, agent: 'codex' })).claimedBy, 'codex');
+  assert.equal((await h.deployed({ taskId: deploy.id, agent: 'codex' })).task, deploy.id);
+  assert.equal((await h.done({ taskId: deploy.id, agent: 'codex' })).phase, 'done');
 });
 
 test('two agents claiming at the same moment never get the same task', { skip }, async () => {
@@ -224,7 +258,8 @@ test('phases: forward, skip, back; roles and history logged; review-by-same-AI w
   r = await h.setPhase({ taskId: t.id, phase: 'deploy', agent: 'grok', keep: true });
   assert.equal(r.warnings.length, 1, 'different AIs developed and reviewed it: no same-AI warning');
   assert.match(r.warnings[0], /dev work wasn't reviewed by another AI/, 'but no verdict was recorded');
-  assert.deepEqual([r.status, r.claimedBy, r.claimedRole], ['claimed', 'grok', 'deployer'], '--keep: grok carries on, now as deployer');
+  assert.deepEqual([r.status, r.claimedBy, r.claimedRole], ['todo', null, null], 'entering deploy waits for approval even with --keep');
+  await h.approveTask({ taskId: t.id, scope: 'deploy' });
   const done = await h.done({ taskId: t.id, agent: 'grok', summary: 'shipped' });
   assert.deepEqual([done.phase, done.status], ['done', 'done']);
   const reopened = await h.setPhase({ taskId: t.id, phase: 'dev', agent: 'claude', note: 'regression' });
@@ -233,7 +268,7 @@ test('phases: forward, skip, back; roles and history logged; review-by-same-AI w
   const task = await h.getTask(t.id);
   assert.equal(task.links.pr, 'https://github.com/x/y/pull/1');
   const ev = await h.taskEvents(t.id);
-  assert.deepEqual(ev.map((e) => e.action), ['created', 'claimed', 'phase', 'claimed', 'phase', 'phase', 'claimed', 'phase', 'link', 'note', 'claimed', 'phase', 'done', 'phase']);
+  assert.deepEqual(ev.map((e) => e.action), ['created', 'claimed', 'phase', 'claimed', 'phase', 'phase', 'claimed', 'phase', 'link', 'note', 'claimed', 'phase', 'approved', 'done', 'phase']);
   assert.deepEqual(ev.filter((e) => e.action === 'claimed').map((e) => `${e.agent}:${e.role}`), ['claude:planner', 'claude:developer', 'codex:developer', 'grok:reviewer']);
   assert.ok(ev.every((e) => e.at instanceof Date));
   const board = await h.board({ project: 'app' });
@@ -554,6 +589,7 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   assert.equal(m.phase, 'deploy');
   assert.equal(m.warnings.length, 0);
   // Going back to dev means new work: it needs a fresh review.
+  await h.approveTask({ taskId: t.id, scope: 'deploy' });
   m = await h.setPhase({ taskId: t.id, phase: 'dev', agent: 'claude' });
   assert.equal(m.reviews.dev, undefined);
 
@@ -630,6 +666,9 @@ test('reviews: a different AI reviews; gates hold a task until it passes; change
   const t6 = await h.addTask({ title: 'Reset rate limit', project: 'app', phase: 'dev', priority: 1 });
   const viaTool = await callTool({ name: 'hub_done', args: { id: t6.id, summary: 'limit added', project: 'app' }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'grok' });
   assert.match(viaTool.content[0].text, /waiting for another AI to review the dev work/);
+  assert.equal((await h.getTask(t6.id)).phase, 'dev');
+  const viaPhase = await callTool({ name: 'hub_task_phase', args: { id: t6.id, phase: 'done', force: true, note: 'limit added' }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'grok' });
+  assert.match(viaPhase.content[0].text, /waiting for another AI to review the dev work/);
   assert.equal((await h.getTask(t6.id)).phase, 'dev');
 
   out.length = 0;
@@ -767,6 +806,18 @@ test('GitHub issue close and reopen bypass the review gate', { skip }, async () 
   assert.deepEqual((await syncProject(h, gh, 'app')).reopened, [t.id]);
   const reopened = await h.getTask(t.id);
   assert.deepEqual([reopened.phase, reopened.status, reopened.review], ['runbook', 'todo', null]);
+  assert.equal(reopened.githubNeedsApproval, 'reopened');
+  await assert.rejects(h.claim({ taskId: t.id, agent: 'codex' }), /needs your approval/);
+
+  // A person's GitHub close also takes effect for a task that has never been approved.
+  advance(0.1);
+  const externalIssue = gh.personOpens('External report', 'Issue body');
+  const imported = (await syncProject(h, gh, 'app')).imported[0].split(' ')[0];
+  await assert.rejects(h.done({ taskId: imported, agent: 'github', force: true }), /needs your approval/);
+  advance(0.1);
+  gh.personCloses(externalIssue);
+  assert.deepEqual((await syncProject(h, gh, 'app')).closed, [imported]);
+  assert.equal((await h.getTask(imported)).phase, 'done');
 });
 
 test('GitHub-imported tasks, comments and reopenings wait for hub task approve before dispatch; hub run explains the wait', { skip }, async () => {
@@ -798,7 +849,7 @@ test('GitHub-imported tasks, comments and reopenings wait for hub task approve b
 
     const out = [];
     const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false };
-    const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'ghapp'], ctx); return out.join('\n'); };
+    const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'ghapp'], { ...ctx, ...approvalTerminal() }); return out.join('\n'); };
     const runOut = await cli('run');
     assert.match(runOut, /Waiting:\n  GHA-0001  Untrusted issue: waiting for the user to approve it \(came from GitHub\)/);
     const statusOut = await cli('status');
@@ -871,7 +922,7 @@ test('deploy phase waits for hub task approve <id> deploy; hub status and hub ru
     const t = await h.addTask({ title: 'Release v2', project: 'ship', phase: 'dev', priority: 1 });
     const out = [];
     const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false };
-    const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'ship'], ctx); return out.join('\n'); };
+    const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'ship'], { ...ctx, ...approvalTerminal() }); return out.join('\n'); };
 
     // Cannot approve deploy before the task reaches the deploy phase.
     await assert.rejects(cli('task', 'approve', t.id, 'deploy'), /in the dev phase, not deploy/);
@@ -930,6 +981,7 @@ test('reviews: planning and deploy are reviewed too; a chosen reviewer gets its 
 
   // Deploy work is reviewed before done, by any other AI here.
   const d = await h.addTask({ title: 'Ship wishlist', project: 'shop', phase: 'deploy', priority: 1 });
+  await h.approveTask({ taskId: d.id, scope: 'deploy' });
   await h.claim({ agent: 'claude', project: 'shop', taskId: d.id });
   assert.equal((await h.done({ taskId: d.id, agent: 'claude', summary: 'deployed' })).waitingReview, true);
   assert.equal((await h.claim({ agent: 'codex', project: 'shop' })).id, d.id);
@@ -1133,6 +1185,7 @@ test('a passed code review moves on to runbook, or to deploy when the project sk
   v = await h.review({ taskId: t2.id, agent: 'codex', verdict: 'pass' });
   assert.equal(v.movedTo, 'deploy');
   // hub deployed records it for the user.
+  await h.approveTask({ taskId: t2.id, scope: 'deploy' });
   await h.deployed({ taskId: t2.id, agent: 'codex', what: 'login v2' });
   const p = await h.getProject('rb');
   assert.deepEqual([p.deploys[0].task, p.deploys[0].what, p.deploys[0].by], [t2.id, 'login v2', 'codex']);

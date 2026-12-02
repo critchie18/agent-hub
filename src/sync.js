@@ -293,16 +293,12 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
       if (allowed && wantsClose) {
         const to = ['not_planned', 'duplicate'].includes(issue.state_reason) ? 'cancelled' : 'done';
         // A person closed it, so it closes (review gates are for the AIs' work).
-        await hub.setPhase({ taskId: task.id, phase: to, agent: 'github', role: 'person', note: `issue #${issue.number} closed on GitHub`, force: true });
+        await hub.syncIssuePhase({ taskId: task.id, phase: to, issueState: issue.state, note: `issue #${issue.number} closed on GitHub` });
         summary.closed.push(task.id);
         touched.add(task.id);
       } else if (allowed && wantsReopen) {
         const back = [...PHASES].reverse().find((p) => !CLOSED.includes(p) && task.workedBy?.[p]) || 'dev';
-        await hub.setPhase({ taskId: task.id, phase: back, agent: 'github', role: 'person', note: `issue #${issue.number} reopened on GitHub` });
-        if (!approvalReason(task)) {
-          await hub.col('tasks').doc(task.id).update({ githubNeedsApproval: 'reopened', approvedBy: null, approvedAt: null });
-          task = { ...task, githubNeedsApproval: 'reopened', approvedBy: null, approvedAt: null };
-        }
+        task = await hub.syncIssuePhase({ taskId: task.id, phase: back, issueState: issue.state, note: `issue #${issue.number} reopened on GitHub` });
         summary.reopened.push(task.id);
         touched.add(task.id);
       }
