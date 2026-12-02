@@ -1,6 +1,24 @@
 /** Plain-language guides shown by `hub help <topic>`. */
 
+import { PROCESS_RULE } from './protocol.js';
+
 export const TOPICS = {
+  process: {
+    summary: 'follow the hub workflow, from task to deploy',
+    text: `The Agent Hub process
+=====================
+
+${PROCESS_RULE}
+
+1. Create or claim a hub task. Follow its phase and role.
+   Phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done.
+2. Record phase work in the hub. A different AI reviews it with hub task review
+   before it moves on when review gates are enabled.
+3. Commit on a task branch with the task ID in the subject and the Agent trailer.
+   Push the branch, open a PR, and link it with hub task link <id> pr <url>.
+   Check that CI passes before the user merges.
+4. Follow the runbook for deploy, check that it works, and record it in the hub.`,
+  },
   project: {
     summary: 'turn the hub on for a project, and your first handoff between two AIs',
     text: `Setting up a project

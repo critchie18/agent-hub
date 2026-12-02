@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const KNOWN_AGENTS = ['claude', 'antigravity', 'codex', 'grok', 'muse'];
+export const PROCESS_RULE = `Agent Hub already defines the process: use its tasks and phases, have a different AI review the work, open a pull request, run CI, and follow the deploy process. Follow it and never invent a parallel process. Fix process problems through a hub task, a review, and a pull request. The user's role is to merge pull requests and answer business questions. The AIs make the other decisions, and the reviewer checks them.
+
+Use only native vendor CLIs, with each user's own subscription sign-in in their own environment. Each computer signs in separately. Do not use API billing, API keys for subscription tools, SDKs, proxies or relays, copied or shared sign-ins or auth files, or subscription authentication in CI or the cloud.`;
+
 const START = '<!-- agent-hub:start -->';
 const END = '<!-- agent-hub:end -->';
 
@@ -16,6 +20,8 @@ export function protocolText(agent = null) {
   return `## Shared hub (Agent Hub)
 
 Several AI tools take turns on this work, because each one has usage limits. They share one database through the \`hub\` command, so any of them can pick up where another stopped. ${who}
+
+${PROCESS_RULE}
 
 ### When you start
 1. If this folder is a git repository, pull the latest changes first.

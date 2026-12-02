@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseUntil, relTime } from '../src/time.js';
 import { tokenize, normalizeName, compareTasks, Hub, newId } from '../src/store.js';
-import { writeInstructionFile, setupProject, protocolText } from '../src/protocol.js';
+import { writeInstructionFile, setupProject, protocolText, PROCESS_RULE } from '../src/protocol.js';
 import { resolveProject } from '../src/project.js';
 import { readKey } from '../src/db.js';
 import { run } from '../src/cli.js';
@@ -14,6 +14,30 @@ import { HubError } from '../src/errors.js';
 const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
 // Tests never start real AI jobs (the hub command started below inherits this).
 process.env.HUB_NO_DISPATCH = '1';
+
+test('all agent instructions and help process use the shared process rule', async () => {
+  const { globalProtocolText, skillText } = await import('../src/agents.js');
+  const { jobPrompt, phasePrompt, reviewPrompt } = await import('../src/delegate.js');
+  const args = { agent: 'codex', task: { id: 'AH-0055', title: 'Process rule' }, dir: '/project' };
+  const output = [];
+  await run(['help', 'process'], {
+    getHub: () => { throw new Error('help should not connect to the hub'); },
+    print: (line) => output.push(line),
+  });
+
+  const texts = {
+    protocolText: protocolText(),
+    globalProtocolText: globalProtocolText(),
+    skillText: skillText(),
+    jobPrompt: jobPrompt(args),
+    phasePrompt: phasePrompt(args),
+    reviewPrompt: reviewPrompt(args),
+    'hub help process': output.join('\n'),
+  };
+  for (const [name, text] of Object.entries(texts)) {
+    assert.ok(text.includes(PROCESS_RULE), `${name} should include the shared process rule`);
+  }
+});
 
 test('parseUntil: relative times', () => {
   assert.equal(parseUntil('2h', NOW).getTime(), NOW.getTime() + 2 * 3600e3);
