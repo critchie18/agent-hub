@@ -1172,7 +1172,7 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   assert.equal(nextJob([task], context).agent, 'codex');
   assert.equal(nextJob([task], { ...context, routing: {} }).agent, 'muse');
 
-  const routing = { prefer: { triage: ['claude', 'muse'] }, maxUsedPercent: 90, reservePercent: { claude: 30 } };
+  const routing = { prefer: { triage: ['claude', 'muse'] }, maxUsedPercent: 90, reservePercent: { claude: 30 }, otherVendorReviewer: true };
   const row = (agent, usedPercent) => ({ agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }] });
   const codex = row('codex', 45);
   codex.windows.push({ name: '5-hour', usedPercent: 100, resetsAt: NOW });
@@ -1181,6 +1181,9 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   const job = nextJob([task], routed);
   assert.equal(job.agent, 'grok');
   assert.match(job.reason, /usage headroom.*20%/);
+  assert.match(job.reason, /skipped claude.*skipped muse/);
+  const withoutPreferences = { ...routed, routing: { ...routing, prefer: { triage: [] } } };
+  assert.doesNotMatch(nextJob([task], withoutPreferences).reason, /skipped (claude|muse)/);
   assert.equal(nextJob([{ ...task, assignee: 'claude' }], routed).agent, 'grok');
   assert.equal(nextJob([{ ...task, assignee: 'codex' }], routed).agent, 'codex');
   assert.equal(usage.get('codex').usedPercent, 45);
@@ -1197,7 +1200,16 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   assert.match(reviewer.reason, /different vendor from codex/);
   const busy = { ...context, running: [{ agent: 'claude', project: 'q', kind: 'review' }] };
   assert.equal(nextJob([review], busy), null);
-  assert.equal(nextJob([review], { ...busy, routing: {} }).agent, 'muse');
+  assert.equal(nextJob([review], { ...busy, routing: {} }), null);
+  assert.equal(nextJob([review], { ...busy, routing: { otherVendorReviewer: true } }).agent, 'muse');
+
+  for (const [author, sameVendor] of [['chatgpt', 'codex'], ['grok-bot', 'grok']]) {
+    const aliasReview = { ...review, review: { ...review.review, author } };
+    const reviewers = { p: { dev: sameVendor } };
+    const aliasJob = nextJob([aliasReview], { ...context, reviewers, routing: { otherVendorReviewer: true } });
+    assert.equal(aliasJob.agent, 'muse');
+    assert.match(aliasJob.reason, new RegExp(`different vendor from ${author}`));
+  }
 });
 
 test('agents order rejects a name with no runner and doctor flags a legacy order', async () => {
@@ -1295,6 +1307,85 @@ test('dispatch does nothing on the online hub, or when switched off', async () =
   assert.deepEqual(await dispatch(hub, { env: { HUB_CLOUD: '1' } }), { started: [], notes: [] });
   assert.deepEqual(await dispatch(hub, { env: { HUB_NO_DISPATCH: '1' } }), { started: [], notes: [] });
   assert.deepEqual(await dispatch(hub, { env: {}, config: { paused: true } }), { started: [], notes: [], paused: true }, 'paused by hub pause');
+});
+
+test('dispatch reads usage for a busy assignment and hub run prints the fallback reason', async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const home = tmp('hub-dispatch-usage-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const busy = { id: 'P-0001', project: 'q', run: { agent: 'claude', kind: 'review', pid: 1 } };
+  const task = { id: 'P-0002', project: 'p', title: 'Update feature', status: 'todo', phase: 'dev', assignee: 'claude' };
+  const tasks = [busy, task];
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => tasks,
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['claude', 'codex'],
+    liveRun: (lease) => Boolean(lease),
+    getProject: async () => ({ loop: true }),
+    takeRun: async (id) => tasks.find((item) => item.id === id),
+    runStarted: async (id, run) => {
+      tasks.find((item) => item.id === id).run = { ...run, agent: 'codex', kind: 'work' };
+    },
+  };
+  let reads = 0;
+  const options = {
+    env: {}, config: { maxJobs: 2, projectFolders: { p: home }, routing: { maxUsedPercent: 80 } },
+    canRun: (agent) => ['claude', 'codex'].includes(agent),
+    spawnFn: () => ({ pid: 2 }),
+    readUsage: async ({ now }) => {
+      assert.equal(now, NOW);
+      reads++;
+      return [['claude', 95], ['codex', 20]].map(([agent, usedPercent]) => ({
+        agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }],
+      }));
+    },
+  };
+  const output = [];
+  const oldHubHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    await run(['run', '--all'], {
+      getHub: () => hub,
+      print: (line) => output.push(line),
+      dispatchJob: (target) => dispatch(target, options),
+    });
+  } finally {
+    if (oldHubHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = oldHubHome;
+  }
+  assert.equal(reads, 1);
+  assert.match(output.join('\n'), /Started codex on P-0002 \(work\).*usage headroom.*20% used.*skipped claude.*95% used/);
+});
+
+test('dispatch reports usage waits and falls back when usage cannot be read', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const task = { id: 'P-0001', project: 'p', title: 'Update feature', status: 'todo', phase: 'dev', assignee: 'codex' };
+  const leased = [];
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => [task],
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['codex'],
+    liveRun: () => false,
+    getProject: async () => ({ loop: true }),
+    takeRun: async (id, { agent }) => { leased.push([id, agent]); },
+  };
+  const options = {
+    env: {}, config: { projectFolders: { p: os.tmpdir() }, routing: { maxUsedPercent: 80 } },
+    canRun: (agent) => agent === 'codex',
+  };
+  const waiting = await dispatch(hub, { ...options, readUsage: async () => [
+    { agent: 'codex', status: 'ok', windows: [{ name: 'weekly', usedPercent: 95 }] },
+  ] });
+  assert.deepEqual(waiting, {
+    started: [], notes: ['P-0001 is waiting on usage: codex: weekly is 95% used, above the 80% threshold'],
+  });
+  assert.deepEqual(leased, []);
+
+  const degraded = await dispatch(hub, { ...options, readUsage: async () => { throw new Error('usage unavailable'); } });
+  assert.deepEqual(degraded, { started: [], notes: ["Couldn't read usage for routing: usage unavailable"] });
+  assert.deepEqual(leased, [['P-0001', 'codex']]);
 });
 
 test('isLive: a lease is live while its process runs, briefly before it starts, and from another computer until stale', async () => {

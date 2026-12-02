@@ -351,7 +351,8 @@ as `hub usage`. It skips agents above the threshold or at the reserve boundary
 and ranks fallback runners by their tightest active usage window. Agents with
 unknown usage stay eligible and follow runners with reported headroom. Explicit
 assignments and rework stay with the assigned agent unless usage blocks it or
-the usual fallback rules apply. Reviews prefer a different vendor when available.
+the usual fallback rules apply. Set `otherVendorReviewer` to `true` to prefer a
+reviewer from a different vendor when available.
 `hub run` shows the selection reason and reports tasks waiting on usage.
 
 - **Near the limit:** hub's Claude Code status line shows your 5-hour and weekly usage. At 90% (95% weekly), Claude is told once to commit, push and hand off, and to tell you who's next.

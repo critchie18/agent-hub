@@ -927,7 +927,7 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'run': {
       // Start the next AI jobs now, and say why the others are waiting.
-      const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await dispatch(hub(), { now });
+      const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await (ctx.dispatchJob || dispatch)(hub(), { now });
       if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
       const p = values.all ? null : project();
       if (p) {

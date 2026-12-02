@@ -73,19 +73,29 @@ export function nextJob(tasks, c) {
       const chosen = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       const candidates = rank(order.filter((a) => a !== info.author), t, info.author);
       const considered = [chosen, ...candidates.map(({ agent }) => agent)];
-      if (c.routing && c.routing.otherVendorReviewer !== false) {
-        const other = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
-          .find(({ agent }) => ok(agent) && differentVendor(agent, info.author));
-        if (other) return result(t, other.agent, 'review', `different vendor from ${info.author}; ${other.reason}`, considered);
+      let otherVendors = [];
+      if (c.routing?.otherVendorReviewer === true) {
+        otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
+          .filter(({ agent }) => differentVendor(agent, info.author));
+        const index = otherVendors.findIndex(({ agent }) => ok(agent));
+        if (index >= 0) {
+          const { agent, reason } = otherVendors[index];
+          return result(t, agent, 'review', `different vendor from ${info.author}; ${reason}`,
+            otherVendors.slice(0, index).map((candidate) => candidate.agent));
+        }
       }
       // The chosen reviewer gets it; if it's busy, the review waits for it. Only if it can't do it
       // at all (out, not on this computer, did the work, or just failed) does another AI.
       if (chosen && c.canRun(chosen) && chosen !== t.runFailures?.lastAgent && !blocked(chosen)) {
-        if (ok(chosen)) return result(t, chosen, 'review', 'configured phase reviewer');
+        if (ok(chosen)) return result(t, chosen, 'review', 'configured phase reviewer', otherVendors.map(({ agent }) => agent));
         continue;
       }
-      const next = candidates.find(({ agent }) => ok(agent));
-      if (next) return result(t, next.agent, 'review', next.reason, considered);
+      const index = candidates.findIndex(({ agent }) => ok(agent));
+      if (index >= 0) {
+        const { agent, reason } = candidates[index];
+        const skipped = [...otherVendors.map((candidate) => candidate.agent), ...considered.slice(0, index + 1)];
+        return result(t, agent, 'review', reason, skipped);
+      }
       explainUsage(t, considered);
       continue;
     }
@@ -101,11 +111,12 @@ export function nextJob(tasks, c) {
     }
     const candidates = rank([c.devRunner, ...order], t);
     const considered = [worker, ...candidates.map(({ agent }) => agent)];
-    const next = candidates.find(({ agent }) => usable(agent, t));
-    if (next) {
-      const reason = next.reason === 'fallback order' && next.agent === c.devRunner
-        ? 'preferred development runner' : next.reason;
-      return result(t, next.agent, kind, reason, considered);
+    const index = candidates.findIndex(({ agent }) => usable(agent, t));
+    if (index >= 0) {
+      const { agent, reason } = candidates[index];
+      const selectedReason = reason === 'fallback order' && agent === c.devRunner
+        ? 'preferred development runner' : reason;
+      return result(t, agent, kind, selectedReason, considered.slice(0, index + 1));
     }
     explainUsage(t, considered);
   }
@@ -157,8 +168,14 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       const done = new Set([...started.map((j) => j.task), ...tried]);
       const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
       const context = { out, order, reviewers, loops, allowTask, canRun, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing };
-      if (usesUsage(routing) && !usage && nextJob(candidates, context)) {
-        usage = routingUsage(await readUsage({ now }), now);
+      // An available slot can still need usage data when the assigned runner is busy.
+      if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
+        try {
+          usage = routingUsage(await readUsage({ now }), now);
+        } catch (e) {
+          usage = new Map();
+          notes.push(`Couldn't read usage for routing: ${e.message}`);
+        }
       }
       const job = nextJob(candidates, { ...context, usage, waiting });
       if (!job) break;

@@ -1,8 +1,11 @@
-// A runner's vendor is the CLI provider, even when the CLI can use other vendors' models.
-const vendors = { claude: 'anthropic', codex: 'openai', antigravity: 'google', grok: 'xai', muse: 'meta' };
+// The vendor is the tool provider, even when the tool can use other vendors' models.
+const vendors = {
+  claude: 'anthropic', codex: 'openai', chatgpt: 'openai',
+  antigravity: 'google', grok: 'xai', 'grok-bot': 'xai', muse: 'meta',
+};
 
 export const differentVendor = (agent, author) =>
-  Boolean(vendors[agent] && vendors[author] && vendors[agent] !== vendors[author]);
+  Object.hasOwn(vendors, agent) && Object.hasOwn(vendors, author) && vendors[agent] !== vendors[author];
 
 const kinds = [
   ['triage', /\b(triage|scan)\b/i],
