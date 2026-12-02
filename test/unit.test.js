@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { parseUntil, relTime } from '../src/time.js';
 import { tokenize, normalizeName, compareTasks, Hub, newId } from '../src/store.js';
 import { writeInstructionFile, setupProject, protocolText, PROCESS_RULE } from '../src/protocol.js';
@@ -1192,6 +1193,32 @@ test('GitHub approval: unapproved GitHub tasks, comments and reopenings are skip
   await assert.rejects(run(['task', 'approve', 'P-0001'], { ...ctx, viaMcp: true }), /Only a person can approve/);
   await withEnv({ HUB_AGENT: 'codex' }, () => assert.rejects(run(['task', 'approve', 'P-0001'], ctx), /Only a person can approve/));
   assert.ok(!toolList().some((x) => /approve/.test(x.name)), 'no MCP tool to approve tasks');
+  assert.equal(Object.hasOwn(toolList().find((x) => x.name === 'hub_task_phase').inputSchema.properties, 'force'), false);
+});
+
+test('CLI approval requires a terminal and an affirmative answer', async () => {
+  const calls = [];
+  const ctx = {
+    getHub: () => ({ approveTask: (args) => { calls.push(args); return { id: args.taskId, title: 'Release' }; } }),
+    print: () => {},
+  };
+  const argv = ['task', 'approve', 'P-0009', 'deploy'];
+  await withEnv({ HUB_AGENT: undefined }, async () => {
+    const stdin = new PassThrough();
+    const stderr = Object.assign(new PassThrough(), { isTTY: true });
+    await assert.rejects(run(argv, { ...ctx, stdin, stderr }), /requires an interactive terminal/);
+    stdin.isTTY = true;
+    setImmediate(() => stdin.end('no\n'));
+    await assert.rejects(run(argv, { ...ctx, stdin, stderr }), /approval cancelled/);
+    const closed = Object.assign(new PassThrough(), { isTTY: true });
+    setImmediate(() => closed.end());
+    await assert.rejects(run(argv, { ...ctx, stdin: closed, stderr }), /approval cancelled/);
+    assert.deepEqual(calls, []);
+    const confirmed = Object.assign(new PassThrough(), { isTTY: true });
+    setImmediate(() => confirmed.end('yes\n'));
+    await run(argv, { ...ctx, stdin: confirmed, stderr });
+    assert.deepEqual(calls, [{ taskId: 'P-0009', scope: 'deploy', by: 'user', note: '' }]);
+  });
 });
 
 test('deploy approval: deploy phase waits for hub task approve <id> deploy; prompts do not claim deploys are already approved', async () => {
