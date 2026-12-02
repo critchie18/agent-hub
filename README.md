@@ -325,7 +325,34 @@ hub resume           # restart the loop on this computer
 
 ### When Claude runs out of usage
 
-Tell the hub who takes over, once: `hub agents order claude grok-bot codex antigravity muse`.
+Tell the hub who takes over, once: `hub agents order claude grok codex antigravity muse`.
+
+To enable task-aware routing for the automated loop, add this section to
+`~/.agent-hub/config.json`:
+
+```json
+{
+  "routing": {
+    "prefer": { "triage": ["muse"], "docs": ["claude", "codex"] },
+    "maxUsedPercent": 90,
+    "reservePercent": { "claude": 30 },
+    "otherVendorReviewer": true
+  }
+}
+```
+
+With a routing section, triage and scan titles prefer Muse by default. The loop also
+recognizes security, docs or documentation, installer or shell, refactor, and test
+titles. Use `prefer.default` for kinds without a preference. Use an empty triage
+list to disable its default preference.
+
+When a threshold or reserve is configured, the loop reads the same usage windows
+as `hub usage`. It skips agents above the threshold or at the reserve boundary
+and ranks fallback runners by their tightest active usage window. Agents with
+unknown usage stay eligible and follow runners with reported headroom. Explicit
+assignments and rework stay with the assigned agent unless usage blocks it or
+the usual fallback rules apply. Reviews prefer a different vendor when available.
+`hub run` shows the selection reason and reports tasks waiting on usage.
 
 - **Near the limit:** hub's Claude Code status line shows your 5-hour and weekly usage. At 90% (95% weekly), Claude is told once to commit, push and hand off, and to tell you who's next.
 - **Cut off anyway:** when Claude Code stops because of the usage limit, the hub marks Claude out until the limit resets and records a handoff, including any files it hadn't committed yet.

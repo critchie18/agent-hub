@@ -1160,6 +1160,65 @@ test('nextJob: who is started on what, within the limits', async () => {
   assert.equal(pick([t('low', { priority: 3 }), t('high', { priority: 1 })]), 'high:codex:work');
 });
 
+test('routing preferences, usage windows, reserves and cross-vendor reviews', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { routingUsage } = await import('../src/routing.js');
+  const task = { id: 'P-0001', project: 'p', title: 'Scan open issues', phase: 'dev', status: 'todo' };
+  const context = {
+    out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
+    loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+  };
+  assert.equal(nextJob([task], context).agent, 'codex');
+  assert.equal(nextJob([task], { ...context, routing: {} }).agent, 'muse');
+
+  const routing = { prefer: { triage: ['claude', 'muse'] }, maxUsedPercent: 90, reservePercent: { claude: 30 } };
+  const row = (agent, usedPercent) => ({ agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }] });
+  const codex = row('codex', 45);
+  codex.windows.push({ name: '5-hour', usedPercent: 100, resetsAt: NOW });
+  const usage = routingUsage([row('claude', 70), row('muse', 91), codex, row('grok', 20)], NOW);
+  const routed = { ...context, routing, usage };
+  const job = nextJob([task], routed);
+  assert.equal(job.agent, 'grok');
+  assert.match(job.reason, /usage headroom.*20%/);
+  assert.equal(nextJob([{ ...task, assignee: 'claude' }], routed).agent, 'grok');
+  assert.equal(nextJob([{ ...task, assignee: 'codex' }], routed).agent, 'codex');
+  assert.equal(usage.get('codex').usedPercent, 45);
+  assert.equal(nextJob([task], { ...routed, out: new Set(['grok']) }).agent, 'codex');
+
+  const waiting = new Map();
+  assert.equal(nextJob([task], { ...routed, waiting, out: new Set(['grok', 'codex']) }), null);
+  assert.match(waiting.get(task.id), /claude:.*30% reserve/);
+  assert.match(waiting.get(task.id), /muse:.*90% threshold/);
+
+  const review = { ...task, review: { phase: 'dev', author: 'codex' } };
+  const reviewer = nextJob([review], routed);
+  assert.equal(reviewer.agent, 'grok');
+  assert.match(reviewer.reason, /different vendor from codex/);
+  const busy = { ...context, running: [{ agent: 'claude', project: 'q', kind: 'review' }] };
+  assert.equal(nextJob([review], busy), null);
+  assert.equal(nextJob([review], { ...busy, routing: {} }).agent, 'muse');
+});
+
+test('agents order rejects a name with no runner and doctor flags a legacy order', async () => {
+  const { run } = await import('../src/cli.js');
+  const outputs = [];
+  const ctx = {
+    cwd: os.tmpdir(), print: (x) => outputs.push(x),
+    getHub: () => ({ setAgentOrder: async (order) => order }),
+  };
+  await assert.rejects(run(['agents', 'order', 'claude', 'grok-bot'], ctx), /No runner for grok-bot/);
+  await assert.rejects(run(['agents', 'order', 'constructor'], ctx), /No runner for constructor/);
+  await run(['agents', 'order', 'Claude', 'grok'], ctx);
+  assert.match(outputs.join('\n'), /claude -> grok/);
+  const checks = await runDoctor({
+    run: fakeRun([]), has: () => false, cwd: os.tmpdir(),
+    invalidAgentOrder: async () => ['grok-bot'],
+  });
+  assert.equal(checks.find((check) => check.label === 'Agent order').status, 'fix');
+  assert.match(formatDoctor(checks), /no runner for grok-bot/);
+});
+
 test('GitHub approval: unapproved GitHub tasks, comments and reopenings are skipped until a person approves them', async () => {
   const { nextJob, skipReason } = await import('../src/dispatch.js');
   const { toolList } = await import('../src/mcp.js');

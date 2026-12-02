@@ -1414,20 +1414,20 @@ test('Claude runs out of usage: warned near the limit, handed off when cut off, 
 
     const t = await h.addTask({ title: 'Cart page', project: 'shop' });
     await h.claim({ agent: 'claude', project: 'shop', taskId: t.id });
-    assert.match(await cli('agents', 'order', 'claude', 'grok-bot', 'codex'), /claude -> grok-bot -> codex/);
+    assert.match(await cli('agents', 'order', 'claude', 'grok', 'codex'), /claude -> grok -> codex/);
 
     // Near the limit (the status line saw 93%): one reminder to hand off, naming who's next.
     const resets = Math.floor(clock.getTime() / 1000) + 2 * 3600;
     fs.writeFileSync(path.join(home, 'claude-usage.json'), JSON.stringify({ at: clock.toISOString(), five_hour: { used_percentage: 93, resets_at: resets } }));
     const block = JSON.parse(await hook('stop', { session_id: 's1' }));
     assert.equal(block.decision, 'block');
-    assert.match(block.reason, /5-hour usage is at 93%[\s\S]*commit and push[\s\S]*hub handoff --agent claude[\s\S]*hub out claude --until[\s\S]*continue in grok-bot/);
+    assert.match(block.reason, /5-hour usage is at 93%[\s\S]*commit and push[\s\S]*hub handoff --agent claude[\s\S]*hub out claude --until[\s\S]*continue in grok/);
     assert.doesNotMatch(await hook('stop', { session_id: 's1' }), /usage is at/, 'once per session');
     assert.match(await hook('session-start', { source: 'resume' }), /5-hour usage is at 93%/);
 
     // Cut off anyway: marked out until the reset, task back in the queue with a handoff listing unsaved files.
     fs.writeFileSync(path.join(home, 'claude-usage.json'), JSON.stringify({ at: clock.toISOString(), five_hour: { used_percentage: 100, resets_at: resets } }));
-    assert.match(await hook('stop-failure', { error: 'rate_limit', last_assistant_message: 'API Error: Rate limit reached' }), /next in your order: grok-bot/);
+    assert.match(await hook('stop-failure', { error: 'rate_limit', last_assistant_message: 'API Error: Rate limit reached' }), /next in your order: grok/);
     const claude = (await h.agents()).find((a) => a.name === 'claude');
     assert.equal(claude.status, 'out');
     assert.equal(claude.until.getTime(), resets * 1000);
@@ -1438,8 +1438,8 @@ test('Claude runs out of usage: warned near the limit, handed off when cut off, 
     assert.equal(await hook('stop-failure', { error: 'server_error' }), '', 'other errors are left alone');
 
     // Grok says "continue": it gets the task and the handoff.
-    const start = await cli('start', '--agent', 'grok-bot');
-    assert.match(start, new RegExp(`Your task \\(grok-bot\\):\\n  ${t.id}  Cart page`));
+    const start = await cli('start', '--agent', 'grok');
+    assert.match(start, new RegExp(`Your task \\(grok\\):\\n  ${t.id}  Cart page`));
     assert.match(start, /Where it was left \(claude[\s\S]*Unsaved work/);
 
     // Without the hook (e.g. Claude Desktop chat): the user marks Claude out, and its claimed work moves on.
