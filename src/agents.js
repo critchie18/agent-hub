@@ -398,8 +398,9 @@ export function globalInstructionFiles({ home = os.homedir(), env = process.env 
 }
 
 /**
- * Sets up every AI tool on this computer: global hub rules for each tool, and network
- * access for Codex's sandbox. Safe to run again (it only updates its own sections).
+ * Sets up every AI tool on this computer: global hub rules for each tool, and
+ * optional network access for Codex's sandbox via HUB_CODEX_NETWORK=1.
+ * Safe to run again (it only updates its own sections).
  */
 export function setupAgents({ home = os.homedir(), env = process.env, platform = process.platform } = {}) {
   const results = [];
@@ -411,9 +412,17 @@ export function setupAgents({ home = os.homedir(), env = process.env, platform =
   const codexHome = env.CODEX_HOME || path.join(home, '.codex');
   const codexConfig = path.join(codexHome, 'config.toml');
   const current = fs.existsSync(codexConfig) ? fs.readFileSync(codexConfig, 'utf8') : '';
-  const { text, result } = enableCodexNetwork(current);
-  let codexText = result === 'added' || result === 'updated' ? text : current;
-  results.push({ what: 'OpenAI Codex: internet access for commands (hub)', file: codexConfig, result });
+  let codexText = current;
+  const network = enableCodexNetwork(current);
+  const what = 'OpenAI Codex: internet access for commands (hub)';
+  if (env.HUB_CODEX_NETWORK === '1') {
+    codexText = network.text;
+    results.push({ what, file: codexConfig, result: network.result });
+  } else {
+    const result = network.result === 'unchanged' ? 'unchanged'
+      : 'opt-in; set HUB_CODEX_NETWORK=1 in your environment and rerun hub setup-agents to enable network access for GitHub and deploy commands';
+    results.push({ what, file: codexConfig, result });
+  }
   // Codex's newest Sol/Astra model, from Codex's own model list (none yet until Codex has run once).
   const newest = newestCodexModel(readCodexModelCaches(codexHome));
   if (newest) {
