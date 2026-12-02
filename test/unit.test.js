@@ -1515,20 +1515,44 @@ test('usage: stderr written just before a quick exit is still read', unix, async
   }
 });
 
+// The command cmd.exe runs for a .cmd shim (a child of the launcher): it says it started, then
+// writes a marker after 4 s unless it's stopped first.
+function windowsShim(dir) {
+  const started = path.join(dir, 'started.txt');
+  const mark = path.join(dir, 'left.txt');
+  const child = path.join(dir, 'child.js');
+  fs.writeFileSync(child, `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(started)}, 'x'); setTimeout(() => fs.writeFileSync(${JSON.stringify(mark)}, 'x'), 4000);`);
+  fs.writeFileSync(path.join(dir, 'agy.cmd'), `@echo off\r\n"${process.execPath}" "${child}"\r\n`);
+  return { started, mark };
+}
+const waitFor = async (file, ms) => {
+  for (let t = 0; t < ms && !fs.existsSync(file); t += 50) await new Promise((r) => setTimeout(r, 50));
+  return fs.existsSync(file);
+};
+
 test('usage: on Windows a hanging .cmd launcher (run through cmd.exe) and what it started are stopped at the deadline', { skip: process.platform !== 'win32' }, async () => {
   const { runCommandOut } = await import('../src/usage.js');
   const dir = tmp('usage-win-');
-  const mark = path.join(dir, 'left.txt');
-  // the command cmd.exe runs (a child of the launcher) writes the marker itself, after 3 s
-  const child = path.join(dir, 'child.js');
-  fs.writeFileSync(child, `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(mark)}, 'x'), 3000);`);
-  fs.writeFileSync(path.join(dir, 'agy.cmd'), `@echo off\r\n"${process.execPath}" "${child}"\r\n`);
+  const { started, mark } = windowsShim(dir);
   await withPath(dir, async () => {
     const t0 = Date.now();
-    const r = await runCommandOut('agy', ['usage', '--json'], { timeout: 500 });
-    assert.ok(Date.now() - t0 < 3000, `settled in ${Date.now() - t0} ms`);
+    const r = await runCommandOut('agy', ['usage', '--json'], { timeout: 2500 });
+    assert.ok(Date.now() - t0 < 4000, `settled in ${Date.now() - t0} ms`);
     assert.equal(r.timedOut, true);
   });
+  assert.ok(fs.existsSync(started), 'the child had started before the deadline, so the check below means something');
   await new Promise((r) => setTimeout(r, 4500));
   assert.ok(!fs.existsSync(mark), 'the command under cmd.exe was stopped too');
+});
+
+test('usage: on Windows, stopping only cmd.exe leaves the child running (the check above can fail)', { skip: process.platform !== 'win32' }, async () => {
+  const { launch } = await import('../src/doctor.js');
+  const { spawn } = await import('node:child_process');
+  const dir = tmp('usage-win-ctl-');
+  const { started, mark } = windowsShim(dir);
+  const [file, args, extra] = launch(path.join(dir, 'agy.cmd'), []);
+  const p = spawn(file, args, { ...extra, windowsHide: true, stdio: 'ignore' });
+  assert.ok(await waitFor(started, 5000), 'child started');
+  p.kill(); // the launcher only
+  assert.ok(await waitFor(mark, 6000), 'its child survived and wrote the marker');
 });
