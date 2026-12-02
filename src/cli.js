@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName } from './store.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
@@ -48,6 +48,7 @@ Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> 
                                                job first the next time it starts
   hub task board [--all]                       tasks by phase
   hub task show <id>                           details, links and full history
+  hub task approve <id> [--note "..."]         approve a task from GitHub so the hub can work on it (person only)
   hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
   hub task note <id> "what happened" --agent <name> [--role <role>]
   hub task link <id> <kind> <url-or-path>      e.g. spec, pr, runbook, deploy
@@ -94,7 +95,7 @@ Knowledge base (shared memory for every AI; types: note decision fact howto gotc
 
 GitHub issues (each task gets an issue; changes are posted as comments; closing an issue closes its task):
   hub github link [owner/repo] [--no-import]   once per project (default: this folder's GitHub repository);
-                                               open issues become tasks unless --no-import
+                                               open issues become tasks unless --no-import (approve them with hub task approve)
   hub github sync                              bring both sides up to date (hub start does this too)
   hub github status                            which repository, and anything waiting to be sent
   hub github unlink                            stop (issues and tasks are kept)
@@ -229,6 +230,8 @@ export function fmtTask(t, now) {
     s += t.stale || t.isStale ? '; looks abandoned, any agent may take it)' : ')';
   } else if (t.status === 'done') {
     s += `  (${t.phase === 'cancelled' ? 'cancelled' : 'done'} by ${t.doneBy} ${relTime(t.doneAt, now)})`;
+  } else if (approvalReason(t)) {
+    s += `  (waiting for approval: ${approvalReason(t)})`;
   } else if (t.assignee && t.status === 'todo') {
     s += `  (for ${t.assignee})`;
   } else if (t.review) {
@@ -251,6 +254,9 @@ async function showTask(h, id, now) {
   const t = await h.getTask(id);
   const events = await h.taskEvents(t.id);
   const lines = [fmtTask({ ...t, stale: h.isStale(t, now) }, now), `Project: ${t.project}   Phase: ${phaseOf(t)}   Status: ${t.status}`];
+  const need = approvalReason(t);
+  if (need && !['done', 'cancelled'].includes(phaseOf(t))) lines.push(`Approval: waiting for the user (${need}; run: hub task approve ${t.id})`);
+  else if (t.approvedBy) lines.push(`Approved by: ${t.approvedBy}${t.approvedAt ? ` (${relTime(t.approvedAt, now)})` : ''}`);
   if (t.details) lines.push('', t.details);
   const links = Object.entries(t.links || {});
   if (links.length) lines.push('', 'Links:', ...links.map(([k, v]) => `  ${k}: ${v}`));
@@ -472,22 +478,24 @@ export async function forYou(hub, project, now, { person = false, read = readCon
   ]);
   const asks = questions.filter((n) => n.status === 'open');
   const deploys = (proj?.deploys || []).map((d) => ({ ...d, at: d.at?.toDate ? d.at.toDate() : new Date(d.at) })).filter((d) => !since || d.at > since);
+  const unapproved = open.filter((t) => needsApproval(t));
   const stopped = open.filter((t) => Object.values(t.failCount || {}).some((n) => n >= 3) || (t.runFailures?.count || 0) >= 2);
   const lines = [];
-  if (asks.length || deploys.length || stopped.length) lines.push('For you (the user):');
+  if (asks.length || deploys.length || unapproved.length || stopped.length) lines.push('For you (the user):');
   for (const n of asks) lines.push(`  Question ${n.id}: ${n.title}${n.taskIds?.length ? ` (${n.taskIds.join(', ')})` : ''}   answer: hub note answer ${n.id} "..."`);
   for (const d of deploys) lines.push(`  Deployed ${relTime(d.at, now)}: ${d.what} (${d.task}, by ${d.by})`);
+  for (const t of unapproved) lines.push(`  Approve ${t.id}: ${t.title} (${approvalReason(t)})   hub task approve ${t.id}`);
   for (const t of stopped) lines.push(`  Stopped: ${t.id} ${t.title}: ${(t.runFailures?.count || 0) >= 2 ? `jobs keep ending without moving it on (last: ${t.runFailures.lastAgent})` : 'failed review 3 times; see the question above'}`);
   if (person) {
     try { write({ ...config, userLastLooked: now.toISOString() }); } catch { /* never fails the command */ }
   }
-  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, stopped: stopped.map((t) => t.id) } };
+  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, needsApproval: unapproved.map((t) => t.id), stopped: stopped.map((t) => t.id) } };
 }
 
 /** Commands after which the hub starts the next AI job (AH-0013): anything that changes a task or who can work. */
 const DISPATCH_AFTER = {
   add: true, ask: true, done: true, claim: true, start: true, handoff: true, release: true, out: true, back: true,
-  loop: ['on'], task: ['new', 'phase', 'review'], note: ['answer', 'edit'], github: ['sync'], hook: ['stop-failure'],
+  loop: ['on'], task: ['new', 'phase', 'review', 'approve'], note: ['answer', 'edit'], github: ['sync'], hook: ['stop-failure'],
 };
 
 /**
@@ -990,6 +998,16 @@ async function runCommand(argv, ctx, state = {}) {
         const { t, text } = await showTask(hub(), needArg(rest[0], 'hub task show AH-0042'), now);
         return emit(t, text);
       }
+      if (sub === 'approve') {
+        if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
+          throw new HubError('Only a person can approve a task. Run  hub task approve <id>  yourself (without --agent or HUB_AGENT).');
+        }
+        const id = needArg(rest[0], 'hub task approve AH-0042');
+        const t = await hub().approveTask({ taskId: id, by: 'user', note: values.note ?? rest.slice(1).join(' ') });
+        return emit(t, t.alreadyApproved
+          ? `${t.id} was already approved (${t.title}).`
+          : `Approved ${t.id}: ${t.title}. The hub can work on it now.`);
+      }
       if (sub === 'phase' || sub === 'move') {
         const agent = requireAgent(values);
         const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
@@ -1068,7 +1086,7 @@ async function runCommand(argv, ctx, state = {}) {
         if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
         return emit(groups, lines.join('\n'));
       }
-      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | phase | review | gates | reviewers | note | link`);
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | phase | review | gates | reviewers | note | link`);
     }
 
     case 'tasks': {
@@ -1268,6 +1286,7 @@ async function runCommand(argv, ctx, state = {}) {
         const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'] });
         const lines = [`Linked "${p}" to https://github.com/${repo}.`];
         lines.push(`  ${sm.pushed} task(s) sent to GitHub as issues${sm.imported.length ? `; ${sm.imported.length} open issue(s) added as tasks: ${sm.imported.join(', ')}` : ''}.`);
+        if (sm.imported.length) lines.push('  Imported issues wait for your approval before the hub starts an AI on them:  hub task approve <id>');
         for (const w of sm.warnings) lines.push(`Note: GitHub not updated for ${w}`);
         lines.push('From now on, task changes appear on the issues, and closing an issue closes its task.');
         return emit({ project: p, ...sm }, lines.join('\n'));
@@ -1278,6 +1297,7 @@ async function runCommand(argv, ctx, state = {}) {
           `  new issues added as tasks: ${sm.imported.length ? sm.imported.join(', ') : 'none'}`,
           `  closed on GitHub: ${sm.closed.join(', ') || 'none'}    reopened on GitHub: ${sm.reopened.join(', ') || 'none'}`,
           `  comments added to task history: ${sm.comments}    tasks sent to GitHub: ${sm.pushed}`];
+        if (sm.imported.length || sm.reopened.length || sm.comments) lines.push('  Tasks with new GitHub issues, reopenings or comments wait for your approval:  hub task approve <id>');
         for (const w of sm.warnings) lines.push(`Note: not updated: ${w}`);
         return emit({ project: p, ...sm }, lines.join('\n'));
       }

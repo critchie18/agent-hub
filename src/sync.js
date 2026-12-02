@@ -1,6 +1,6 @@
 import { HubError } from './errors.js';
 import { toDate } from './time.js';
-import { phaseOf, PHASES } from './store.js';
+import { phaseOf, PHASES, approvalReason } from './store.js';
 import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE } from './github.js';
 
 /**
@@ -221,6 +221,10 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
       } else if (issue.state === 'open' && CLOSED.includes(phase)) {
         const back = [...PHASES].reverse().find((p) => !CLOSED.includes(p) && task.workedBy?.[p]) || 'dev';
         await hub.setPhase({ taskId: task.id, phase: back, agent: 'github', role: 'person', note: `issue #${issue.number} reopened on GitHub` });
+        if (!approvalReason(task)) {
+          await hub.col('tasks').doc(task.id).update({ githubNeedsApproval: 'reopened', approvedBy: null, approvedAt: null });
+          task = { ...task, githubNeedsApproval: 'reopened', approvedBy: null, approvedAt: null };
+        }
         summary.reopened.push(task.id);
         touched.add(task.id);
       }
@@ -229,6 +233,7 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
     if (issue.comments > 0) {
       const through = task.github?.commentsThrough || 0;
       let max = through;
+      let added = 0;
       const ref = hub.col('tasks').doc(task.id);
       for (const c of await gh.commentsSince(repo, issue.number, since)) {
         if (c.id <= through) continue;
@@ -237,9 +242,18 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
         await hub.logEvent(ref, {
           agent: 'github', role: 'person', action: 'note', note: `@${c.user?.login || 'someone'} on GitHub: ${String(c.body || '').slice(0, 2000)}`,
         });
+        added++;
         summary.comments++;
       }
-      if (max > through) await ref.update({ 'github.commentsThrough': max });
+      if (max > through) {
+        const update = { 'github.commentsThrough': max };
+        // External text from GitHub waits for a person's approval before the hub starts an AI on it.
+        if (added > 0 && !approvalReason(task)) {
+          Object.assign(update, { githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null });
+          task = { ...task, githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null };
+        }
+        await ref.update(update);
+      }
     }
   }
 
