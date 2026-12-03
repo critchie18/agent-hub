@@ -1928,6 +1928,43 @@ test('daemon starts one local worker, records a heartbeat, and stops', async (t)
 
 // ---- Headless sign-in guard (issue #63) ----
 
+test('Grok grok.com sign-in allows dispatch and passes doctor', async () => {
+  const { checkCliSignIn, runnerGuardBlock } = await import('../src/signin-guard.js');
+  const header = 'You are logged in with grok.com.';
+  const models = `${header}
+
+Default model: grok-4.7
+
+Available models:
+  * grok-4.7 (default)
+  - grok-4.7-build-fast
+  - grok-4.6
+  - grok-4.5`;
+  const home = tmp('doc-grok-signin-');
+  const env = { AGENT_HUB_HOME: home };
+  for (const out of [header, models]) {
+    const run = fakeRun([['grok models', { code: 0, out }]]);
+    assert.equal((await checkCliSignIn('grok', run)).kind, 'subscription');
+    assert.equal(await runnerGuardBlock('grok', { env, config: {}, run }), null);
+
+    const checks = await runDoctor({
+      run, has: () => true, env, home, cwd: home, project: 'p', config: {},
+    });
+    const row = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(grok)'));
+    assert.equal(row.status, 'ok');
+    assert.match(row.detail, /signed in \(subscription\)/);
+  }
+  for (const [out, kind] of [
+    [header + '\nOAuth is supported', 'unknown'],
+    ['You are not logged in.', 'signed-out'],
+    ['{"loggedIn":true,"authMode":"api-key"}', 'api-key'],
+  ]) {
+    const run = fakeRun([['grok models', { code: 0, out }]]);
+    assert.equal((await checkCliSignIn('grok', run)).kind, kind);
+    assert.ok(await runnerGuardBlock('grok', { env, config: {}, run }));
+  }
+});
+
 test('doctor: Headless sign-in checks subscription login, API-key auth/env, and unattended switch for all runners', async () => {
   const home = tmp('doc-guard-');
   const cleanRun = fakeRun([
