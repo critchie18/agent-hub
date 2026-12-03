@@ -5,6 +5,7 @@ import { readConfig } from './config.js';
 import { readAllUsage } from './usage.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { isLive, pidAlive } from './runs.js';
+import { runnerGuardBlock } from './signin-guard.js';
 
 /**
  * The automated dev loop (AH-0013): after a task changes, the hub starts the right AI on the next
@@ -45,6 +46,7 @@ export function nextJob(tasks, c) {
   const writing = new Set(c.running.filter((r) => r.kind !== 'review').map((r) => c.folders[r.project] || r.project));
   const order = c.order?.length ? c.order : DEFAULT_ORDER;
   const blocked = (a) => usageBlock(a, c.routing, c.usage);
+  const guard = (a) => (c.guard ? c.guard(a) : null);
   const rank = (agents, t, excluded) => c.routing
     ? rankAgents(agents, t, c.routing, c.usage, (a) => a !== excluded && Object.hasOwn(RUNNERS, a))
     : agents.map((agent) => ({ agent, reason: 'fallback order' }));
@@ -52,12 +54,21 @@ export function nextJob(tasks, c) {
     const window = c.usage?.get(agent);
     const reasons = [reason];
     if (window) reasons.push(`${window.name} is ${window.usedPercent}% used`);
+    for (const [name, why] of guardReasons(task, skipped)) reasons.push(`skipped ${name}: ${why}`);
     for (const [name, why] of usageReasons(task, skipped)) reasons.push(`skipped ${name}: ${why}`);
     return { task, agent, kind, reason: reasons.join('; ') };
   };
-  const usable = (a, t) => Boolean(a) && !busy.has(a) && !c.out.has(a) && c.canRun(a) && a !== t.runFailures?.lastAgent && !blocked(a);
+  const usable = (a, t) => Boolean(a) && !busy.has(a) && !c.out.has(a) && c.canRun(a) && !guard(a) && a !== t.runFailures?.lastAgent && !blocked(a);
+  const guardReasons = (task, agents) => [...new Set(agents)]
+    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && guard(agent))
+    .map((agent) => [agent, guard(agent)]);
+  const explainGuard = (task, agents) => {
+    if (!c.guardSkipped) return;
+    const reasons = guardReasons(task, agents);
+    if (reasons.length) c.guardSkipped.set(task.id, reasons.map(([agent, why]) => `${agent}: ${why}`).join('; '));
+  };
   const usageReasons = (task, agents) => [...new Set(agents)]
-    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && blocked(agent) && c.canRun(agent))
+    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !guard(agent))
     .map((agent) => [agent, blocked(agent)]);
   const explainUsage = (task, agents) => {
     if (!c.waiting) return;
@@ -85,8 +96,8 @@ export function nextJob(tasks, c) {
         }
       }
       // The chosen reviewer gets it; if it's busy, the review waits for it. Only if it can't do it
-      // at all (out, not on this computer, did the work, or just failed) does another AI.
-      if (chosen && c.canRun(chosen) && chosen !== t.runFailures?.lastAgent && !blocked(chosen)) {
+      // at all (out, not on this computer, did the work, guard-blocked, or just failed) does another AI.
+      if (chosen && c.canRun(chosen) && !guard(chosen) && chosen !== t.runFailures?.lastAgent && !blocked(chosen)) {
         if (ok(chosen)) return result(t, chosen, 'review', 'configured phase reviewer', otherVendors.map(({ agent }) => agent));
         continue;
       }
@@ -97,6 +108,7 @@ export function nextJob(tasks, c) {
         return result(t, agent, 'review', reason, skipped);
       }
       explainUsage(t, considered);
+      explainGuard(t, considered);
       continue;
     }
     // One job writing in a project folder at a time (uncommitted files, git's lock).
@@ -107,6 +119,7 @@ export function nextJob(tasks, c) {
     const worker = t.returnedTo || t.assignee || null;
     if (worker && !c.out.has(worker) && worker !== t.runFailures?.lastAgent && !blocked(worker)) {
       if (usable(worker, t)) return result(t, worker, kind, t.returnedTo ? 'returned for rework' : 'assigned worker');
+      if (guard(worker)) explainGuard(t, [worker]);
       continue;
     }
     const candidates = rank([c.devRunner, ...order], t);
@@ -119,6 +132,7 @@ export function nextJob(tasks, c) {
       return result(t, agent, kind, selectedReason, considered.slice(0, index + 1));
     }
     explainUsage(t, considered);
+    explainGuard(t, considered);
   }
   return null;
 }
@@ -128,7 +142,7 @@ export function nextJob(tasks, c) {
  * become notes for the command that called it. Does nothing on the online hub.
  */
 export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
-  canRun = (a) => canRunHere(a, { env }), spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage } = {}) {
+  canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage } = {}) {
   const started = [];
   const notes = [];
   const reaped = [];
@@ -168,8 +182,11 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
     const devRunner = settings.devRunner || DEFAULT_DEV_RUNNER;
     const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
     const routing = settings.routing && typeof settings.routing === 'object' ? settings.routing : null;
+    const canRunFn = canRun || ((a) => canRunHere(a, { env, config: settings }));
+    const guard = (agent) => runnerGuardBlock(agent, { env, config: settings });
     let usage;
     const waiting = new Map();
+    const guardSkipped = new Map();
     for (let round = 0; round < maxJobs + 3 && started.length < maxJobs; round++) {
       const tasks = await hub.openTasks(); // every project: the limits are for this whole computer
       const running = tasks.filter((t) => t.run && (t.run.computer || computer) === computer && live(t.run))
@@ -185,7 +202,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       // (that's a failed run for the next dispatch to count, not a reason to try again now).
       const done = new Set([...started.map((j) => j.task), ...tried]);
       const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
-      const context = { out, order, reviewers, loops, allowTask, canRun, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing };
+      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, guard, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing };
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
@@ -195,7 +212,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
           notes.push(`Couldn't read usage for routing: ${e.message}`);
         }
       }
-      const job = nextJob(candidates, { ...context, usage, waiting });
+      const job = nextJob(candidates, { ...context, usage, waiting, guardSkipped });
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
@@ -213,6 +230,9 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
     }
     for (const [id, why] of waiting) {
       if (!tried.has(id)) notes.push(`${id} is waiting on usage: ${why}`);
+    }
+    for (const [id, why] of guardSkipped) {
+      if (!tried.has(id)) notes.push(`${id} refused to start: ${why}`);
     }
   } catch (e) {
     if (maintenance) result.failed = true;
