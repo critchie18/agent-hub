@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
-import { hubDir } from './config.js';
+import { readConfig } from './config.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
@@ -160,18 +160,11 @@ export async function runDoctor({
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
 } = {}) {
   const leftOut = leftOutByChoice(env);
-  let resolvedConfig = config;
-  if (resolvedConfig === undefined) {
-    try {
-      const cfgDir = env.HUB_HOME || env.AGENT_HUB_HOME || path.join(home, '.agent-hub');
-      resolvedConfig = JSON.parse(fs.readFileSync(path.join(cfgDir, 'config.json'), 'utf8'));
-    } catch {
-      resolvedConfig = {};
-    }
-  }
+  const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
+  const ciCloud = detectCiOrCloud(env);
   const signInCache = new Map();
   const getSignIn = (app) => {
-    if (!signInCache.has(app.key)) signInCache.set(app.key, checkCliSignIn(app.key, run));
+    if (!signInCache.has(app.key)) signInCache.set(app.key, checkCliSignIn(app.key, run, { env }));
     return signInCache.get(app.key);
   };
   const jobs = [];
@@ -270,17 +263,24 @@ export async function runDoctor({
         }
         return fix(G, app.name, 'not installed', 'run the Agent Hub installer again');
       }
-      const [v, status] = await Promise.all([run(app.cmd, ['--version'], { timeout: 15000 }), getSignIn(app)]);
+      const apiKeys = apiKeyVarsSet(app.key, env);
+      const skipProbe = apiKeys.length > 0 || ciCloud.length > 0;
+      const [v, status] = await Promise.all([
+        run(app.cmd, ['--version'], { timeout: 15000 }),
+        skipProbe ? Promise.resolve(null) : getSignIn(app),
+      ]);
       const ver = firstLine(v.out).replace(/^.*?(\d+\.\d+[\w.\-+]*).*$/, '$1');
       const label = `${app.name}${ver && /\d/.test(ver) ? ` ${ver}` : ''}`;
-      const apiKeys = apiKeyVarsSet(app.key, env);
       if (apiKeys.length) {
         return fix(G, label, `API key env var set (${apiKeys.join(', ')}); subscription sign-in only`, `unset ${apiKeys.join(' ')} and run: ${app.signin}`);
+      }
+      if (ciCloud.length) {
+        return info(G, label, `sign-in check skipped in CI or cloud (${ciCloud.join(', ')})`);
       }
       if (status.kind === 'api-key') {
         return fix(G, label, 'signed in with an API key instead of a subscription login', app.signin);
       }
-      if (status.kind === 'subscription') return ok(G, label, 'signed in');
+      if (status.kind === 'subscription' || status.signedIn === true) return ok(G, label, 'signed in');
       if (status.kind === 'signed-out') return fix(G, label, 'not signed in', app.signin);
       return info(G, label, 'couldn\'t check the sign-in; if it asks you to sign in, run:', app.signin);
     })());
@@ -289,7 +289,6 @@ export async function runDoctor({
   // ---- Headless sign-in ----
   {
     const G = 'Headless sign-in';
-    const ciCloud = detectCiOrCloud(env);
     jobs.push((async () => (ciCloud.length
       ? fix(G, 'Environment', `running in CI or cloud (${ciCloud.join(', ')}); subscription sign-ins are not allowed in CI or the cloud`, 'run Agent Hub locally on your own computer with your own subscription sign-in')
       : ok(G, 'Environment', 'local machine (not CI or cloud)')))());
@@ -319,6 +318,14 @@ export async function runDoctor({
           const base = leftOut.includes(app.key) ? 'left out (your choice)' : 'not installed';
           if (problems.length) return fix(G, label, [base, ...problems, switchText].join('; '), todos.join('; '));
           return info(G, label, `${base}; ${switchText}`);
+        }
+
+        if (apiKeys.length || ciCloud.length) {
+          const skipped = apiKeys.length
+            ? 'sign-in probe skipped while API key env var is set'
+            : `sign-in probe skipped in CI or cloud (${ciCloud.join(', ')})`;
+          if (problems.length) return fix(G, label, [...problems, skipped, switchText].join('; '), todos.join('; '));
+          return info(G, label, `${skipped}; ${switchText}`);
         }
 
         const status = await getSignIn(app);

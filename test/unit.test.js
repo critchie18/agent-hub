@@ -1927,8 +1927,8 @@ test('doctor: Headless sign-in checks subscription login, API-key auth/env, and 
   const cleanRun = fakeRun([
     ['claude auth status', { code: 0, out: '{"loggedIn": true, "authMethod": "claude.ai"}' }],
     ['codex login status', { code: 0, out: 'Logged in using ChatGPT' }],
-    ['agy models', { code: 0, out: 'gemini-3-pro' }],
-    ['grok models', { code: 0, out: 'grok-4' }],
+    ['agy models', { code: 0, out: 'Signed in with Google account (AI Pro subscription)\ngemini-3-pro' }],
+    ['grok models', { code: 0, out: 'Subscription: SuperGrok\ngrok-4' }],
     ['muse usage', { code: 0, out: 'Allowance: 75% left' }],
   ]);
 
@@ -1997,6 +1997,199 @@ test('doctor: Headless sign-in checks subscription login, API-key auth/env, and 
     const row = envKeyChecks.find((c) => c.label.includes(`(${key})`));
     assert.equal(row.status, 'fix', `${key} should fail when ${varName} is set`);
     assert.match(row.detail, new RegExp(`API key env var set \\(${varName}\\).*dispatch refuses`));
+  }
+});
+
+test('doctor: Headless sign-in requires positive subscription evidence and reports unknown otherwise', async () => {
+  const { checkCliSignIn } = await import('../src/signin-guard.js');
+  const home = tmp('doc-positive-');
+
+  // Bare successful exits without positive subscription evidence must report unknown, never subscription.
+  const ambiguousRun = fakeRun([
+    ['claude auth status', { code: 0, out: '{"loggedIn": true}' }],
+    ['codex login status', { code: 0, out: 'Logged in' }],
+    ['agy models', { code: 0, out: 'gemini-3-pro\ngemini-3-flash' }],
+    ['grok models', { code: 0, out: 'grok-4\ngrok-4-fast' }],
+    ['muse usage', { code: 0, out: '{"allowance":null,"reason":"server_sent_no_usage"}' }],
+  ]);
+
+  for (const key of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
+    const res = await checkCliSignIn(key, ambiguousRun);
+    assert.equal(res.kind, 'unknown', `${key} without positive subscription evidence must be unknown`);
+  }
+
+  // Muse JSON edge cases and negated subscription text.
+  assert.equal((await checkCliSignIn('muse', fakeRun([
+    ['muse usage', { code: 0, out: '{"schemaVersion":1,"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":9}}}' }],
+  ]))).kind, 'subscription');
+  assert.equal((await checkCliSignIn('muse', fakeRun([
+    ['muse usage', { code: 0, out: '{"allowance":null,"reason":"api_key"}' }],
+  ]))).kind, 'api-key');
+  assert.equal((await checkCliSignIn('muse', fakeRun([
+    ['muse usage', { code: 0, out: '{"allowance":null,"reason":"no_allowance"}' }],
+  ]))).kind, 'unknown');
+  assert.equal((await checkCliSignIn('muse', fakeRun([
+    ['muse usage', { code: 0, out: 'Usage OK (no subscription allowance)' }],
+  ]))).kind, 'unknown');
+  assert.equal((await checkCliSignIn('grok', fakeRun([
+    ['grok models', { code: 0, out: 'No subscription active\ngrok-4' }],
+  ]))).kind, 'unknown');
+  assert.equal((await checkCliSignIn('antigravity', fakeRun([
+    ['agy models', { code: 0, out: 'Without subscription\ngemini-3-pro' }],
+  ]))).kind, 'unknown');
+
+  // Headless sign-in reports info ("couldn't confirm subscription sign-in") for all five ambiguous runners.
+  const checks = await runDoctor({
+    run: ambiguousRun, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p', config: {},
+  });
+  const section = checks.filter((c) => c.group === 'Headless sign-in');
+  for (const key of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
+    const row = section.find((c) => c.label.includes(`(${key})`));
+    assert.equal(row.status, 'info', `${key} should be info when subscription cannot be confirmed`);
+    assert.match(row.detail, /couldn't confirm subscription sign-in/);
+    assert.doesNotMatch(row.detail, /signed in \(subscription\)/);
+  }
+});
+
+test('doctor: skips auth probes when matching API key env var is set or CI/cloud is detected', async () => {
+  const { checkCliSignIn } = await import('../src/signin-guard.js');
+  const home = tmp('doc-skip-probes-');
+  const PROBE_CMDS = new Set([
+    'claude auth status --json',
+    'codex login status',
+    'agy models',
+    'grok models',
+    'muse usage',
+  ]);
+
+  const makeSpyRun = () => {
+    const probes = [];
+    const base = fakeRun([
+      ['claude auth status', { code: 0, out: '{"loggedIn": true, "authMethod": "claude.ai"}' }],
+      ['codex login status', { code: 0, out: 'Logged in using ChatGPT' }],
+      ['agy models', { code: 0, out: 'Signed in with Google account (AI Pro subscription)\ngemini-3-pro' }],
+      ['grok models', { code: 0, out: 'Subscription: SuperGrok\ngrok-4' }],
+      ['muse usage', { code: 0, out: 'Allowance: 75% left' }],
+    ]);
+    return {
+      probes,
+      run: async (cmd, args) => {
+        const line = [cmd, ...args].join(' ');
+        if (PROBE_CMDS.has(line)) probes.push(line);
+        return base(cmd, args);
+      },
+    };
+  };
+
+  // 1. When matching API key env vars are set for codex and antigravity, skip their auth probes only.
+  const apiSpy = makeSpyRun();
+  const apiChecks = await runDoctor({
+    run: apiSpy.run, has: () => true, home, cwd: home, project: 'p', config: {},
+    env: { AGENT_HUB_HOME: home, OPENAI_API_KEY: 'sk-oai', GEMINI_API_KEY: 'gem-key' },
+  });
+  assert.ok(!apiSpy.probes.includes('codex login status'), 'codex probe must be skipped when OPENAI_API_KEY is set');
+  assert.ok(!apiSpy.probes.includes('agy models'), 'agy probe must be skipped when GEMINI_API_KEY is set');
+  assert.ok(apiSpy.probes.includes('claude auth status --json'), 'unrelated claude probe still runs');
+  assert.ok(apiSpy.probes.includes('grok models'), 'unrelated grok probe still runs');
+  assert.ok(apiSpy.probes.includes('muse usage'), 'unrelated muse probe still runs');
+  const codexHeadless = apiChecks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(codex)'));
+  assert.equal(codexHeadless.status, 'fix');
+  assert.match(codexHeadless.detail, /API key env var set \(OPENAI_API_KEY\)/);
+  assert.match(codexHeadless.detail, /sign-in probe skipped/);
+  assert.doesNotMatch(codexHeadless.detail, /signed in \(subscription\)/);
+
+  // 2. When CI or cloud is detected, skip ALL runner auth probes even when every CLI is installed.
+  for (const ciEnv of [
+    { AGENT_HUB_HOME: home, CI: 'true', GITHUB_ACTIONS: 'true' },
+    { AGENT_HUB_HOME: home, HUB_CLOUD: '1' },
+  ]) {
+    const ciSpy = makeSpyRun();
+    const ciChecks = await runDoctor({
+      run: ciSpy.run, has: () => true, home, cwd: home, project: 'p', config: {}, env: ciEnv,
+    });
+    assert.deepEqual(ciSpy.probes, [], `no auth probes should run in ${JSON.stringify(ciEnv)}`);
+    assert.equal(ciChecks.find((c) => c.group === 'Headless sign-in' && c.label === 'Environment').status, 'fix');
+    for (const key of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
+      const row = ciChecks.find((c) => c.group === 'Headless sign-in' && c.label.includes(`(${key})`));
+      assert.equal(row.status, 'info');
+      assert.match(row.detail, /sign-in probe skipped in CI or cloud/);
+    }
+  }
+
+  // 3. Direct checkCliSignIn with env also skips invoking run.
+  let called = false;
+  const failRun = async () => { called = true; return { code: 0, out: '' }; };
+  assert.equal((await checkCliSignIn('claude', failRun, { env: { ANTHROPIC_API_KEY: 'sk-ant' } })).kind, 'skipped');
+  assert.equal((await checkCliSignIn('codex', failRun, { env: { CI: 'true' } })).kind, 'skipped');
+  assert.equal(called, false);
+});
+
+test('doctor: reads unattended settings from the same config as dispatch', async () => {
+  const { canRun } = await import('../src/delegate.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const hubHome = tmp('doc-cfg-hub-');
+  const otherDir = tmp('doc-cfg-other-');
+
+  // Dispatch's config (HUB_HOME/config.json): antigravity OFF, claude ON.
+  fs.writeFileSync(path.join(hubHome, 'config.json'), JSON.stringify({
+    unattended: { antigravity: false },
+    projectFolders: { p: hubHome },
+  }));
+  // A conflicting config under AGENT_HUB_HOME and home/.agent-hub: must be ignored.
+  fs.writeFileSync(path.join(otherDir, 'config.json'), JSON.stringify({
+    unattended: { antigravity: true, claude: false },
+  }));
+  fs.mkdirSync(path.join(otherDir, '.agent-hub'), { recursive: true });
+  fs.writeFileSync(path.join(otherDir, '.agent-hub', 'config.json'), JSON.stringify({
+    unattended: { antigravity: true, claude: false },
+  }));
+
+  const cleanRun = fakeRun([
+    ['claude auth status', { code: 0, out: '{"loggedIn": true, "authMethod": "claude.ai"}' }],
+    ['codex login status', { code: 0, out: 'Logged in using ChatGPT' }],
+    ['agy models', { code: 0, out: 'Signed in with Google account (AI Pro subscription)\ngemini-3-pro' }],
+    ['grok models', { code: 0, out: 'Subscription: SuperGrok\ngrok-4' }],
+    ['muse usage', { code: 0, out: 'Allowance: 75% left' }],
+  ]);
+
+  const prevHubHome = process.env.HUB_HOME;
+  const prevAgentHubHome = process.env.AGENT_HUB_HOME;
+  process.env.HUB_HOME = hubHome;
+  process.env.AGENT_HUB_HOME = otherDir;
+  try {
+    assert.equal(canRun('antigravity', { has: () => true, env: {} }), false);
+    assert.equal(canRun('claude', { has: () => true, env: {} }), true);
+
+    const leased = [];
+    const hub = {
+      now: () => NOW,
+      openTasks: async () => [{ id: 'P-0010', project: 'p', title: 'Check', status: 'todo', phase: 'dev', assignee: 'antigravity' }],
+      outAgents: async () => new Set(),
+      agentOrder: async () => ['claude', 'codex', 'antigravity', 'grok', 'muse'],
+      liveRun: () => false,
+      getProject: async () => ({ loop: true }),
+      takeDispatchLock: async () => () => {},
+      takeRun: async (id, { agent }) => { leased.push([id, agent]); return null; },
+    };
+    const disp = await dispatch(hub, { env: {}, canRun: () => true });
+    assert.deepEqual(leased, []);
+    assert.match(disp.notes.join('\n'), /P-0010 refused to start: antigravity: hub may not start antigravity unattended/);
+
+    // runDoctor without explicit config reads the same HUB_HOME config as dispatch, ignoring AGENT_HUB_HOME.
+    const checks = await runDoctor({
+      run: cleanRun, has: () => true, env: { AGENT_HUB_HOME: otherDir }, home: otherDir, cwd: otherDir, project: 'p',
+    });
+    const agyRow = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(antigravity)'));
+    const claudeRow = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(claude)'));
+    assert.equal(agyRow.status, 'info');
+    assert.match(agyRow.detail, /hub may start unattended: no/);
+    assert.equal(claudeRow.status, 'ok');
+    assert.match(claudeRow.detail, /hub may start unattended: yes/);
+  } finally {
+    if (prevHubHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHubHome;
+    if (prevAgentHubHome === undefined) delete process.env.AGENT_HUB_HOME;
+    else process.env.AGENT_HUB_HOME = prevAgentHubHome;
   }
 });
 

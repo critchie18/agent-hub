@@ -108,65 +108,107 @@ export function detectCiOrCloud(env = process.env) {
   return hits;
 }
 
+function parseFirstJsonObject(text) {
+  const idx = text.indexOf('{');
+  if (idx < 0) return null;
+  try {
+    const parsed = JSON.parse(text.slice(idx));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Checks whether a runner is signed in as a subscription login (not an API key) using the
- * CLI's own status command. Returns { kind: 'subscription' | 'api-key' | 'signed-out' | 'unknown' }.
+ * CLI's own status command. Requires positive subscription evidence to report 'subscription';
+ * a bare exit 0 without auth-mode evidence reports 'unknown'. When `env` is supplied, skips
+ * probing if the runner's matching API-key env var is set or CI/cloud is detected.
+ * Returns { kind: 'subscription' | 'api-key' | 'signed-out' | 'unknown' | 'skipped', ... }.
  */
-export async function checkCliSignIn(agent, run) {
+export async function checkCliSignIn(agent, run, { env = null } = {}) {
+  if (env) {
+    if (apiKeyVarsSet(agent, env).length) return { kind: 'skipped', reason: 'api-key-env' };
+    if (detectCiOrCloud(env).length) return { kind: 'skipped', reason: 'ci-or-cloud' };
+  }
   switch (agent) {
     case 'claude': {
       const r = await run('claude', ['auth', 'status', '--json']);
       const out = String(r?.out || '');
-      let parsed = null;
-      try {
-        const idx = out.indexOf('{');
-        parsed = JSON.parse(idx >= 0 ? out.slice(idx) : out);
-      } catch {
-        // non-JSON output handled below
-      }
-      if (parsed && typeof parsed === 'object') {
+      const parsed = parseFirstJsonObject(out);
+      if (parsed) {
         if (parsed.loggedIn === false) return { kind: 'signed-out' };
-        const method = String(parsed.authMethod || parsed.auth_method || '').toLowerCase();
-        const keySource = String(parsed.apiKeySource || parsed.api_key_source || '').toLowerCase();
+        const method = String(parsed.authMethod || parsed.auth_method || '').trim().toLowerCase();
+        const keySource = String(parsed.apiKeySource || parsed.api_key_source || '').trim().toLowerCase();
+        const subType = String(parsed.subscriptionType || parsed.subscription_type || '').trim().toLowerCase();
         if (/api[_ -]?key|^api$|^console$/.test(method) || (keySource && keySource !== 'none')) {
           return { kind: 'api-key' };
         }
-        if (parsed.loggedIn === true) return { kind: 'subscription' };
+        const positiveMethod = /^(claude\.ai|oauth|oauth[_-]?token|subscription|account|browser|web)$/.test(method);
+        const positiveSub = Boolean(subType) && subType !== 'none' && subType !== 'api';
+        if (parsed.loggedIn === true && (positiveMethod || positiveSub)) return { kind: 'subscription' };
+        if (parsed.loggedIn === true) return { kind: 'unknown', signedIn: true };
+        return { kind: 'unknown' };
       }
       if (/\bapi[\s_-]*key\b|ANTHROPIC_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (/not logged in|not authenticated|logged out/i.test(out)) return { kind: 'signed-out' };
-      return r?.code === 0 ? { kind: 'unknown' } : { kind: 'signed-out' };
+      if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
+      return { kind: 'unknown' };
     }
     case 'codex': {
       const r = await run('codex', ['login', 'status']);
       const out = String(r?.out || '');
       if (/\bapi[\s_-]*key\b|OPENAI_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (/not logged in|not authenticated|logged out/i.test(out)) return { kind: 'signed-out' };
-      if (r?.code === 0) return { kind: 'subscription' };
+      if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
+      if (r?.code === 0
+        && !/\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?(?:chatgpt|subscription|oauth)\b/i.test(out)
+        && /\blogged in\b.*\b(chatgpt|subscription|oauth)\b|\b(chatgpt\s+(?:login|account|subscription|plus|pro|team|enterprise)|oauth\s+(?:login|token))\b/i.test(out)) {
+        return { kind: 'subscription' };
+      }
       return { kind: 'unknown' };
     }
     case 'antigravity': {
       const r = await run('agy', ['models']);
       const out = String(r?.out || '');
       if (/\bapi[\s_-]*key\b|GEMINI_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (/sign in|not logged in|not authenticated/i.test(out)) return { kind: 'signed-out' };
-      if (r?.code === 0) return { kind: 'subscription' };
+      if (/\bsign in\b|not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
+      if (r?.code === 0
+        && !/\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?(?:subscription|google\s+account|oauth)\b/i.test(out)
+        && /\b(subscription|google\s+account|google\s+one|ai\s+(?:pro|ultra)|oauth|signed\s+in\s+(?:with|as)\s+google)\b/i.test(out)) {
+        return { kind: 'subscription' };
+      }
       return { kind: 'unknown' };
     }
     case 'grok': {
       const r = await run('grok', ['models']);
       const out = String(r?.out || '');
-      if (/not authenticated|not logged in/i.test(out)) return { kind: 'signed-out' };
+      if (/not authenticated|not logged in|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
       if (/\bapi[\s_-]*key\b|XAI_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (r?.code === 0) return { kind: 'subscription' };
+      if (r?.code === 0
+        && !/\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?(?:subscription|oauth)\b/i.test(out)
+        && /\b(subscription|supergrok|grok\s+(?:pro|heavy)|oauth|(?:x|grok)\.com\s+account)\b/i.test(out)) {
+        return { kind: 'subscription' };
+      }
       return { kind: 'unknown' };
     }
     case 'muse': {
       const r = await run('muse', ['usage']);
       const out = String(r?.out || '');
-      if (/not logged in|not authenticated/i.test(out)) return { kind: 'signed-out' };
+      const parsed = parseFirstJsonObject(out);
+      if (parsed) {
+        const reason = String(parsed.reason || '').trim().toLowerCase();
+        if (reason === 'api_key') return { kind: 'api-key' };
+        if (parsed.allowance && typeof parsed.allowance === 'object') return { kind: 'subscription' };
+        if (Object.hasOwn(parsed, 'allowance')) return { kind: 'unknown' };
+      }
+      if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
       if (/\bapi[\s_-]*key\b|META_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (r?.code === 0) return { kind: 'subscription' };
+      if (/\b(?:no|without)\s+(?:a\s+)?(?:subscription\s+)?allowance\b|\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?subscription\b/i.test(out)) {
+        return { kind: 'unknown' };
+      }
+      if (r?.code === 0
+        && /\ballowance\b[^\n]*(?:\d+%|\b(?:left|used|remaining|tier|window|weekly|everyday)\b)|\bsubscription\s*(?::|tier|plan|active|allowance)\b/i.test(out)) {
+        return { kind: 'subscription' };
+      }
       return { kind: 'unknown' };
     }
     default:
