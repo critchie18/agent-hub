@@ -5,10 +5,13 @@ import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
-import { hubDir } from './config.js';
+import { readConfig } from './config.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
+import {
+  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed,
+} from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
 export function which(cmd, env = process.env, platform = process.platform) {
@@ -64,11 +67,11 @@ export function findOffPath(cmd, { home = os.homedir(), env = process.env, platf
 }
 
 /** Runs a program and returns { code, out } (stdout + stderr). Never throws. */
-export function runCmd(cmd, args, { timeout = 30000 } = {}) {
+export function runCmd(cmd, args, { timeout = 30000, env = process.env } = {}) {
   return new Promise((resolve) => {
-    const exe = which(cmd) || cmd;
+    const exe = which(cmd, env) || cmd;
     const [file, fileArgs, extra] = launch(exe, args);
-    execFile(file, fileArgs, { timeout, windowsHide: true, env: process.env, encoding: 'utf8', maxBuffer: 4 << 20, ...extra }, (err, stdout, stderr) => {
+    execFile(file, fileArgs, { timeout, windowsHide: true, env, encoding: 'utf8', maxBuffer: 4 << 20, ...extra }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
       resolve({ code, out: `${stdout || ''}${stderr || ''}`.trim() });
     });
@@ -83,42 +86,38 @@ const firstLine = (s) => String(s || '').split(/\r?\n/).find((l) => l.trim()) ||
  */
 export const APPS = [
   {
-    key: 'claude', name: 'Claude Code', cmd: 'claude', signin: 'claude auth login',
+    key: 'claude', name: 'Claude Code', cmd: 'claude', signin: 'claude auth login', apiKeyEnv: 'ANTHROPIC_API_KEY',
     async signedIn(run) {
-      const r = await run('claude', ['auth', 'status', '--json']);
-      try { return JSON.parse(r.out).loggedIn === true; } catch { return r.code === 0 ? null : false; }
+      const s = await checkCliSignIn('claude', run);
+      return s.kind === 'subscription' ? true : s.kind === 'unknown' ? null : false;
     },
   },
   {
-    key: 'codex', name: 'OpenAI Codex', cmd: 'codex', signin: 'codex login',
+    key: 'codex', name: 'OpenAI Codex', cmd: 'codex', signin: 'codex login', apiKeyEnv: 'OPENAI_API_KEY',
     async signedIn(run) {
-      const r = await run('codex', ['login', 'status']);
-      if (r.code === 0) return true;
-      return /not logged in/i.test(r.out) ? false : null;
+      const s = await checkCliSignIn('codex', run);
+      return s.kind === 'subscription' ? true : s.kind === 'unknown' ? null : false;
     },
   },
   {
     key: 'grok', name: 'Grok Build', cmd: 'grok', signin: 'grok login', apiKeyEnv: 'XAI_API_KEY',
     async signedIn(run) {
-      const r = await run('grok', ['models']);
-      if (/not authenticated/i.test(r.out)) return false;
-      return r.code === 0 ? true : null;
+      const s = await checkCliSignIn('grok', run);
+      return s.kind === 'subscription' ? true : s.kind === 'unknown' ? null : false;
     },
   },
   {
     key: 'antigravity', name: 'Google Antigravity', cmd: 'agy', signin: 'agy   (then follow the sign-in prompt)', apiKeyEnv: 'GEMINI_API_KEY',
     async signedIn(run) {
-      const r = await run('agy', ['models']);
-      if (r.code === 0) return true;
-      return /sign in/i.test(r.out) ? false : null;
+      const s = await checkCliSignIn('antigravity', run);
+      return s.kind === 'subscription' ? true : s.kind === 'unknown' ? null : false;
     },
   },
   {
     key: 'muse', name: 'Meta Muse Code', cmd: 'muse', signin: 'muse login', apiKeyEnv: 'META_API_KEY',
     async signedIn(run) {
-      const r = await run('muse', ['usage']);
-      if (r.code === 0) return true;
-      return /not logged in/i.test(r.out) ? false : null;
+      const s = await checkCliSignIn('muse', run);
+      return s.kind === 'subscription' ? true : s.kind === 'unknown' ? null : false;
     },
   },
 ];
@@ -156,8 +155,18 @@ export async function runDoctor({
   project = path.basename(cwd),
   offPath = (cmd) => findOffPath(cmd, { home, env }),
   platform = process.platform,
+  config,
+  hostname = os.hostname(),
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
 } = {}) {
   const leftOut = leftOutByChoice(env);
+  const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
+  const ciCloud = detectCiOrCloud(env);
+  const signInCache = new Map();
+  const getSignIn = (app) => {
+    if (!signInCache.has(app.key)) signInCache.set(app.key, checkCliSignIn(app.key, run, { env }));
+    return signInCache.get(app.key);
+  };
   const jobs = [];
 
   // ---- Hub ----
@@ -254,15 +263,99 @@ export async function runDoctor({
         }
         return fix(G, app.name, 'not installed', 'run the Agent Hub installer again');
       }
-      const [v, s] = await Promise.all([run(app.cmd, ['--version'], { timeout: 15000 }), app.signedIn(run)]);
+      const apiKeys = apiKeyVarsSet(app.key, env);
+      const skipProbe = apiKeys.length > 0 || ciCloud.length > 0;
+      const [v, status] = await Promise.all([
+        run(app.cmd, ['--version'], { timeout: 15000 }),
+        skipProbe ? Promise.resolve(null) : getSignIn(app),
+      ]);
       const ver = firstLine(v.out).replace(/^.*?(\d+\.\d+[\w.\-+]*).*$/, '$1');
       const label = `${app.name}${ver && /\d/.test(ver) ? ` ${ver}` : ''}`;
-      const viaKey = app.apiKeyEnv && env[app.apiKeyEnv];
-      if (s === true) return ok(G, label, 'signed in');
-      if (viaKey) return ok(G, label, `uses an API key (${app.apiKeyEnv})`);
-      if (s === false) return fix(G, label, 'not signed in', app.signin);
+      if (apiKeys.length) {
+        return fix(G, label, `API key env var set (${apiKeys.join(', ')}); subscription sign-in only`, `unset ${apiKeys.join(' ')} and run: ${app.signin}`);
+      }
+      if (ciCloud.length) {
+        return info(G, label, `sign-in check skipped in CI or cloud (${ciCloud.join(', ')})`);
+      }
+      if (status.kind === 'api-key') {
+        return fix(G, label, 'signed in with an API key instead of a subscription login', app.signin);
+      }
+      if (status.kind === 'subscription' || status.signedIn === true) return ok(G, label, 'signed in');
+      if (status.kind === 'signed-out') return fix(G, label, 'not signed in', app.signin);
       return info(G, label, 'couldn\'t check the sign-in; if it asks you to sign in, run:', app.signin);
     })());
+  }
+
+  // ---- Headless sign-in ----
+  {
+    const G = 'Headless sign-in';
+    jobs.push((async () => (ciCloud.length
+      ? fix(G, 'Environment', `running in CI or cloud (${ciCloud.join(', ')}); subscription sign-ins are not allowed in CI or the cloud`, 'run Agent Hub locally on your own computer with your own subscription sign-in')
+      : ok(G, 'Environment', 'local machine (not CI or cloud)')))());
+
+    const appByKey = new Map(APPS.map((a) => [a.key, a]));
+    for (const key of RUNNER_ORDER) {
+      const app = appByKey.get(key);
+      jobs.push((async () => {
+        const label = `${app.name} (${app.key})`;
+        const unattended = isUnattendedAllowed(app.key, resolvedConfig);
+        const switchText = `hub may start unattended: ${unattended ? 'yes' : 'no'}`;
+        const apiKeys = apiKeyVarsSet(app.key, env);
+        const copied = checkCopiedAuth(app.key, { home, env, hostname, platform, uid });
+        const problems = [];
+        const todos = [];
+
+        if (apiKeys.length) {
+          problems.push(`API key env var set (${apiKeys.join(', ')}); dispatch refuses to start ${app.key} jobs`);
+          todos.push(`unset ${apiKeys.join(' ')} and sign in with: ${app.signin}`);
+        }
+        if (copied.length) {
+          problems.push(`auth file looks copied (${copied.map((c) => `${c.file}: ${c.reason}`).join('; ')})`);
+          todos.push(`remove copied auth files and sign in directly on this computer: ${app.signin}`);
+        }
+
+        if (!has(app.cmd)) {
+          const base = leftOut.includes(app.key) ? 'left out (your choice)' : 'not installed';
+          if (problems.length) return fix(G, label, [base, ...problems, switchText].join('; '), todos.join('; '));
+          return info(G, label, `${base}; ${switchText}`);
+        }
+
+        if (apiKeys.length || ciCloud.length) {
+          const skipped = apiKeys.length
+            ? 'sign-in probe skipped while API key env var is set'
+            : `sign-in probe skipped in CI or cloud (${ciCloud.join(', ')})`;
+          if (problems.length) return fix(G, label, [...problems, skipped, switchText].join('; '), todos.join('; '));
+          return info(G, label, `${skipped}; ${switchText}`);
+        }
+
+        const status = await getSignIn(app);
+        let signInText;
+        if (status.kind === 'api-key') {
+          signInText = 'signed in with an API key (subscription sign-in required)';
+          problems.push(signInText);
+          todos.push(`sign out of API-key auth and run: ${app.signin}`);
+        } else if (status.kind === 'signed-out') {
+          signInText = 'not signed in';
+          problems.push(signInText);
+          todos.push(app.signin);
+        } else if (status.kind === 'subscription') {
+          signInText = 'signed in (subscription)';
+        } else {
+          signInText = "couldn't confirm subscription sign-in";
+          problems.push(signInText);
+          todos.push(app.signin);
+        }
+
+        if (problems.length) {
+          const parts = status.kind === 'subscription' ? [signInText, ...problems, switchText] : [...problems, switchText];
+          return fix(G, label, parts.join('; '), todos.join('; '));
+        }
+        if (!unattended) {
+          return info(G, label, `${signInText}; ${switchText} (dispatch skips ${app.key})`, `hub agents unattended ${app.key} on`);
+        }
+        return ok(G, label, `${signInText}; ${switchText}`);
+      })());
+    }
   }
 
   // ---- Set-up of the tools ----

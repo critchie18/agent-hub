@@ -373,6 +373,15 @@ reviewer from a different vendor when available.
 - **Cut off anyway:** when Claude Code stops because of the usage limit, the hub marks Claude out until the limit resets and records a handoff, including any files it hadn't committed yet.
 - **In the next AI**, just say **continue**: it takes over Claude's task with the handoff. (In apps without these hooks, such as a Claude Desktop chat, say "Claude ran out of usage, continue" and the AI marks it out first, or run `hub out claude` yourself.)
 
+### Headless sign-in guard
+
+`hub doctor` includes a **Headless sign-in** section that checks each runner (`claude`, `codex`, `antigravity`, `grok`, `muse`) against Agent Hub's subscription-only rule:
+
+- Reports whether each CLI is signed in with a subscription login (not an API key), using each CLI's own status command.
+- Warns — and dispatch refuses to start that tool's jobs — when an API-key environment variable for that tool (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `META_API_KEY`) is set. Delegated jobs also run with a minimal allowlisted environment.
+- Warns when auth files look copied or shared from another computer (symlinked, in a cloud-synced folder, wrong permissions/owner, or referencing another computer/home path), or when running in CI or a cloud environment.
+- Shows each runner's per-tool unattended switch (`hub may start unattended: yes/no`, defaulting to **on** for all five runners). Turn a runner off or back on with `hub agents unattended <ai> off|on` (saved under `unattended` in `~/.agent-hub/config.json`); dispatch skips any runner turned off.
+
 ### How much usage each AI has left
 
 ```bash

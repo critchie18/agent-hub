@@ -23,6 +23,7 @@ import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, canRun, startJob } from './delegate.js';
+import { RUNNER_ORDER, isUnattendedAllowed, runnerConfigBlock } from './signin-guard.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS } from './usage.js';
@@ -77,7 +78,8 @@ The automated loop (opt-in per project; when on, after each change the hub start
   hub run [--all]                              start the next jobs now, and see why other tasks are waiting
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex). Off for one command: HUB_NO_DISPATCH=1
+  hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
+  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended. Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
@@ -1042,7 +1044,10 @@ async function runCommand(argv, ctx, state = {}) {
       if (!values['no-run'] && canRun(target)) {
         lines.push(ctx.dispatch ? `Follow it: hub task show ${t.id}` : `The hub starts ${target} on it with the next hub command run on this computer (or: hub run).`);
       } else if (RUNNERS[target] && !values['no-run'] && process.env.HUB_CLOUD !== '1') {
-        lines.push(`${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);
+        const blocked = which(RUNNERS[target].cmd) ? runnerConfigBlock(target, { env: process.env, config: readConfig() }) : null;
+        lines.push(blocked
+          ? `The hub will not start ${target} automatically: ${blocked}.`
+          : `${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);
       } else {
         lines.push(`${target} gets this task first the next time you open it in this project and say "start".`);
       }
@@ -1619,6 +1624,37 @@ async function runCommand(argv, ctx, state = {}) {
     }
 
     case 'agents': {
+      if (args[0] === 'unattended') {
+        const config = readConfig() || {};
+        if (args.length === 1) {
+          const rows = RUNNER_ORDER.map((agent) => {
+            const explicit = config.unattended && typeof config.unattended === 'object' && Object.hasOwn(config.unattended, agent);
+            const allowed = isUnattendedAllowed(agent, config);
+            return { agent, allowed, default: !explicit };
+          });
+          return emit(rows, [
+            'Hub may start each tool unattended:',
+            ...rows.map((r) => `  ${r.agent.padEnd(13)} ${r.allowed ? 'yes' : 'no '}${r.default ? ' (default)' : ''}`),
+            'Change:  hub agents unattended <ai> on|off',
+          ].join('\n'));
+        }
+        const aliases = { agy: 'antigravity', gemini: 'antigravity', 'claude-code': 'claude', openai: 'codex' };
+        const raw = String(args[1] || '').trim().toLowerCase();
+        const agent = aliases[raw] || raw;
+        if (!Object.hasOwn(RUNNERS, agent)) {
+          throw new HubError(`No runner for ${args[1]}. Choose from ${Object.keys(RUNNERS).join(', ')}.`);
+        }
+        const want = String(args[2] || '').trim().toLowerCase();
+        if (!['on', 'off', 'yes', 'no'].includes(want)) {
+          throw new HubError(`Use: hub agents unattended ${agent} on|off`);
+        }
+        const allowed = want === 'on' || want === 'yes';
+        const unattended = { ...(config.unattended && typeof config.unattended === 'object' ? config.unattended : {}), [agent]: allowed };
+        writeConfig({ ...config, unattended });
+        return emit({ agent, allowed }, allowed
+          ? `Hub may start ${agent} unattended: yes.`
+          : `Hub may start ${agent} unattended: no (dispatch will skip ${agent}).`);
+      }
       if (args[0] === 'order') {
         if (args.length > 1) {
           const names = args.slice(1).map((agent) => agent.trim().toLowerCase());

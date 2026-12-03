@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { which, launch } from './doctor.js';
-import { hubDir } from './config.js';
+import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
+import { ALL_API_KEY_ENVS, runnerConfigBlock } from './signin-guard.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -159,10 +160,12 @@ export function phasePrompt({ agent, task, dir, kind = 'work' }) {
 }
 
 /** Can this AI run a job on this computer? */
-export function canRun(agent, { has = (c) => Boolean(which(c)), env = process.env } = {}) {
+export function canRun(agent, { has = (c) => Boolean(which(c)), env = process.env, config } = {}) {
   if (env.HUB_CLOUD === '1') return false; // the online hub has no AI tools to start
   const r = RUNNERS[agent];
-  return Boolean(r && has(r.cmd));
+  if (!r || !has(r.cmd)) return false;
+  const cfg = config === undefined ? readConfig() : config;
+  return !runnerConfigBlock(agent, { env, config: cfg });
 }
 
 /** The one line a job gets on its command line: where its instructions are. No % or newlines (cmd.exe). */
@@ -186,12 +189,22 @@ const RUNNER_ENV = new Set([
   'CLOUDSDK_CONFIG', 'GH_CONFIG_DIR', 'SSH_AUTH_SOCK',
 ]);
 
+/** Minimal allowlisted environment for a delegated runner (never includes API keys or GH tokens). */
+export function runnerEnv(agent, env = process.env) {
+  const filtered = Object.fromEntries(Object.entries(env).filter(([name]) => {
+    const key = name.toUpperCase();
+    if (ALL_API_KEY_ENVS.has(key)) return false;
+    return RUNNER_ENV.has(key) || (key.startsWith('HUB_') && key !== 'HUB_NO_DISPATCH' && key !== 'HUB_AGENT');
+  }));
+  return { ...filtered, HUB_AGENT: agent };
+}
+
 /**
  * Starts the AI on the job in the background. Returns { pid, log, file, computer }.
  * The full instructions go in a file; the command line only says where it is, so it stays short
  * (Windows' command-line limit) whatever the task's details are.
  */
-export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date() }) {
+export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env }) {
   const r = RUNNERS[agent];
   const runs = path.join(hubDir(), 'runs');
   fs.mkdirSync(runs, { recursive: true });
@@ -207,11 +220,7 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   // The exact command, with the prompt shown as its file.
   fs.writeSync(out, `# ${agent} ${kind} on ${task.id} in ${dir}, started ${now.toISOString()}\n# command: ${[exe, ...args.map((x) => (x === prompt ? `<instructions in ${file}>` : x))].join(' ')}\n`);
   // The job's own hub commands keep the loop going, so dispatch is never switched off for it.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => {
-    const key = name.toUpperCase();
-    return RUNNER_ENV.has(key) || (key.startsWith('HUB_') && key !== 'HUB_NO_DISPATCH' && key !== 'HUB_AGENT');
-  }));
-  const child = spawnFn(f, a, { cwd: dir, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: { ...env, HUB_AGENT: agent }, ...extra });
+  const child = spawnFn(f, a, { cwd: dir, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: runnerEnv(agent, env), ...extra });
   child.on?.('error', (e) => {
     try {
       fs.appendFileSync(log, `\nCouldn't start ${r.cmd}: ${e.message}\n`);
