@@ -239,7 +239,7 @@ export class Hub {
    * Takes a run lease on a task for the job about to start: only if no other live lease is on it and
    * it's still in the state dispatch saw (status and phase). Returns the task, or null if it changed.
    */
-  async takeRun(taskId, { agent, kind, computer, expect }, liveOpts = {}) {
+  async takeRun(taskId, { agent, kind, computer, expect, githubMode }, liveOpts = {}) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
@@ -248,7 +248,7 @@ export class Hub {
       const task = fromDoc(snap);
       if (this.liveRun(task.run, now, liveOpts)) return null;
       if (expect && (task.status !== expect.status || phaseOf(task) !== expect.phase || Boolean(task.review) !== expect.review)) return null;
-      const run = { agent, kind, computer, pid: null, log: null, startedAt: now };
+      const run = { agent, kind, computer, pid: null, log: null, startedAt: now, ...(githubMode && { githubMode }) };
       tx.update(ref, { run, updatedAt: now });
       return { ...task, run };
     });

@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { restrictedGitHubMode } from './github-mode.js';
 import { phaseOf, reviewWork, preferredReviewer, compareTasks, LOOP_CAP, approvalReason, needsDeployApproval } from './store.js';
 import { canRun as canRunHere, RUNNERS, startJob } from './delegate.js';
 import { readConfig } from './config.js';
@@ -151,6 +152,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
   const tried = new Set();
   const result = { started, notes, ...(maintenance ? { reaped } : {}) };
   const read = () => config || readConfig() || {};
+  const githubMode = restrictedGitHubMode(env.HUB_GITHUB);
   const disabled = env.HUB_NO_DISPATCH === '1';
   if (env.HUB_CLOUD === '1' || (disabled && !maintenance)) return result;
   if (read().paused && !maintenance) return { ...result, paused: true };
@@ -225,10 +227,10 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
-      const leased = await hub.takeRun(task.id, { agent, kind, computer, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
+      const leased = await hub.takeRun(task.id, { agent, kind, computer, githubMode, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
       if (!leased) continue; // someone else got there first; look again
       try {
-        const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now });
+        const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env });
         await hub.runStarted(task.id, { pid: r.pid, log: r.log });
         started.push({ task: task.id, agent, kind, reason, log: r.log });
       } catch (e) {

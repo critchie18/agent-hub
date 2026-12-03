@@ -50,7 +50,7 @@ export function formatHeartbeat(heartbeat) {
 }
 
 /** One local pass, using the same sync, dispatch and lease rules as interactive commands. */
-export async function tick({ getHub, getGitHub, projects = [], github = true, allowDispatch = true,
+export async function tick({ getHub, getGitHub, projects = [], github = true, allowDispatch = true, env = process.env,
   now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch } = {}) {
   const notes = [];
   const synced = [];
@@ -73,8 +73,8 @@ export async function tick({ getHub, getGitHub, projects = [], github = true, al
         }
       }
     }
-    const env = allowDispatch ? process.env : { ...process.env, HUB_NO_DISPATCH: '1' };
-    const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env, maintenance: true });
+    const dispatchEnv = allowDispatch ? env : { ...env, HUB_NO_DISPATCH: '1' };
+    const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env: dispatchEnv, maintenance: true });
     result = jobs;
     notes.push(...dispatchNotes);
     if (jobs.failed) ok = false;
