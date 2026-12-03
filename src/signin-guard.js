@@ -108,101 +108,85 @@ export function detectCiOrCloud(env = process.env) {
   return hits;
 }
 
-function parseFirstJsonObject(text) {
-  const idx = text.indexOf('{');
-  if (idx < 0) return null;
+const PAID_PLANS = {
+  claude: /^(?:pro|max(?:[_ -]?\d+x)?|team|enterprise)$/i,
+  antigravity: /^(?:google )?(?:one )?ai (?:pro|ultra)$/i,
+  grok: /^(?:super\s?grok(?: heavy)?|x premium\+?)$/i,
+  muse: /^muse code everyday usage$/i,
+};
+
+const API_KEY_MODE = /^(?:api[_ -]?key|api|console)$/i;
+const API_KEY_STATUS = /^(?:(?:(?:logged in|signed in|authenticated) (?:using|via|with)|using) (?:an? )?(?:amazon bedrock )?(?:api[ _-]key|[a-z]+_api_key)(?:\s+-\s+\S+| from config)?|api key configured(?:\s+-\s+\S+)?|reason:\s*api_key(?: \(no subscription allowance\))?)$/im;
+const SIGNED_OUT_STATUS = /^(?:(?:you are )?(?:not logged in|not authenticated|logged out|signed out)|error: please sign in to view available models)[.!]?$/im;
+
+function parseStatusObject(out) {
   try {
-    const parsed = JSON.parse(text.slice(idx));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    const value = JSON.parse(out);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
   } catch {
     return null;
   }
 }
 
-const HELP_OR_CAPABILITY_RE = /\b(?:run\s+\w+\s+(?:login|auth)|to\s+(?:use|enable|activate|sign\s+in|log\s+in)|is\s+(?:supported|available|required|optional)|(?:login|sign[\s-]?in)\s+(?:is\s+)?(?:required|needed|supported|available)|upgrade\s+to)\b/i;
+function isPaidPlan(agent, value) {
+  return typeof value === 'string' && PAID_PLANS[agent].test(value.trim());
+}
 
-const NEGATED_SUB_RE = /\b(?:no|without|not\s+(?:a|an|using|on|active))\s+(?:an?\s+)?(?:active\s+)?(?:(?:chatgpt|google|super\s*grok|grok|muse)\s+)?(?:subscription|plan|allowance|oauth)\b|\b(?:subscription|plan|tier|allowance)\s*(?::|=|\bis\b)\s*(?:none|null|unknown|n\/a|na|free|inactive|expired|canceled|cancelled|unpaid)\b/i;
-
-const NON_SUBSCRIPTION_VALUES = new Set([
-  '', 'none', 'null', 'nil', 'undefined', 'unknown', 'unverified', 'unspecified',
-  'n/a', 'na', 'false', '0', 'no', 'off', 'inactive', 'expired', 'canceled', 'cancelled',
-  'disabled', 'free', 'unpaid', 'api', 'api_key', 'api-key', 'apikey', 'console',
-  'payg', 'pay-as-you-go', 'other', 'default', 'pending', 'required',
-  'supported', 'available', 'optional', 'enabled',
-]);
-
-const CLAUDE_SUB_RE = /^(?:claude[_ -]?)?(?:pro|max(?:[_ -]?\d+x)?|team|enterprise)(?:[_ -]?(?:plan|tier|subscription))?$/;
-const CODEX_PLAN_RE = /^(?:chatgpt\s+(?:plus|pro|team|enterprise)|plus|pro|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
-const AGY_PLAN_RE = /^(?:(?:google\s+)?(?:one\s+)?ai\s+(?:pro|ultra)|google\s+one(?:\s+ai\s+(?:pro|ultra|premium))?|pro|ultra|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
-const GROK_PLAN_RE = /^(?:super\s*grok(?:\s+heavy)?|grok\s+(?:pro|heavy|plus)|x\s+premium\+?|pro|heavy|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
-const MUSE_PLAN_RE = /^(?:muse(?:\s+code)?\s+(?:everyday(?:\s+usage)?|pro|plus|team|enterprise)|everyday(?:\s+usage)?|pro|plus|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
+function hasPaidField(agent, status, fields) {
+  const values = fields.filter((field) => Object.hasOwn(status, field));
+  return values.length > 0 && values.every((field) => isPaidPlan(agent, status[field]));
+}
 
 function isValidPercent(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 }
 
-function hasExplicitPlanField(lines, planValueRe) {
-  for (const line of lines) {
-    if (HELP_OR_CAPABILITY_RE.test(line) || NEGATED_SUB_RE.test(line)) continue;
-    const m = line.match(/^\s*(?:subscription(?:\s+(?:plan|tier|type|status))?|plan|tier)\s*:\s*(.+?)\s*$/i);
-    if (!m) continue;
-    const val = m[1].trim();
-    if (!val || NON_SUBSCRIPTION_VALUES.has(val.toLowerCase())) continue;
-    if (planValueRe.test(val)) return true;
-  }
-  return false;
-}
+const MODEL_AUTH_FIELDS = ['loggedIn', 'authenticated'];
+const modelSignIn = (status) => MODEL_AUTH_FIELDS.some((field) => status[field] === true);
 
-function hasActiveSignInLine(lines, lineRe) {
-  for (const line of lines) {
-    if (HELP_OR_CAPABILITY_RE.test(line) || NEGATED_SUB_RE.test(line)) continue;
-    if (lineRe.test(line)) return true;
-  }
-  return false;
-}
-
-function hasRealJsonPlan(parsed, keys, planValueRe) {
-  for (const key of keys) {
-    if (!Object.hasOwn(parsed, key)) continue;
-    const raw = parsed[key];
-    if (typeof raw !== 'string') continue;
-    const val = raw.trim();
-    if (val && !NON_SUBSCRIPTION_VALUES.has(val.toLowerCase()) && planValueRe.test(val)) return true;
-  }
-  return false;
-}
-
-function hasValidMuseAllowance(allowance) {
-  if (!allowance || typeof allowance !== 'object' || Array.isArray(allowance)) return false;
-  if (Object.hasOwn(allowance, 'tier') && allowance.tier !== null && allowance.tier !== undefined) {
-    const tier = String(allowance.tier).trim().toLowerCase();
-    if (NON_SUBSCRIPTION_VALUES.has(tier)) return false;
-  }
-  return isValidPercent(allowance.window?.usedPercent)
-    || isValidPercent(allowance.window?.remainingPercent)
-    || isValidPercent(allowance.weekly?.usedPercent)
-    || isValidPercent(allowance.weekly?.remainingPercent)
-    || isValidPercent(allowance.usedPercent)
-    || isValidPercent(allowance.remainingPercent);
-}
-
-function hasMuseUsageText(lines) {
-  for (const line of lines) {
-    if (HELP_OR_CAPABILITY_RE.test(line) || NEGATED_SUB_RE.test(line)) continue;
-    const m = line.match(/^\s*(?:(?:subscription|weekly|daily|5-hour|everyday)\s+)?allowance\b[^:\n]*:\s*(?:(\d{1,3}(?:\.\d+)?)%\s*(?:left|used|remaining)\b|(?:left|used|remaining)\s*:?\s*(\d{1,3}(?:\.\d+)?)%)/i);
-    if (!m) continue;
-    const pct = Number(m[1] ?? m[2]);
-    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) return true;
-  }
-  return false;
-}
+// Each probe lists the status fields that can prove paid sign-in. Model names, plan
+// labels alone, and generic OAuth or ChatGPT status messages cannot prove it.
+const SIGN_IN_PROBES = {
+  claude: {
+    command: ['claude', 'auth', 'status', '--json'],
+    apiKey: (status) => [status.apiKeySource, status.api_key_source].some(
+      (source) => typeof source === 'string' && !/^(?:none)?$/i.test(source.trim()),
+    ),
+    signedIn: (status) => status.loggedIn === true,
+    paidJson: (status) => status.loggedIn === true
+      && hasPaidField('claude', status, ['subscriptionType', 'subscription_type']),
+  },
+  codex: {
+    command: ['codex', 'login', 'status'],
+    // The CLI reports the sign-in method without reporting the account tier.
+    signedInText: /^Logged in using ChatGPT$/i,
+  },
+  antigravity: {
+    command: ['agy', 'models'],
+    paidJson: (status) => modelSignIn(status)
+      && hasPaidField('antigravity', status, ['subscription', 'subscriptionType', 'subscription_type', 'plan', 'tier']),
+    planInStatus: /^Signed in with Google account \((.+) subscription\)$/i,
+  },
+  grok: {
+    command: ['grok', 'models'],
+    paidJson: (status) => modelSignIn(status)
+      && hasPaidField('grok', status, ['subscription', 'subscriptionTier', 'subscription_tier', 'plan', 'tier']),
+    planInStatus: /^(?:Signed|Logged) in (?:using|with|via) (.+)$/i,
+  },
+  muse: {
+    command: ['muse', 'usage'],
+    apiKey: (status) => status.reason === 'api_key',
+    signedInText: /^Allowance: (?:100|[1-9]?\d)% (?:left|used|remaining)$/i,
+    // The observed usage schema provides a named allowance tier and usage windows.
+    paidJson: ({ allowance, reason }) => reason == null
+      && isPaidPlan('muse', allowance?.tier)
+      && [allowance.window, allowance.weekly].some((window) => isValidPercent(window?.usedPercent)),
+  },
+};
 
 /**
- * Checks whether a runner is signed in as a subscription login (not an API key) using the
- * CLI's own status command. Requires unambiguous positive subscription evidence or a valid
- * subscription usage payload to report 'subscription'; anything ambiguous, empty, 'unknown',
- * or help/login text reports 'unknown'. When `env` is supplied, skips probing if the runner's
- * matching API-key env var is set or CI/cloud is detected.
+ * Checks CLI status for positive paid sign-in evidence. Skips the probe if the
+ * supplied environment has the runner's API key or indicates CI/cloud.
  * Returns { kind: 'subscription' | 'api-key' | 'signed-out' | 'unknown' | 'skipped', ... }.
  */
 export async function checkCliSignIn(agent, run, { env = null } = {}) {
@@ -210,115 +194,33 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
     if (apiKeyVarsSet(agent, env).length) return { kind: 'skipped', reason: 'api-key-env' };
     if (detectCiOrCloud(env).length) return { kind: 'skipped', reason: 'ci-or-cloud' };
   }
-  switch (agent) {
-    case 'claude': {
-      const r = await run('claude', ['auth', 'status', '--json']);
-      const out = String(r?.out || '');
-      const parsed = parseFirstJsonObject(out);
-      if (parsed) {
-        if (parsed.loggedIn === false) return { kind: 'signed-out' };
-        const method = String(parsed.authMethod || parsed.auth_method || '').trim().toLowerCase();
-        const keySource = String(parsed.apiKeySource || parsed.api_key_source || '').trim().toLowerCase();
-        const rawSub = parsed.subscriptionType ?? parsed.subscription_type;
-        const subType = typeof rawSub === 'string' ? rawSub.trim().toLowerCase() : '';
-        if (/api[_ -]?key|^api$|^console$/.test(method) || (keySource && keySource !== 'none')) {
-          return { kind: 'api-key' };
-        }
-        const positiveMethod = /^(claude\.ai|oauth|oauth[_-]?token|subscription)$/.test(method);
-        const positiveSub = CLAUDE_SUB_RE.test(subType);
-        const invalidSub = typeof rawSub === 'string' && !positiveSub;
-        if (r?.code === 0 && parsed.loggedIn === true && !invalidSub && (positiveMethod || positiveSub)) {
-          return { kind: 'subscription' };
-        }
-        if (parsed.loggedIn === true) return { kind: 'unknown', signedIn: true };
-        return { kind: 'unknown' };
-      }
-      if (/\bapi[\s_-]*key\b|ANTHROPIC_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
-      return { kind: 'unknown' };
+  if (!Object.hasOwn(SIGN_IN_PROBES, agent)) return { kind: 'unknown' };
+  const probe = SIGN_IN_PROBES[agent];
+  const [program, ...args] = probe.command;
+  const result = await run(program, args);
+  const out = String(result?.out || '').trim();
+  const status = parseStatusObject(out);
+  if (status) {
+    const methods = [status.authMethod, status.auth_method, status.authMode, status.auth_mode];
+    if (probe.apiKey?.(status) || methods.some((method) => typeof method === 'string' && API_KEY_MODE.test(method.trim()))) {
+      return { kind: 'api-key' };
     }
-    case 'codex': {
-      const r = await run('codex', ['login', 'status']);
-      const out = String(r?.out || '');
-      if (/\bapi[\s_-]*key\b|OPENAI_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
-      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
-        const lines = out.split(/\r?\n/);
-        if (hasActiveSignInLine(lines, /^\s*(?:logged|signed)\s+in\s+(?:using|with|via)\s+(?:a\s+)?(?:chatgpt(?:\s+(?:account|subscription|plus|pro|team|enterprise))?|oauth(?:\s+token)?|(?:an?\s+)?active\s+subscription)\b/i)
-          || hasExplicitPlanField(lines, CODEX_PLAN_RE)) {
-          return { kind: 'subscription' };
-        }
+    if (status.loggedIn === false || status.authenticated === false) return { kind: 'signed-out' };
+    if (result?.code === 0 && probe.paidJson?.(status)) return { kind: 'subscription' };
+    if (probe.signedIn?.(status)) return { kind: 'unknown', signedIn: true };
+  } else {
+    if (API_KEY_STATUS.test(out)) return { kind: 'api-key' };
+    if (SIGNED_OUT_STATUS.test(out)) return { kind: 'signed-out' };
+    if (result?.code === 0) {
+      const [header, ...models] = out.split(/\r?\n/);
+      const plan = probe.planInStatus?.exec(header)?.[1];
+      if (isPaidPlan(agent, plan) && models.every((model) => /^[\w./:-]+$/.test(model.trim()))) {
+        return { kind: 'subscription' };
       }
-      return { kind: 'unknown' };
+      if (probe.signedInText?.test(out)) return { kind: 'unknown', signedIn: true };
     }
-    case 'antigravity': {
-      const r = await run('agy', ['models']);
-      const out = String(r?.out || '');
-      if (/\bapi[\s_-]*key\b|GEMINI_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (/\bsign in\b|not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
-      const parsed = out.trimStart().startsWith('{') ? parseFirstJsonObject(out) : null;
-      if (parsed) {
-        if (parsed.loggedIn === false || parsed.authenticated === false) return { kind: 'signed-out' };
-        if (r?.code === 0 && hasRealJsonPlan(parsed, ['subscription', 'subscriptionType', 'subscription_type', 'plan', 'tier'], AGY_PLAN_RE)) {
-          return { kind: 'subscription' };
-        }
-        return { kind: 'unknown' };
-      }
-      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
-        const lines = out.split(/\r?\n/);
-        if (hasExplicitPlanField(lines, AGY_PLAN_RE)
-          || hasActiveSignInLine(lines, /^\s*(?:signed|logged)\s+in\s+(?:with|via|using|as)\b.*\b(?:(?:google\s+)?(?:one\s+)?ai\s+(?:pro|ultra)|google\s+one|active)\s+(?:subscription|plan|tier)\b/i)) {
-          return { kind: 'subscription' };
-        }
-      }
-      return { kind: 'unknown' };
-    }
-    case 'grok': {
-      const r = await run('grok', ['models']);
-      const out = String(r?.out || '');
-      if (/not authenticated|not logged in|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
-      if (/\bapi[\s_-]*key\b|XAI_API_KEY/i.test(out)) return { kind: 'api-key' };
-      const parsed = out.trimStart().startsWith('{') ? parseFirstJsonObject(out) : null;
-      if (parsed) {
-        if (parsed.loggedIn === false || parsed.authenticated === false) return { kind: 'signed-out' };
-        if (r?.code === 0 && hasRealJsonPlan(parsed, ['subscription', 'subscriptionTier', 'subscription_tier', 'plan', 'tier'], GROK_PLAN_RE)) {
-          return { kind: 'subscription' };
-        }
-        return { kind: 'unknown' };
-      }
-      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
-        const lines = out.split(/\r?\n/);
-        if (hasExplicitPlanField(lines, GROK_PLAN_RE)
-          || hasActiveSignInLine(lines, /^\s*(?:signed|logged)\s+in\s+(?:with|via|using|as)\b.*\b(?:super\s*grok(?:\s+heavy)?|grok\s+(?:pro|heavy)|x\s+premium\+?|active\s+subscription)\b/i)) {
-          return { kind: 'subscription' };
-        }
-      }
-      return { kind: 'unknown' };
-    }
-    case 'muse': {
-      const r = await run('muse', ['usage']);
-      const out = String(r?.out || '');
-      const parsed = parseFirstJsonObject(out);
-      if (parsed) {
-        const reason = String(parsed.reason || '').trim().toLowerCase();
-        if (reason === 'api_key') return { kind: 'api-key' };
-        if (parsed.loggedIn === false || parsed.authenticated === false) return { kind: 'signed-out' };
-        if (r?.code === 0 && hasValidMuseAllowance(parsed.allowance)) return { kind: 'subscription' };
-        return { kind: 'unknown' };
-      }
-      if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
-      if (/\bapi[\s_-]*key\b|META_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
-        const lines = out.split(/\r?\n/);
-        if (hasMuseUsageText(lines) || hasExplicitPlanField(lines, MUSE_PLAN_RE)) {
-          return { kind: 'subscription' };
-        }
-      }
-      return { kind: 'unknown' };
-    }
-    default:
-      return { kind: 'unknown' };
   }
+  return { kind: 'unknown' };
 }
 
 /** Config dir env overrides per runner (for synced/shared-path detection). */

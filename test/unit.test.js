@@ -1925,11 +1925,11 @@ test('daemon starts one local worker, records a heartbeat, and stops', async (t)
 test('doctor: Headless sign-in checks subscription login, API-key auth/env, and unattended switch for all runners', async () => {
   const home = tmp('doc-guard-');
   const cleanRun = fakeRun([
-    ['claude auth status', { code: 0, out: '{"loggedIn": true, "authMethod": "claude.ai"}' }],
+    ['claude auth status', { code: 0, out: '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro"}' }],
     ['codex login status', { code: 0, out: 'Logged in using ChatGPT' }],
     ['agy models', { code: 0, out: 'Signed in with Google account (AI Pro subscription)\ngemini-3-pro' }],
-    ['grok models', { code: 0, out: 'Subscription: SuperGrok\ngrok-4' }],
-    ['muse usage', { code: 0, out: 'Allowance: 75% left' }],
+    ['grok models', { code: 0, out: 'Signed in with SuperGrok\ngrok-4' }],
+    ['muse usage', { code: 0, out: '{"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":25}}}' }],
   ]);
 
   const clean = await runDoctor({
@@ -1941,8 +1941,8 @@ test('doctor: Headless sign-in checks subscription login, API-key auth/env, and 
   for (const key of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
     const row = cleanSection.find((c) => c.label.includes(`(${key})`));
     assert.ok(row, `missing Headless sign-in row for ${key}`);
-    assert.equal(row.status, 'ok', `${key}: ${row.detail}`);
-    assert.match(row.detail, /signed in \(subscription\)/);
+    assert.equal(row.status, key === 'codex' ? 'info' : 'ok', `${key}: ${row.detail}`);
+    assert.match(row.detail, key === 'codex' ? /couldn't confirm subscription sign-in/ : /signed in \(subscription\)/);
     assert.match(row.detail, /hub may start unattended: yes/);
   }
   assert.match(formatDoctor(clean), /\nHeadless sign-in\n/);
@@ -2001,7 +2001,6 @@ test('doctor: Headless sign-in checks subscription login, API-key auth/env, and 
 });
 
 test('doctor: Headless sign-in requires positive subscription evidence and reports unknown otherwise', async () => {
-  const { checkCliSignIn } = await import('../src/signin-guard.js');
   const home = tmp('doc-positive-');
 
   // Bare successful exits without positive subscription evidence must report unknown, never subscription.
@@ -2012,37 +2011,6 @@ test('doctor: Headless sign-in requires positive subscription evidence and repor
     ['grok models', { code: 0, out: 'grok-4\ngrok-4-fast' }],
     ['muse usage', { code: 0, out: '{"allowance":null,"reason":"server_sent_no_usage"}' }],
   ]);
-
-  for (const key of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
-    const res = await checkCliSignIn(key, ambiguousRun);
-    assert.equal(res.kind, 'unknown', `${key} without positive subscription evidence must be unknown`);
-  }
-
-  // Muse JSON edge cases and negated subscription text.
-  assert.equal((await checkCliSignIn('muse', fakeRun([
-    ['muse usage', { code: 0, out: '{"schemaVersion":1,"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":9}}}' }],
-  ]))).kind, 'subscription');
-  assert.equal((await checkCliSignIn('muse', fakeRun([
-    ['muse usage', { code: 0, out: '{"allowance":null,"reason":"api_key"}' }],
-  ]))).kind, 'api-key');
-  assert.equal((await checkCliSignIn('muse', fakeRun([
-    ['muse usage', { code: 0, out: '{"allowance":null,"reason":"no_allowance"}' }],
-  ]))).kind, 'unknown');
-  assert.equal((await checkCliSignIn('muse', fakeRun([
-    ['muse usage', { code: 0, out: 'Usage OK (no subscription allowance)' }],
-  ]))).kind, 'unknown');
-  assert.equal((await checkCliSignIn('grok', fakeRun([
-    ['grok models', { code: 0, out: 'No subscription active\ngrok-4' }],
-  ]))).kind, 'unknown');
-  assert.equal((await checkCliSignIn('antigravity', fakeRun([
-    ['agy models', { code: 0, out: 'Without subscription\ngemini-3-pro' }],
-  ]))).kind, 'unknown');
-  assert.equal((await checkCliSignIn('codex', fakeRun([
-    ['codex login status', { code: 0, out: 'Run codex login to use your ChatGPT subscription' }],
-  ]))).kind, 'unknown');
-  assert.equal((await checkCliSignIn('codex', fakeRun([
-    ['codex login status', { code: 0, out: 'ChatGPT login is supported' }],
-  ]))).kind, 'unknown');
 
   // Headless sign-in reports info ("couldn't confirm subscription sign-in") for all five ambiguous runners.
   const checks = await runDoctor({
@@ -2057,75 +2025,89 @@ test('doctor: Headless sign-in requires positive subscription evidence and repor
   }
 });
 
-test('signin-guard: Claude loggedIn with subscriptionType "unknown" reports unknown, not subscription', async () => {
+test('signin-guard: status classification requires explicit paid sign-in evidence', async () => {
   const { checkCliSignIn } = await import('../src/signin-guard.js');
-  for (const out of [
-    '{"loggedIn": true, "subscriptionType": "unknown"}',
-    '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "unknown"}',
-    '{"loggedIn": true, "subscriptionType": ""}',
-    '{"loggedIn": true, "subscriptionType": "none"}',
-    '{"loggedIn": true, "subscriptionType": "free"}',
-  ]) {
-    const res = await checkCliSignIn('claude', fakeRun([['claude auth status', { code: 0, out }]]));
-    assert.equal(res.kind, 'unknown', `Claude output ${out} must report unknown`);
+  const commands = {
+    claude: 'claude auth status',
+    codex: 'codex login status',
+    antigravity: 'agy models',
+    grok: 'grok models',
+    muse: 'muse usage',
+  };
+  const cases = [
+    ['claude', '{"loggedIn":true}'],
+    ['claude', '{"loggedIn":true,"subscriptionType":"unknown"}'],
+    ['claude', '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"unknown"}'],
+    ['claude', '{"loggedIn":true,"authMethod":"oauth","subscriptionType":null}'],
+    ['claude', '{"loggedIn":true,"authMethod":"oauth","subscriptionType":{}}'],
+    ['claude', '{"loggedIn":true,"authMethod":"oauth"}'],
+    ['claude', '{"loggedIn":true,"subscriptionType":""}'],
+    ['claude', '{"loggedIn":true,"subscriptionType":"none"}'],
+    ['claude', '{"loggedIn":true,"subscriptionType":"free"}'],
+    ['claude', '{"loggedIn":true,"subscriptionType":"pro"}', 'subscription'],
+    ['claude', '{"loggedIn":true,"subscriptionType":"pro"}', 'unknown', 1],
+    ['claude', '{"loggedIn":true,"subscriptionType":"pro","authMethod":"api_key"}', 'api-key'],
+    ['claude', '{"loggedIn":false,"subscriptionType":"pro"}', 'signed-out'],
+    ['codex', 'Logged in'],
+    ['codex', 'Logged in using ChatGPT'],
+    ['codex', 'Logged in using OAuth token'],
+    ['codex', 'Plan: ChatGPT Plus'],
+    ['codex', '{"plan":"ChatGPT Plus","models":[]}'],
+    ['codex', 'Run codex login to use your ChatGPT subscription'],
+    ['codex', 'ChatGPT login is supported'],
+    ['codex', 'API key login is supported'],
+    ['codex', 'API key configured - ***', 'api-key'],
+    ['codex', 'Not logged in', 'signed-out', 1],
+    ['antigravity', 'gemini-3-pro\ngemini-3-flash'],
+    ['antigravity', 'OAuth is supported'],
+    ['antigravity', 'OAuth is supported\ngemini-3-pro'],
+    ['antigravity', 'Subscription: unknown\ngemini-3-pro'],
+    ['antigravity', 'Plan: \ngemini-3-pro'],
+    ['antigravity', 'Run agy to use your AI Pro subscription'],
+    ['antigravity', 'Without subscription\ngemini-3-pro'],
+    ['antigravity', 'Subscription: Google AI Pro\ngemini-3-pro'],
+    ['antigravity', '{"plan":"Google AI Pro","models":[]}'],
+    ['antigravity', '{"authenticated":true,"plan":"active"}'],
+    ['antigravity', '{"authenticated":true,"plan":"Google AI Pro","tier":"free"}'],
+    ['antigravity', '{"authenticated":true,"plan":"Google AI Pro"}', 'subscription'],
+    ['antigravity', 'Signed in with Google account (AI Pro subscription)\ngemini-3-pro', 'subscription'],
+    ['grok', 'grok-4\ngrok-4-fast'],
+    ['grok', 'No subscription active\ngrok-4'],
+    ['grok', 'Run grok login to use your subscription'],
+    ['grok', 'OAuth is supported\ngrok-4'],
+    ['grok', 'Subscription: unknown\ngrok-4'],
+    ['grok', 'Subscription: \ngrok-4'],
+    ['grok', 'Upgrade to SuperGrok for higher limits'],
+    ['grok', 'Subscription: SuperGrok\ngrok-4'],
+    ['grok', '{"subscriptionTier":"SuperGrok","models":[]}'],
+    ['grok', '{"loggedIn":true,"subscriptionTier":"SuperGrok","authMode":"api-key"}', 'api-key'],
+    ['grok', '{"loggedIn":true,"subscriptionTier":"SuperGrok"}', 'subscription'],
+    ['grok', 'Signed in with SuperGrok\ngrok-4', 'subscription'],
+    ['grok', 'Signed in with SuperGrok\nSubscription: free'],
+    ['antigravity', 'Signed in with Google account (AI Pro subscription)\nOAuth is supported'],
+    ['muse', '{"allowance":null,"reason":"server_sent_no_usage"}'],
+    ['muse', '{"allowance":null,"reason":"no_allowance"}'],
+    ['muse', '{"allowance":null,"reason":"api_key"}', 'api-key'],
+    ['muse', '{"allowance":{}}'],
+    ['muse', '{"allowance":{"window":{}}}'],
+    ['muse', '{"allowance":{"tier":"unknown"}}'],
+    ['muse', '{"allowance":{"tier":"unknown","window":{"usedPercent":10}}}'],
+    ['muse', '{"allowance":{"tier":{},"window":{"usedPercent":10}},"reason":"no_allowance"}'],
+    ['muse', '{"allowance":{"tier":null,"window":{"usedPercent":10}}}'],
+    ['muse', '{"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":10}},"reason":"no_allowance"}'],
+    ['muse', '{"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":101}}}'],
+    ['muse', '{"allowance":[]}'],
+    ['muse', 'Subscription: unknown'],
+    ['muse', 'Allowance: unknown'],
+    ['muse', 'Allowance: 75% left'],
+    ['muse', 'Usage OK (no subscription allowance)'],
+    ['muse', 'Run muse login to view your subscription allowance'],
+    ['muse', '{"schemaVersion":1,"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":9}}}', 'subscription'],
+  ];
+  for (const [agent, out, expected = 'unknown', code = 0] of cases) {
+    const result = await checkCliSignIn(agent, fakeRun([[commands[agent], { code, out }]]));
+    assert.equal(result.kind, expected, `${agent} (exit ${code}): ${JSON.stringify(out)}`);
   }
-  assert.equal((await checkCliSignIn('claude', fakeRun([
-    ['claude auth status', { code: 0, out: '{"loggedIn": true, "subscriptionType": "pro"}' }],
-  ]))).kind, 'subscription');
-});
-
-test('signin-guard: Antigravity "OAuth is supported" and ambiguous text report unknown, not subscription', async () => {
-  const { checkCliSignIn } = await import('../src/signin-guard.js');
-  for (const out of [
-    'OAuth is supported',
-    'OAuth is supported\ngemini-3-pro',
-    'Subscription: unknown\ngemini-3-pro',
-    'Plan: \ngemini-3-pro',
-    'Run agy to use your AI Pro subscription',
-  ]) {
-    const res = await checkCliSignIn('antigravity', fakeRun([['agy models', { code: 0, out }]]));
-    assert.equal(res.kind, 'unknown', `Antigravity output ${JSON.stringify(out)} must report unknown`);
-  }
-  assert.equal((await checkCliSignIn('antigravity', fakeRun([
-    ['agy models', { code: 0, out: 'Subscription: Google AI Pro\ngemini-3-pro' }],
-  ]))).kind, 'subscription');
-});
-
-test('signin-guard: Grok "Run grok login to use your subscription" reports unknown, not subscription', async () => {
-  const { checkCliSignIn } = await import('../src/signin-guard.js');
-  for (const out of [
-    'Run grok login to use your subscription',
-    'OAuth is supported\ngrok-4',
-    'Subscription: unknown\ngrok-4',
-    'Subscription: \ngrok-4',
-    'Upgrade to SuperGrok for higher limits',
-  ]) {
-    const res = await checkCliSignIn('grok', fakeRun([['grok models', { code: 0, out }]]));
-    assert.equal(res.kind, 'unknown', `Grok output ${JSON.stringify(out)} must report unknown`);
-  }
-  assert.equal((await checkCliSignIn('grok', fakeRun([
-    ['grok models', { code: 0, out: 'Subscription: SuperGrok\ngrok-4' }],
-  ]))).kind, 'subscription');
-});
-
-test('signin-guard: Muse empty {"allowance":{}} and incomplete allowance payloads report unknown, not subscription', async () => {
-  const { checkCliSignIn } = await import('../src/signin-guard.js');
-  for (const out of [
-    '{"allowance":{}}',
-    '{"allowance":{"window":{}}}',
-    '{"allowance":{"tier":"unknown"}}',
-    '{"allowance":{"tier":"unknown","window":{"usedPercent":10}}}',
-    '{"allowance":[]}',
-    'Subscription: unknown',
-    'Allowance: unknown',
-    'Run muse login to view your subscription allowance',
-  ]) {
-    const res = await checkCliSignIn('muse', fakeRun([['muse usage', { code: 0, out }]]));
-    assert.equal(res.kind, 'unknown', `Muse output ${JSON.stringify(out)} must report unknown`);
-  }
-  assert.equal((await checkCliSignIn('muse', fakeRun([
-    ['muse usage', { code: 0, out: '{"schemaVersion":1,"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":9}}}' }],
-  ]))).kind, 'subscription');
 });
 
 test('doctor: skips auth probes when matching API key env var is set or CI/cloud is detected', async () => {
@@ -2222,7 +2204,7 @@ test('doctor: reads unattended settings from the same config as dispatch', async
   }));
 
   const cleanRun = fakeRun([
-    ['claude auth status', { code: 0, out: '{"loggedIn": true, "authMethod": "claude.ai"}' }],
+    ['claude auth status', { code: 0, out: '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro"}' }],
     ['codex login status', { code: 0, out: 'Logged in using ChatGPT' }],
     ['agy models', { code: 0, out: 'Signed in with Google account (AI Pro subscription)\ngemini-3-pro' }],
     ['grok models', { code: 0, out: 'Subscription: SuperGrok\ngrok-4' }],
