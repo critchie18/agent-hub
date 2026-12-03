@@ -1,3 +1,4 @@
+import os from 'node:os';
 import readline from 'node:readline';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
@@ -232,6 +233,25 @@ export async function handleRpc(msg, { run, ctx, agent, desktop = false, online 
  */
 export function serveMcp({ run, ctx, agent, desktop = false, input = process.stdin, output = process.stdout }) {
   console.log = (...a) => console.error(...a);
+  if (agent && !desktop) {
+    const computer = os.hostname();
+    const lookups = new Map();
+    let jobMode;
+    // There is at most one dispatched job per agent on this computer. Read its
+    // lease even if the runner stripped the environment. Keep the mode for this
+    // session after a tool such as hub_done clears the lease.
+    const jobGitHubMode = async (project) => {
+      if (jobMode) return jobMode;
+      if (!lookups.has(project)) {
+        const hub = ctx.getHub();
+        lookups.set(project, hub.openTasks(project).then((tasks) => tasks.find(({ run }) =>
+          run?.githubMode && run.agent === agent && run.computer === computer && hub.liveRun(run))?.run.githubMode));
+      }
+      jobMode ||= await lookups.get(project);
+      return jobMode;
+    };
+    ctx = { ...ctx, jobGitHubMode };
+  }
   const send = (msg) => output.write(`${JSON.stringify(msg)}\n`);
   const pending = new Set();
   const rl = readline.createInterface({ input, crlfDelay: Infinity });

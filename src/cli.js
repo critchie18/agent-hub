@@ -21,6 +21,7 @@ import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, in
 import { which, launch } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
+import { restrictedGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, canRun, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed, runnerConfigBlock } from './signin-guard.js';
@@ -545,6 +546,10 @@ export function rememberFolder(values, cwd, { env = process.env, read = readConf
   return project;
 }
 
+function githubDispatchEnv(mode) {
+  return mode ? { ...process.env, HUB_GITHUB: mode } : process.env;
+}
+
 async function afterCommand(argv, ctx, state = {}) {
   let values;
   let positionals;
@@ -561,7 +566,7 @@ async function afterCommand(argv, ctx, state = {}) {
   }
   const when = DISPATCH_AFTER[cmd];
   if (!when || (Array.isArray(when) && !when.includes(sub)) || (cmd === 'ask' && values['no-run'])) return;
-  const { started, notes } = await dispatch(ctx.getHub(), { now: (ctx.now || (() => new Date()))(), allowTask: state.allowTask || null });
+  const { started, notes } = await dispatch(ctx.getHub(), { env: githubDispatchEnv(state.githubMode), now: (ctx.now || (() => new Date()))(), allowTask: state.allowTask || null });
   if (values.json || cmd === 'hook') return; // keep machine-readable output clean
   const print = ctx.print || ((s) => console.log(s));
   const lines = [
@@ -595,11 +600,15 @@ async function runCommand(argv, ctx, state = {}) {
   const limit = values.limit ? Math.max(1, Number(values.limit) || 10) : undefined;
   let ghClient = null;
   const gh = () => ghClient || (ghClient = ctx.getGitHub ? ctx.getGitHub() : new GitHub());
-  const githubOff = () => values['no-github'] || /^(0|off|false|no)$/i.test(process.env.HUB_GITHUB || '');
+  const envMode = values['no-github'] ? 'off' : restrictedGitHubMode(process.env.HUB_GITHUB);
+  const jobMode = ctx.viaMcp && ctx.jobGitHubMode && envMode !== 'off'
+    ? await ctx.jobGitHubMode(project()) : null;
+  const githubMode = jobMode || envMode;
+  state.githubMode = githubMode;
   // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
   const toGitHub = async (ids) => {
-    if (githubOff()) return [];
-    if (process.env.HUB_GITHUB === 'defer') {
+    if (githubMode === 'off') return [];
+    if (githubMode === 'defer') {
       await markForGitHub(hub(), [].concat(ids));
       return [];
     }
@@ -855,7 +864,7 @@ async function runCommand(argv, ctx, state = {}) {
     case 'start': {
       const agent = requireAgent(values);
       const ghLines = [];
-      if (!githubOff() && process.env.HUB_GITHUB !== 'defer') {
+      if (!githubMode) {
         try {
           const p = await hub().getProject(project());
           if (p?.github?.repo) {
@@ -954,7 +963,7 @@ async function runCommand(argv, ctx, state = {}) {
       const pass = async () => {
         const projects = cmd === 'tick' || values.project || process.env.HUB_PROJECT ? [project()] : [];
         const result = await tick({ getHub: hub, getGitHub: gh, projects, now: clock, interval,
-          github: !githubOff(), allowDispatch: ctx.dispatch !== false });
+          github: !githubMode, env: githubDispatchEnv(githubMode), allowDispatch: ctx.dispatch !== false });
         return emit(result, [
           `Tick finished. Synced ${result.synced.length} project(s), reaped ${result.reaped.length} run(s), started ${result.started.length} job(s).`,
           ...(result.paused ? ['Dispatch is paused on this computer.'] : []),
@@ -971,7 +980,7 @@ async function runCommand(argv, ctx, state = {}) {
         try { rememberFolder(values, cwd); } catch { /* remembering the folder is best effort */ }
         const flags = ['--interval', String(interval)];
         if (values.project || process.env.HUB_PROJECT) flags.push('--project', project());
-        if (githubOff()) flags.push('--no-github');
+        if (githubMode === 'off') flags.push('--no-github');
         daemon = await startDaemon(flags);
       } else if (sub === 'stop') {
         daemon = stopDaemon();
@@ -990,7 +999,7 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'run': {
       // Start the next AI jobs now, and say why the others are waiting.
-      const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await (ctx.dispatchJob || dispatch)(hub(), { now });
+      const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await (ctx.dispatchJob || dispatch)(hub(), { now, env: githubDispatchEnv(githubMode) });
       if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
       const p = values.all ? null : project();
       if (p) {
@@ -1404,6 +1413,7 @@ async function runCommand(argv, ctx, state = {}) {
         return emit({ project: p, ...sm }, lines.join('\n'));
       }
       if (sub === 'sync') {
+        if (githubMode) return emit({ project: p, skipped: true }, `GitHub sync is ${githubMode === 'off' ? 'disabled' : 'deferred'}.`);
         const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'] });
         const lines = [`GitHub sync for "${p}" (${sm.repo}):`,
           `  new issues added as tasks: ${sm.imported.length ? sm.imported.join(', ') : 'none'}`,
@@ -1459,7 +1469,8 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'mcp': {
       // An MCP server on stdin/stdout for the AI tools (registered by hub setup-agents).
-      return serveMcp({ run, ctx: { ...ctx, cwd }, agent: values.agent || process.env.HUB_AGENT || null, desktop: values.desktop });
+      const agent = values.agent || process.env.HUB_AGENT || null;
+      return serveMcp({ ...ctx.mcpIO, run, ctx: { ...ctx, cwd }, agent, desktop: values.desktop });
     }
 
     case 'statusline': {

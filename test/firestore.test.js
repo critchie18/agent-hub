@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { Hub } from '../src/store.js';
 import { run } from '../src/cli.js';
@@ -1343,6 +1345,82 @@ test('MCP tools work end to end: start, new task, phase, note, search, handoff',
   const events = await h.taskEvents('SHO-0001');
   assert.deepEqual(events.map((e) => `${e.agent}:${e.action}`).slice(0, 3), ['codex:created', 'codex:claimed', 'codex:phase']);
 });
+
+for (const mode of ['off', 'defer', undefined]) {
+  test(`a delegated MCP session preserves GitHub mode ${mode ?? 'unset'} without its environment`, { skip }, async (t) => {
+    const { dispatch } = await import('../src/dispatch.js');
+    const { linkProject } = await import('../src/sync.js');
+    const h = hub();
+    const gh = new FakeGitHub(now);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-job-github-'));
+    const { HUB_HOME: previousHome, HUB_GITHUB: previousMode } = process.env;
+    const originalLog = console.log;
+    process.env.HUB_HOME = home;
+    delete process.env.HUB_GITHUB; // The runner's MCP process filters this variable out.
+    t.after(() => {
+      if (previousHome === undefined) delete process.env.HUB_HOME;
+      else process.env.HUB_HOME = previousHome;
+      if (previousMode === undefined) delete process.env.HUB_GITHUB;
+      else process.env.HUB_GITHUB = previousMode;
+      console.log = originalLog;
+      fs.rmSync(home, { recursive: true, force: true });
+    });
+
+    await linkProject(h, 'jobs', 'me/app');
+    await h.setLoop('jobs', true);
+    const task = await h.addTask({ title: 'Internal dev job', project: 'jobs', phase: 'dev' });
+    const result = await dispatch(h, {
+      env: mode ? { HUB_GITHUB: mode } : {},
+      config: { projectFolders: { jobs: home }, devRunner: 'codex' },
+      canRun: (agent) => agent === 'codex',
+      runSignIn: signedInRunner,
+      spawnFn: (_file, _args, { env }) => {
+        assert.equal(env.HUB_GITHUB, mode);
+        return { pid: process.pid };
+      },
+    });
+    assert.deepEqual(result.started.map(({ task }) => task), [task.id], result.notes.join('\n'));
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const lines = createInterface({ input: output });
+    const server = run(['mcp', '--agent', 'codex'], {
+      getHub: () => h, getGitHub: () => gh, now, dispatch: false, mcpIO: { input, output },
+    });
+    const call = async (name, args) => {
+      const response = once(lines, 'line');
+      input.write(JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name, arguments: { project: 'jobs', ...args } },
+      }) + '\n');
+      const [line] = await response;
+      const reply = JSON.parse(line);
+      assert.ok(reply.result && !reply.result.isError, line);
+    };
+
+    try {
+      await call('hub_claim', { id: task.id });
+      await call('hub_done', { id: task.id, summary: 'Finished internal dev job' });
+      assert.equal((await h.getTask(task.id)).status, 'done');
+      assert.equal((await h.getTask(task.id)).run, null, 'completion clears the lease');
+      await call('hub_task_link', { id: task.id, kind: 'pr', url: 'https://github.com/me/app/pull/2' });
+      await call('hub_task_new', { title: 'Fix review feedback', phase: 'dev' });
+
+      const internalTasks = [await h.getTask(task.id), ...await h.openTasks('jobs')];
+      assert.equal(internalTasks.length, 2);
+      assert.equal(gh.issues.size, mode ? 0 : 2);
+      if (mode) assert.deepEqual(gh.calls, [], 'restricted runners never call GitHub');
+      for (const internal of internalTasks) {
+        assert.equal(Boolean(internal.githubDirty), mode === 'defer');
+        assert.equal(Boolean(internal.github?.issue), !mode);
+      }
+    } finally {
+      input.end();
+      await server;
+      lines.close();
+    }
+  });
+}
 
 test('knowledge base: an entry for each AI tool, with plans and account; re-running updates in place', { skip }, async () => {
   const h = hub();
