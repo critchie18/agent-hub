@@ -119,11 +119,90 @@ function parseFirstJsonObject(text) {
   }
 }
 
+const HELP_OR_CAPABILITY_RE = /\b(?:run\s+\w+\s+(?:login|auth)|to\s+(?:use|enable|activate|sign\s+in|log\s+in)|is\s+(?:supported|available|required|optional)|(?:login|sign[\s-]?in)\s+(?:is\s+)?(?:required|needed|supported|available)|upgrade\s+to)\b/i;
+
+const NEGATED_SUB_RE = /\b(?:no|without|not\s+(?:a|an|using|on|active))\s+(?:an?\s+)?(?:active\s+)?(?:(?:chatgpt|google|super\s*grok|grok|muse)\s+)?(?:subscription|plan|allowance|oauth)\b|\b(?:subscription|plan|tier|allowance)\s*(?::|=|\bis\b)\s*(?:none|null|unknown|n\/a|na|free|inactive|expired|canceled|cancelled|unpaid)\b/i;
+
+const NON_SUBSCRIPTION_VALUES = new Set([
+  '', 'none', 'null', 'nil', 'undefined', 'unknown', 'unverified', 'unspecified',
+  'n/a', 'na', 'false', '0', 'no', 'off', 'inactive', 'expired', 'canceled', 'cancelled',
+  'disabled', 'free', 'unpaid', 'api', 'api_key', 'api-key', 'apikey', 'console',
+  'payg', 'pay-as-you-go', 'other', 'default', 'pending', 'required',
+  'supported', 'available', 'optional', 'enabled',
+]);
+
+const CLAUDE_SUB_RE = /^(?:claude[_ -]?)?(?:pro|max(?:[_ -]?\d+x)?|team|enterprise)(?:[_ -]?(?:plan|tier|subscription))?$/;
+const CODEX_PLAN_RE = /^(?:chatgpt\s+(?:plus|pro|team|enterprise)|plus|pro|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
+const AGY_PLAN_RE = /^(?:(?:google\s+)?(?:one\s+)?ai\s+(?:pro|ultra)|google\s+one(?:\s+ai\s+(?:pro|ultra|premium))?|pro|ultra|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
+const GROK_PLAN_RE = /^(?:super\s*grok(?:\s+heavy)?|grok\s+(?:pro|heavy|plus)|x\s+premium\+?|pro|heavy|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
+const MUSE_PLAN_RE = /^(?:muse(?:\s+code)?\s+(?:everyday(?:\s+usage)?|pro|plus|team|enterprise)|everyday(?:\s+usage)?|pro|plus|team|enterprise|active)(?:\s+(?:plan|tier|subscription))?$/i;
+
+function isValidPercent(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+function hasExplicitPlanField(lines, planValueRe) {
+  for (const line of lines) {
+    if (HELP_OR_CAPABILITY_RE.test(line) || NEGATED_SUB_RE.test(line)) continue;
+    const m = line.match(/^\s*(?:subscription(?:\s+(?:plan|tier|type|status))?|plan|tier)\s*:\s*(.+?)\s*$/i);
+    if (!m) continue;
+    const val = m[1].trim();
+    if (!val || NON_SUBSCRIPTION_VALUES.has(val.toLowerCase())) continue;
+    if (planValueRe.test(val)) return true;
+  }
+  return false;
+}
+
+function hasActiveSignInLine(lines, lineRe) {
+  for (const line of lines) {
+    if (HELP_OR_CAPABILITY_RE.test(line) || NEGATED_SUB_RE.test(line)) continue;
+    if (lineRe.test(line)) return true;
+  }
+  return false;
+}
+
+function hasRealJsonPlan(parsed, keys, planValueRe) {
+  for (const key of keys) {
+    if (!Object.hasOwn(parsed, key)) continue;
+    const raw = parsed[key];
+    if (typeof raw !== 'string') continue;
+    const val = raw.trim();
+    if (val && !NON_SUBSCRIPTION_VALUES.has(val.toLowerCase()) && planValueRe.test(val)) return true;
+  }
+  return false;
+}
+
+function hasValidMuseAllowance(allowance) {
+  if (!allowance || typeof allowance !== 'object' || Array.isArray(allowance)) return false;
+  if (Object.hasOwn(allowance, 'tier') && allowance.tier !== null && allowance.tier !== undefined) {
+    const tier = String(allowance.tier).trim().toLowerCase();
+    if (NON_SUBSCRIPTION_VALUES.has(tier)) return false;
+  }
+  return isValidPercent(allowance.window?.usedPercent)
+    || isValidPercent(allowance.window?.remainingPercent)
+    || isValidPercent(allowance.weekly?.usedPercent)
+    || isValidPercent(allowance.weekly?.remainingPercent)
+    || isValidPercent(allowance.usedPercent)
+    || isValidPercent(allowance.remainingPercent);
+}
+
+function hasMuseUsageText(lines) {
+  for (const line of lines) {
+    if (HELP_OR_CAPABILITY_RE.test(line) || NEGATED_SUB_RE.test(line)) continue;
+    const m = line.match(/^\s*(?:(?:subscription|weekly|daily|5-hour|everyday)\s+)?allowance\b[^:\n]*:\s*(?:(\d{1,3}(?:\.\d+)?)%\s*(?:left|used|remaining)\b|(?:left|used|remaining)\s*:?\s*(\d{1,3}(?:\.\d+)?)%)/i);
+    if (!m) continue;
+    const pct = Number(m[1] ?? m[2]);
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) return true;
+  }
+  return false;
+}
+
 /**
  * Checks whether a runner is signed in as a subscription login (not an API key) using the
- * CLI's own status command. Requires positive subscription evidence to report 'subscription';
- * a bare exit 0 without auth-mode evidence reports 'unknown'. When `env` is supplied, skips
- * probing if the runner's matching API-key env var is set or CI/cloud is detected.
+ * CLI's own status command. Requires unambiguous positive subscription evidence or a valid
+ * subscription usage payload to report 'subscription'; anything ambiguous, empty, 'unknown',
+ * or help/login text reports 'unknown'. When `env` is supplied, skips probing if the runner's
+ * matching API-key env var is set or CI/cloud is detected.
  * Returns { kind: 'subscription' | 'api-key' | 'signed-out' | 'unknown' | 'skipped', ... }.
  */
 export async function checkCliSignIn(agent, run, { env = null } = {}) {
@@ -140,13 +219,17 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
         if (parsed.loggedIn === false) return { kind: 'signed-out' };
         const method = String(parsed.authMethod || parsed.auth_method || '').trim().toLowerCase();
         const keySource = String(parsed.apiKeySource || parsed.api_key_source || '').trim().toLowerCase();
-        const subType = String(parsed.subscriptionType || parsed.subscription_type || '').trim().toLowerCase();
+        const rawSub = parsed.subscriptionType ?? parsed.subscription_type;
+        const subType = typeof rawSub === 'string' ? rawSub.trim().toLowerCase() : '';
         if (/api[_ -]?key|^api$|^console$/.test(method) || (keySource && keySource !== 'none')) {
           return { kind: 'api-key' };
         }
-        const positiveMethod = /^(claude\.ai|oauth|oauth[_-]?token|subscription|account|browser|web)$/.test(method);
-        const positiveSub = Boolean(subType) && subType !== 'none' && subType !== 'api';
-        if (parsed.loggedIn === true && (positiveMethod || positiveSub)) return { kind: 'subscription' };
+        const positiveMethod = /^(claude\.ai|oauth|oauth[_-]?token|subscription)$/.test(method);
+        const positiveSub = CLAUDE_SUB_RE.test(subType);
+        const invalidSub = typeof rawSub === 'string' && !positiveSub;
+        if (r?.code === 0 && parsed.loggedIn === true && !invalidSub && (positiveMethod || positiveSub)) {
+          return { kind: 'subscription' };
+        }
         if (parsed.loggedIn === true) return { kind: 'unknown', signedIn: true };
         return { kind: 'unknown' };
       }
@@ -159,10 +242,12 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
       const out = String(r?.out || '');
       if (/\bapi[\s_-]*key\b|OPENAI_API_KEY/i.test(out)) return { kind: 'api-key' };
       if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
-      if (r?.code === 0
-        && !/\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?(?:chatgpt|subscription|oauth)\b/i.test(out)
-        && /\blogged in\b.*\b(chatgpt|subscription|oauth)\b|\b(chatgpt\s+(?:login|account|subscription|plus|pro|team|enterprise)|oauth\s+(?:login|token))\b/i.test(out)) {
-        return { kind: 'subscription' };
+      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
+        const lines = out.split(/\r?\n/);
+        if (hasActiveSignInLine(lines, /^\s*(?:logged|signed)\s+in\s+(?:using|with|via)\s+(?:a\s+)?(?:chatgpt(?:\s+(?:account|subscription|plus|pro|team|enterprise))?|oauth(?:\s+token)?|(?:an?\s+)?active\s+subscription)\b/i)
+          || hasExplicitPlanField(lines, CODEX_PLAN_RE)) {
+          return { kind: 'subscription' };
+        }
       }
       return { kind: 'unknown' };
     }
@@ -171,10 +256,20 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
       const out = String(r?.out || '');
       if (/\bapi[\s_-]*key\b|GEMINI_API_KEY/i.test(out)) return { kind: 'api-key' };
       if (/\bsign in\b|not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
-      if (r?.code === 0
-        && !/\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?(?:subscription|google\s+account|oauth)\b/i.test(out)
-        && /\b(subscription|google\s+account|google\s+one|ai\s+(?:pro|ultra)|oauth|signed\s+in\s+(?:with|as)\s+google)\b/i.test(out)) {
-        return { kind: 'subscription' };
+      const parsed = out.trimStart().startsWith('{') ? parseFirstJsonObject(out) : null;
+      if (parsed) {
+        if (parsed.loggedIn === false || parsed.authenticated === false) return { kind: 'signed-out' };
+        if (r?.code === 0 && hasRealJsonPlan(parsed, ['subscription', 'subscriptionType', 'subscription_type', 'plan', 'tier'], AGY_PLAN_RE)) {
+          return { kind: 'subscription' };
+        }
+        return { kind: 'unknown' };
+      }
+      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
+        const lines = out.split(/\r?\n/);
+        if (hasExplicitPlanField(lines, AGY_PLAN_RE)
+          || hasActiveSignInLine(lines, /^\s*(?:signed|logged)\s+in\s+(?:with|via|using|as)\b.*\b(?:(?:google\s+)?(?:one\s+)?ai\s+(?:pro|ultra)|google\s+one|active)\s+(?:subscription|plan|tier)\b/i)) {
+          return { kind: 'subscription' };
+        }
       }
       return { kind: 'unknown' };
     }
@@ -183,10 +278,20 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
       const out = String(r?.out || '');
       if (/not authenticated|not logged in|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
       if (/\bapi[\s_-]*key\b|XAI_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (r?.code === 0
-        && !/\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?(?:subscription|oauth)\b/i.test(out)
-        && /\b(subscription|supergrok|grok\s+(?:pro|heavy)|oauth|(?:x|grok)\.com\s+account)\b/i.test(out)) {
-        return { kind: 'subscription' };
+      const parsed = out.trimStart().startsWith('{') ? parseFirstJsonObject(out) : null;
+      if (parsed) {
+        if (parsed.loggedIn === false || parsed.authenticated === false) return { kind: 'signed-out' };
+        if (r?.code === 0 && hasRealJsonPlan(parsed, ['subscription', 'subscriptionTier', 'subscription_tier', 'plan', 'tier'], GROK_PLAN_RE)) {
+          return { kind: 'subscription' };
+        }
+        return { kind: 'unknown' };
+      }
+      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
+        const lines = out.split(/\r?\n/);
+        if (hasExplicitPlanField(lines, GROK_PLAN_RE)
+          || hasActiveSignInLine(lines, /^\s*(?:signed|logged)\s+in\s+(?:with|via|using|as)\b.*\b(?:super\s*grok(?:\s+heavy)?|grok\s+(?:pro|heavy)|x\s+premium\+?|active\s+subscription)\b/i)) {
+          return { kind: 'subscription' };
+        }
       }
       return { kind: 'unknown' };
     }
@@ -197,17 +302,17 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
       if (parsed) {
         const reason = String(parsed.reason || '').trim().toLowerCase();
         if (reason === 'api_key') return { kind: 'api-key' };
-        if (parsed.allowance && typeof parsed.allowance === 'object') return { kind: 'subscription' };
-        if (Object.hasOwn(parsed, 'allowance')) return { kind: 'unknown' };
+        if (parsed.loggedIn === false || parsed.authenticated === false) return { kind: 'signed-out' };
+        if (r?.code === 0 && hasValidMuseAllowance(parsed.allowance)) return { kind: 'subscription' };
+        return { kind: 'unknown' };
       }
       if (/not logged in|not authenticated|logged out|signed out/i.test(out)) return { kind: 'signed-out' };
       if (/\bapi[\s_-]*key\b|META_API_KEY/i.test(out)) return { kind: 'api-key' };
-      if (/\b(?:no|without)\s+(?:a\s+)?(?:subscription\s+)?allowance\b|\b(?:no|without|not\s+(?:a|using))\s+(?:a\s+)?subscription\b/i.test(out)) {
-        return { kind: 'unknown' };
-      }
-      if (r?.code === 0
-        && /\ballowance\b[^\n]*(?:\d+%|\b(?:left|used|remaining|tier|window|weekly|everyday)\b)|\bsubscription\s*(?::|tier|plan|active|allowance)\b/i.test(out)) {
-        return { kind: 'subscription' };
+      if (r?.code === 0 && !NEGATED_SUB_RE.test(out)) {
+        const lines = out.split(/\r?\n/);
+        if (hasMuseUsageText(lines) || hasExplicitPlanField(lines, MUSE_PLAN_RE)) {
+          return { kind: 'subscription' };
+        }
       }
       return { kind: 'unknown' };
     }

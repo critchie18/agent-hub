@@ -2037,6 +2037,12 @@ test('doctor: Headless sign-in requires positive subscription evidence and repor
   assert.equal((await checkCliSignIn('antigravity', fakeRun([
     ['agy models', { code: 0, out: 'Without subscription\ngemini-3-pro' }],
   ]))).kind, 'unknown');
+  assert.equal((await checkCliSignIn('codex', fakeRun([
+    ['codex login status', { code: 0, out: 'Run codex login to use your ChatGPT subscription' }],
+  ]))).kind, 'unknown');
+  assert.equal((await checkCliSignIn('codex', fakeRun([
+    ['codex login status', { code: 0, out: 'ChatGPT login is supported' }],
+  ]))).kind, 'unknown');
 
   // Headless sign-in reports info ("couldn't confirm subscription sign-in") for all five ambiguous runners.
   const checks = await runDoctor({
@@ -2049,6 +2055,77 @@ test('doctor: Headless sign-in requires positive subscription evidence and repor
     assert.match(row.detail, /couldn't confirm subscription sign-in/);
     assert.doesNotMatch(row.detail, /signed in \(subscription\)/);
   }
+});
+
+test('signin-guard: Claude loggedIn with subscriptionType "unknown" reports unknown, not subscription', async () => {
+  const { checkCliSignIn } = await import('../src/signin-guard.js');
+  for (const out of [
+    '{"loggedIn": true, "subscriptionType": "unknown"}',
+    '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "unknown"}',
+    '{"loggedIn": true, "subscriptionType": ""}',
+    '{"loggedIn": true, "subscriptionType": "none"}',
+    '{"loggedIn": true, "subscriptionType": "free"}',
+  ]) {
+    const res = await checkCliSignIn('claude', fakeRun([['claude auth status', { code: 0, out }]]));
+    assert.equal(res.kind, 'unknown', `Claude output ${out} must report unknown`);
+  }
+  assert.equal((await checkCliSignIn('claude', fakeRun([
+    ['claude auth status', { code: 0, out: '{"loggedIn": true, "subscriptionType": "pro"}' }],
+  ]))).kind, 'subscription');
+});
+
+test('signin-guard: Antigravity "OAuth is supported" and ambiguous text report unknown, not subscription', async () => {
+  const { checkCliSignIn } = await import('../src/signin-guard.js');
+  for (const out of [
+    'OAuth is supported',
+    'OAuth is supported\ngemini-3-pro',
+    'Subscription: unknown\ngemini-3-pro',
+    'Plan: \ngemini-3-pro',
+    'Run agy to use your AI Pro subscription',
+  ]) {
+    const res = await checkCliSignIn('antigravity', fakeRun([['agy models', { code: 0, out }]]));
+    assert.equal(res.kind, 'unknown', `Antigravity output ${JSON.stringify(out)} must report unknown`);
+  }
+  assert.equal((await checkCliSignIn('antigravity', fakeRun([
+    ['agy models', { code: 0, out: 'Subscription: Google AI Pro\ngemini-3-pro' }],
+  ]))).kind, 'subscription');
+});
+
+test('signin-guard: Grok "Run grok login to use your subscription" reports unknown, not subscription', async () => {
+  const { checkCliSignIn } = await import('../src/signin-guard.js');
+  for (const out of [
+    'Run grok login to use your subscription',
+    'OAuth is supported\ngrok-4',
+    'Subscription: unknown\ngrok-4',
+    'Subscription: \ngrok-4',
+    'Upgrade to SuperGrok for higher limits',
+  ]) {
+    const res = await checkCliSignIn('grok', fakeRun([['grok models', { code: 0, out }]]));
+    assert.equal(res.kind, 'unknown', `Grok output ${JSON.stringify(out)} must report unknown`);
+  }
+  assert.equal((await checkCliSignIn('grok', fakeRun([
+    ['grok models', { code: 0, out: 'Subscription: SuperGrok\ngrok-4' }],
+  ]))).kind, 'subscription');
+});
+
+test('signin-guard: Muse empty {"allowance":{}} and incomplete allowance payloads report unknown, not subscription', async () => {
+  const { checkCliSignIn } = await import('../src/signin-guard.js');
+  for (const out of [
+    '{"allowance":{}}',
+    '{"allowance":{"window":{}}}',
+    '{"allowance":{"tier":"unknown"}}',
+    '{"allowance":{"tier":"unknown","window":{"usedPercent":10}}}',
+    '{"allowance":[]}',
+    'Subscription: unknown',
+    'Allowance: unknown',
+    'Run muse login to view your subscription allowance',
+  ]) {
+    const res = await checkCliSignIn('muse', fakeRun([['muse usage', { code: 0, out }]]));
+    assert.equal(res.kind, 'unknown', `Muse output ${JSON.stringify(out)} must report unknown`);
+  }
+  assert.equal((await checkCliSignIn('muse', fakeRun([
+    ['muse usage', { code: 0, out: '{"schemaVersion":1,"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":9}}}' }],
+  ]))).kind, 'subscription');
 });
 
 test('doctor: skips auth probes when matching API key env var is set or CI/cloud is detected', async () => {
