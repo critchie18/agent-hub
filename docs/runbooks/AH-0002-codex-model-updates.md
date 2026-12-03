@@ -2,6 +2,8 @@
 
 Agent Hub updates the default Codex CLI model for the current OS user during `hub setup-agents`, which also runs during `hub update`. It picks the highest numeric version of Sol or Astra from Codex’s local `models_cache*.json` files, with Sol winning a tie. Codex maintains those files. Hidden models and unreadable or malformed cache files are skipped.
 
+GPT-6.2 Sol and GPT-6.2 Astra use the model IDs `gpt-6.2-sol` and `gpt-6.2-astra`. For a one-session override, run `codex --model gpt-6.2-sol` or `codex --model gpt-6.2-astra`.
+
 ## Deploy
 
 1. On each computer and user account that should receive the update, use the same `CODEX_HOME` as the target Codex CLI. If `CODEX_HOME` is unset or empty, the directory is `~/.codex` (`%USERPROFILE%\.codex` on Windows). Before updating, back up `config.toml` locally and record its top-level `model` value, or record that it was absent. The top-level setting appears before the first TOML table header.
