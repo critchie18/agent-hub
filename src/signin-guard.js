@@ -162,6 +162,27 @@ function isValidPercent(value) {
 const MODEL_AUTH_FIELDS = ['loggedIn', 'authenticated'];
 const modelSignIn = (status) => MODEL_AUTH_FIELDS.some((field) => status[field] === true);
 
+const ANTIGRAVITY_USAGE_PROBE = {
+  command: ['agy', 'usage'],
+  paidText: (out) => out.split(/\r?\n/).some((line) => {
+    const row = /^Gemini Models\t(?:Weekly|Five Hour) Limit Remaining\t(\d{1,3}(?:\.\d+)?)%\t(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$/.exec(line);
+    if (!row || !isValidPercent(Number(row[1]))) return false;
+
+    const reset = Date.parse(row[2]);
+    return reset >= Date.UTC(1970, 0, 2)
+      && new Date(reset).toISOString() === row[2].replace(/Z$/, '.000Z');
+  }),
+};
+
+function hasMuseUsage(out) {
+  const [tier, window, weekly, ...extra] = out.split(/\r?\n/);
+  const plan = /^Tier: (.+)$/i.exec(tier)?.[1];
+  const windowPercent = /^Window: (\d{1,3}(?:\.\d+)?)% used, resets in \d+[dhms](?: \d+[dhms])*$/i.exec(window)?.[1];
+  const weeklyPercent = /^Weekly: (\d{1,3}(?:\.\d+)?)% used, resets in \d+[dhms](?: \d+[dhms])*$/i.exec(weekly)?.[1];
+  return extra.length === 0 && isPaidPlan('muse', plan)
+    && isValidPercent(Number(windowPercent)) && isValidPercent(Number(weeklyPercent));
+}
+
 // Each probe lists the status fields that can prove paid sign-in. Model names, plan
 // labels in JSON, and generic OAuth messages cannot prove it.
 const SIGN_IN_PROBES = {
@@ -182,6 +203,7 @@ const SIGN_IN_PROBES = {
   },
   antigravity: {
     command: ['agy', 'models'],
+    fallback: ANTIGRAVITY_USAGE_PROBE,
     paidJson: (status) => modelSignIn(status)
       && hasPaidField('antigravity', status, ['subscription', 'subscriptionType', 'subscription_type', 'plan', 'tier']),
     planInStatus: /^Signed in with Google account \((.+) subscription\)$/i,
@@ -210,7 +232,7 @@ const SIGN_IN_PROBES = {
     apiKey: (status) => status.reason === 'api_key',
     paidText: (out) => {
       const match = /^(?:(?:subscription|weekly|daily|5-hour|everyday) )?allowance:\s*(?:(\d{1,3}(?:\.\d+)?)%\s+(?:left|used|remaining)|(?:left|used|remaining):?\s+(\d{1,3}(?:\.\d+)?)%)$/i.exec(out);
-      return match !== null && isValidPercent(Number(match[1] ?? match[2]));
+      return (match !== null && isValidPercent(Number(match[1] ?? match[2]))) || hasMuseUsage(out);
     },
     // The observed usage schema provides a named allowance tier and usage windows.
     paidJson: ({ allowance, reason }) => reason == null
@@ -231,6 +253,15 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
   }
   if (!Object.hasOwn(SIGN_IN_PROBES, agent)) return { kind: 'unknown' };
   const probe = SIGN_IN_PROBES[agent];
+  const status = await runSignInProbe(agent, probe, run);
+  if (status.kind === 'unknown' && probe.fallback) {
+    const fallback = await runSignInProbe(agent, probe.fallback, run);
+    if (fallback.kind !== 'unknown') return fallback;
+  }
+  return status;
+}
+
+async function runSignInProbe(agent, probe, run) {
   const [program, ...args] = probe.command;
   const result = await run(program, args);
   const out = String(result?.out || '').trim();
