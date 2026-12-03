@@ -189,6 +189,17 @@ const SIGN_IN_PROBES = {
   },
   grok: {
     command: ['grok', 'models'],
+    paidText: (out) => {
+      const [header, ...modelList] = out.split(/\r?\n/).map((line) => line.trim());
+      if (header !== 'You are logged in with grok.com.') return false;
+      if (modelList.length === 0) return true;
+
+      const [defaultModel, availableModels, ...entries] = modelList.filter(Boolean);
+      return /^Default model: [\w./:-]+$/.test(defaultModel ?? '')
+        && availableModels === 'Available models:'
+        && /^\* [\w./:-]+ \(default\)$/.test(entries[0] ?? '')
+        && entries.slice(1).every((entry) => /^- [\w./:-]+$/.test(entry));
+    },
     paidJson: (status) => modelSignIn(status)
       && hasPaidField('grok', status, ['subscription', 'subscriptionTier', 'subscription_tier', 'plan', 'tier']),
     planInStatus: /^(?:Signed|Logged) in (?:using|with|via) (.+)$/i,
