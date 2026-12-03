@@ -85,10 +85,9 @@ export function isUnattendedAllowed(agent, config = null) {
 }
 
 /**
- * Why dispatch must refuse to start this runner right now, or null if allowed.
- * Shared by delegate.canRun, dispatch, and hub doctor.
+ * Checks the unattended setting and API-key environment before probing a runner.
  */
-export function runnerGuardBlock(agent, { env = process.env, config = null } = {}) {
+export function runnerConfigBlock(agent, { env = process.env, config = null } = {}) {
   if (!isUnattendedAllowed(agent, config)) {
     return `hub may not start ${agent} unattended (turn on: hub agents unattended ${agent} on)`;
   }
@@ -97,6 +96,24 @@ export function runnerGuardBlock(agent, { env = process.env, config = null } = {
     return `${keys.join(', ')} is set (subscription sign-in only; unset ${keys.join(' ')} to dispatch ${agent} jobs)`;
   }
   return null;
+}
+
+/** Why dispatch must refuse to start this runner, or null if allowed. */
+export async function runnerGuardBlock(agent, { env = process.env, config = null, run } = {}) {
+  const blocked = runnerConfigBlock(agent, { env, config });
+  if (blocked) return blocked;
+  const { kind } = await checkCliSignIn(agent, run, { env });
+  switch (kind) {
+    case 'subscription':
+    case 'skipped': // CI/cloud checks are reported separately.
+      return null;
+    case 'api-key':
+      return 'signed in with an API key (subscription sign-in required)';
+    case 'signed-out':
+      return 'not signed in (subscription sign-in required)';
+    default:
+      return "couldn't confirm subscription sign-in";
+  }
 }
 
 /** Returns CI or cloud environment indicators currently set, or [] on a local machine. */
@@ -109,6 +126,7 @@ export function detectCiOrCloud(env = process.env) {
 }
 
 const PAID_PLANS = {
+  codex: /^chatgpt (?:plus|pro|team|enterprise)$/i,
   claude: /^(?:pro|max(?:[_ -]?\d+x)?|team|enterprise)$/i,
   antigravity: /^(?:google )?(?:one )?ai (?:pro|ultra)$/i,
   grok: /^(?:super\s?grok(?: heavy)?|x premium\+?)$/i,
@@ -145,7 +163,7 @@ const MODEL_AUTH_FIELDS = ['loggedIn', 'authenticated'];
 const modelSignIn = (status) => MODEL_AUTH_FIELDS.some((field) => status[field] === true);
 
 // Each probe lists the status fields that can prove paid sign-in. Model names, plan
-// labels alone, and generic OAuth or ChatGPT status messages cannot prove it.
+// labels in JSON, and generic OAuth messages cannot prove it.
 const SIGN_IN_PROBES = {
   claude: {
     command: ['claude', 'auth', 'status', '--json'],
@@ -159,24 +177,30 @@ const SIGN_IN_PROBES = {
   codex: {
     command: ['codex', 'login', 'status'],
     // The CLI reports the sign-in method without reporting the account tier.
-    signedInText: /^Logged in using ChatGPT$/i,
+    paidText: (out) => /^Logged in using ChatGPT$/i.test(out),
+    planField: /^Plan:\s*(.+)$/i,
   },
   antigravity: {
     command: ['agy', 'models'],
     paidJson: (status) => modelSignIn(status)
       && hasPaidField('antigravity', status, ['subscription', 'subscriptionType', 'subscription_type', 'plan', 'tier']),
     planInStatus: /^Signed in with Google account \((.+) subscription\)$/i,
+    planField: /^Subscription:\s*(.+)$/i,
   },
   grok: {
     command: ['grok', 'models'],
     paidJson: (status) => modelSignIn(status)
       && hasPaidField('grok', status, ['subscription', 'subscriptionTier', 'subscription_tier', 'plan', 'tier']),
     planInStatus: /^(?:Signed|Logged) in (?:using|with|via) (.+)$/i,
+    planField: /^Subscription:\s*(.+)$/i,
   },
   muse: {
     command: ['muse', 'usage'],
     apiKey: (status) => status.reason === 'api_key',
-    signedInText: /^Allowance: (?:100|[1-9]?\d)% (?:left|used|remaining)$/i,
+    paidText: (out) => {
+      const match = /^(?:(?:subscription|weekly|daily|5-hour|everyday) )?allowance:\s*(?:(\d{1,3}(?:\.\d+)?)%\s+(?:left|used|remaining)|(?:left|used|remaining):?\s+(\d{1,3}(?:\.\d+)?)%)$/i.exec(out);
+      return match !== null && isValidPercent(Number(match[1] ?? match[2]));
+    },
     // The observed usage schema provides a named allowance tier and usage windows.
     paidJson: ({ allowance, reason }) => reason == null
       && isPaidPlan('muse', allowance?.tier)
@@ -213,11 +237,11 @@ export async function checkCliSignIn(agent, run, { env = null } = {}) {
     if (SIGNED_OUT_STATUS.test(out)) return { kind: 'signed-out' };
     if (result?.code === 0) {
       const [header, ...models] = out.split(/\r?\n/);
-      const plan = probe.planInStatus?.exec(header)?.[1];
+      const plan = probe.planInStatus?.exec(header)?.[1] ?? probe.planField?.exec(header)?.[1];
       if (isPaidPlan(agent, plan) && models.every((model) => /^[\w./:-]+$/.test(model.trim()))) {
         return { kind: 'subscription' };
       }
-      if (probe.signedInText?.test(out)) return { kind: 'unknown', signedIn: true };
+      if (probe.paidText?.(out)) return { kind: 'subscription' };
     }
   }
   return { kind: 'unknown' };

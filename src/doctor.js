@@ -67,11 +67,11 @@ export function findOffPath(cmd, { home = os.homedir(), env = process.env, platf
 }
 
 /** Runs a program and returns { code, out } (stdout + stderr). Never throws. */
-export function runCmd(cmd, args, { timeout = 30000 } = {}) {
+export function runCmd(cmd, args, { timeout = 30000, env = process.env } = {}) {
   return new Promise((resolve) => {
-    const exe = which(cmd) || cmd;
+    const exe = which(cmd, env) || cmd;
     const [file, fileArgs, extra] = launch(exe, args);
-    execFile(file, fileArgs, { timeout, windowsHide: true, env: process.env, encoding: 'utf8', maxBuffer: 4 << 20, ...extra }, (err, stdout, stderr) => {
+    execFile(file, fileArgs, { timeout, windowsHide: true, env, encoding: 'utf8', maxBuffer: 4 << 20, ...extra }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
       resolve({ code, out: `${stdout || ''}${stderr || ''}`.trim() });
     });
@@ -342,14 +342,13 @@ export async function runDoctor({
           signInText = 'signed in (subscription)';
         } else {
           signInText = "couldn't confirm subscription sign-in";
+          problems.push(signInText);
+          todos.push(app.signin);
         }
 
         if (problems.length) {
           const parts = status.kind === 'subscription' ? [signInText, ...problems, switchText] : [...problems, switchText];
           return fix(G, label, parts.join('; '), todos.join('; '));
-        }
-        if (status.kind === 'unknown') {
-          return info(G, label, `${signInText}; ${switchText}`, app.signin);
         }
         if (!unattended) {
           return info(G, label, `${signInText}; ${switchText} (dispatch skips ${app.key})`, `hub agents unattended ${app.key} on`);

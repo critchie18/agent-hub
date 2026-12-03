@@ -21,6 +21,15 @@ const now = () => clock;
 const hub = () => new Hub(db, { now, staleHours: 6 });
 const advance = (hours) => (clock = new Date(clock.getTime() + hours * 3600e3));
 
+async function signedInRunner(program) {
+  const status = {
+    claude: '{"loggedIn":true,"subscriptionType":"pro"}',
+    codex: 'Logged in using ChatGPT',
+  };
+  assert.ok(status[program], `unexpected sign-in probe: ${program}`);
+  return { code: 0, out: status[program] };
+}
+
 function approvalTerminal() {
   const stdin = Object.assign(new PassThrough(), { isTTY: true });
   const stderr = Object.assign(new PassThrough(), { isTTY: true });
@@ -841,7 +850,7 @@ test('GitHub-imported tasks, comments and reopenings wait for hub task approve b
     const alivePids = new Set();
     let nextPid = 500;
     const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
-    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), runSignIn: signedInRunner, spawnFn, alive: (pid) => alivePids.has(pid) };
 
     // Imported task is skipped by dispatch and pickNext; hub run and hub status explain the wait.
     assert.equal((await dispatch(h, dispOpts)).started.length, 0, 'imported GitHub issue is never auto-dispatched');
@@ -917,7 +926,7 @@ test('deploy phase waits for hub task approve <id> deploy; hub status and hub ru
     const alivePids = new Set();
     let nextPid = 800;
     const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
-    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), runSignIn: signedInRunner, spawnFn, alive: (pid) => alivePids.has(pid) };
 
     const t = await h.addTask({ title: 'Release v2', project: 'ship', phase: 'dev', priority: 1 });
     const out = [];
@@ -1035,7 +1044,7 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
     const alivePids = new Set();
     // Like a real start: the process is running until the test says it ended.
     const spawnFn = (f, a) => { spawned.push(a.join(' ')); const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
-    const opts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+    const opts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), runSignIn: signedInRunner, spawnFn, alive: (pid) => alivePids.has(pid) };
     const t = await h.addTask({ title: 'Build search', project: 'loop', phase: 'dev', priority: 1 });
     assert.equal((await dispatch(h, opts)).started.length, 0, 'a project without loop on is never dispatched');
     await h.setLoop('loop', true);
@@ -1099,7 +1108,7 @@ test('automated loop is opt-in per project: hub loop on|off, hub run explains ho
     const alivePids = new Set();
     let nextPid = 700;
     const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
-    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), spawnFn, alive: (pid) => alivePids.has(pid) };
+    const dispOpts = { config, env: {}, computer: 'pc1', canRun: (a) => ['codex', 'claude'].includes(a), runSignIn: signedInRunner, spawnFn, alive: (pid) => alivePids.has(pid) };
 
     const tA = await h.addTask({ title: 'Opt-in work', project: 'optin', phase: 'dev', priority: 1 });
     const tB = await h.addTask({ title: 'Quiet work', project: 'quiet', phase: 'dev', priority: 1 });
@@ -1578,7 +1587,7 @@ test('hub ask: a job for another AI; started in the background when it is on thi
   const bin = path.join(home, 'bin');
   fs.mkdirSync(bin);
   // A stand-in for the muse command: records how it was started.
-  fs.writeFileSync(path.join(bin, 'muse'), `#!/bin/sh\nprintf '%s\\n' "$PWD" "$@" > "${home}/muse-called.txt"\necho "pretend muse ran"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'muse'), `#!/bin/sh\nif [ "$1" = usage ]; then\n  echo "Allowance: 75% left"\n  exit 0\nfi\nprintf '%s\\n' "$PWD" "$@" > "${home}/muse-called.txt"\necho "pretend muse ran"\n`, { mode: 0o755 });
   const prev = { HUB_HOME: process.env.HUB_HOME, PATH: process.env.PATH, HUB_NO_DISPATCH: process.env.HUB_NO_DISPATCH };
   process.env.HUB_HOME = home;
   process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
@@ -1670,7 +1679,7 @@ test('concurrent dispatches share the per-computer job limit', { skip }, async (
     }
     const opts = {
       config: { projectFolders, maxJobs: 1 }, env: {}, computer: 'pc1',
-      canRun: () => true, alive: () => true,
+      canRun: () => true, runSignIn: signedInRunner, alive: () => true,
       spawnFn: () => ({ pid: 100, on() {}, unref() {} }),
     };
     const results = await Promise.all([

@@ -5,7 +5,8 @@ import { readConfig } from './config.js';
 import { readAllUsage } from './usage.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { isLive, pidAlive } from './runs.js';
-import { runnerGuardBlock } from './signin-guard.js';
+import { runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { runCmd } from './doctor.js';
 
 /**
  * The automated dev loop (AH-0013): after a task changes, the hub starts the right AI on the next
@@ -142,7 +143,8 @@ export function nextJob(tasks, c) {
  * become notes for the command that called it. Does nothing on the online hub.
  */
 export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
-  canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage } = {}) {
+  canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage,
+  runSignIn = (program, args) => runCmd(program, args, { env }) } = {}) {
   const started = [];
   const notes = [];
   const reaped = [];
@@ -183,7 +185,8 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
     const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
     const routing = settings.routing && typeof settings.routing === 'object' ? settings.routing : null;
     const canRunFn = canRun || ((a) => canRunHere(a, { env, config: settings }));
-    const guard = (agent) => runnerGuardBlock(agent, { env, config: settings });
+    const signInBlocks = new Map();
+    const guard = (agent) => runnerConfigBlock(agent, { env, config: settings }) || signInBlocks.get(agent);
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
@@ -212,7 +215,13 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
           notes.push(`Couldn't read usage for routing: ${e.message}`);
         }
       }
-      const job = nextJob(candidates, { ...context, usage, waiting, guardSkipped });
+      let job = nextJob(candidates, { ...context, usage, waiting, guardSkipped });
+      while (job && !signInBlocks.has(job.agent)) {
+        const blocked = await runnerGuardBlock(job.agent, { env, config: settings, run: runSignIn });
+        signInBlocks.set(job.agent, blocked);
+        if (!blocked) break;
+        job = nextJob(candidates, { ...context, usage, waiting, guardSkipped });
+      }
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);

@@ -23,7 +23,7 @@ import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, canRun, startJob } from './delegate.js';
-import { RUNNER_ORDER, isUnattendedAllowed, runnerGuardBlock } from './signin-guard.js';
+import { RUNNER_ORDER, isUnattendedAllowed, runnerConfigBlock } from './signin-guard.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS } from './usage.js';
@@ -1044,7 +1044,7 @@ async function runCommand(argv, ctx, state = {}) {
       if (!values['no-run'] && canRun(target)) {
         lines.push(ctx.dispatch ? `Follow it: hub task show ${t.id}` : `The hub starts ${target} on it with the next hub command run on this computer (or: hub run).`);
       } else if (RUNNERS[target] && !values['no-run'] && process.env.HUB_CLOUD !== '1') {
-        const blocked = which(RUNNERS[target].cmd) ? runnerGuardBlock(target, { env: process.env, config: readConfig() }) : null;
+        const blocked = which(RUNNERS[target].cmd) ? runnerConfigBlock(target, { env: process.env, config: readConfig() }) : null;
         lines.push(blocked
           ? `The hub will not start ${target} automatically: ${blocked}.`
           : `${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);

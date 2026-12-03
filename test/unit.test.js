@@ -589,7 +589,11 @@ test('doctor: everything ready', async () => {
   fs.writeFileSync(path.join(home, '.grok', 'config.toml'), '[mcp_servers.agent-hub]\n');
   fs.writeFileSync(path.join(home, 'AGENTS.md'), '<!-- agent-hub:start -->\nx\n<!-- agent-hub:end -->\n');
   const run = fakeRun([
-    ['claude auth status', { code: 0, out: '{"loggedIn": true}' }],
+    ['claude auth status', { code: 0, out: '{"loggedIn":true,"subscriptionType":"pro"}' }],
+    ['codex login status', { code: 0, out: 'Logged in using ChatGPT' }],
+    ['agy models', { code: 0, out: 'Subscription: Google AI Pro' }],
+    ['grok models', { code: 0, out: 'Subscription: SuperGrok' }],
+    ['muse usage', { code: 0, out: 'Allowance: 75% left' }],
     ['claude plugin list', { code: 0, out: '[{"id":"codex@openai-codex"},{"id":"grok-build@xai-grok-build"},{"id":"second-opinion@trailofbits"},{"id":"conductor@conductor"}]' }],
     ['agy plugin list', { code: 0, out: 'conductor' }],
     ['muse sandbox windows check', { code: 0, out: 'status=ready' }],
@@ -1378,6 +1382,7 @@ test('dispatch reads usage for a busy assignment and hub run prints the fallback
   const options = {
     env: {}, config: { maxJobs: 2, projectFolders: { p: home }, routing: { maxUsedPercent: 80 } },
     canRun: (agent) => ['claude', 'codex'].includes(agent),
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
     spawnFn: () => ({ pid: 2 }),
     readUsage: async ({ now }) => {
       assert.equal(now, NOW);
@@ -1421,6 +1426,7 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
   const options = {
     env: {}, config: { projectFolders: { p: os.tmpdir() }, routing: { maxUsedPercent: 80 } },
     canRun: (agent) => agent === 'codex',
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
   };
   const waiting = await dispatch(hub, { ...options, readUsage: async () => [
     { agent: 'codex', status: 'ok', windows: [{ name: 'weekly', usedPercent: 95 }] },
@@ -1941,8 +1947,8 @@ test('doctor: Headless sign-in checks subscription login, API-key auth/env, and 
   for (const key of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
     const row = cleanSection.find((c) => c.label.includes(`(${key})`));
     assert.ok(row, `missing Headless sign-in row for ${key}`);
-    assert.equal(row.status, key === 'codex' ? 'info' : 'ok', `${key}: ${row.detail}`);
-    assert.match(row.detail, key === 'codex' ? /couldn't confirm subscription sign-in/ : /signed in \(subscription\)/);
+    assert.equal(row.status, 'ok', `${key}: ${row.detail}`);
+    assert.match(row.detail, /signed in \(subscription\)/);
     assert.match(row.detail, /hub may start unattended: yes/);
   }
   assert.match(formatDoctor(clean), /\nHeadless sign-in\n/);
@@ -2012,14 +2018,14 @@ test('doctor: Headless sign-in requires positive subscription evidence and repor
     ['muse usage', { code: 0, out: '{"allowance":null,"reason":"server_sent_no_usage"}' }],
   ]);
 
-  // Headless sign-in reports info ("couldn't confirm subscription sign-in") for all five ambiguous runners.
+  // Headless sign-in reports a fix ("couldn't confirm subscription sign-in") for all five ambiguous runners.
   const checks = await runDoctor({
     run: ambiguousRun, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p', config: {},
   });
   const section = checks.filter((c) => c.group === 'Headless sign-in');
   for (const key of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
     const row = section.find((c) => c.label.includes(`(${key})`));
-    assert.equal(row.status, 'info', `${key} should be info when subscription cannot be confirmed`);
+    assert.equal(row.status, 'fix', `${key} should be a fix when subscription cannot be confirmed`);
     assert.match(row.detail, /couldn't confirm subscription sign-in/);
     assert.doesNotMatch(row.detail, /signed in \(subscription\)/);
   }
@@ -2049,9 +2055,10 @@ test('signin-guard: status classification requires explicit paid sign-in evidenc
     ['claude', '{"loggedIn":true,"subscriptionType":"pro","authMethod":"api_key"}', 'api-key'],
     ['claude', '{"loggedIn":false,"subscriptionType":"pro"}', 'signed-out'],
     ['codex', 'Logged in'],
-    ['codex', 'Logged in using ChatGPT'],
+    ['codex', 'Logged in using ChatGPT', 'subscription'],
+    ['codex', 'Logged in using ChatGPT Free'],
     ['codex', 'Logged in using OAuth token'],
-    ['codex', 'Plan: ChatGPT Plus'],
+    ['codex', 'Plan: ChatGPT Plus', 'subscription'],
     ['codex', '{"plan":"ChatGPT Plus","models":[]}'],
     ['codex', 'Run codex login to use your ChatGPT subscription'],
     ['codex', 'ChatGPT login is supported'],
@@ -2065,7 +2072,7 @@ test('signin-guard: status classification requires explicit paid sign-in evidenc
     ['antigravity', 'Plan: \ngemini-3-pro'],
     ['antigravity', 'Run agy to use your AI Pro subscription'],
     ['antigravity', 'Without subscription\ngemini-3-pro'],
-    ['antigravity', 'Subscription: Google AI Pro\ngemini-3-pro'],
+    ['antigravity', 'Subscription: Google AI Pro\ngemini-3-pro', 'subscription'],
     ['antigravity', '{"plan":"Google AI Pro","models":[]}'],
     ['antigravity', '{"authenticated":true,"plan":"active"}'],
     ['antigravity', '{"authenticated":true,"plan":"Google AI Pro","tier":"free"}'],
@@ -2078,7 +2085,7 @@ test('signin-guard: status classification requires explicit paid sign-in evidenc
     ['grok', 'Subscription: unknown\ngrok-4'],
     ['grok', 'Subscription: \ngrok-4'],
     ['grok', 'Upgrade to SuperGrok for higher limits'],
-    ['grok', 'Subscription: SuperGrok\ngrok-4'],
+    ['grok', 'Subscription: SuperGrok\ngrok-4', 'subscription'],
     ['grok', '{"subscriptionTier":"SuperGrok","models":[]}'],
     ['grok', '{"loggedIn":true,"subscriptionTier":"SuperGrok","authMode":"api-key"}', 'api-key'],
     ['grok', '{"loggedIn":true,"subscriptionTier":"SuperGrok"}', 'subscription'],
@@ -2099,7 +2106,9 @@ test('signin-guard: status classification requires explicit paid sign-in evidenc
     ['muse', '{"allowance":[]}'],
     ['muse', 'Subscription: unknown'],
     ['muse', 'Allowance: unknown'],
-    ['muse', 'Allowance: 75% left'],
+    ['muse', 'Allowance: 75% left', 'subscription'],
+    ['muse', 'Weekly allowance: remaining 75.5%', 'subscription'],
+    ['muse', 'Allowance: 100.1% left'],
     ['muse', 'Usage OK (no subscription allowance)'],
     ['muse', 'Run muse login to view your subscription allowance'],
     ['muse', '{"schemaVersion":1,"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":9}}}', 'subscription'],
@@ -2390,6 +2399,24 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   assert.equal(r1.started.length, 0);
   assert.match(r1.notes.join('\n'), /P-0001 refused to start: codex: OPENAI_API_KEY is set/);
 
+  for (const [out, refusal] of [
+    ['Logged in using ChatGPT Free', /couldn't confirm subscription sign-in/],
+    ['Not logged in', /not signed in/],
+    ['Logged in using an API key', /signed in with an API key/],
+  ]) {
+    const attempt = makeHub([assignedCodex]);
+    const result = await dispatch(attempt.hub, {
+      env: {},
+      config: { projectFolders: { p: os.tmpdir() } },
+      canRun: () => true,
+      runSignIn: fakeRun([['codex login status', { code: 0, out }]]),
+    });
+    assert.deepEqual(attempt.leased, [], out);
+    assert.deepEqual(result.started, [], out);
+    assert.match(result.notes.join('\n'), /P-0001 refused to start: codex:/);
+    assert.match(result.notes.join('\n'), refusal);
+  }
+
   // Unassigned task falls back to claude when codex has OPENAI_API_KEY set.
   const unassigned = { id: 'P-0002', project: 'p', title: 'Build it', status: 'todo', phase: 'dev' };
   const fallback = makeHub([unassigned]);
@@ -2408,6 +2435,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
       env: { OPENAI_API_KEY: 'sk-123' },
       config: { projectFolders: { p: home }, devRunner: 'codex' },
       canRun: () => true,
+      runSignIn: fakeRun([['claude auth status', { code: 0, out: '{"loggedIn":true,"subscriptionType":"pro"}' }]]),
       spawnFn: () => ({ pid: 99, on() {}, unref() {} }),
     });
   } finally {
@@ -2432,6 +2460,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   const reviewTask = { id: 'P-0004', project: 'p', title: 'Plan', status: 'todo', phase: 'planning', review: { phase: 'planning', next: 'spec', author: 'claude' } };
   const revFallback = makeHub([reviewTask], { planning: 'antigravity' });
   await dispatch(revFallback.hub, {
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
     env: {},
     config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
     canRun: () => true,

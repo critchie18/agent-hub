@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { which, launch } from './doctor.js';
 import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
-import { ALL_API_KEY_ENVS, runnerGuardBlock } from './signin-guard.js';
+import { ALL_API_KEY_ENVS, runnerConfigBlock } from './signin-guard.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -165,7 +165,7 @@ export function canRun(agent, { has = (c) => Boolean(which(c)), env = process.en
   const r = RUNNERS[agent];
   if (!r || !has(r.cmd)) return false;
   const cfg = config === undefined ? readConfig() : config;
-  return !runnerGuardBlock(agent, { env, config: cfg });
+  return !runnerConfigBlock(agent, { env, config: cfg });
 }
 
 /** The one line a job gets on its command line: where its instructions are. No % or newlines (cmd.exe). */
