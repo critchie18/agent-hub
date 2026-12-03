@@ -211,7 +211,8 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
-          usage = routingUsage(await readUsage({ now }), now);
+          const rows = await readUsage({ now, clock: () => hub.now(), config: settings });
+          usage = routingUsage(rows, hub.now(), settings);
         } catch (e) {
           usage = new Map();
           notes.push(`Couldn't read usage for routing: ${e.message}`);

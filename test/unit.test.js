@@ -1196,7 +1196,8 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   assert.equal(nextJob([task], { ...context, routing: {} }).agent, 'muse');
 
   const routing = { prefer: { triage: ['claude', 'muse'] }, maxUsedPercent: 90, reservePercent: { claude: 30 }, otherVendorReviewer: true };
-  const row = (agent, usedPercent) => ({ agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }] });
+  const observation = { observedAt: NOW };
+  const row = (agent, usedPercent) => ({ ...observation, agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }] });
   const codex = row('codex', 45);
   codex.windows.push({ name: '5-hour', usedPercent: 100, resetsAt: NOW });
   const usage = routingUsage([row('claude', 70), row('muse', 91), codex, row('grok', 20)], NOW);
@@ -1388,6 +1389,7 @@ test('dispatch reads usage for a busy assignment and hub run prints the fallback
       assert.equal(now, NOW);
       reads++;
       return [['claude', 95], ['codex', 20]].map(([agent, usedPercent]) => ({
+        observedAt: now,
         agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }],
       }));
     },
@@ -1429,7 +1431,7 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
     runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
   };
   const waiting = await dispatch(hub, { ...options, readUsage: async () => [
-    { agent: 'codex', status: 'ok', windows: [{ name: 'weekly', usedPercent: 95 }] },
+    { observedAt: NOW, agent: 'codex', status: 'ok', windows: [{ name: 'weekly', usedPercent: 95 }] },
   ] });
   assert.deepEqual(waiting, {
     started: [], notes: ['P-0001 is waiting on usage: codex: weekly is 95% used, above the 80% threshold'],
@@ -1631,6 +1633,7 @@ test('usage: one line per AI with reset times, age, plan and hub status; --json;
   await run(['usage'], ctx);
   const lines = out[0].split('\n');
   assert.equal(lines.length, 5);
+  assert.match(out[1], /claude \| Anthropic \| Pro \| weekly reset Friday 06:00 America\/Chicago \| 5-hour window yes/);
   const at = (h, m) => new Date(2026, 10, 28, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   assert.equal(lines[0], `Claude Code   5-hour 92% used, resets ${at(11, 30)} · weekly 40% used, has reset since  (as of 5m ago)  [available in hub]`);
   assert.equal(lines[1], "OpenAI Codex  5-hour 1% used  (as of just now)  [plan plus, hasn't used the hub yet]");
@@ -2615,5 +2618,178 @@ test('CLI: hub agents unattended lists defaults (all on) and updates per-tool sw
   } finally {
     if (oldHubHome === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = oldHubHome;
+  }
+});
+
+test('usage windows seed every workspace cell, preserve overrides, and validate in doctor', async () => {
+  const { usageWindowSettings } = await import('../src/usage-windows.js');
+  const { settings } = usageWindowSettings();
+  assert.deepEqual(settings, {
+    claude: { vendor: 'Anthropic', plan: 'Pro', weeklyReset: { day: 'Friday', time: '06:00', timezone: 'America/Chicago' }, fiveHourWindow: true },
+    codex: { vendor: 'OpenAI', plan: 'ChatGPT Plus', weeklyReset: null, fiveHourWindow: null },
+    antigravity: { vendor: 'Google', plan: 'Google AI Pro', weeklyReset: null, fiveHourWindow: null },
+    grok: { vendor: 'xAI', plan: 'Premium Team (tier options Premium, Super, Ultra)', weeklyReset: null, fiveHourWindow: null },
+    muse: { vendor: 'Meta', plan: 'Muse Code Everyday Usage', weeklyReset: null, fiveHourWindow: null },
+  });
+  const config = { usageWindows: {
+    claude: { plan: 'Local plan', weeklyReset: null, fiveHourWindow: false },
+    codex: { weeklyReset: { day: 'Friday', time: '29:00', timezone: 'America/Chicago' } },
+    muse: { weeklyReset: { day: 'Friday', time: '06:00', timezone: 'Chicago' } },
+  } };
+  const result = usageWindowSettings(config);
+  assert.deepEqual(result.settings.claude, { vendor: 'Anthropic', plan: 'Local plan', weeklyReset: null, fiveHourWindow: false });
+  assert.deepEqual(result.errors, ['Invalid usageWindows.codex.weeklyReset', 'Invalid usageWindows.muse.weeklyReset']);
+  const rows = await readAllUsage({ now: NOW, only: ['claude', 'codex'], config, readers: {
+    claude: async () => ({ status: 'unavailable', windows: [] }),
+    codex: async () => ({ status: 'ok', observedAt: NOW, windows: [{ name: 'weekly', usedPercent: 10 }] }),
+  } });
+  assert.deepEqual(usageJson(rows)[0].usageWindows, result.settings.claude);
+  assert.equal(usageJson(rows)[1].windows[0].resetsAt, null);
+  assert.equal(usageJson(rows)[1].observedAt, NOW.toISOString());
+  const checks = await runDoctor({ config, has: () => false, offPath: () => null });
+  assert.ok(checks.some((check) => check.status === 'fix' && /Invalid usageWindows.codex.weeklyReset/.test(check.detail)));
+  assert.ok(checks.some((check) => check.label === 'claude' && /Local plan.*weekly reset unknown.*window no/.test(check.detail)));
+});
+
+test('display and routing share the TTL boundary and reject invalid observation times', async () => {
+  const { routingUsage, usageBlock } = await import('../src/routing.js');
+  let now = NOW;
+  const row = { status: 'ok', observedAt: NOW, windows: [{ name: 'weekly', usedPercent: 95 }] };
+  const read = () => readAllUsage({ only: ['grok'], clock: () => now, readers: { grok: async () => row } });
+  now = new Date(+NOW + 15 * 60_000 - 1);
+  const [fresh] = await read();
+  assert.equal(fresh.status, 'ok');
+  assert.match(usageBlock('grok', { maxUsedPercent: 80 }, routingUsage([fresh], now)), /weekly is 95%/);
+  now = new Date(+now + 1);
+  const [stale] = await read();
+  assert.equal(stale.status, 'unavailable');
+  assert.deepEqual(stale.windows, []);
+  assert.match(formatUsage([stale], now), /Usage unavailable \(snapshot stale, age 15m\)/);
+  assert.equal(routingUsage([fresh], now).has('grok'), false);
+  for (const invalid of [undefined, 'invalid', null, new Date(+now + 1)]) {
+    row.observedAt = invalid;
+    assert.equal((await read())[0].status, 'unavailable');
+    assert.equal(routingUsage([{ ...row, agent: 'grok' }], now).has('grok'), false);
+  }
+});
+
+test('legacy Claude snapshots use file mtime and capture timestamps take precedence', async () => {
+  const home = tmp('usage-legacy-');
+  const file = path.join(home, 'claude-usage.json');
+  const oldSnapshot = { seven_day: { used_percentage: 90 } };
+  fs.writeFileSync(file, JSON.stringify(oldSnapshot));
+  fs.utimesSync(file, NOW, NOW);
+  assert.equal(+(await READERS.claude({ home })).observedAt, +NOW);
+  const now = new Date(+NOW + 15 * 60_000);
+  const readers = { claude: () => READERS.claude({ home }) };
+  assert.equal((await readAllUsage({ now, readers, only: ['claude'] }))[0].status, 'unavailable');
+  fs.writeFileSync(file, JSON.stringify({ ...oldSnapshot, observedAt: now.toISOString() }));
+  fs.utimesSync(file, NOW, NOW);
+  assert.equal((await readAllUsage({ now, readers, only: ['claude'] }))[0].status, 'ok');
+});
+
+test('Chicago weekly reset follows DST and is strictly after the observation', async () => {
+  const { nextWeeklyReset, usageWindowSettings } = await import('../src/usage-windows.js');
+  const { weeklyReset } = usageWindowSettings().settings.claude;
+  for (const [observation, reset] of [
+    ['2026-12-04T11:58:00Z', '2026-12-04T12:00:00.000Z'],
+    ['2026-07-10T10:58:00Z', '2026-07-10T11:00:00.000Z'],
+    ['2026-03-06T12:00:00Z', '2026-03-13T11:00:00.000Z'],
+  ]) assert.equal(nextWeeklyReset(weeklyReset, new Date(observation)).toISOString(), reset);
+  assert.equal(nextWeeklyReset({ ...weeklyReset, day: 'Sunday', time: '02:30' },
+    new Date('2026-03-08T07:00:00Z')).toISOString(), '2026-03-08T08:30:00.000Z');
+  assert.equal(nextWeeklyReset({ ...weeklyReset, day: 'Sunday', time: '01:30' },
+    new Date('2026-11-01T05:00:00Z')).toISOString(), '2026-11-01T06:30:00.000Z');
+});
+
+test('routing expires windows independently and keeps manual out in effect after expiry', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { routingUsage, usageBlock } = await import('../src/routing.js');
+  const observedAt = new Date('2026-12-04T11:58:00Z');
+  const scheduled = new Date('2026-12-04T12:00:00Z');
+  const explicit = new Date('2026-12-04T12:01:00Z');
+  const short = new Date('2026-12-04T11:59:00Z');
+  const row = { agent: 'claude', status: 'ok', observedAt, windows: [
+    { name: '5-hour', usedPercent: 99, resetsAt: short },
+    { name: 'weekly', usedPercent: 95, resetsAt: explicit },
+  ] };
+  const routing = { maxUsedPercent: 90, reservePercent: { claude: 8 } };
+  assert.match(usageBlock('claude', routing, routingUsage([row], observedAt)), /^5-hour/);
+  assert.match(usageBlock('claude', routing, routingUsage([row], short)), /^weekly/);
+  assert.match(usageBlock('claude', routing, routingUsage([row], scheduled)), /^weekly/);
+  assert.equal(routingUsage([row], explicit).has('claude'), false);
+  row.windows[1].resetsAt = 'invalid reset';
+  assert.match(usageBlock('claude', routing, routingUsage([row], short)), /^weekly/);
+  const usage = routingUsage([row], scheduled);
+  assert.equal(usage.has('claude'), false);
+  const ctx = { usage, routing, out: new Set(['claude']), running: [], order: ['claude'], devRunner: 'claude',
+    maxJobs: 1, folders: { p: '/p' }, loops: new Set(['p']), canRun: () => true, live: () => false };
+  const task = { id: 'P-0001', project: 'p', title: 'Implement feature', phase: 'dev', status: 'todo' };
+  assert.equal(nextJob([task], ctx), null);
+  assert.equal(nextJob([task], { ...ctx, out: new Set() }).agent, 'claude');
+});
+
+test('Grok CLI telemetry uses quota fields and reports fixed failures without raw output', async () => {
+  const sentinel = 'TOKEN_SENTINEL';
+  const acquired = new Date(+NOW + 30_000);
+  const { routingUsage, usageBlock } = await import('../src/routing.js');
+  const quota = { config: { creditUsagePercent: 95, currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: '2026-12-05T00:00:00Z' } }, subscriptionTier: sentinel };
+  for (const [reply, reason] of [
+    [{ code: 0, stdout: JSON.stringify(quota) }, null],
+    [{ code: 0, stdout: JSON.stringify({ tokens: 100, secret: sentinel }) }, /no usage percentage/],
+    [{ code: 0, stdout: sentinel }, /malformed usage response/],
+    [{ code: 1, stderr: `can't show your plan's usage here yet ${sentinel}` }, /Grok account usage unavailable on this CLI route/],
+    [{ code: 1, stdout: `usage limits are managed by your team ${sentinel}` }, /managed by your team/],
+    [{ code: 1, stderr: `not signed in ${sentinel}` }, /not signed in/],
+    [{ code: null, timedOut: true, stdout: sentinel }, /took too long/],
+  ]) {
+    const readers = { grok: async (options) => READERS.grok({ ...options, run: async (command, args) => {
+      assert.equal(command, 'grok');
+      assert.deepEqual(args, ['usage', '--json']);
+      return { stdout: '', stderr: '', ...reply };
+    } }) };
+    const rows = await readAllUsage({ only: ['grok'], clock: () => acquired, readers });
+    assert.doesNotMatch(formatUsage(rows, acquired), new RegExp(sentinel));
+    assert.doesNotMatch(JSON.stringify(usageJson(rows)), new RegExp(sentinel));
+    if (reason) {
+      assert.equal(rows[0].status, 'unavailable');
+      assert.match(rows[0].reason, reason);
+    } else {
+      assert.equal(rows[0].status, 'ok');
+      assert.equal(+rows[0].observedAt, +acquired);
+      assert.match(usageBlock('grok', { maxUsedPercent: 90 }, routingUsage(rows, acquired)), /weekly is 95%/);
+    }
+  }
+});
+
+test('hub status reevaluates telemetry at reset and still shows a manual out', async () => {
+  const previous = process.env.HUB_HOME;
+  const home = tmp('usage-status-');
+  process.env.HUB_HOME = home;
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ routing: { maxUsedPercent: 80 } }));
+  let now = NOW;
+  const resetsAt = new Date(+NOW + 60_000);
+  const output = [];
+  const hub = {
+    status: async () => ({ project: 'p', lastHandoff: null, claimed: [], todo: [], otherProjects: {},
+      agents: [{ name: 'claude', status: 'out', until: null }] }),
+    listNotes: async () => [],
+    getProject: async () => null,
+    openTasks: async () => [],
+  };
+  const ctx = { getHub: () => hub, print: (line) => output.push(line), now: () => now,
+    usageReaders: { claude: async () => ({
+      status: 'ok', observedAt: NOW, windows: [{ name: '5-hour', resetsAt, usedPercent: 95 }],
+    }) } };
+  try {
+    await run(['status', '--agent', 'codex'], ctx);
+    assert.match(output[0], /Usage pauses\n  claude — 5-hour is 95% used/);
+    now = resetsAt;
+    await run(['status', '--agent', 'codex'], ctx);
+    assert.doesNotMatch(output[1], /Usage pauses/);
+    assert.match(output[1], /claude.*OUT/);
+  } finally {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
   }
 });

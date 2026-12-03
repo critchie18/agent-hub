@@ -6,6 +6,7 @@ import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
 import { readConfig } from './config.js';
+import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
@@ -496,7 +497,13 @@ export async function runDoctor({
     return ok(G, 'Git repository', `linked to ${firstLine(remote.out).replace(/^https?:\/\/(www\.)?github\.com\//, 'GitHub: ').replace(/\.git$/, '')}`);
   })());
 
-  return Promise.all(jobs);
+  const checks = await Promise.all(jobs);
+  const { settings, errors } = usageWindowSettings(resolvedConfig);
+  checks.push(...Object.entries(settings).map(([agent, entry]) => ({
+    ...info(USAGE_WINDOWS_LABEL, agent, formatUsageWindows(entry)), usageWindows: entry,
+  })));
+  checks.push(...errors.map((error) => fix(USAGE_WINDOWS_LABEL, 'Local configuration', error, 'Edit usageWindows in the local Hub config.json')));
+  return checks;
 }
 
 /** Plain-text report. */

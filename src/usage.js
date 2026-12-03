@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { which, launch } from './doctor.js';
-import { hubDir } from './config.js';
+import { hubDir, readConfig } from './config.js';
 import { relTime } from './time.js';
+import { nextWeeklyReset, usageWindowSettings } from './usage-windows.js';
 
 /**
  * hub usage: how much of each AI's usage limit is used, read from the AI's own supported
@@ -34,15 +35,16 @@ export const USAGE_AGENTS = [
 ];
 
 const TIMEOUT_MS = 20000;
+export const USAGE_TTL_MS = 15 * 60_000;
 
 /** A clean percentage 0-100, or null. */
 const pct = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : null);
 const date = (v) => {
-  if (v === null || v === undefined || v === '') return null;
-  const d = typeof v === 'number' ? new Date(v) : new Date(String(v));
+  if (!(v instanceof Date) && typeof v !== 'number' && (typeof v !== 'string' || !v.trim())) return null;
+  const d = new Date(v);
   return Number.isNaN(d.getTime()) || d.getTime() <= 0 ? null : d;
 };
-const fromSeconds = (s) => (typeof s === 'number' && s > 0 ? new Date(s * 1000) : null);
+const fromSeconds = (s) => (typeof s === 'number' && s > 0 ? date(s * 1000) : null);
 
 /** "5-hour", "weekly", "60-minute"... from a window length in minutes. */
 export function windowName(mins) {
@@ -53,19 +55,19 @@ export function windowName(mins) {
   return `${mins}-minute`;
 }
 
-const ok = (fields) => ({ status: 'ok', ...fields });
+const ok = (fields) => ({ status: 'ok', observedAt: fields.asOf, ...fields });
 const unavailable = (reason) => ({ status: 'unavailable', windows: [], reason });
 
 /** Claude: what hub's status line saved (claude-usage.json). */
 export function parseClaude(saved) {
-  if (!saved || !saved.at) return unavailable("not known yet: hub saves it from Claude Code's status line the next time you use Claude Code");
+  if (!saved) return unavailable("not known yet: hub saves it from Claude Code's status line the next time you use Claude Code");
   const windows = [];
   for (const [key, name] of [['five_hour', '5-hour'], ['seven_day', 'weekly']]) {
     const w = saved[key];
     if (w && pct(w.used_percentage) !== null) windows.push({ name, usedPercent: pct(w.used_percentage), resetsAt: fromSeconds(w.resets_at) });
   }
   if (!windows.length) return unavailable('Claude Code sent no usage numbers (they come only with a Claude Pro or Max sign-in)');
-  return ok({ windows, asOf: date(saved.at) });
+  return ok({ windows, asOf: date(Object.hasOwn(saved, 'observedAt') ? saved.observedAt : saved.at) });
 }
 
 /** Codex: the result of app-server's account/rateLimits/read. */
@@ -90,7 +92,7 @@ export function parseCodex(result, now = new Date()) {
 /** Antigravity: `agy usage --json`. Quota is reported as remaining; families not in use reset at 1970 and are skipped. */
 export function parseAgy(out, now = new Date()) {
   const groups = out?.command?.data?.groups;
-  if (out?.status && out.status !== 'SUCCESS') return unavailable(`agy said: ${out.status}`);
+  if (out?.status && out.status !== 'SUCCESS') return unavailable('agy reported a usage error');
   if (!Array.isArray(groups)) return unavailable("agy's answer had no quota groups");
   const windows = [];
   for (const g of groups) {
@@ -131,6 +133,11 @@ export function parseMuse(out) {
  * Grok Build: `grok usage --json`. Its JSON isn't documented field by field, so read the usage
  * percentage and period end from the names Grok's billing uses, and say "not available" otherwise.
  */
+function grokPlan(tier) {
+  return typeof tier === 'string' && /^(premium( team)?|super|ultra|supergrok( heavy)?)$/i.test(tier)
+    ? tier : null;
+}
+
 export function parseGrok(out, now = new Date()) {
   const cfg = out?.config || out?.usage || out || {};
   const used = pct(cfg.creditUsagePercent ?? cfg.usagePercent ?? cfg.usedPercent ?? cfg.used_percentage);
@@ -138,7 +145,7 @@ export function parseGrok(out, now = new Date()) {
   const period = cfg.currentPeriod || {};
   const kind = String(period.type || '').toLowerCase();
   const name = kind.includes('weekly') ? 'weekly' : kind.includes('monthly') ? 'monthly' : kind.includes('daily') ? 'daily' : 'limit';
-  return ok({ windows: [{ name, usedPercent: used, resetsAt: date(period.end ?? cfg.resetsAt ?? cfg.resets_at) }], asOf: now, plan: out?.subscription_tier || out?.subscriptionTier || null });
+  return ok({ windows: [{ name, usedPercent: used, resetsAt: date(period.end ?? cfg.resetsAt ?? cfg.resets_at) }], asOf: now, plan: grokPlan(out?.subscription_tier ?? out?.subscriptionTier) });
 }
 
 /**
@@ -275,7 +282,6 @@ const json = (s) => {
  * a tool's own output is never passed on, in case it carries a token or account ID.
  */
 const KNOWN_ERRORS = [
-  [/can't show your plan's usage here yet/i, "Grok reports plan usage only through its background service, not in this setup"],
   [/background service can't report usage/i, "Grok's background service is too old to report usage; update Grok"],
   [/not (signed|logged) in|sign in|log in|login required|unauthori[sz]ed/i, 'not signed in'],
   [/unknown (sub)?command|unexpected argument|unrecognized/i, 'this version has no usage command; update it'],
@@ -295,47 +301,101 @@ function fromCli(name, r, parse) {
   return parse(data);
 }
 
+export function readClaudeSnapshot(home = hubDir()) {
+  const file = path.join(home, 'claude-usage.json');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const saved = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null;
+    if (!Object.hasOwn(saved, 'observedAt') && !Object.hasOwn(saved, 'at')) {
+      saved.observedAt = fs.fstatSync(fd).mtime;
+    }
+    return saved;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readGrokResult(result, observedAt) {
+  const output = result.stdout + result.stderr;
+  if (result.missing || result.timedOut) return fromCli('grok', result, parseGrok);
+  if (/managed by your team/i.test(output)) return unavailable('usage limits are managed by your team');
+  if (/can't show your plan's usage here|needs Grok's background service|background service.*(?:unavailable|not running)|unknown (?:sub)?command|unrecognized/i.test(output)) {
+    return unavailable('Grok account usage unavailable on this CLI route');
+  }
+  if (result.code === 0 && !json(result.stdout)) return unavailable('Grok returned a malformed usage response');
+  return fromCli('grok', result, (data) => parseGrok(data, observedAt));
+}
+
 /** The default ways of reading each AI's usage. Tests swap these out. */
 export const READERS = {
   claude: async ({ home = hubDir() } = {}) => {
     try {
-      return parseClaude(JSON.parse(fs.readFileSync(path.join(home, 'claude-usage.json'), 'utf8')));
+      return parseClaude(readClaudeSnapshot(home));
     } catch {
       return parseClaude(null);
     }
   },
-  codex: async ({ now }) => {
+  codex: async ({ clock }) => {
     const r = await codexRateLimits();
     if (r.missing) return unavailable("codex isn't installed on this computer");
     if (r.error) return unavailable(`codex: ${r.error}`);
-    return parseCodex(r.result, now);
+    return parseCodex(r.result, clock());
   },
-  grok: async ({ now }) => {
-    const r = await runCommandOut('grok', ['usage', '--json']);
-    if (r.code === 0 && /managed by your team/i.test(r.stdout + r.stderr)) return unavailable('usage limits are managed by your team');
-    return fromCli('grok', r, (d) => parseGrok(d, now));
+  grok: async ({ clock = () => new Date(), run = runCommandOut } = {}) => {
+    const r = await run('grok', ['usage', '--json']);
+    return readGrokResult(r, clock());
   },
-  antigravity: async ({ now }) => fromCli('agy', await runCommandOut('agy', ['usage', '--json']), (d) => parseAgy(d, now)),
-  muse: async () => {
+  antigravity: async ({ clock }) => fromCli('agy', await runCommandOut('agy', ['usage', '--json']), (d) => parseAgy(d, clock())),
+  muse: async ({ clock = () => new Date() } = {}) => {
     const r = await runCommandOut('muse', ['usage', '--json']);
-    // muse prints a JSON answer even when it has no numbers
+    const observedAt = clock();
+    // Muse prints a JSON answer even when it has no numbers.
     const data = json(r.stdout);
-    if (data && typeof data === 'object' && 'allowance' in data) return parseMuse(data);
-    return fromCli('muse', r, parseMuse);
+    const usage = data && typeof data === 'object' && 'allowance' in data
+      ? parseMuse(data) : fromCli('muse', r, parseMuse);
+    return usage.status === 'ok' ? { ...usage, observedAt } : usage;
   },
 };
 
+export function normalizeUsage(row, now, settings) {
+  const observedAt = date(Object.hasOwn(row, 'observedAt') ? row.observedAt : row.asOf);
+  const normalized = { ...row, observedAt, asOf: date(row.asOf) };
+  if (row.status !== 'ok') return normalized;
+  const age = now - observedAt;
+  if (!observedAt || age < 0) return { ...normalized, ...unavailable('invalid or missing observation time') };
+  if (age >= USAGE_TTL_MS) {
+    const minutes = Math.floor(age / 60_000);
+    const hours = Math.floor(minutes / 60);
+    const duration = hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
+    return { ...normalized, ...unavailable(`Usage unavailable (snapshot stale, age ${duration})`) };
+  }
+  const windows = row.windows.map((window) => ({
+    ...window,
+    resetsAt: date(window.resetsAt) ?? (/\bweekly$/i.test(window.name)
+      ? nextWeeklyReset(settings?.weeklyReset, observedAt) : null),
+  }));
+  return { ...normalized, windows };
+}
+
 /** Reads every AI's usage at once (or only the names given). */
-export async function readAllUsage({ now = new Date(), only = [], readers = READERS } = {}) {
+export async function readAllUsage({ now, clock = now ? () => now : () => new Date(), only = [], readers = READERS,
+  config = readConfig() } = {}) {
+  const { settings } = usageWindowSettings(config);
   const list = only.length ? USAGE_AGENTS.filter((a) => only.includes(a.agent)) : USAGE_AGENTS;
-  return Promise.all(list.map(async (a) => {
+  const rows = await Promise.all(list.map(async (a) => {
     let u;
     try {
-      u = await readers[a.agent]({ now });
-    } catch (e) {
+      u = await readers[a.agent]({ now: now ?? clock(), clock });
+    } catch {
       u = unavailable("hub couldn't read it");
     }
     return { agent: a.agent, label: a.label, check: a.check, plan: null, asOf: null, reason: null, ...u };
+  }));
+  const checkedAt = clock();
+  return rows.map((row) => ({
+    ...normalizeUsage(row, checkedAt, settings[row.agent]),
+    usageWindows: settings[row.agent],
   }));
 }
 
@@ -365,9 +425,11 @@ export function formatUsage(rows, now = new Date()) {
         const reset = w.resetsAt ? (past ? ', has reset since' : `, resets ${clock(w.resetsAt, now)}`) : '';
         return `${w.name} ${Math.round(w.usedPercent)}% used${reset}`;
       });
-      body = `${ws.join(' · ')}  (as of ${r.asOf ? relTime(r.asOf, now) : 'unknown'})`;
+      const timestamp = r.observedAt ?? r.asOf;
+      body = `${ws.join(' · ')}  (as of ${timestamp ? relTime(timestamp, now) : 'unknown'})`;
     } else {
-      body = `not available: ${r.reason}. Check: ${r.check}`;
+      body = r.reason?.startsWith('Usage unavailable (snapshot stale, age ')
+        ? r.reason : `not available: ${r.reason}. Check: ${r.check}`;
     }
     const extra = [r.plan ? `plan ${r.plan}` : null, r.hub ? hubState(r.hub, now) : null].filter(Boolean).join(', ');
     return `${r.label.padEnd(width)}${body}${extra ? `  [${extra}]` : ''}`;
@@ -376,11 +438,11 @@ export function formatUsage(rows, now = new Date()) {
 
 /** For --json: dates as ISO strings. */
 export function usageJson(rows) {
-  const iso = (d) => (d ? new Date(d).toISOString() : null);
+  const iso = (d) => date(d)?.toISOString() ?? null;
   return rows.map((r) => ({
     agent: r.agent, label: r.label, status: r.status, plan: r.plan || null,
     windows: r.windows.map((w) => ({ name: w.name, usedPercent: w.usedPercent, resetsAt: iso(w.resetsAt) })),
-    asOf: iso(r.asOf), reason: r.reason || null, check: r.status === 'ok' ? null : r.check,
+    asOf: iso(r.asOf), observedAt: iso(r.observedAt), usageWindows: r.usageWindows ?? null, reason: r.reason || null, check: r.status === 'ok' ? null : r.check,
     hub: r.hub ? { status: r.hub.status, until: iso(r.hub.until) } : null,
   }));
 }
