@@ -2156,6 +2156,85 @@ test('signin-guard: status classification requires explicit paid sign-in evidenc
   }
 });
 
+test('signin-guard: real Antigravity and Muse usage unlocks dispatch and passes doctor', async () => {
+  const { checkCliSignIn, runnerGuardBlock } = await import('../src/signin-guard.js');
+  const models = `Fetching available models...
+gemini-4-neon-high	Gemini 4 Neon (High)
+gemini-4-neon-xhigh	Gemini 4 Neon (XHigh)
+gemini-4-neon-medium	Gemini 4 Neon (Medium)
+gemini-4-neon-low	Gemini 4 Neon (Low)
+gemini-4-carbon-medium	Gemini 4 Carbon (Medium)
+gemini-4-carbon-high	Gemini 4 Carbon (High)
+gemini-4-carbon-low	Gemini 4 Carbon (Low)
+gemini-4-hydrogen-high	Gemini 4 Hydrogen (High)
+gemini-4-hydrogen-xhigh	Gemini 4 Hydrogen (XHigh)
+gemini-4-hydrogen-medium	Gemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low	Gemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon	Orchestrator (Neon)
+gemini-pro-orchestrator	Orchestrator (Carbon)
+gemini-pro-orchestrator-argon	Orchestrator (Argon)
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+claude-opus-5-5-high	Claude Opus 5.5 (High)
+claude-sonnet-5-5-low	Claude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium	Claude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high	Claude Sonnet 5.5 (High)`;
+  const agyUsage = `Gemini Models\tWeekly Limit Remaining\t78%\t2026-12-08T22:27:47Z
+Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T01:45:40Z
+Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z
+Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z`;
+  const museUsage = `Tier: Muse Code Everyday Usage
+Window: 3% used, resets in 4h 44m
+Weekly: 26% used, resets in 3d 3h`;
+  const home = tmp('doc-real-usage-');
+  const env = { AGENT_HUB_HOME: home };
+  const runWithUsage = ({ agy = '', muse = '', modelsOut = models, agyCode = 0 } = {}) => {
+    const results = new Map([
+      ['agy models', { code: 0, out: modelsOut }],
+      ['agy usage', { code: agyCode, out: agy }],
+      ['muse usage', { code: 0, out: muse }],
+    ]);
+    return async (program, args) => results.get([program, ...args].join(' ')) ?? { code: 1, out: '' };
+  };
+
+  const run = runWithUsage({ agy: agyUsage, muse: museUsage });
+  const checks = await runDoctor({ run, has: () => true, env, home, cwd: home, project: 'p', config: {} });
+  for (const agent of ['antigravity', 'muse']) {
+    assert.equal((await checkCliSignIn(agent, run)).kind, 'subscription');
+    assert.equal(await runnerGuardBlock(agent, { env, run }), null);
+    const row = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes(`(${agent})`));
+    assert.equal(row.status, 'ok');
+    assert.match(row.detail, /signed in \(subscription\)/);
+  }
+
+  const modelsOnly = runWithUsage({ agy: models });
+  assert.equal((await checkCliSignIn('antigravity', modelsOnly)).kind, 'unknown');
+  assert.match(await runnerGuardBlock('antigravity', { env, run: modelsOnly }), /couldn't confirm subscription/);
+
+  const [weekly, fiveHour, ...placeholderRows] = agyUsage.split('\n');
+  for (const agy of [
+    placeholderRows.join('\n'),
+    weekly.replace('78%', '101%'),
+    fiveHour.replace('2026-12-04', '2026-02-30'),
+    weekly.replace('2026-12-08T22:27:47Z', '1970-01-01T00:00:00Z'),
+  ]) {
+    assert.equal((await checkCliSignIn('antigravity', runWithUsage({ agy }))).kind, 'unknown', agy);
+  }
+  assert.equal((await checkCliSignIn('antigravity', runWithUsage({ agy: agyUsage, agyCode: 1 }))).kind, 'unknown');
+  assert.equal((await checkCliSignIn('antigravity', runWithUsage({
+    agy: agyUsage, modelsOut: 'Error: Please sign in to view available models.',
+  }))).kind, 'signed-out');
+  assert.equal((await checkCliSignIn('antigravity', runWithUsage({
+    agy: agyUsage, modelsOut: 'Using GEMINI_API_KEY from config',
+  }))).kind, 'api-key');
+
+  for (const muse of [museUsage.replace('3%', '101%'), museUsage.replace('26%', '100.1%'),
+    museUsage.replace('Muse Code Everyday Usage', 'unknown'), museUsage.split('\n')[0]]) {
+    assert.equal((await checkCliSignIn('muse', runWithUsage({ muse }))).kind, 'unknown', muse);
+  }
+  assert.equal((await checkCliSignIn('muse', runWithUsage({ muse: museUsage + '\nReason: api_key' }))).kind, 'api-key');
+});
+
 test('doctor: skips auth probes when matching API key env var is set or CI/cloud is detected', async () => {
   const { checkCliSignIn } = await import('../src/signin-guard.js');
   const home = tmp('doc-skip-probes-');
@@ -2163,6 +2242,7 @@ test('doctor: skips auth probes when matching API key env var is set or CI/cloud
     'claude auth status --json',
     'codex login status',
     'agy models',
+    'agy usage',
     'grok models',
     'muse usage',
   ]);
