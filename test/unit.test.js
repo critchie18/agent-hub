@@ -1018,6 +1018,27 @@ test('every AI tool entry links to its official docs', async () => {
   }
 });
 
+test('generated AI reference notes retain model, quota and plan details', async () => {
+  const { AGENT_PROFILES, profileBody } = await import('../src/agent-profiles.js');
+  const profiles = Object.fromEntries(AGENT_PROFILES.map((profile) => [profile.agent, profile]));
+  const codex = profileBody(profiles.codex);
+  assert.match(codex, /GPT-6\.2 Sol and GPT-6\.2 Astra/);
+  assert.match(codex, /codex --model gpt-6\.2-sol`/);
+  assert.match(codex, /codex --model gpt-6\.2-astra`/);
+
+  const grok = profileBody(profiles.grok);
+  assert.match(grok, /Team seat tiers are Premium, Super and Ultra/);
+  assert.doesNotMatch(grok, /Premium Team/);
+  assert.match(profileBody(profiles.grok, { plan: 'Premium Team' }), /Plan: \*\*Premium Team\*\*/);
+
+  const antigravity = profileBody(profiles.antigravity);
+  assert.match(antigravity, /Gemini 4 Neon has a context window of up to 512K tokens/);
+  assert.match(antigravity, /agy --model gemini-4-neon-high`/);
+  assert.match(antigravity, /five-hour and weekly model-group quotas/);
+  assert.match(antigravity, /agy usage --json`/);
+  assert.match(profileBody(profiles.muse), /`\/models`/);
+});
+
 test('Claude Desktop: hub tools added to its own settings (both Windows locations), others kept; skill zip written', async () => {
   const { claudeDesktopConfigFiles, addDesktopServer } = await import('../src/desktop.js');
   const home = tmp('desk-home-');
