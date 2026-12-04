@@ -9,6 +9,8 @@ import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
 import { dispatch, explainQueue } from './dispatch.js';
+import { routingUsage, usageBlock, usesUsage } from './routing.js';
+import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig, readConfig } from './config.js';
@@ -27,7 +29,7 @@ import { RUNNERS, canRun, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed, runnerConfigBlock } from './signin-guard.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
-import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS } from './usage.js';
+import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
 
 export const HELP = `hub - a shared database so several AI agents can take turns on the same work
 
@@ -411,10 +413,14 @@ function withTimeout(promise, ms) {
 
 const usagePath = () => path.join(hubDir(), 'claude-usage.json');
 /** Claude's usage as last seen by the status line, or null if unknown or older than maxAgeMs. */
-export function readUsage(now = new Date(), maxAgeMs = 15 * 60e3) {
+export function readUsage(now = new Date(), maxAgeMs = USAGE_TTL_MS) {
   try {
-    const u = JSON.parse(fs.readFileSync(usagePath(), 'utf8'));
-    if (now - new Date(u.at) > maxAgeMs) return null;
+    const u = readClaudeSnapshot();
+    if (!u) return null;
+    const timestamp = Object.hasOwn(u, 'observedAt') ? u.observedAt : u.at;
+    if (timestamp == null) return null;
+    const age = now - new Date(timestamp);
+    if (!Number.isFinite(age) || age < 0 || age >= maxAgeMs) return null;
     return u;
   } catch {
     return null;
@@ -927,8 +933,22 @@ async function runCommand(argv, ctx, state = {}) {
       const person = !values.agent && !process.env.HUB_AGENT && !ctx.viaMcp;
       const you = await forYou(hub(), project(), now, { person });
       const heartbeat = readHeartbeat(clock());
-      return emit({ ...s, forYou: you.data, heartbeat },
-        [fmtStatus(s, now), formatHeartbeat(heartbeat), ...(you.lines.length ? ['', ...you.lines] : [])].join('\n'));
+      const config = readConfig();
+      const usageBlocks = {};
+      if (process.env.HUB_CLOUD !== '1' && usesUsage(config?.routing)) {
+        const rows = await readAllUsage({ now, clock, config, readers: ctx.usageReaders });
+        const usage = routingUsage(rows, clock(), config);
+        for (const agent of usage.keys()) {
+          const reason = usageBlock(agent, config.routing, usage);
+          if (reason) usageBlocks[agent] = reason;
+        }
+      }
+      const blocked = Object.entries(usageBlocks);
+      return emit({ ...s, forYou: you.data, heartbeat, usageBlocks }, [
+        fmtStatus(s, now), formatHeartbeat(heartbeat),
+        ...(blocked.length ? ['', 'Usage pauses', ...blocked.map(([agent, reason]) => `  ${agent} — ${reason}`)] : []),
+        ...(you.lines.length ? ['', ...you.lines] : []),
+      ].join('\n'));
     }
 
     case 'loop': {
@@ -1486,7 +1506,7 @@ async function runCommand(argv, ctx, state = {}) {
       try {
         if (rl.five_hour || rl.seven_day) {
           fs.mkdirSync(hubDir(), { recursive: true });
-          fs.writeFileSync(usagePath(), JSON.stringify({ at: now.toISOString(), five_hour: rl.five_hour || null, seven_day: rl.seven_day || null }));
+          fs.writeFileSync(usagePath(), JSON.stringify({ at: now.toISOString(), observedAt: now.toISOString(), five_hour: rl.five_hour || null, seven_day: rl.seven_day || null }));
         }
       } catch {
         // not important
@@ -1626,12 +1646,14 @@ async function runCommand(argv, ctx, state = {}) {
       const unknown = only.filter((a) => !known.includes(a));
       if (unknown.length) throw new HubError(`hub usage knows ${known.join(', ')}; not ${unknown.join(', ')}.`);
       const [rows, seen] = await Promise.all([
-        readAllUsage({ now, only, readers: ctx.usageReaders }),
+        readAllUsage({ now, clock, only, readers: ctx.usageReaders }),
         withTimeout(Promise.resolve().then(() => hub().agents()), 12000).catch(() => null),
       ]);
       for (const r of rows) r.hub = seen ? (seen.find((a) => a.name === r.agent) || { name: r.agent, status: 'never' }) : null;
       const note = seen ? '' : '\n(Couldn\'t reach the hub database, so out/back status isn\'t shown.)';
-      return emit(usageJson(rows), formatUsage(rows, now) + note);
+      if (values.json) return emit(usageJson(rows));
+      print(formatUsage(rows, clock()) + note);
+      return print(`\n${USAGE_WINDOWS_LABEL}\n` + rows.map((r) => `  ${r.agent} | ${formatUsageWindows(r.usageWindows)}`).join('\n'));
     }
 
     case 'agents': {

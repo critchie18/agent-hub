@@ -1,3 +1,6 @@
+import { normalizeUsage } from './usage.js';
+import { usageWindowSettings } from './usage-windows.js';
+
 // The vendor is the tool provider, even when the tool can use other vendors' models.
 const vendors = {
   claude: 'anthropic', codex: 'openai', chatgpt: 'openai',
@@ -27,28 +30,31 @@ const percent = (n) => Number.isFinite(n) && n >= 0 && n <= 100;
 export const usesUsage = (routing) => percent(routing?.maxUsedPercent)
   || Object.values(routing?.reservePercent || {}).some((n) => percent(n) && n > 0);
 
-export function routingUsage(rows, now) {
+export function routingUsage(rows, now, config) {
   const usage = new Map();
+  const { settings } = usageWindowSettings(config);
   for (const row of rows) {
-    if (row.status !== 'ok') continue;
-    const windows = row.windows.filter((window) => percent(window.usedPercent)
-      && (!window.resetsAt || new Date(window.resetsAt) > now));
-    const highest = windows.reduce((max, window) => !max || window.usedPercent > max.usedPercent ? window : max, null);
-    if (highest) usage.set(row.agent, highest);
+    const reading = normalizeUsage(row, now, settings[row.agent]);
+    if (reading.status !== 'ok') continue;
+    const windows = reading.windows.filter((window) => percent(window.usedPercent)
+      && (!window.resetsAt || window.resetsAt > now));
+    windows.sort((a, b) => b.usedPercent - a.usedPercent);
+    if (windows.length) usage.set(row.agent, { ...windows[0], windows });
   }
   return usage;
 }
 
 export function usageBlock(agent, routing, usage) {
-  const window = usage?.get(agent);
-  if (!window) return null;
-  const { name, usedPercent } = window;
+  const reading = usage?.get(agent);
+  if (!reading) return null;
   const max = routing?.maxUsedPercent;
   const reserve = routing?.reservePercent?.[agent];
-  if (percent(reserve) && reserve > 0 && usedPercent >= 100 - reserve) {
-    return `${name} is ${usedPercent}% used, preserving a ${reserve}% reserve`;
+  for (const { name, usedPercent } of reading.windows ?? [reading]) {
+    if (percent(reserve) && reserve > 0 && usedPercent >= 100 - reserve) {
+      return `${name} is ${usedPercent}% used, preserving a ${reserve}% reserve`;
+    }
+    if (percent(max) && usedPercent > max) return `${name} is ${usedPercent}% used, above the ${max}% threshold`;
   }
-  if (percent(max) && usedPercent > max) return `${name} is ${usedPercent}% used, above the ${max}% threshold`;
   return null;
 }
 
