@@ -103,6 +103,11 @@ Then run the installer to apply the changes. A tool you add can install with `--
 
 Each AI tool asks you to sign in to its own account the first time you start it (`claude`, `codex`, `grok`, `agy`, `muse`).
 
+- **OpenAI Codex** supports GPT-6.2 Sol and GPT-6.2 Astra. To select one for a session, run `codex --model gpt-6.2-sol` or `codex --model gpt-6.2-astra`. See the [Codex model update runbook](docs/runbooks/AH-0002-codex-model-updates.md).
+- **Grok Build** team seat tiers are Premium, Super and Ultra. The plan observed in this workspace is **Premium Team**. [Team seat tiers](https://docs.x.ai/x-subscription/pricing)
+- **Google Antigravity** offers Gemini 4 Neon with a context window of up to 512K tokens. Run `agy models` for available model IDs. For example, `agy --model gemini-4-neon-high` selects the High variant. [Antigravity models](https://antigravity.google/docs/models)
+- **Meta Muse Code** lets you switch models during a session with `/models`. [Muse Code configuration](https://dev.meta.ai/docs/muse-code/configuration)
+
 **Reviews by other AIs, inside Claude Code:** run `/codex:setup` once, then `/codex:review` to have Codex review your changes (or `/codex:adversarial-review` for a tougher one). `/grok-build:review` has Grok review them (`/grok-build:critique` for a design and risk critique). For a second opinion from Codex or Antigravity, ask: `/second-opinion:second-opinion use Antigravity to review my uncommitted changes`. **Planning with Conductor** (Claude Code or Antigravity): run `/conductor:conductor-setup` once in a project, then `/conductor:conductor-new-track "what you want built"` to write a spec and plan, `/conductor:conductor-implement` to build it step by step, and `/conductor:conductor-review` to check the result against the plan. It keeps its plans in a `conductor/` folder in the project, so any AI can pick them up. **Muse Code reviews** (if you turned on `muse-plugin`): `/muse:check` once, then `/muse:review` or `/muse:critique`; `/muse:delegate` hands Muse a task.
 
 The review plugins use your existing Codex, Grok and Antigravity sign-ins and count toward their usage limits. (Single-author review plugins for Muse, Antigravity and others exist, but are left out on purpose: plugins run with full access to your computer and update automatically, so only the AI companies' own plugins and well-known publishers are included.)
@@ -394,7 +399,7 @@ One line per AI: how much of each usage window is used (5-hour, weekly...), when
 |---|---|
 | Claude Code | hub's Claude Code status line, which saves the 5-hour and weekly numbers Claude Code gives it ([docs](https://code.claude.com/docs/en/statusline)). Known only after you've used Claude Code on this computer; the line shows how old they are. |
 | OpenAI Codex | `codex app-server`, `account/rateLimits/read` ([docs](https://developers.openai.com/codex/app-server)) |
-| Google Antigravity | `agy usage --json`, agy 1.5.22 or later ([docs](https://antigravity.google/docs/cli/commands/usage/)) |
+| Google Antigravity | `agy usage --json`, agy 1.5.22 or later. The CLI reports five-hour and weekly model-group quotas ([docs](https://antigravity.google/docs/cli/commands/usage/)) |
 | Meta Muse Code | `muse usage --json`, Muse Code 1.4.13 or later ([docs](https://dev.meta.ai/docs/muse-code/subscriptions)). Muse sends nothing before your first use in a new window. |
 | Grok Build | Best effort: `grok usage --json`, which Grok's guide documents only for its background-service ("daemon") setup. In the usual setup Grok says to use `/usage` inside grok, so hub shows it as not available and points there, or to grok.com > Settings > Usage ([docs](https://docs.x.ai/grok/faq)). |
 
@@ -477,7 +482,7 @@ hub note edit n-abc12 --status fixed             # changes it; the old version i
 `hub setup-agents` also adds an entry to the knowledge base for each AI tool (Claude Code, Codex, Antigravity, Grok Build, Muse Code): a link to its official docs, how it's installed and signed in, where it reads the hub, how to get a review from it, and its gotchas, so every AI can look the others up (`hub search "AI agent"`). Add your plan and account for each, once, from any computer:
 
 ```bash
-hub kb agents --account you@example.com --plan "claude=Pro" --plan "codex=ChatGPT Plus" --plan "antigravity=Google AI Pro" --plan "grok=SuperGrok" --plan "muse=Free"
+hub kb agents --account you@example.com --plan "claude=Pro" --plan "codex=ChatGPT Plus" --plan "antigravity=Google AI Pro" --plan "grok=Super" --plan "muse=Free"
 ```
 
 They're kept in your hub database only (not in this repository), appear in each tool's entry, and `hub agents` shows them next to who's available.

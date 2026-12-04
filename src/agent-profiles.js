@@ -48,6 +48,9 @@ ${COMMON_TAIL('claude', 'claude mcp add --scope user agent-hub -- node <hub>/bin
 - Installed with npm (\`@openai/codex\`). On Windows, if OpenAI's own installer was used before (in %LOCALAPPDATA%\\Programs\\OpenAI\\Codex), the Agent Hub installer updates that copy the same way and removes a duplicate npm copy.
 - Sign in: \`codex login\`. Check: \`codex login status\`.
 
+## Models
+- GPT-6.2 Sol and GPT-6.2 Astra use the model IDs \`gpt-6.2-sol\` and \`gpt-6.2-astra\`. Select one for a session with \`codex --model gpt-6.2-sol\` or \`codex --model gpt-6.2-astra\`.
+
 ## Where it reads hub things
 - Rules for every folder: \`~/.codex/AGENTS.md\` (Muse Code reads this file too).
 - Skill: \`~/.codex/skills/agent-hub/SKILL.md\`.
@@ -69,6 +72,10 @@ ${COMMON_TAIL('codex', 'codex mcp add agent-hub -- node <hub>/bin/hub.js mcp --a
 - Google's script: antigravity.google/cli/install.ps1 (Windows) or install.sh (Linux). It updates itself in the background; the installer leaves an existing copy in place.
 - Sign in: run \`agy\` and follow the prompt (or set GEMINI_API_KEY). Check: \`agy models\` asks you to sign in if you aren't.
 
+## Models and usage
+- Gemini 4 Neon has a context window of up to 512K tokens. List model IDs with \`agy models\`. For example, \`agy --model gemini-4-neon-high\` selects the High variant. See <https://antigravity.google/docs/models>.
+- Antigravity reports five-hour and weekly model-group quotas. Use \`/usage\` inside the CLI or \`agy usage --json\` from the shell. See <https://antigravity.google/docs/cli/commands/usage/>.
+
 ## Where it reads hub things
 - Rules for every folder: \`~/.gemini/AGENTS.md\`.
 - Skill: \`~/.gemini/skills/agent-hub/SKILL.md\`.
@@ -89,6 +96,9 @@ ${COMMON_TAIL('antigravity', 'agy mcp add agent-hub -- node <hub>/bin/hub.js mcp
 - xAI's script: x.ai/cli/install.ps1 (Windows) or install.sh (Linux); installs to ~/.grok/bin.
 - Sign in: \`grok login\` (or set XAI_API_KEY). Check: \`grok models\` says it isn't authenticated if you aren't.
 
+## Subscription tiers
+- Team seat tiers are Premium, Super and Ultra. See <https://docs.x.ai/x-subscription/pricing>.
+
 ## Where it reads hub things
 - Rules for every folder: \`~/.grok/AGENTS.md\`.
 - Skill: reads Claude Code's \`~/.claude/skills\` (so the agent-hub skill is there).
@@ -108,6 +118,9 @@ ${COMMON_TAIL('grok', 'grok mcp add agent-hub -- node <hub>/bin/hub.js mcp --age
 ## Install, update, sign in
 - Meta's script: dev.meta.ai/install.ps1 (Windows, installs muse.cmd under %LOCALAPPDATA%\\Programs\\muse) or install.sh (Linux, ~/.local/bin).
 - Sign in: \`muse login\` (or set META_API_KEY). Check: \`muse usage\` says not logged in if you aren't.
+
+## Models
+- Use \`/models\` inside a Muse Code session to choose a model. See <https://dev.meta.ai/docs/muse-code/configuration>.
 
 ## Where it reads hub things
 - Rules: reads Codex's \`~/.codex/AGENTS.md\` and Claude's files (so the hub rules there apply).
