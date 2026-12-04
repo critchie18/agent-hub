@@ -426,6 +426,10 @@ The rules also ask every AI to start commit messages with the task ID and end th
 
 ## Tasks and the shared knowledge base
 
+**Planning rule.** Reject feature ideas outside Agent Hub's scope. Agent Hub dispatches jobs, enforces review gates, and routes work based on which AI has usage left. Firestore holds the hub's work records (tasks, phases, reviews, and handoffs) and its shared knowledge base (decisions, gotchas, findings, and questions available through `hub note` and `hub memory`).
+
+Chat front ends, messaging channels, and personal-assistant memory that remembers chats and preferences over time, as in Hermes or OpenClaw, are outside that scope.
+
 **Tasks** get readable IDs like `AH-0042` (a short code for the project, then a number) and move through phases:
 
 `planning → spec → design → dev → review → runbook → deploy → done` (or `cancelled`)
