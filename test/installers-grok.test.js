@@ -4,12 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const tools = JSON.parse(fs.readFileSync(path.join(repo, 'tools.json'), 'utf8')).tools;
 const windows = process.platform === 'win32';
 const platform = windows ? 'windows' : 'linux';
+const grokTool = tools.find(tool => tool.name === 'grok');
 const url = `https://x.ai/cli/unified/install.${windows ? 'ps1' : 'sh'}`;
 const powerShell = windows && path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
@@ -59,6 +60,7 @@ exit 0
 const psHarness = `
 $ErrorActionPreference = 'Stop'
 $env:Path = $env:FIXTURE_PATH
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
 $global:LASTEXITCODE = 0
 function Invoke-WebRequest {
     [CmdletBinding()]
@@ -121,9 +123,9 @@ function createFixture(root, nativeBinary) {
   fs.writeFileSync(auth, 'fixture credential');
   fs.writeFileSync(calls, '');
   fs.writeFileSync(vendor, windows ? psVendor : bashVendor);
-  const setCatalog = (script = url) => fs.writeFileSync(catalog, JSON.stringify({
+  const setCatalog = (script = grokTool[platform].script) => fs.writeFileSync(catalog, JSON.stringify({
     tools: [
-      { ...tools.find(tool => tool.name === 'grok'), [platform]: { script } },
+      { ...grokTool, [platform]: { ...grokTool[platform], script } },
       { name: 'later', [platform]: windows ? { winget: 'Fixture.Later' } : { script: 'https://fixture.invalid/later' } },
     ],
   }));
@@ -168,15 +170,17 @@ esac
       fs.symlinkSync(channel ? 'agent-host' : `../downloads/${name}`, launcher);
     }
   };
-  const run = ({ args = [], install = '', signin = '', skipLogin = '1', update = '2.0.14', failure = false } = {}) => {
+  const run = async ({ args = [], install = '', signin = '', skipLogin = '1', update = '2.0.14', failure = false } = {}) => {
     fs.writeFileSync(calls, '');
     const env = {
       ...(windows ? {
         SystemRoot: process.env.SystemRoot, WINDIR: process.env.SystemRoot,
         SystemDrive: process.env.SystemDrive, ComSpec: process.env.ComSpec, PATHEXT: '.EXE',
+        ProgramFiles: process.env.ProgramFiles, ProgramData: process.env.ProgramData,
         APPDATA: root, LOCALAPPDATA: root,
       } : {}),
-      HOME: root, USERPROFILE: root, TEMP: root, TMP: root, PATH: commands, GROK_HOME: home,
+      HOME: root, USERPROFILE: root, TEMP: root, TMP: root,
+      PATH: windows ? process.env.Path : commands, GROK_HOME: home,
       AGENT_HUB_HOME: path.join(root, 'hub'), AGENT_HUB_DIR: root, AGENT_HUB_CATALOG: catalog,
       AGENT_HUB_ALLOW_ROOT: '1', AGENT_HUB_STRICT: '1', AGENT_HUB_SKIP_LOGIN: skipLogin, AGENT_HUB_PROCESS_ONLY: '1',
       FIXTURE_PATH: commands, FIXTURE_BINARY: binary, FIXTURE_CALLS: calls, FIXTURE_VENDOR: vendor,
@@ -185,13 +189,19 @@ esac
     };
     const harness = path.join(root, 'harness.ps1');
     if (windows) fs.writeFileSync(harness, psHarness);
-    const result = windows
-      ? spawnSync(powerShell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', harness, ...args],
-        { cwd: root, env, encoding: 'utf8', timeout: 15000 })
-      : spawnSync('/bin/bash', [path.join(repo, 'install.sh'), ...args], { cwd: root, env, encoding: 'utf8', timeout: 45000 });
-    const output = (result.stdout ?? '') + (result.stderr ?? '');
-    assert.ok(!result.error, `${result.error}\n${output}`);
-    assert.equal(result.status, failure ? 1 : 0, output);
+    const executable = windows ? powerShell : '/bin/bash';
+    const invocationArgs = windows
+      ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', harness, ...args]
+      : [path.join(repo, 'install.sh'), ...args];
+    const { error, stdout, stderr } = await new Promise(resolve => {
+      const child = execFile(executable, invocationArgs, {
+        cwd: root, env, encoding: 'utf8', timeout: windows ? 90000 : 45000, windowsHide: true,
+      }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+      child.stdin.end();
+    });
+    const output = stdout + stderr;
+    assert.ok(!error || (Number.isInteger(error.code) && !error.killed), `${error}\n${output}`);
+    assert.equal(error?.code ?? 0, failure ? 1 : 0, output);
     assert.match(output, /later\s+OK/);
     const invocation = fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/);
     assert.ok(invocation.includes('later tool'), output);
@@ -206,7 +216,10 @@ esac
   return { seed, run, shadow, setCatalog, version, config };
 }
 
-test('Grok installer dispatch', { skip: !windows && process.platform !== 'linux' }, async t => {
+test('Grok installer dispatch', {
+  skip: !windows && process.platform !== 'linux',
+  concurrency: windows ? 3 : 1,
+}, async t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'hub Grok '));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const nativeBinary = path.join(temp, 'fixture.exe');
@@ -219,14 +232,15 @@ test('Grok installer dispatch', { skip: !windows && process.platform !== 'linux'
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
   }
-  async function fixture(name, fn) {
-    await t.test(name, () => fn(createFixture(fs.mkdtempSync(path.join(temp, 'case-')), nativeBinary)));
+  const fixtures = [];
+  function fixture(name, fn) {
+    fixtures.push(t.test(name, () => fn(createFixture(fs.mkdtempSync(path.join(temp, 'case-')), nativeBinary))));
   }
 
   for (const legacy of [false, true]) {
-    await fixture(legacy ? 'migrates legacy 1.x' : 'installs a fresh copy', f => {
+    fixture(legacy ? 'migrates legacy 1.x' : 'installs a fresh copy', async f => {
       if (legacy) f.seed();
-      const { output, invocation } = f.run({ skipLogin: '0', signin: 'out' });
+      const { output, invocation } = await f.run({ skipLogin: '0', signin: 'out' });
       assert.match(output, /grok\s+OK\s+2\.0\.13/);
       assert.match(output, /installed but signed out/i);
       assert.ok(invocation.includes(url));
@@ -235,11 +249,11 @@ test('Grok installer dispatch', { skip: !windows && process.platform !== 'linux'
     });
   }
   for (const channel of ['unified', 'unified-alpha', 'unified-stable']) {
-    await fixture(`updates ${channel} in place on repeat runs`, f => {
+    fixture(`updates ${channel} in place on repeat runs`, async f => {
       f.seed(channel, '1.2.3');
       const config = fs.readFileSync(f.config, 'utf8');
       for (const update of ['2.0.14', '2.0.15']) {
-        const { output, invocation } = f.run({ update });
+        const { output, invocation } = await f.run({ update });
         assert.ok(invocation.includes('update'));
         assert.ok(!invocation.includes(url));
         assert.ok(!invocation.includes('models'));
@@ -249,51 +263,52 @@ test('Grok installer dispatch', { skip: !windows && process.platform !== 'linux'
       }
     });
   }
-  await fixture('reports an inconclusive sign-in check', f => {
+  fixture('reports an inconclusive sign-in check', async f => {
     f.seed('unified');
-    assert.match(f.run({ skipLogin: '0', signin: 'unknown' }).output, /sign-in could not be checked/);
+    assert.match((await f.run({ skipLogin: '0', signin: 'unknown' })).output, /sign-in could not be checked/);
   });
-  await fixture('leaves Grok alone for explicit and saved opt-outs', f => {
+  fixture('leaves Grok alone for explicit and saved opt-outs', async f => {
     f.seed();
     for (const args of [['--no-grok'], []]) {
-      const { output, invocation } = f.run({ args });
+      const { output, invocation } = await f.run({ args });
       assert.match(output, /grok\s+skipped\s+left out/);
       assert.ok(!invocation.includes(url) && !invocation.includes('update') && !invocation.includes('--version'));
       assert.equal(fs.readFileSync(f.version, 'utf8'), '1.0.104');
     }
   });
   for (const install of ['fail', 'noop', 'shadow']) {
-    await fixture(`reports a vendor ${install} failure and continues`, f => {
-      const { output, invocation } = f.run({ install, failure: true });
+    fixture(`reports a vendor ${install} failure and continues`, async f => {
+      const { output, invocation } = await f.run({ install, failure: true });
       assert.match(output, /FAILED: grok/);
       if (install === 'shadow') assert.match(output, /shadows/);
       assert.ok(invocation.includes(url));
     });
   }
-  await fixture('rejects a stale catalog', f => {
+  fixture('rejects a stale catalog', async f => {
     f.seed('unified');
     f.setCatalog(url.replace('/unified', ''));
-    const { output, invocation } = f.run({ failure: true });
+    const { output, invocation } = await f.run({ failure: true });
     assert.match(output, /tool list gives/);
     assert.ok(!invocation.includes('update'));
   });
-  await fixture('rejects conflicting channel markers', f => {
+  fixture('rejects conflicting channel markers', async f => {
     f.seed('unified');
     fs.writeFileSync(f.config, '[cli]\nchannel = "stable"\n');
-    const { invocation } = f.run({ failure: true });
+    const { invocation } = await f.run({ failure: true });
     assert.ok(!invocation.includes(url) && !invocation.includes('update'));
   });
-  await fixture('reports an updater version regression', f => {
+  fixture('reports an updater version regression', async f => {
     f.seed('unified');
-    const { output, invocation } = f.run({ failure: true, update: '2.0.12' });
+    const { output, invocation } = await f.run({ failure: true, update: '2.0.12' });
     assert.match(output, /2\.0\.13.*2\.0\.12/);
     assert.ok(invocation.includes('update') && !invocation.includes(url));
   });
-  await fixture('rejects a shadowing command before update', f => {
+  fixture('rejects a shadowing command before update', async f => {
     f.seed('unified');
     f.shadow();
-    const { output, invocation } = f.run({ failure: true });
+    const { output, invocation } = await f.run({ failure: true });
     assert.match(output, /shadows/);
     assert.ok(!invocation.includes('update') && !invocation.includes('--version'));
   });
+  await Promise.all(fixtures);
 });
