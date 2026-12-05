@@ -4,7 +4,7 @@ name: Installers
 # Also runs weekly, because the AI tools' own installers change often.
 on:
   push:
-    paths: ['install.sh', 'install.ps1', '.github/workflows/installers.yml']
+    paths: ['install.sh', 'install.ps1', 'tools.json', 'test/installers-grok.test.js', '.github/workflows/installers.yml']
   schedule:
     - cron: '17 6 * * 1'
   workflow_dispatch:
@@ -17,7 +17,23 @@ env:
   AGENT_HUB_STRICT: '1'       # fail the check if any tool failed
 
 jobs:
+  grok-fixtures:
+    name: Grok installer fixtures on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test test/installers-grok.test.js
+
   windows:
+    env:
+      AGENT_HUB_SKIP: grok # The unified vendor installer is covered by isolated fixtures.
+      HUB_CODEX_NETWORK: '1' # These jobs verify the Codex network opt-in.
     name: install.ps1 on Windows
     runs-on: windows-latest
     timeout-minutes: 60
@@ -41,7 +57,7 @@ jobs:
         run: |
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $missing = @()
-          foreach ($c in 'git','node','npm','jq','gh','uv','python','gcloud','curl','rg','fd','pwsh','cf','cloudflare','claude','codex','grok','agy','muse','hub') {
+          foreach ($c in 'git','node','npm','jq','gh','uv','python','gcloud','curl','rg','fd','pwsh','cf','cloudflare','claude','codex','agy','muse','hub') {
             $p = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($p) { Write-Host ("{0,-8} {1}" -f $c, $p.Source) } else { Write-Host "$c MISSING" -ForegroundColor Red; $missing += $c }
           }
@@ -68,18 +84,18 @@ jobs:
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $ErrorActionPreference = 'Continue'
           $bad = @()
-          $lists = @{ 'claude' = @('mcp','get','agent-hub'); 'agy' = @('mcp','list'); 'grok' = @('mcp','list'); 'muse' = @('mcp','list','--user') }
+          $lists = @{ 'claude' = @('mcp','get','agent-hub'); 'agy' = @('mcp','list'); 'muse' = @('mcp','list','--user') }
           # Codex's npm launcher refuses "codex mcp list" without a terminal here, so read its settings file.
           $cx = Get-Content (Join-Path $HOME '.codex\config.toml') -Raw
           Write-Host "--- codex"; Write-Host $cx
           if ($cx -notmatch '\[mcp_servers\.agent-hub\]') { $bad += 'codex' }
-          foreach ($c in 'claude','agy','grok','muse') {
+          foreach ($c in 'claude','agy','muse') {
             $out = (& $c @($lists[$c]) 2>&1 | Out-String)
             Write-Host "--- $c"; Write-Host $out
             if ($out -notmatch 'agent-hub') { $bad += $c }
           }
           $claude = (claude mcp get agent-hub 2>&1 | Out-String)
-          if ($claude -notmatch 'Connected') { $bad += 'claude (not connected)' }
+          if ($claude -notmatch 'Args: .*hub\.js mcp --agent claude') { $bad += 'claude (incorrect server command)' }
           foreach ($f in '.claude\skills\agent-hub\SKILL.md','.codex\skills\agent-hub\SKILL.md','.gemini\skills\agent-hub\SKILL.md') { if (-not (Test-Path (Join-Path $HOME $f))) { $bad += "skill $f" } }
           # Claude Desktop keeps its own settings (and a private copy under Packages when installed with winget)
           $desk = @(Get-ChildItem "$env:LOCALAPPDATA\Packages" -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache\Roaming\Claude\claude_desktop_config.json' }) + @("$env:APPDATA\Claude\claude_desktop_config.json")
@@ -107,15 +123,16 @@ jobs:
           Write-Host 'plugin   muse@meta-muse-code'
           exit 0
 
-      - name: hub doctor spots every app as not signed in (nothing is signed in here)
+      - name: hub doctor skips AI sign-in probes in CI
         shell: powershell
         run: |
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
           $doc = hub.cmd doctor | Out-String
           Write-Host $doc
-          foreach ($app in 'Claude Code','OpenAI Codex','Grok Build','Google Antigravity','Meta Muse Code','Cloudflare (cf)') {
-            if ($doc -notmatch ([regex]::Escape($app) + '[^\r\n]*: not signed in')) { throw "doctor didn't report '$app' as not signed in" }
+          foreach ($app in 'Claude Code','OpenAI Codex','Google Antigravity','Meta Muse Code') {
+            if ($doc -notmatch ([regex]::Escape($app) + '[^\r\n]*: sign-in check skipped in CI or cloud')) { throw "doctor didn't skip the '$app' sign-in probe" }
           }
+          if ($doc -notmatch 'Cloudflare \(cf\): not signed in') { throw 'doctor: Cloudflare sign-in check wrong' }
           if ($doc -notmatch 'Hub rules in every folder: 4 of 4') { throw 'doctor: rules check wrong' }
           if ($doc -notmatch 'Codex internet access: on') { throw 'doctor: Codex check wrong' }
           $log = Get-ChildItem "$HOME\.agent-hub\logs" -Filter 'install-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -363,6 +380,9 @@ jobs:
           exit 0
 
   linux-user:
+    env:
+      AGENT_HUB_SKIP: grok # The unified vendor installer is covered by isolated fixtures.
+      HUB_CODEX_NETWORK: '1' # These jobs verify the Codex network opt-in.
     name: install.sh on Ubuntu (normal user with sudo)
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -379,25 +399,26 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
       - name: Every AI tool has the hub tools (MCP server) and the agent-hub skill
         shell: bash
         run: |
-          bash -ic 'bad=""; for c in "claude mcp get agent-hub" "codex mcp list" "agy mcp list" "grok mcp list" "muse mcp list --user"; do echo "--- $c"; out="$($c 2>&1)"; echo "$out"; echo "$out" | grep -q agent-hub || bad="$bad ${c%% *}"; done; claude mcp get agent-hub 2>&1 | grep -q Connected || bad="$bad claude-not-connected"; for f in .claude/skills/agent-hub/SKILL.md .codex/skills/agent-hub/SKILL.md .gemini/skills/agent-hub/SKILL.md; do [ -f ~/$f ] || bad="$bad skill:$f"; done; [ -z "$bad" ] || { echo "hub tools missing in:$bad"; exit 1; }'
+          bash -ic 'bad=""; for c in "claude mcp get agent-hub" "codex mcp list" "agy mcp list" "muse mcp list --user"; do echo "--- $c"; out="$($c 2>&1)"; echo "$out"; echo "$out" | grep -q agent-hub || bad="$bad ${c%% *}"; done; claude mcp get agent-hub 2>&1 | grep -Eq "Args: .*hub\.js mcp --agent claude" || bad="$bad claude-server-command"; for f in .claude/skills/agent-hub/SKILL.md .codex/skills/agent-hub/SKILL.md .gemini/skills/agent-hub/SKILL.md; do [ -f ~/$f ] || bad="$bad skill:$f"; done; [ -z "$bad" ] || { echo "hub tools missing in:$bad"; exit 1; }'
       - name: The optional Muse Code plugin installs when turned on (--with-muse-plugin)
         shell: bash
         env:
           AGENT_HUB_DIR: ${{ github.workspace }}
         run: |
           bash -ic 'set -e; AGENT_HUB_SKIP=system,build-tools,ripgrep,fd,gh,gcloud,node,uv,cf,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,hub,agent-setup,signin,github-signin AGENT_HUB_SKIP_LOGIN=1 AGENT_HUB_STRICT=1 bash install.sh --with-muse-plugin; claude plugin list --json | jq -e "any(.[]; .id == \"muse@meta-muse-code\")" >/dev/null; echo "plugin   muse@meta-muse-code"'
-      - name: hub doctor spots every app as not signed in (nothing is signed in here)
+      - name: hub doctor skips AI sign-in probes in CI
         shell: bash
         run: |
           bash -ic 'hub doctor' > doctor.txt 2>&1 || true
           cat doctor.txt
-          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code" "Cloudflare \(cf\)"; do
-            grep -E "$app[^:]*: not signed in" doctor.txt >/dev/null || { echo "doctor didn't report '$app' as not signed in"; exit 1; }
+          for app in "Claude Code" "OpenAI Codex" "Google Antigravity" "Meta Muse Code"; do
+            grep -Eq "$app[^:]*: sign-in check skipped in CI or cloud" doctor.txt || { echo "doctor didn't skip the '$app' sign-in probe"; exit 1; }
           done
+          grep -Fq 'Cloudflare (cf): not signed in' doctor.txt
           grep -q "Hub rules in every folder: 4 of 4" doctor.txt
           grep -q "Codex internet access: on" doctor.txt
           log=$(ls -1t ~/.agent-hub/logs/install-*.log | head -1)
@@ -406,6 +427,9 @@ jobs:
           echo "log      $log ($(wc -c <"$log") bytes)"
 
   linux-fresh:
+    env:
+      AGENT_HUB_SKIP: grok # The unified vendor installer is covered by isolated fixtures.
+      HUB_CODEX_NETWORK: '1' # These jobs verify the Codex network opt-in.
     name: install.sh on fresh ${{ matrix.image }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -435,15 +459,16 @@ jobs:
       - name: A new terminal finds every command
         shell: bash
         run: |
-          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex grok agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
-      - name: hub doctor spots every app as not signed in (nothing is signed in here)
+          bash -ic 'set -e; for c in git curl jq python3 gcc make rg fd gh gcloud node npm uv cf cloudflare claude codex agy muse hub; do printf "%-8s %s\n" "$c" "$(command -v $c || echo MISSING)"; command -v $c >/dev/null; done; hub help | head -1; for id in codex@openai-codex grok-build@xai-grok-build second-opinion@trailofbits conductor@conductor; do claude plugin list --json | jq -e --arg id "$id" "any(.[]; .id == \$id)" >/dev/null || { echo "plugin $id MISSING"; exit 1; }; echo "plugin   $id"; done; agy plugins --help; agy plugins list | tee /dev/stderr | grep -qi conductor; for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/AGENTS.md .grok/AGENTS.md; do grep -q agent-hub:start ~/$f || { echo "rules missing in $f"; exit 1; }; echo "rules    $f"; done; grep -q "network_access = true" ~/.codex/config.toml && echo "codex    network_access = true"'
+      - name: hub doctor skips AI sign-in probes in CI
         shell: bash
         run: |
           bash -ic 'hub doctor' > doctor.txt 2>&1 || true
           cat doctor.txt
-          for app in "Claude Code" "OpenAI Codex" "Grok Build" "Google Antigravity" "Meta Muse Code" "Cloudflare \(cf\)"; do
-            grep -E "$app[^:]*: not signed in" doctor.txt >/dev/null || { echo "doctor didn't report '$app' as not signed in"; exit 1; }
+          for app in "Claude Code" "OpenAI Codex" "Google Antigravity" "Meta Muse Code"; do
+            grep -Eq "$app[^:]*: sign-in check skipped in CI or cloud" doctor.txt || { echo "doctor didn't skip the '$app' sign-in probe"; exit 1; }
           done
+          grep -Fq 'Cloudflare (cf): not signed in' doctor.txt
           grep -q "Hub rules in every folder: 4 of 4" doctor.txt
           grep -q "Codex internet access: on" doctor.txt
           log=$(ls -1t ~/.agent-hub/logs/install-*.log | head -1)

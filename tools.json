@@ -45,7 +45,7 @@
     { "name": "codex", "description": "OpenAI Codex", "default": true,
       "windows": { "builtin": true }, "linux": { "builtin": true }, "command": "codex" },
     { "name": "grok", "description": "Grok Build (xAI)", "default": true,
-      "windows": { "script": "https://x.ai/cli/install.ps1" }, "linux": { "script": "https://x.ai/cli/install.sh" }, "command": "grok" },
+      "windows": { "script": "https://x.ai/cli/unified/install.ps1" }, "linux": { "script": "https://x.ai/cli/unified/install.sh" }, "command": "grok" },
     { "name": "antigravity", "aliases": ["agy", "gemini"], "description": "Google Antigravity CLI", "default": true,
       "windows": { "script": "https://antigravity.google/cli/install.ps1" }, "linux": { "script": "https://antigravity.google/cli/install.sh" }, "command": "agy" },
     { "name": "muse", "description": "Meta Muse Code", "default": true,
