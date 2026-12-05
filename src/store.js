@@ -14,6 +14,8 @@ export const COLLECTIONS = {
   meta: 'meta',
 };
 
+export const TASK_KINDS = ['triage'];
+
 /** A task's life cycle. Tasks can skip phases and go back; every move is logged. */
 export const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
 /** The role an AI plays while working on a task in each phase (can be overridden with --role). */
@@ -48,6 +50,7 @@ export function preferredReviewer({ work, author }, reviewers, out) {
  * Going back, cancelling, or moving dev -> review never needs a review first.
  */
 export function gateFor(task, to) {
+  if (task.kind === 'triage' && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
   const from = phaseOf(task);
   if (CLOSED_PHASES.includes(from) || to === 'cancelled' || to === from) return null;
   if (PHASES.indexOf(to) < PHASES.indexOf(from)) return null;
@@ -95,6 +98,12 @@ export function projectKey(project) {
 export function phaseOf(task) {
   if (task.phase) return task.phase;
   return task.status === 'done' ? 'done' : 'dev'; // tasks from before phases existed
+}
+
+function checkPriority(priority) {
+  priority = typeof priority === 'number' || (typeof priority === 'string' && priority.trim()) ? Number(priority) : NaN;
+  if (![0, 1, 2, 3].includes(priority)) throw new HubError('Priority must be 0 (critical), 1 (high), 2 (normal) or 3 (low).');
+  return priority;
 }
 
 function checkPhase(phase) {
@@ -331,13 +340,13 @@ export class Hub {
 
   // ---------- tasks ----------
 
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null }) {
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null, kind = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
-    priority = typeof priority === 'number' || (typeof priority === 'string' && priority.trim()) ? Number(priority) : NaN;
-    if (![0, 1, 2, 3].includes(priority)) throw new HubError('Priority must be 0 (critical), 1 (high), 2 (normal) or 3 (low).');
+    priority = checkPriority(priority);
     project = normalizeName(project, 'project');
     phase = checkPhase(phase || 'planning');
+    if (kind !== null && !TASK_KINDS.includes(kind)) throw new HubError(`Unknown task kind "${kind}". Choose: ${TASK_KINDS.join(', ')}.`);
     const now = this.now();
     const by = agent ? normalizeName(agent, 'agent name') : 'user';
     const data = {
@@ -356,6 +365,7 @@ export class Hub {
       workedBy: {},
       links: {},
       assignee: assignee ? normalizeName(assignee, 'agent name') : null,
+      ...(kind ? { kind } : {}),
       ...(askedBy ? { askedBy: String(askedBy) } : {}),
     };
     const projectRef = this.col('projects').doc(project);
@@ -611,6 +621,36 @@ export class Hub {
     project = normalizeName(project, 'project');
     await this.col('projects').doc(project).set({ name: project, loop: Boolean(on), updatedAt: this.now() }, { merge: true });
     return Boolean(on);
+  }
+
+  /** Change triage priority, including on tasks still waiting for approval. */
+  async setPriority({ taskId, priority, agent = 'user', role = null, note = '' }) {
+    priority = checkPriority(priority);
+    agent = normalizeName(agent, 'agent name');
+    note = String(note || '').trim();
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      const phase = phaseOf(task);
+      if (CLOSED_PHASES.includes(phase)) throw new HubError(`Task ${task.id} is already ${phase}.`);
+      const previous = task.priority ?? 2;
+      if (priority === previous) return { ...task, priority, changed: false };
+
+      const project = await tx.get(this.col('projects').doc(task.project));
+      const update = { priority, updatedAt: this.now() };
+      if (project.data()?.github?.repo) {
+        update.githubDirty = true;
+        update.priorityLabelPending = true;
+      }
+      tx.update(ref, update);
+      this.logEvent(ref, {
+        agent, role: role || task.claimedRole || PHASE_ROLES[phase] || null, action: 'priority',
+        note: `P${previous} -> P${priority}${note ? `: ${note}` : ''}`,
+      }, tx);
+      return { ...task, ...update, changed: true };
+    });
   }
 
   async addTaskNote({ taskId, agent, role = null, note }) {

@@ -49,14 +49,16 @@ Start and stop (what agents run):
 
 Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done, or cancelled;
        tasks can skip phases or go back, and every change is logged with who and in what role):
-  hub task new "title" [--details "..."] [--priority 0|1|2|3] [--phase planning]   (also: hub add)
-  hub ask <ai> "job" [--details "..."]         send a job to another AI (e.g. hub ask muse "create a web page"):
+  hub task new "title" [--details "..."] [--priority 0|1|2|3] [--phase planning] [--kind triage]   (also: hub add)
+  hub ask <ai> "job" [--details "..."] [--kind triage]   send a job to another AI (e.g. hub ask muse "create a web page"):
                                                it starts now in the background if that AI is on this computer
                                                (--no-run: just leave it for that AI); otherwise it gets the
                                                job first the next time it starts
+  Use --kind triage for triage-only work to close without review when there are no PR, spec, runbook, or deploy links.
   hub task board [--all]                       tasks by phase
   hub task show <id>                           details, links and full history
   hub task approve <id> [deploy] [--note "..."] approve a GitHub task, or approve deploying a task (person only)
+  hub task priority <id> 0|1|2|3 [--agent <name>] [--role <role>] [--note "..."]
   hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
   hub task note <id> "what happened" --agent <name> [--role <role>]
   hub task link <id> <kind> <url-or-path>      e.g. spec, pr, runbook, deploy
@@ -179,6 +181,7 @@ const OPTIONS = {
   version: { type: 'boolean', short: 'v' },
   details: { type: 'string', short: 'd' },
   priority: { type: 'string' },
+  kind: { type: 'string' },
   summary: { type: 'string', short: 's' },
   next: { type: 'string', short: 'n' },
   task: { type: 'string', short: 't' },
@@ -874,7 +877,7 @@ async function runCommand(argv, ctx, state = {}) {
         try {
           const p = await hub().getProject(project());
           if (p?.github?.repo) {
-            const sm = await syncProject(hub(), gh(), project());
+            const sm = await syncProject(hub(), gh(), project(), { autoApprove: readConfig()?.github?.trustedAssociations });
             const bits = [sm.imported.length && `${sm.imported.length} new issue(s) added as tasks`, sm.closed.length && `closed on GitHub: ${sm.closed.join(', ')}`,
               sm.reopened.length && `reopened on GitHub: ${sm.reopened.join(', ')}`, sm.comments && `${sm.comments} comment(s) added to task history`].filter(Boolean);
             if (bits.length) ghLines.push(`GitHub (${sm.repo}): ${bits.join('; ')}`);
@@ -1063,7 +1066,7 @@ async function runCommand(argv, ctx, state = {}) {
       const job = needArg(args.slice(1).join(' ').trim(), `hub ask ${target} "what to do"`);
       const from = values.agent || process.env.HUB_AGENT || 'user';
       const t = await hub().addTask({
-        title: job, details: values.details, project: project(), priority: values.priority ?? 2,
+        title: job, details: values.details, project: project(), priority: values.priority ?? 2, kind: values.kind,
         agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from,
       });
       if (!values['no-run']) state.allowTask = t.id;
@@ -1089,7 +1092,7 @@ async function runCommand(argv, ctx, state = {}) {
         title,
         details: values.details,
         project: project(),
-        priority: values.priority ?? 2,
+        priority: values.priority ?? 2, kind: values.kind,
         agent: values.agent || process.env.HUB_AGENT || 'user',
         role: values.role,
         phase: values.phase || 'planning',
@@ -1140,6 +1143,14 @@ async function runCommand(argv, ctx, state = {}) {
         return emit(t, t.alreadyApproved
           ? `${t.id} was already approved (${t.title}).`
           : `Approved ${t.id}: ${t.title}. The hub can work on it now.`);
+      }
+      if (sub === 'priority') {
+        const id = needArg(rest[0], 'hub task priority AH-0042 1');
+        const priority = needArg(rest[1], `hub task priority ${id} 0|1|2|3`);
+        const agent = values.agent || process.env.HUB_AGENT || 'user';
+        const t = await hub().setPriority({ taskId: id, priority, agent, role: values.role, note: values.note });
+        if (!t.changed) return emit(t, `${t.id} is already P${t.priority}.`);
+        return emitTask(t, `Set ${t.id} to P${t.priority}.`, t.id);
       }
       if (sub === 'phase' || sub === 'move') {
         const agent = requireAgent(values);
@@ -1219,7 +1230,7 @@ async function runCommand(argv, ctx, state = {}) {
         if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
         return emit(groups, lines.join('\n'));
       }
-      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | phase | review | gates | reviewers | note | link`);
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | priority | phase | review | gates | reviewers | note | link`);
     }
 
     case 'tasks': {
@@ -1424,22 +1435,22 @@ async function runCommand(argv, ctx, state = {}) {
           return emit(plan, lines.join('\n'));
         }
         await linkProject(hub(), p, repo);
-        const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'] });
+        const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'], autoApprove: readConfig()?.github?.trustedAssociations });
         const lines = [`Linked "${p}" to https://github.com/${repo}.`];
         lines.push(`  ${sm.pushed} task(s) sent to GitHub as issues${sm.imported.length ? `; ${sm.imported.length} open issue(s) added as tasks: ${sm.imported.join(', ')}` : ''}.`);
-        if (sm.imported.length) lines.push('  Imported issues wait for your approval before the hub starts an AI on them:  hub task approve <id>');
+        if (sm.imported.length) lines.push('  Approve imported issues that are waiting:  hub task approve <id>');
         for (const w of sm.warnings) lines.push(`Note: GitHub not updated for ${w}`);
         lines.push('From now on, task changes appear on the issues, and closing an issue closes its task.');
         return emit({ project: p, ...sm }, lines.join('\n'));
       }
       if (sub === 'sync') {
         if (githubMode) return emit({ project: p, skipped: true }, `GitHub sync is ${githubMode === 'off' ? 'disabled' : 'deferred'}.`);
-        const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'] });
+        const sm = await syncProject(hub(), gh(), p, { importIssues: !values['no-import'], autoApprove: readConfig()?.github?.trustedAssociations });
         const lines = [`GitHub sync for "${p}" (${sm.repo}):`,
           `  new issues added as tasks: ${sm.imported.length ? sm.imported.join(', ') : 'none'}`,
           `  closed on GitHub: ${sm.closed.join(', ') || 'none'}    reopened on GitHub: ${sm.reopened.join(', ') || 'none'}`,
           `  comments added to task history: ${sm.comments}    tasks sent to GitHub: ${sm.pushed}`];
-        if (sm.imported.length || sm.reopened.length || sm.comments) lines.push('  Tasks with new GitHub issues, reopenings or comments wait for your approval:  hub task approve <id>');
+        if (sm.imported.length || sm.reopened.length || sm.comments) lines.push('  Approve synced tasks that are waiting:  hub task approve <id>');
         for (const w of sm.warnings) lines.push(`Note: not updated: ${w}`);
         return emit({ project: p, ...sm }, lines.join('\n'));
       }
