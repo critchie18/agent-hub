@@ -59,6 +59,8 @@ This installs (or updates, if you already have them) **all** the tools, then sig
 | Claude Code review plugins | OpenAI's official [Codex plugin](https://github.com/openai/codex-plugin-cc), xAI's official [Grok Build plugin](https://github.com/xai-org/grok-build-plugin-cc), Trail of Bits' [second-opinion](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion), and Google's [Conductor](https://github.com/gemini-cli-extensions/conductor) (also installed into Antigravity). Optional, off by default: the community-made [Muse Code plugin](https://github.com/rtravellin/muse-code-plugin-cc) (`muse-plugin`; not by Meta) | same |
 | Agent Hub | the `hub` command, connected to your database | same |
 
+**Grok Build updates.** The Windows and Linux Hub installers use the vendor's unified release feed for fresh installs and managed legacy 1.x migrations. Later runs use `grok update` on the installed unified channel. If the installer reports that Grok is signed out, open `grok` and sign in with your subscription. `AGENT_HUB_SKIP_LOGIN=1` skips the sign-in check, and `--no-grok` saves your choice to skip Grok on future runs. [Grok migration docs](https://docs.grok.com/build/whats-new)
+
 **Windows:** open PowerShell (a normal window, not "as administrator") and paste:
 
 ```powershell

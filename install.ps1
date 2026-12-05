@@ -174,6 +174,8 @@ function Invoke-AgentHubInstall {
     }
     $Skip = ',' + (($env:AGENT_HUB_SKIP + '') -replace '\s', '') + ',' + ($offNames -join ',') + ','
     $SkipLogin = ($env:AGENT_HUB_SKIP_LOGIN -eq '1')
+    # Isolate PATH and execution policy when running fixture installers.
+    $ProcessOnly = ($env:AGENT_HUB_PROCESS_ONLY -eq '1')
     $Strict = ($env:AGENT_HUB_STRICT -eq '1')
     $RepoUrl = 'https://github.com/critchie18/agent-hub.git'
 
@@ -194,6 +196,7 @@ function Invoke-AgentHubInstall {
 
     # Reloads PATH so programs installed a moment ago can be found in this window.
     function Update-SessionPath {
+        if ($ProcessOnly) { return }
         $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
         $user = [Environment]::GetEnvironmentVariable('Path', 'User')
         $seen = @{}
@@ -208,6 +211,10 @@ function Invoke-AgentHubInstall {
     # -Prepend puts it ahead of Windows' "python" Store shortcut.
     function Add-UserPath($dir, [switch]$Prepend) {
         if (-not (Test-Path $dir)) { return }
+        if ($ProcessOnly) {
+            if ($Prepend -or -not (($env:Path -split ';') -contains $dir)) { $env:Path = $dir + ';' + $env:Path }
+            return
+        }
         $user = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (-not $user) { $user = '' }
         $already = $false
@@ -278,7 +285,7 @@ function Invoke-AgentHubInstall {
         if ($ok) {
             $ver = ''
             if ($versionProgram) {
-                $exe = Get-Program $versionProgram
+                $exe = if ($name -eq 'grok') { Join-Path (Get-GrokHome) 'bin\grok.exe' } else { Get-Program $versionProgram }
                 if ($exe) {
                     if (-not $versionArgs) { $versionArgs = @('--version') }
                     try { $ver = ((& $exe @versionArgs 2>$null) | Select-Object -First 1) -as [string] } catch { }
@@ -374,7 +381,7 @@ function Invoke-AgentHubInstall {
     # Let PowerShell run the small launcher scripts that npm creates (hub, codex): your account only.
     try {
         $policy = Get-ExecutionPolicy -Scope CurrentUser
-        if (@('Undefined', 'Restricted', 'AllSigned') -contains "$policy") {
+        if (-not $ProcessOnly -and @('Undefined', 'Restricted', 'AllSigned') -contains "$policy") {
             Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force -ErrorAction Stop
             Write-Note 'Allowed PowerShell to run installed commands for your account (RemoteSigned).'
         }
@@ -639,9 +646,173 @@ function Invoke-AgentHubInstall {
     }
 
 
+    # Grok's managed Windows launchers are copies of the selected executable.
+    $GrokUnifiedUrl = 'https://x.ai/cli/unified/install.ps1'
+    function Get-GrokState($grokHome) {
+        $bin = Join-Path $grokHome 'bin'
+        $exe = Join-Path $bin 'grok.exe'
+        $hostExe = Join-Path $bin 'agent-host.exe'
+        $versionFile = Join-Path $bin 'agent-host.version'
+        $switchFile = Join-Path $grokHome 'channel-switch.json'
+        $configFile = Join-Path $grokHome 'config.toml'
+        $config = if (Test-Path -LiteralPath $configFile) {
+            Get-Content -LiteralPath $configFile -Raw -ErrorAction Stop
+        }
+        $channel = ''
+        $inCli = $false
+        $seenChannel = $false
+        foreach ($line in ($config -split '\r?\n')) {
+            if ($line -match '^\s*\[') { $inCli = $line -cmatch '^\s*\[cli\]\s*(#.*)?$' }
+            if ($inCli -and $line -cmatch '^\s*channel\s*=') {
+                if ($seenChannel -or $line -cnotmatch '^\s*channel\s*=\s*(?:"([\w-]+)"|''([\w-]+)'')\s*(#.*)?$') {
+                    throw 'Grok config.toml has an invalid or duplicate channel.'
+                }
+                $channel = $Matches[1] + $Matches[2]
+                $seenChannel = $true
+            }
+        }
+        $hasSwitch = Test-Path -LiteralPath $switchFile
+        $hasHost = Test-Path -LiteralPath $hostExe
+        $hasVersion = Test-Path -LiteralPath $versionFile
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            if ($channel -or $hasSwitch -or $hasHost -or $hasVersion -or $config -cmatch '(?m)^\s*\[cli\.channels\.unified') {
+                throw 'Grok has channel or switch markers without a managed executable.'
+            }
+            return @{ Kind = 'fresh' }
+        }
+
+        $hash = (Get-FileHash -LiteralPath $exe -ErrorAction Stop).Hash
+        $isUnified = $channel -cin @('unified', 'unified-alpha', 'unified-stable')
+        if ($isUnified) {
+            $table = '(?m)^\s*\[cli\.channels\.' + [regex]::Escape($channel) + '\][ \t]*(?:#.*)?\r?$'
+            if (-not ($hasSwitch -and $hasHost -and $hasVersion) -or $config -cnotmatch $table) {
+                throw "Grok's unified installation is missing channel or binary evidence."
+            }
+            $record = Get-Content -LiteralPath $switchFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($record.binary -cne 'agent-host' -or $record.channel -cne $channel -or
+                $hash -ne (Get-FileHash -LiteralPath $hostExe -ErrorAction Stop).Hash) {
+                throw "Grok's unified switch record, channel or executable does not match."
+            }
+        } else {
+            if ($hasSwitch -or $hasHost -or $hasVersion -or $channel -cnotin @('', 'stable', 'alpha')) {
+                throw 'Grok has conflicting or unsupported channel evidence.'
+            }
+            $downloads = Join-Path $grokHome 'downloads'
+            $legacy = Get-ChildItem -LiteralPath $downloads -Filter 'grok-*.exe' -File -ErrorAction SilentlyContinue |
+                Where-Object { (Get-FileHash -LiteralPath $_.FullName -ErrorAction Stop).Hash -eq $hash } |
+                Select-Object -First 1
+            if (-not $legacy) { throw 'Grok does not match a managed legacy executable.' }
+        }
+
+        $output = (& $exe --version | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch '(?<![\w.])\d+\.\d+\.\d+(?![\d.])') {
+            throw 'Grok --version did not report an X.Y.Z version.'
+        }
+        $version = $Matches[0]
+        if ($isUnified) {
+            $reported = (Get-Content -LiteralPath $versionFile -Raw -ErrorAction Stop).Trim()
+            if ($reported -notmatch '^(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$' -or $Matches[1] -ne $version) {
+                throw "Grok --version does not match bin\agent-host.version."
+            }
+            return @{ Kind = 'unified'; Channel = $channel; Version = [version]$version }
+        }
+        if (([version]$version).Major -ne 1) { throw "Grok's legacy layout reported version $version." }
+        return @{ Kind = 'legacy' }
+    }
+
+    function Test-GrokCommand($exe) {
+        $active = Get-Command grok -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $active) { return $false }
+        $target = if ($active.CommandType -eq 'Alias') { $active.ResolvedCommand } else { $active }
+        if ($target.CommandType -eq 'Application') {
+            $item = Get-Item -LiteralPath $target.Source -ErrorAction Stop
+            if ($item.LinkType -eq 'SymbolicLink') {
+                $linkTarget = @($item.Target)[0]
+                if (-not [IO.Path]::IsPathRooted($linkTarget)) { $linkTarget = Join-Path $item.DirectoryName $linkTarget }
+                if ([IO.Path]::GetFullPath($linkTarget) -ieq $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { return $true }
+            } elseif ($item.FullName -ieq $exe) { return $true }
+        }
+        throw "Another 'grok' command ($($active.Definition)) shadows $exe. Remove or reorder it."
+    }
+
+    function Write-GrokSignIn($exe) {
+        if ($SkipLogin) { Write-Note 'Grok sign-in was not checked (AGENT_HUB_SKIP_LOGIN=1).'; return }
+        $process = New-Object Diagnostics.Process
+        try {
+            $process.StartInfo.FileName = $exe
+            $process.StartInfo.Arguments = 'models'
+            $process.StartInfo.UseShellExecute = $false
+            $process.StartInfo.RedirectStandardInput = $true
+            $process.StartInfo.RedirectStandardOutput = $true
+            $process.StartInfo.RedirectStandardError = $true
+            [void]$process.Start()
+            $process.StandardInput.Close()
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(20000)) { $process.Kill(); throw 'timeout' }
+            if (-not [Threading.Tasks.Task]::WaitAll(@($stdout, $stderr), 1000)) { throw 'timeout' }
+            $output = $stdout.Result + "`n" + $stderr.Result
+            if ($output -match 'not (authenticated|signed in|logged in)|please (log|sign) ?in|run .?grok login') {
+                Write-Note 'Grok is installed but signed out. Run grok to sign in.'
+            } elseif ($process.ExitCode -ne 0 -or -not $stdout.Result.Trim()) {
+                throw 'inconclusive status'
+            }
+        } catch {
+            Write-Note 'Grok sign-in could not be checked.'
+        } finally {
+            $process.Dispose()
+        }
+    }
+
+    function Get-GrokHome {
+        if ($env:GROK_HOME) { return [IO.Path]::GetFullPath($env:GROK_HOME) }
+        $profileDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+        return (Join-Path $profileDir '.grok')
+    }
+
+    function Install-Grok($url) {
+        if ($url -cne $GrokUnifiedUrl) {
+            throw "The tool list gives '$url' for Grok. Update Agent Hub to use $GrokUnifiedUrl."
+        }
+        $grokHome = Get-GrokHome
+        $bin = Join-Path $grokHome 'bin'
+        $exe = Join-Path $bin 'grok.exe'
+        Update-SessionPath
+        [void](Test-GrokCommand $exe)
+        $before = Get-GrokState $grokHome
+        if ($before.Kind -eq 'unified') {
+            Write-Note "Updating Grok Build on $($before.Channel)."
+            & $exe update | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'grok update failed.' }
+        } else {
+            Write-Note 'Installing Grok Build from the unified channel.'
+            $scriptPath = Join-Path ([IO.Path]::GetTempPath()) ("hub-grok-{0}.ps1" -f [guid]::NewGuid())
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri $GrokUnifiedUrl -OutFile $scriptPath -ErrorAction Stop
+                $powerShell = Join-Path $PSHOME 'powershell.exe'
+                if ($PSVersionTable.PSEdition -eq 'Core') { $powerShell = Join-Path $PSHOME 'pwsh.exe' }
+                & $powerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "Grok's unified installer exited with code $LASTEXITCODE." }
+            } finally {
+                Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $after = Get-GrokState $grokHome
+        if ($after.Kind -ne 'unified') { throw 'Grok did not end up on the unified channel.' }
+        if ($before.Kind -eq 'unified' -and ($after.Channel -cne $before.Channel -or $after.Version -lt $before.Version)) {
+            throw "Grok changed from $($before.Channel) $($before.Version) to $($after.Channel) $($after.Version) during update."
+        }
+        Update-SessionPath
+        if (-not (Test-GrokCommand $exe)) { Add-UserPath $bin }
+        if (-not (Test-GrokCommand $exe)) { throw "Grok is installed in $bin. Open a new terminal to refresh PATH." }
+        Write-GrokSignIn $exe
+        return $true
+    }
+
     # Installs a tool from its tool-list entry (winget, npm, uv, or an official script).
     function Install-Generic($t) {
         $spec = $t.windows
+        if ($t.name -eq 'grok' -and -not $t.custom) { return (Install-Grok $spec.script) }
         $ok = $false
         if ($spec.winget) { $ok = Invoke-Winget $spec.winget }
         elseif ($spec.npm) { $ok = Invoke-Npm install -g $spec.npm }

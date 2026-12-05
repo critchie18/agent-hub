@@ -149,73 +149,101 @@ fetch_and_run() { # $1 = official installer URL (a shell script)
   bash -c "$script" </dev/null || return 1
 }
 
-# ---------- Grok Build: unified (2.x) channel, never downgraded ----------
+# ---------- Grok Build: unified release feed ----------
 GROK_UNIFIED_URL="https://x.ai/cli/unified/install.sh"
-grok_semver() { grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; } # X.Y.Z from "grok --version" output
-grok_cfg_channel() { # prints the [cli] channel in $1 (empty if none); returns 2 if the file can't be read
-  [ -f "$1" ] || return 0
-  [ -r "$1" ] || return 2
-  awk '/^[[:space:]]*\[/ { s = ($0 ~ /^[[:space:]]*\[cli\][[:space:]]*(#.*)?$/) }
-       s && /^[[:space:]]*channel[[:space:]]*=/ { v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*#.*$/, "", v); gsub(/["[:space:]]/, "", v); gsub(/\047/, "", v); print v; exit }' "$1"
+grok_version() {
+  local output
+  output="$("$1" --version 2>/dev/null </dev/null)" || return 1
+  grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<<"$output" | head -1
+}
+grok_cfg_channel() {
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  [ -f "$1" ] && [ -r "$1" ] || return 2
+  awk '
+    /^[[:space:]]*\[/ { cli = ($0 ~ /^[[:space:]]*\[cli\][[:space:]]*(#.*)?$/) }
+    cli && /^[[:space:]]*channel[[:space:]]*=/ {
+      if (seen++ || $0 !~ /=[[:space:]]*("[[:alnum:]_-]+"|\047[[:alnum:]_-]+\047)[[:space:]]*(#.*)?$/) exit 2
+      sub(/^[^=]*=[[:space:]]*["\047]/, "")
+      sub(/["\047].*$/, "")
+      channel = $0
+    }
+    END { print channel }
+  ' "$1"
 }
 grok_cfg_has_table() { grep -qE "^[[:space:]]*\[cli\.channels\.$2\][[:space:]]*(#.*)?\$" "$1" 2>/dev/null; }
 # Prints unified | legacy | fresh | bad:<reason>
-grok_classify() { # $1 = grok home
-  local home="$1" bin="$1/bin/grok" cfg="$1/config.toml" ch rc=0 ver link real
-  ch="$(grok_cfg_channel "$cfg")" || rc=$?
-  if [ "$rc" -ne 0 ]; then echo "bad:config.toml can't be read"; return; fi
+grok_classify() {
+  local home="$1" bin="$1/bin/grok" cfg="$1/config.toml" ch ver real host
+  ch="$(grok_cfg_channel "$cfg")" || { echo "bad:invalid or unreadable config.toml channel"; return; }
+  host="$home/bin/agent-host"
   if [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
-    if [ -n "$ch" ] || [ -e "$home/bin/agent-host" ] || [ -e "$home/channel-switch.json" ]; then echo "bad:channel or switch markers without a managed grok binary"; return; fi
+    if [ -n "$ch" ] || [ -e "$host" ] || [ -L "$host" ] || [ -e "$home/channel-switch.json" ] ||
+        grep -qsE '^[[:space:]]*\[cli\.channels\.unified' "$cfg"; then
+      echo "bad:channel or switch markers without a managed grok binary"; return
+    fi
     echo fresh; return
   fi
-  [ -x "$bin" ] || { echo "bad:$bin is not executable"; return; }
-  ver="$("$bin" --version 2>/dev/null </dev/null | grok_semver)"
-  [ -n "$ver" ] || { echo "bad:'$bin --version' gave no X.Y.Z version"; return; }
-  link="$(readlink "$bin" 2>/dev/null || true)"; real="$(readlink -f "$bin" 2>/dev/null || true)"
-  case "$link" in
-    agent-host|*/agent-host)
-      case "$real" in */downloads/agent-host-*) ;; *) echo "bad:grok -> agent-host does not reach downloads/agent-host-*"; return ;; esac
+  [ -x "$bin" ] && [ -L "$bin" ] || { echo "bad:$bin is not a managed executable link"; return; }
+  real="$(readlink -f "$bin")"
+  case "$real" in
+    "$home"/downloads/agent-host-*)
+      if [ ! -L "$host" ] || [ "$(readlink -f "$host")" != "$real" ]; then
+        echo "bad:grok and agent-host do not point to the same managed download"; return
+      fi
+      case "$(readlink "$bin")" in agent-host|"$host") ;; *) echo "bad:grok doesn't link to agent-host"; return ;; esac
       case "$ch" in unified|unified-alpha|unified-stable) ;; *) echo "bad:unified binary but config channel is '${ch:-missing}'"; return ;; esac
       grok_cfg_has_table "$cfg" "$ch" || { echo "bad:config.toml has no [cli.channels.$ch] table"; return; }
+      ver="$(grok_version "$bin")" && [ -n "$ver" ] || { echo "bad:grok --version did not report an X.Y.Z version"; return; }
       echo unified ;;
-    *)
-      case "$real" in */downloads/grok-*) ;; *) echo "bad:unrecognised grok layout (${link:-not a link})"; return ;; esac
-      case "${ver%%.*}" in 1) ;; *) echo "bad:legacy layout with version $ver"; return ;; esac
+    "$home"/downloads/grok-*)
       case "$ch" in ''|stable|alpha) ;; *) echo "bad:legacy layout but channel '$ch'"; return ;; esac
-      if [ -e "$home/bin/agent-host" ] || [ -e "$home/channel-switch.json" ]; then echo "bad:legacy layout with unified evidence"; return; fi
+      if [ -e "$host" ] || [ -L "$host" ] || [ -e "$home/channel-switch.json" ]; then echo "bad:legacy layout with unified evidence"; return; fi
+      ver="$(grok_version "$bin")"
+      case "${ver%%.*}" in 1) ;; *) echo "bad:legacy layout without a 1.x version"; return ;; esac
       echo legacy ;;
+    *) echo "bad:unrecognised Grok executable layout" ;;
   esac
+}
+grok_check_path() { # returns 2 when a foreign command shadows the managed binary
+  local active
+  active="$(command -v grok 2>/dev/null)" || return 1
+  if [ "$(type -t grok)" = file ] && [ -x "$1" ] &&
+      [ "$(readlink -f "$active")" = "$(readlink -f "$1")" ]; then return 0; fi
+  warn "Another 'grok' command ($active) shadows $1. Remove or reorder it."
+  return 2
 }
 grok_signin_note() { # $1 = managed binary; never logs in or out
   if [ "$SKIP_LOGIN" = 1 ]; then note "Grok sign-in was not checked (AGENT_HUB_SKIP_LOGIN=1)."; return 0; fi
   local out rc=0
-  if have timeout; then out="$(timeout 20 "$1" models 2>&1 </dev/null)" || rc=$?; else out="$("$1" models 2>&1 </dev/null)" || rc=$?; fi
+  if have timeout; then out="$(timeout 20 "$1" models 2>&1 </dev/null)" || rc=$?; else rc=1; fi
   if grep -qiE 'not (authenticated|signed in|logged in)|please (log|sign) ?in|run .?grok login' <<<"$out"; then
     note "Grok is installed but signed out. Sign in yourself the first time: run  grok  (or  grok login)."
-  elif [ "$rc" -ne 0 ]; then
+  elif [ "$rc" -ne 0 ] || [ -z "$out" ]; then
     note "Grok sign-in could not be checked (the status check did not finish cleanly)."
   fi
   return 0
 }
+v_grok() { "${GROK_HOME:-$HOME/.grok}/bin/grok" --version </dev/null; }
 install_grok() { # uses TOOL_JSON
-  local url home bin kind before="" after cur_ch="" active
+  local url home bin kind before="" after cur_ch="" path_status=0
   url="$(jq -r '.linux.script // empty' <<<"$TOOL_JSON")"
   if [ "$url" != "$GROK_UNIFIED_URL" ]; then
     warn "The tool list gives '$url' for Grok; this installer only runs $GROK_UNIFIED_URL. Update Agent Hub."
     return 1
   fi
-  home="${GROK_HOME:-$HOME/.grok}"; bin="$home/bin/grok"
+  home="$(readlink -m "${GROK_HOME:-$HOME/.grok}")"; bin="$home/bin/grok"
+  grok_check_path "$bin" || path_status=$?
+  [ "$path_status" -ne 2 ] || return 1
   kind="$(grok_classify "$home")"
   case "$kind" in
     bad:*) warn "Not touching Grok: ${kind#bad:}."; return 1 ;;
     fresh)
-      if have grok; then warn "A 'grok' command already exists ($(command -v grok)) but not under $home/bin. Not touching it."; return 1; fi
       note "Installing Grok Build from the unified (2.x) channel." ;;
     legacy) note "Moving Grok Build from the old 1.x build to the unified (2.x) channel." ;;
     unified)
       note "Grok Build is on the unified channel; updating in place."
-      before="$("$bin" --version 2>/dev/null </dev/null | grok_semver)"
-      cur_ch="$(grok_cfg_channel "$home/config.toml")" ;;
+      before="$(grok_version "$bin")" && [ -n "$before" ] || return 1
+      cur_ch="$(grok_cfg_channel "$home/config.toml")" || return 1 ;;
   esac
   if [ "$kind" = unified ]; then
     "$bin" update </dev/null || { warn "grok update failed."; return 1; }
@@ -225,17 +253,16 @@ install_grok() { # uses TOOL_JSON
   hash -r
   kind="$(grok_classify "$home")"
   if [ "$kind" != unified ]; then warn "After the install, Grok is not a verified unified install (${kind#bad:})."; return 1; fi
-  after="$("$bin" --version 2>/dev/null </dev/null | grok_semver)"
+  after="$(grok_version "$bin")" && [ -n "$after" ] || return 1
   if [ -n "$before" ]; then
     [ "$(grok_cfg_channel "$home/config.toml")" = "$cur_ch" ] || { warn "Grok's channel changed during the update."; return 1; }
     if [ "$(printf '%s\n%s\n' "$before" "$after" | sort -V | head -1)" != "$before" ]; then warn "Grok went from $before to $after (older). Not accepting that."; return 1; fi
   fi
-  use_dir "$home/bin"
-  active="$(command -v grok 2>/dev/null || true)"
-  if [ -z "$active" ]; then warn "Grok is in $home/bin but this shell can't find it yet. Open a new terminal."; return 1; fi
-  if [ "$(readlink -f "$active")" != "$(readlink -f "$bin")" ]; then
-    warn "Another 'grok' ($active) comes first on PATH and shadows $bin. Remove or reorder it."; return 1
-  fi
+  path_status=0
+  grok_check_path "$bin" || path_status=$?
+  [ "$path_status" -ne 2 ] || return 1
+  if [ "$path_status" = 1 ]; then use_dir "$home/bin"; fi
+  if ! grok_check_path "$bin"; then warn "Grok is in $home/bin. Open a new terminal to refresh PATH."; return 1; fi
   grok_signin_note "$bin"
   return 0
 }
@@ -625,6 +652,10 @@ t_signin() {
 # Installs a tool from its tool-list entry (apt/dnf packages, npm, uv, or an official script).
 install_generic() { # uses TOOL_JSON
   local spec apt dnf npm uv script cmd
+  if jq -e '.name == "grok" and (.custom != true)' >/dev/null <<<"$TOOL_JSON"; then
+    install_grok
+    return
+  fi
   spec="$(jq -c '.linux' <<<"$TOOL_JSON")"
   cmd="$(jq -r '.command // empty' <<<"$TOOL_JSON")"
   apt="$(jq -r '(.apt // []) | join(" ")' <<<"$spec")"
@@ -648,9 +679,6 @@ install_generic() { # uses TOOL_JSON
     have uv || { warn "Needs uv first."; return 1; }
     if uv tool list 2>/dev/null | grep -q "^$uv "; then uv tool upgrade "$uv" || return 1; else uv tool install "$uv" || return 1; fi
     use_dir "$HOME/.local/bin"
-  elif [ "$(jq -r '.name' <<<"$TOOL_JSON")" = grok ] && [ -n "$script" ]; then
-    install_grok
-    return
   elif [ -n "$script" ]; then
     fetch_and_run "$script" || return 1
   else
