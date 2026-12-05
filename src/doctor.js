@@ -11,7 +11,7 @@ import { explain } from './explain.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
-  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed,
+  RUNNER_ORDER, apiKeyVarsSet, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock,
 } from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
@@ -163,11 +163,10 @@ export async function runDoctor({
   const leftOut = leftOutByChoice(env);
   const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
   const ciCloud = detectCiOrCloud(env);
-  const signInCache = new Map();
-  const getSignIn = (app) => {
-    if (!signInCache.has(app.key)) signInCache.set(app.key, checkCliSignIn(app.key, run, { env }));
-    return signInCache.get(app.key);
-  };
+  // A new Doctor invocation refreshes status after sign-in, sharing the check
+  // between its Apps and Headless sections.
+  const checkSignIn = createSignInCheck((cmd, args) => run(cmd, args, { env }), { env });
+  const getSignIn = (app) => checkSignIn(app.key);
   const jobs = [];
 
   // ---- Hub ----
@@ -300,7 +299,7 @@ export async function runDoctor({
       jobs.push((async () => {
         const label = `${app.name} (${app.key})`;
         const unattended = isUnattendedAllowed(app.key, resolvedConfig);
-        const switchText = `hub may start unattended: ${unattended ? 'yes' : 'no'}`;
+        const verdict = (reason) => `hub may start unattended: ${reason ? `no (${reason})` : unattended ? 'yes' : 'no'}`;
         const apiKeys = apiKeyVarsSet(app.key, env);
         const copied = checkCopiedAuth(app.key, { home, env, hostname, platform, uid });
         const problems = [];
@@ -317,14 +316,15 @@ export async function runDoctor({
 
         if (!has(app.cmd)) {
           const base = leftOut.includes(app.key) ? 'left out (your choice)' : 'not installed';
-          if (problems.length) return fix(G, label, [base, ...problems, switchText].join('; '), todos.join('; '));
-          return info(G, label, `${base}; ${switchText}`);
+          if (problems.length) return fix(G, label, [base, ...problems, verdict('not installed')].join('; '), todos.join('; '));
+          return info(G, label, `${base}; ${verdict('not installed')}`);
         }
 
         if (apiKeys.length || ciCloud.length) {
           const skipped = apiKeys.length
             ? 'sign-in probe skipped while API key env var is set'
             : `sign-in probe skipped in CI or cloud (${ciCloud.join(', ')})`;
+          const switchText = verdict(apiKeys.length ? 'API key env var set' : 'CI or cloud');
           if (problems.length) return fix(G, label, [...problems, skipped, switchText].join('; '), todos.join('; '));
           return info(G, label, `${skipped}; ${switchText}`);
         }
@@ -347,6 +347,7 @@ export async function runDoctor({
           todos.push(app.signin);
         }
 
+        const switchText = verdict(signInBlock(status));
         if (problems.length) {
           const parts = status.kind === 'subscription' ? [signInText, ...problems, switchText] : [...problems, switchText];
           return fix(G, label, parts.join('; '), todos.join('; '));

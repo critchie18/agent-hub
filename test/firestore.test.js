@@ -1772,3 +1772,62 @@ test('concurrent dispatches share the per-computer job limit', { skip }, async (
     else process.env.HUB_HOME = previousHome;
   }
 });
+
+test('signed-out assignments explain the wait and a configured reviewer falls back through a run lease', { skip }, async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { createSignInCheck } = await import('../src/signin-guard.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-signin-routing-'));
+  const previousHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previousHome;
+  });
+  const config = { projectFolders: { shop: home }, devRunner: 'grok' };
+  const env = {};
+  const canRun = (agent) => ['grok', 'codex'].includes(agent);
+  const runSignIn = async (program) => program === 'grok'
+    ? { code: 1, out: 'Error: Please sign in to view available models' }
+    : signedInRunner(program);
+  const runnerOptions = {
+    env, config, canRun, runSignIn, check: createSignInCheck(runSignIn, { env }),
+    has: (cmd) => cmd === 'grok' || cmd === 'codex',
+  };
+  const output = [];
+  const ctx = { getHub: () => h, print: (s) => output.push(s), cwd: home, now, dispatch: false, runnerOptions };
+  const cli = async (...args) => {
+    output.length = 0;
+    await run([...args, '--project', 'shop'], ctx);
+    return output.join('\n');
+  };
+
+  await h.setLoop('shop', true);
+  const asked = JSON.parse(await cli('ask', 'grok', 'Assigned work', '--json'));
+  assert.equal(asked.assignee, 'grok');
+  assert.deepEqual(asked.localAvailability, { available: false, reason: 'not signed in' });
+  assert.match(await cli('run'), /Assigned work: grok: not signed in/);
+  assert.match(await cli('status'), /grok: not signed in/);
+
+  await h.setReviewers('shop', { dev: 'grok' });
+  const work = await h.addTask({ title: 'Review this change', project: 'shop', phase: 'dev', priority: 1 });
+  await h.setPhase({ taskId: work.id, phase: 'review', agent: 'claude' });
+  const next = await dispatch(h, {
+    ...runnerOptions, computer: os.hostname(), alive: () => true,
+    spawnFn: () => ({ pid: process.pid, on() {}, unref() {} }),
+  });
+  assert.deepEqual(next.started.map(({ task, agent, kind }) => [task, agent, kind]), [[work.id, 'codex', 'review']], next.notes.join('\n'));
+  assert.match(next.started[0].reason, /skipped grok: not signed in/);
+  assert.ok(next.notes.some((line) => line.includes(`${asked.id} refused to start: grok: not signed in`)));
+  assert.equal((await h.claim({ agent: 'codex', taskId: work.id })).claimedRole, 'reviewer');
+  await h.review({ taskId: work.id, agent: 'codex', verdict: 'pass', then: 'done' });
+
+  const unassigned = await h.addTask({ title: 'Preferred worker is signed out', project: 'shop', phase: 'dev' });
+  const workDispatch = await dispatch(h, {
+    ...runnerOptions, computer: os.hostname(), alive: () => true,
+    spawnFn: () => ({ pid: process.pid, on() {}, unref() {} }),
+  });
+  const started = workDispatch.started.find((job) => job.task === unassigned.id);
+  assert.equal(started?.agent, 'codex', workDispatch.notes.join('\n'));
+  assert.match(started.reason, /skipped grok: not signed in/);
+});

@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { which, launch } from './doctor.js';
+import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
-import { ALL_API_KEY_ENVS, runnerConfigBlock } from './signin-guard.js';
+import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -159,13 +159,32 @@ export function phasePrompt({ agent, task, dir, kind = 'work' }) {
   ].filter(Boolean).join('\n');
 }
 
-/** Can this AI run a job on this computer? */
-export function canRun(agent, { has = (c) => Boolean(which(c)), env = process.env, config } = {}) {
-  if (env.HUB_CLOUD === '1') return false; // the online hub has no AI tools to start
-  const r = RUNNERS[agent];
-  if (!r || !has(r.cmd)) return false;
-  const cfg = config === undefined ? readConfig() : config;
-  return !runnerConfigBlock(agent, { env, config: cfg });
+/** Synchronous local prerequisites, checked before running any sign-in probe. */
+export function localRunnerBlock(agent, { env = process.env, config = readConfig(),
+  has = (cmd) => Boolean(which(cmd, env)),
+} = {}) {
+  if (!Object.hasOwn(RUNNERS, agent) || !has(RUNNERS[agent].cmd)) return 'not installed';
+  if (detectCiOrCloud(env).length) return 'subscription runners are disabled in CI or cloud';
+  return runnerConfigBlock(agent, { env, config });
+}
+
+export function canRun(agent, options) {
+  return !localRunnerBlock(agent, options);
+}
+
+const localSignInChecks = new WeakMap();
+
+export function localSignInCheck(env) {
+  if (!localSignInChecks.has(env)) {
+    localSignInChecks.set(env, createSignInCheck((cmd, args) => runCmd(cmd, args, { env }), { env }));
+  }
+  return localSignInChecks.get(env);
+}
+
+export async function localRunnerAvailability(agent, options = {}) {
+  const { env = process.env, config, check = localSignInCheck(env) } = options;
+  const reason = localRunnerBlock(agent, options) || await runnerGuardBlock(agent, { env, config, check });
+  return { available: !reason, ...(reason ? { reason } : {}) };
 }
 
 /** The one line a job gets on its command line: where its instructions are. No % or newlines (cmd.exe). */
