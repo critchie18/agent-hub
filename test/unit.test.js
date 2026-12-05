@@ -16,6 +16,15 @@ const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
 // Tests never start real AI jobs (the hub command started below inherits this).
 process.env.HUB_NO_DISPATCH = '1';
 
+test('the catalog and both installer guards use the unified Grok scripts', () => {
+  const read = name => fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+  const grok = JSON.parse(read('tools.json')).tools.find(tool => tool.name === 'grok');
+  assert.equal(grok.linux.script, 'https://x.ai/cli/unified/install.sh');
+  assert.equal(grok.windows.script, 'https://x.ai/cli/unified/install.ps1');
+  assert.ok(read('install.sh').includes(`GROK_UNIFIED_URL="${grok.linux.script}"`));
+  assert.ok(read('install.ps1').includes(`$GrokUnifiedUrl = '${grok.windows.script}'`));
+});
+
 test('all agent instructions and help process use the shared process rule', async () => {
   const { globalProtocolText, skillText } = await import('../src/agents.js');
   const { jobPrompt, phasePrompt, reviewPrompt } = await import('../src/delegate.js');
