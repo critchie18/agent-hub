@@ -2925,3 +2925,15 @@ test('Doctor never reports unattended start for missing runners, API keys, or CI
     assert.ok(codex.detail.includes(`hub may start unattended: no (${reason})`));
   }
 });
+
+
+test('dispatch refuses subscription runners before checking or starting tools in CI', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = { now: () => NOW, takeDispatchLock: () => assert.fail('CI should not enter dispatch') };
+  const result = await dispatch(h, {
+    env: { CI: 'true' },
+    canRun: () => assert.fail('CI should not look for tools'),
+    runSignIn: () => assert.fail('CI should not probe sign-in'),
+  });
+  assert.deepEqual(result.started, []);
+});

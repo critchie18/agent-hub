@@ -1667,6 +1667,12 @@ test('hub ask: a job for another AI; started in the background when it is on thi
   // A stand-in for the muse command: records how it was started.
   fs.writeFileSync(path.join(bin, 'muse'), `#!/bin/sh\nif [ "$1" = usage ]; then\n  echo "Allowance: 75% left"\n  exit 0\nfi\nprintf '%s\\n' "$PWD" "$@" > "${home}/muse-called.txt"\necho "pretend muse ran"\n`, { mode: 0o755 });
   const prev = { HUB_HOME: process.env.HUB_HOME, PATH: process.env.PATH, HUB_NO_DISPATCH: process.env.HUB_NO_DISPATCH };
+  // This fixture supplies a fake local CLI, so exercise local dispatch even on a CI worker.
+  const { detectCiOrCloud } = await import('../src/signin-guard.js');
+  for (const name of detectCiOrCloud()) {
+    prev[name] = process.env[name];
+    delete process.env[name];
+  }
   process.env.HUB_HOME = home;
   process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
   delete process.env.HUB_NO_DISPATCH; // this test starts the stand-in through the hub's dispatch step
