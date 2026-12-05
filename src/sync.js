@@ -20,7 +20,7 @@ import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIAT
 const CLOSED = ['done', 'cancelled'];
 const toMs = (d) => toDate(d)?.getTime() ?? 0;
 const OVERLAP_MS = 5 * 60e3; // re-read a few minutes back, in case computers' clocks differ
-const POSTED_ACTIONS = new Set(['created', 'phase', 'note', 'link', 'review', 'review-requested', 'handoff', 'done', 'took-over', 'released']);
+const POSTED_ACTIONS = new Set(['created', 'phase', 'priority', 'note', 'link', 'review', 'review-requested', 'handoff', 'done', 'took-over', 'released']);
 
 function issueTitle(t) {
   return `${t.id}: ${t.title}`;
@@ -58,11 +58,15 @@ async function syncIssueLabels(gh, repo, number, task) {
   const desired = labelsFor(task);
   const names = new Set(current.map(({ name }) => name.toLowerCase()));
   const add = desired.filter((name) => !names.has(name));
-  if (priorityFrom(current) === undefined) add.push(priorityLabel(task));
+  const priority = priorityLabel(task).toLowerCase();
+  if (task.priorityLabelPending ? !names.has(priority) : priorityFrom(current) === undefined) {
+    add.push(priorityLabel(task));
+  }
   if (add.length) await gh.addIssueLabels(repo, number, add);
   for (const { name } of current) {
     const normalized = name.toLowerCase();
-    if (OWNED_LABELS.has(normalized) && !desired.includes(normalized)) {
+    const outdatedPriority = task.priorityLabelPending && /^p[0-3]$/.test(normalized) && normalized !== priority;
+    if (outdatedPriority || (OWNED_LABELS.has(normalized) && !desired.includes(normalized))) {
       await gh.removeIssueLabel(repo, number, name);
     }
   }
@@ -73,6 +77,7 @@ function describe(e) {
   const note = e.note ? `: ${e.note}` : '';
   switch (e.action) {
     case 'created': return `${who} created this task (phase \`${e.to}\`)`;
+    case 'priority': return `${who} changed the priority${note}`;
     case 'phase': return `${who} moved it \`${e.from}\` → \`${e.to}\`${note}`;
     case 'review': return `${who} reviewed the \`${e.from}\` work: **${{ pass: 'PASS', changes: 'PASS WITH CHANGES', fail: 'FAIL' }[e.verdict] || String(e.verdict || '').toUpperCase()}**${note}`;
     case 'review-requested': return `${who} asked for a review of the \`${e.from}\` work (then \`${e.to}\`)${note}`;
@@ -115,7 +120,6 @@ export async function pushTask(hub, gh, taskId, repo = null) {
   repo = repo || (await repoFor(hub, t.project));
   if (!repo) return null;
   const ref = hub.col('tasks').doc(t.id);
-  const markDirty = () => ref.update({ githubDirty: true }).catch(() => {});
   try {
     await gh.ensureLabels(repo);
     let issue = t.github?.issue && t.github.repo === repo ? t.github : null;
@@ -170,10 +174,22 @@ export async function pushTask(hub, gh, taskId, repo = null) {
         throw e;
       }
     }
-    await ref.update({ githubDirty: false });
+    await hub.db.runTransaction(async (tx) => {
+      const cur = (await tx.get(ref)).data();
+      if (cur.priority !== t.priority) {
+        // An older push may have written labels after a newer one. Reconcile again.
+        if (t.priorityLabelPending) tx.update(ref, { githubDirty: true, priorityLabelPending: true });
+        return;
+      }
+      if (t.priorityLabelPending) tx.update(ref, { githubDirty: false, priorityLabelPending: false });
+      else if (!cur.priorityLabelPending) tx.update(ref, { githubDirty: false });
+    });
     return (await hub.getTask(t.id)).github;
   } catch (e) {
-    await markDirty();
+    await ref.update({
+      githubDirty: true,
+      ...(t.priorityLabelPending ? { priorityLabelPending: true } : {}),
+    }).catch(() => {});
     throw e;
   }
 }
