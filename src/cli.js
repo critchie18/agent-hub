@@ -25,8 +25,8 @@ import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
 import { restrictedGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
-import { RUNNERS, canRun, startJob } from './delegate.js';
-import { RUNNER_ORDER, isUnattendedAllowed, runnerConfigBlock } from './signin-guard.js';
+import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
+import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
@@ -307,11 +307,29 @@ function fmtMemory(m) {
   return out.join('\n');
 }
 
+async function runnerAvailability(agents, config, options) {
+  const out = new Set(agents.filter((a) => a.status === 'out').map((a) => a.name));
+  return Object.fromEntries(await Promise.all(RUNNER_ORDER.map(async (agent) => [
+    agent, out.has(agent) ? { available: false, reason: 'out of usage' }
+      : await localRunnerAvailability(agent, { config, ...options }),
+  ])));
+}
+
+function withRunnerAvailability(agent, local) {
+  if (!Object.hasOwn(local, agent.name)) return agent;
+  const localAvailability = local[agent.name];
+  const status = agent.status === 'available' && !localAvailability.available ? 'unavailable' : agent.status;
+  return { ...agent, status, localAvailability };
+}
+
 function fmtAgent(a, now) {
   const plan = a.plan ? `  [${a.plan}]` : '';
   if (a.status === 'out') {
     const until = a.until ? `until ${when(a.until)} (${relTime(a.until, now)})` : 'until further notice';
     return `${a.name.padEnd(12)} OUT of usage ${until}${a.note ? ` - ${a.note}` : ''}${plan}`;
+  }
+  if (a.localAvailability?.reason && !(a.status === 'never' && a.localAvailability.reason === 'not installed')) {
+    return `${a.name}: ${a.localAvailability.reason}${plan}`;
   }
   if (a.status === 'never') return `${a.name.padEnd(12)} hasn't used the hub yet${plan}`;
   return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${plan}`;
@@ -946,9 +964,16 @@ async function runCommand(argv, ctx, state = {}) {
           if (reason) usageBlocks[agent] = reason;
         }
       }
+      const localAvailability = await runnerAvailability(s.agents, config, ctx.runnerOptions);
+      const agents = s.agents.map((a) => withRunnerAvailability(a, localAvailability));
+      const seen = new Set(agents.map((a) => a.name));
+      const localBlocks = Object.entries(localAvailability)
+        .filter(([agent, row]) => !seen.has(agent) && row.reason && row.reason !== 'not installed');
       const blocked = Object.entries(usageBlocks);
-      return emit({ ...s, forYou: you.data, heartbeat, usageBlocks }, [
-        fmtStatus(s, now), formatHeartbeat(heartbeat),
+      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability }, [
+        fmtStatus({ ...s, agents }, now),
+        formatHeartbeat(heartbeat),
+        ...(localBlocks.length ? ['', 'Local runner restrictions', ...localBlocks.map(([agent, row]) => `  ${agent}: ${row.reason}`)] : []),
         ...(blocked.length ? ['', 'Usage pauses', ...blocked.map(([agent, reason]) => `  ${agent} — ${reason}`)] : []),
         ...(you.lines.length ? ['', ...you.lines] : []),
       ].join('\n'));
@@ -1029,7 +1054,7 @@ async function runCommand(argv, ctx, state = {}) {
         const pr = await hub().getProject(p);
         if (!pr?.loop) r.notes.push(`The automated loop is off for "${p}". Turn it on:  hub loop on`);
       }
-      const queue = await explainQueue(hub(), { project: p, now });
+      const queue = await explainQueue(hub(), { project: p, now, ...ctx.runnerOptions });
       const lines = [
         ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`) : ['Nothing new to start.']),
         ...r.notes.map((n) => `Note: ${n}`),
@@ -1073,17 +1098,19 @@ async function runCommand(argv, ctx, state = {}) {
       const lines = [`${t.id} is for ${target}: ${job}`];
       // The job is started by the hub's dispatch step right after this command, with the same
       // limits as every other job (one per AI, two at once, one writer per folder).
-      if (!values['no-run'] && canRun(target)) {
+      const availability = !values['no-run'] && Object.hasOwn(RUNNERS, target)
+        ? await localRunnerAvailability(target, { config: readConfig(), ...ctx.runnerOptions })
+        : null;
+      if (availability?.available) {
         lines.push(ctx.dispatch ? `Follow it: hub task show ${t.id}` : `The hub starts ${target} on it with the next hub command run on this computer (or: hub run).`);
-      } else if (RUNNERS[target] && !values['no-run'] && process.env.HUB_CLOUD !== '1') {
-        const blocked = which(RUNNERS[target].cmd) ? runnerConfigBlock(target, { env: process.env, config: readConfig() }) : null;
-        lines.push(blocked
-          ? `The hub will not start ${target} automatically: ${blocked}.`
-          : `${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);
+      } else if (availability?.reason === 'not installed') {
+        lines.push(`${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);
+      } else if (availability) {
+        lines.push(`The hub will not start ${target} automatically: ${availability.reason}.`);
       } else {
         lines.push(`${target} gets this task first the next time you open it in this project and say "start".`);
       }
-      return emitTask(t, lines.join('\n'), t.id);
+      return emitTask(availability ? { ...t, localAvailability: availability } : t, lines.join('\n'), t.id);
     }
 
     case 'add': {
@@ -1714,7 +1741,9 @@ async function runCommand(argv, ctx, state = {}) {
       // every AI tool hub knows about, plus any other agent that has checked in
       const names = [...new Set([...AGENT_PROFILES.map((p) => p.agent), ...seen.map((a) => a.name)])];
       const as = names.map((n) => ({ ...(seen.find((a) => a.name === n) || { name: n, status: 'never' }), ...(accounts[n]?.plan ? { plan: accounts[n].plan } : {}) }));
-      return emit(as, as.map((a) => fmtAgent(a, now)).join('\n'));
+      const local = await runnerAvailability(as, readConfig(), ctx.runnerOptions);
+      const rows = as.map((a) => withRunnerAvailability(a, local));
+      return emit(rows, rows.map((a) => fmtAgent(a, now)).join('\n'));
     }
 
     default:
