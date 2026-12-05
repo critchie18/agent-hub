@@ -78,7 +78,12 @@ public static class Fixture {
     public static int Main(string[] args) {
         string home = Environment.GetEnvironmentVariable("GROK_HOME");
         string mode = args.Length > 0 ? args[0] : "later tool";
-        File.AppendAllText(Environment.GetEnvironmentVariable("FIXTURE_CALLS"), mode + "\\n");
+        string calls = Environment.GetEnvironmentVariable("FIXTURE_CALLS");
+        if (mode == "list" || mode == "install" || mode == "upgrade") {
+            File.AppendAllText(calls, "later tool\\n");
+            return 0;
+        }
+        File.AppendAllText(calls, mode + "\\n");
         string file = Path.Combine(home, "version");
         switch (mode) {
             case "--version": Console.WriteLine(File.ReadAllText(file).Trim()); return 0;
@@ -92,7 +97,6 @@ public static class Fixture {
                 if (status == "out") { Console.Error.WriteLine("Not authenticated. Run grok login."); return 1; }
                 if (status == "unknown") return 2;
                 Console.WriteLine("grok-build"); return 0;
-            case "later tool": return 0;
             default: return 99;
         }
     }
@@ -126,7 +130,7 @@ function createFixture(root, nativeBinary) {
   setCatalog();
   if (windows) {
     fs.copyFileSync(nativeBinary, binary);
-    fs.writeFileSync(path.join(commands, 'winget.cmd'), '@echo off\r\necho later tool>>"%FIXTURE_CALLS%"\r\nexit /b 0\r\n');
+    fs.copyFileSync(nativeBinary, path.join(commands, 'winget.exe'));
   } else {
     for (const cmd of ['awk', 'bash', 'cat', 'cp', 'date', 'dirname', 'grep', 'head', 'id', 'jq', 'ln',
       'ls', 'mkdir', 'readlink', 'rm', 'sed', 'sleep', 'sort', 'tail', 'tee', 'timeout', 'tr', 'uname']) {
@@ -167,7 +171,11 @@ esac
   const run = ({ args = [], install = '', signin = '', skipLogin = '1', update = '2.0.14', failure = false } = {}) => {
     fs.writeFileSync(calls, '');
     const env = {
-      ...(windows ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: '.EXE;.CMD;.BAT' } : {}),
+      ...(windows ? {
+        SystemRoot: process.env.SystemRoot, WINDIR: process.env.SystemRoot,
+        SystemDrive: process.env.SystemDrive, ComSpec: process.env.ComSpec, PATHEXT: '.EXE',
+        APPDATA: root, LOCALAPPDATA: root,
+      } : {}),
       HOME: root, USERPROFILE: root, TEMP: root, TMP: root, PATH: commands, GROK_HOME: home,
       AGENT_HUB_HOME: path.join(root, 'hub'), AGENT_HUB_DIR: root, AGENT_HUB_CATALOG: catalog,
       AGENT_HUB_ALLOW_ROOT: '1', AGENT_HUB_STRICT: '1', AGENT_HUB_SKIP_LOGIN: skipLogin, AGENT_HUB_PROCESS_ONLY: '1',
@@ -179,10 +187,10 @@ esac
     if (windows) fs.writeFileSync(harness, psHarness);
     const result = windows
       ? spawnSync(powerShell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', harness, ...args],
-        { cwd: root, env, encoding: 'utf8', timeout: 45000 })
+        { cwd: root, env, encoding: 'utf8', timeout: 15000 })
       : spawnSync('/bin/bash', [path.join(repo, 'install.sh'), ...args], { cwd: root, env, encoding: 'utf8', timeout: 45000 });
-    assert.ifError(result.error);
-    const output = result.stdout + result.stderr;
+    const output = (result.stdout ?? '') + (result.stderr ?? '');
+    assert.ok(!result.error, `${result.error}\n${output}`);
     assert.equal(result.status, failure ? 1 : 0, output);
     assert.match(output, /later\s+OK/);
     const invocation = fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/);
@@ -207,7 +215,7 @@ test('Grok installer dispatch', { skip: !windows && process.platform !== 'linux'
     const compile = path.join(temp, 'compile.ps1');
     fs.writeFileSync(source, fixtureSource);
     fs.writeFileSync(compile, "param($Source, $Target)\nAdd-Type -Path $Source -OutputAssembly $Target -OutputType ConsoleApplication -ErrorAction Stop\n");
-    const result = spawnSync(powerShell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', compile, source, nativeBinary], { encoding: 'utf8' });
+    const result = spawnSync(powerShell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', compile, source, nativeBinary], { encoding: 'utf8', timeout: 30000 });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
   }
