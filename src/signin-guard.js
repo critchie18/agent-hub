@@ -174,6 +174,8 @@ const ANTIGRAVITY_USAGE_PROBE = {
   }),
 };
 
+const MUSE_NO_USAGE_HINT = 'the server sent no usage data for this subscription; this can happen before your first use in a new window';
+
 function hasMuseUsage(out) {
   const [tier, window, weekly, ...extra] = out.split(/\r?\n/);
   const plan = /^Tier: (.+)$/i.exec(tier)?.[1];
@@ -231,13 +233,19 @@ const SIGN_IN_PROBES = {
     command: ['muse', 'usage'],
     apiKey: (status) => status.reason === 'api_key',
     paidText: (out) => {
+      if (out === `No usage data (server_sent_no_usage): ${MUSE_NO_USAGE_HINT}`) return true;
       const match = /^(?:(?:subscription|weekly|daily|5-hour|everyday) )?allowance:\s*(?:(\d{1,3}(?:\.\d+)?)%\s+(?:left|used|remaining)|(?:left|used|remaining):?\s+(\d{1,3}(?:\.\d+)?)%)$/i.exec(out);
       return (match !== null && isValidPercent(Number(match[1] ?? match[2]))) || hasMuseUsage(out);
     },
-    // The observed usage schema provides a named allowance tier and usage windows.
-    paidJson: ({ allowance, reason }) => reason == null
-      && isPaidPlan('muse', allowance?.tier)
-      && [allowance.window, allowance.weekly].some((window) => isValidPercent(window?.usedPercent)),
+    paidJson: (status) => {
+      const { allowance, hint, reason, schemaVersion } = status;
+      if (reason === 'server_sent_no_usage') {
+        return Object.keys(status).length === 4 && allowance === null
+          && hint === MUSE_NO_USAGE_HINT && schemaVersion === 1;
+      }
+      return reason == null && isPaidPlan('muse', allowance?.tier)
+        && [allowance.window, allowance.weekly].some((window) => isValidPercent(window?.usedPercent));
+    },
   },
 };
 
