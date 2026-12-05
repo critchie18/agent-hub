@@ -98,22 +98,51 @@ export function runnerConfigBlock(agent, { env = process.env, config = null } = 
   return null;
 }
 
-/** Why dispatch must refuse to start this runner, or null if allowed. */
-export async function runnerGuardBlock(agent, { env = process.env, config = null, run } = {}) {
-  const blocked = runnerConfigBlock(agent, { env, config });
-  if (blocked) return blocked;
-  const { kind } = await checkCliSignIn(agent, run, { env });
+/** Short, fixed reasons shared by dispatch and Doctor. */
+export function signInBlock({ kind }) {
   switch (kind) {
     case 'subscription':
-    case 'skipped': // CI/cloud checks are reported separately.
       return null;
+    case 'skipped':
+      return 'subscription runners are disabled in CI or cloud';
     case 'api-key':
       return 'signed in with an API key (subscription sign-in required)';
     case 'signed-out':
-      return 'not signed in (subscription sign-in required)';
+      return 'not signed in';
     default:
       return "couldn't confirm subscription sign-in";
   }
+}
+
+/** One process-local cache per probe/environment, storing only classified status. */
+export function createSignInCheck(run, { env = process.env, clock = Date.now } = {}) {
+  const entries = new Map();
+  return async (agent) => {
+    // These environment restrictions apply immediately, even to a cached runner.
+    if (apiKeyVarsSet(agent, env).length || detectCiOrCloud(env).length) {
+      return checkCliSignIn(agent, run, { env });
+    }
+    const cached = entries.get(agent);
+    if (cached && clock() < cached.expires) return cached.status;
+    const entry = { expires: Infinity };
+    entries.set(agent, entry);
+    entry.status = checkCliSignIn(agent, run, { env }).then((status) => {
+      // Retry negative results promptly, including transient Grok signed-out output.
+      entry.expires = clock() + (status.kind === 'subscription' ? 120_000 : 15_000);
+      return status;
+    }, (error) => {
+      entries.delete(agent);
+      throw error;
+    });
+    return entry.status;
+  };
+}
+
+/** Why dispatch must refuse to start this runner, or null if allowed. */
+export async function runnerGuardBlock(agent, { env = process.env, config = null, run,
+  check = () => checkCliSignIn(agent, run, { env }),
+} = {}) {
+  return runnerConfigBlock(agent, { env, config }) || signInBlock(await check(agent));
 }
 
 /** Returns CI or cloud environment indicators currently set, or [] on a local machine. */

@@ -2861,6 +2861,129 @@ test('hub status reevaluates telemetry at reset and still shows a manual out', a
   }
 });
 
+test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewer routing', async () => {
+  const { createSignInCheck, runnerGuardBlock } = await import('../src/signin-guard.js');
+  const { callTool } = await import('../src/mcp.js');
+  const { explainQueue } = await import('../src/dispatch.js');
+  const home = tmp('runner-availability-');
+  const env = {};
+  const paid = {
+    claude: ['claude auth status', '{"loggedIn":true,"subscriptionType":"pro"}'],
+    codex: ['codex login status', 'Logged in using ChatGPT'],
+    antigravity: ['agy models', 'Signed in with Google account (AI Pro subscription)'],
+    grok: ['grok models', 'You are logged in with grok.com.'],
+    muse: ['muse usage', 'Allowance: 25% used'],
+  };
+  const cases = [
+    ['Not logged in', 'not signed in'],
+    ['Logged in using an API key', 'signed in with an API key (subscription sign-in required)'],
+    ['Unexpected status', "couldn't confirm subscription sign-in"],
+  ];
+  const order = Object.keys(paid);
+  const db = {
+    agents: async () => order.map((name) => ({ name, status: 'available' })),
+    agentAccounts: async () => ({}),
+    now: () => NOW,
+    agentOrder: async () => order,
+    outAgents: async () => new Set(),
+  };
+  const config = { projectFolders: { demo: home } };
+  for (const kind of ['subscription', ...cases.map(([, reason]) => reason)]) {
+    const probe = fakeRun(Object.values(paid).map(([command, good]) => [
+      command, { code: 0, out: cases.find(([, reason]) => reason === kind)?.[0] ?? good },
+    ]));
+    const available = kind === 'subscription';
+    const check = createSignInCheck(probe, { env });
+    const runnerOptions = { env, config, check, has: () => true, canRun: () => true, runSignIn: probe };
+    const outputs = [];
+    const ctx = { getHub: () => db, cwd: home, dispatch: false, runnerOptions, print: (line) => outputs.push(line) };
+
+    await run(['agents', '--json'], ctx);
+    const listing = JSON.parse(outputs.join('\n'));
+    const mcp = await callTool({ name: 'hub_agents', run, ctx, agent: 'codex' });
+    assert.equal(mcp.isError, undefined);
+    const checks = await runDoctor({ env, run: probe, home, cwd: home, has: () => true, config });
+    for (const agent of order) {
+      assert.equal(await runnerGuardBlock(agent, { env, config, check }), available ? null : kind);
+      const row = listing.find((entry) => entry.name === agent);
+      assert.equal(row.status, available ? 'available' : 'unavailable');
+      assert.equal(row.localAvailability.reason, available ? undefined : kind);
+      assert.equal(row.localAvailability.available, available);
+      assert.ok(mcp.content[0].text.includes(available ? `${agent.padEnd(12)} available` : `${agent}: ${kind}`));
+      const doctor = checks.find((entry) => entry.group === 'Headless sign-in' && entry.label.endsWith(`(${agent})`));
+      assert.ok(doctor.detail.includes(available ? 'hub may start unattended: yes' : `hub may start unattended: no (${kind})`));
+      const worker = { id: 'D-1', title: 'Assigned', project: 'demo', assignee: agent, phase: 'dev', status: 'todo' };
+      const returned = { ...worker, id: 'D-3', title: 'Returned', assignee: null, returnedTo: agent };
+      const author = agent === 'codex' ? 'claude' : 'codex';
+      const review = { ...worker, id: 'D-2', title: 'Review', review: { phase: 'dev', author } };
+      const queue = await explainQueue({
+        ...db, openTasks: async () => [worker, review, returned],
+        getProject: async () => ({ loop: true, reviewers: { dev: agent } }),
+      }, runnerOptions);
+      for (const entry of queue) assert.equal(entry.why?.includes(`${agent}: ${kind}`) ?? false, !available);
+      if (available) assert.ok(queue.every((entry) => entry.why === null));
+    }
+  }
+});
+
+test('sign-in cache deduplicates probes and expires a transient Grok sign-out promptly', async () => {
+  const { createSignInCheck } = await import('../src/signin-guard.js');
+  let now = 0;
+  let calls = 0;
+  let out = 'Error: Please sign in to view available models';
+  const env = {};
+  const check = createSignInCheck(async () => { calls++; return { code: 0, out }; }, { env, clock: () => now });
+  const results = await Promise.all([check('grok'), check('grok')]);
+  assert.deepEqual(results, [{ kind: 'signed-out' }, { kind: 'signed-out' }]);
+  assert.equal(calls, 1);
+  out = 'You are logged in with grok.com.';
+  now = 14_999;
+  assert.equal((await check('grok')).kind, 'signed-out');
+  now++;
+  assert.equal((await check('grok')).kind, 'subscription');
+  now += 119_999;
+  assert.equal((await check('grok')).kind, 'subscription');
+  assert.equal(calls, 2);
+  env.XAI_API_KEY = 'test';
+  assert.deepEqual(await check('grok'), { kind: 'skipped', reason: 'api-key-env' });
+  assert.equal(calls, 2);
+  delete env.XAI_API_KEY;
+  out = 'Not logged in';
+  now++;
+  assert.equal((await check('grok')).kind, 'signed-out');
+  assert.equal(calls, 3);
+});
+
+test('Doctor never reports unattended start for missing runners, API keys, or CI', async () => {
+  const home = tmp('doctor-start-verdict-');
+  for (const [env, installed, reason] of [
+    [{}, false, 'not installed'],
+    [{ CI: 'true' }, true, 'CI or cloud'],
+    [{ OPENAI_API_KEY: 'test' }, true, 'API key env var set'],
+  ]) {
+    const checks = await runDoctor({ env, home, cwd: home, has: (cmd) => installed && cmd === 'codex', config: {},
+      run: async (cmd, args) => {
+        assert.notDeepEqual([cmd, ...args], ['codex', 'login', 'status']);
+        return { code: 0, out: '' };
+      },
+    });
+    const codex = checks.find((row) => row.group === 'Headless sign-in' && row.label.endsWith('(codex)'));
+    assert.ok(codex.detail.includes(`hub may start unattended: no (${reason})`));
+  }
+});
+
+
+test('dispatch refuses subscription runners before checking or starting tools in CI', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = { now: () => NOW, takeDispatchLock: () => assert.fail('CI should not enter dispatch') };
+  const result = await dispatch(h, {
+    env: { CI: 'true' },
+    canRun: () => assert.fail('CI should not look for tools'),
+    runSignIn: () => assert.fail('CI should not probe sign-in'),
+  });
+  assert.deepEqual(result.started, []);
+});
+
 test('MCP: hub_task_priority preserves priority zero', async () => {
   const { callTool } = await import('../src/mcp.js');
   const result = await callTool({

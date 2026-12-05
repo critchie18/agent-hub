@@ -1,13 +1,12 @@
 import os from 'node:os';
 import { restrictedGitHubMode } from './github-mode.js';
 import { phaseOf, reviewWork, preferredReviewer, compareTasks, LOOP_CAP, approvalReason, needsDeployApproval } from './store.js';
-import { canRun as canRunHere, RUNNERS, startJob } from './delegate.js';
+import { canRun as canRunHere, RUNNERS, startJob, localSignInCheck } from './delegate.js';
 import { readConfig } from './config.js';
 import { readAllUsage } from './usage.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { isLive, pidAlive } from './runs.js';
-import { runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
-import { runCmd } from './doctor.js';
+import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 
 /**
  * The automated dev loop (AH-0013): after a task changes, the hub starts the right AI on the next
@@ -139,13 +138,24 @@ export function nextJob(tasks, c) {
   return null;
 }
 
+// Resolve sign-in only for contenders that already pass the synchronous scheduler.
+// A failed probe removes that contender before a job is returned or leased.
+async function selectJob(tasks, context, { guard, checked, env, config, check }) {
+  const ready = { ...context, guard: (agent) => guard(agent) || checked.get(agent) };
+  for (;;) {
+    const job = nextJob(tasks, ready);
+    if (!job || checked.has(job.agent)) return job;
+    checked.set(job.agent, await runnerGuardBlock(job.agent, { env, config, check }));
+  }
+}
+
 /**
  * Starts the next jobs (up to the limit) and returns { started, notes }. Never throws: problems
  * become notes for the command that called it. Does nothing on the online hub.
  */
 export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
   canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage,
-  runSignIn = (program, args) => runCmd(program, args, { env }) } = {}) {
+  runSignIn } = {}) {
   const started = [];
   const notes = [];
   const reaped = [];
@@ -154,7 +164,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
   const read = () => config || readConfig() || {};
   const githubMode = restrictedGitHubMode(env.HUB_GITHUB);
   const disabled = env.HUB_NO_DISPATCH === '1';
-  if (env.HUB_CLOUD === '1' || (disabled && !maintenance)) return result;
+  if (detectCiOrCloud(env).length || (disabled && !maintenance)) return result;
   if (read().paused && !maintenance) return { ...result, paused: true };
   let unlock;
   try {
@@ -187,8 +197,9 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
     const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
     const routing = settings.routing && typeof settings.routing === 'object' ? settings.routing : null;
     const canRunFn = canRun || ((a) => canRunHere(a, { env, config: settings }));
-    const signInBlocks = new Map();
-    const guard = (agent) => runnerConfigBlock(agent, { env, config: settings }) || signInBlocks.get(agent);
+    const checked = new Map();
+    const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
+    const guard = (agent) => runnerConfigBlock(agent, { env, config: settings });
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
@@ -207,7 +218,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       // (that's a failed run for the next dispatch to count, not a reason to try again now).
       const done = new Set([...started.map((j) => j.task), ...tried]);
       const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, guard, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing };
+      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing };
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
@@ -218,13 +229,8 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
           notes.push(`Couldn't read usage for routing: ${e.message}`);
         }
       }
-      let job = nextJob(candidates, { ...context, usage, waiting, guardSkipped });
-      while (job && !signInBlocks.has(job.agent)) {
-        const blocked = await runnerGuardBlock(job.agent, { env, config: settings, run: runSignIn });
-        signInBlocks.set(job.agent, blocked);
-        if (!blocked) break;
-        job = nextJob(candidates, { ...context, usage, waiting, guardSkipped });
-      }
+      const job = await selectJob(candidates, { ...context, usage, waiting, guardSkipped },
+        { guard, checked, env, config: settings, check });
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
@@ -261,14 +267,51 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
 }
 
 /** Why each open task isn't being started (for hub run). */
-export async function explainQueue(hub, { project = null, now = hub.now(), computer = os.hostname(), config = readConfig() || {}, alive = pidAlive } = {}) {
+export async function explainQueue(hub, { project = null, now = hub.now(), computer = os.hostname(),
+  config = readConfig() || {}, alive = pidAlive, env = process.env, canRun, runSignIn,
+  readUsage = readAllUsage,
+} = {}) {
   const folders = config.projectFolders || {};
-  const out = await hub.outAgents(now);
+  const [out, order, tasks] = await Promise.all([hub.outAgents(now), hub.agentOrder(), hub.openTasks()]);
   const live = (run) => isLive(run, { now: now.getTime(), staleMs: hub.staleMs, computer, alive });
-  const tasks = (await hub.openTasks()).filter((t) => !project || t.project === project);
+  const running = tasks.filter((t) => (!t.run?.computer || t.run.computer === computer) && live(t.run))
+    .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind }));
   const loops = new Set();
-  for (const p of new Set(tasks.map((t) => t.project))) {
-    if ((await hub.getProject(p))?.loop) loops.add(p);
+  const reviewers = {};
+  const candidates = tasks.filter((t) => !project || t.project === project);
+  for (const p of new Set(candidates.map((t) => t.project))) {
+    const pr = await hub.getProject(p);
+    if (pr?.loop) loops.add(p);
+    reviewers[p] = pr?.reviewers || {};
   }
-  return tasks.map((t) => ({ id: t.id, title: t.title, why: skipReason(t, { folders, loops, out, live, stale: (x) => hub.isStale(x, now) }) }));
+  const context = {
+    folders, loops, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running,
+    canRun: canRun || ((a) => canRunHere(a, { env, config })),
+    devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
+    maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
+    routing: config.routing,
+  };
+  const local = !detectCiOrCloud(env).length;
+  if (local && usesUsage(context.routing) && candidates.some((t) => !skipReason(t, context))) {
+    try {
+      const rows = await readUsage({ now, clock: () => hub.now(), config });
+      context.usage = routingUsage(rows, hub.now(), config);
+    } catch {
+      // Dispatch reports usage read failures. Queue explanations still work without quota data.
+    }
+  }
+  const guard = (agent) => runnerConfigBlock(agent, { env, config });
+  const checked = new Map();
+  const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
+  const queue = [];
+  for (const t of candidates) {
+    let why = skipReason(t, context);
+    if (!why && local) {
+      const guardSkipped = new Map();
+      await selectJob([t], { ...context, guardSkipped }, { guard, checked, env, config, check });
+      why = guardSkipped.get(t.id) || null;
+    }
+    queue.push({ id: t.id, title: t.title, why });
+  }
+  return queue;
 }
