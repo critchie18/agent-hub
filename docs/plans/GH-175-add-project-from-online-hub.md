@@ -30,17 +30,17 @@ The project record says which repo a project uses and whether it is approved. Ev
 - **Clone safety.** Before cloning, check the repo's size through the runner's GitHub sign-in (the repo API's `size`), because git cannot report size before it downloads. Clone over HTTPS with the runner's own GitHub sign-in (`gh auth setup-git`), never a token in the URL. Use no submodules, `GIT_LFS_SKIP_SMUDGE=1`, only the `https` protocol allowed (`protocol.allow=never` with `protocol.https.allow=always`), and a timeout. Clone into a folder named after the normalized project name, so the folder name and project name always match. Nothing from the repo is run. Git does not copy hooks on clone, so hooks are not the risk here.
 - **The real risk: instructions inside the repo.** Unattended jobs run with automatic approval in the project folder: Grok with `--permission-mode auto`, Muse with `--disable-approval --trust-workspace`, and Codex with `workspace-write` (`src/delegate.js`). A repo's own `AGENTS.md`, `CLAUDE.md` or other instruction files can steer those AIs. The allowed-owners list is the control for this: only repos from owners the user trusts are ever cloned. State this in the README next to the setting.
 - **Allowed owners.** A new local setting in `~/.agent-hub/config.json`, for example `projectIntake.allowedOwners`, empty by default, so nothing is cloned until the user sets it on the runner. It stays local on purpose: someone holding the online hub passcode cannot change it. The work folder is also local, default `~/hub-projects`. When #174 syncs settings, this one must stay local.
-- **GitHub link.** On approval, set the project's existing `github.repo` to the same repo, so issues and tasks sync the way `hub github link` does today. This is decision 4 below.
+- **GitHub link.** On approval, set the project's existing `github.repo` to the same repo, so issues and tasks sync the way `hub github link` does today. Decided: yes.
 - **Hub rules in the repo.** After the first clone, the runner writes the output of `setupProject()` (`AGENTS.md` and `CLAUDE.md`) on a new branch, pushes it, and opens a pull request for the user to merge. Existing content is kept. It never pushes to the default branch and never merges. Deterministic code does this, not an AI. Only one runner opens it: claim the step in a transaction on the project record.
 - **Remove.** `hub project remove` sets `removed`, turns `loop` off, and each runner unregisters the folder on its next pass. It does not delete folders.
 - **Status.** `hub project list` shows each project's repo, approval, and per-runner state with any error. The same data is available from the online hub tool.
 
-## Decisions for Casey
+## Decisions (Casey, 2026-12-05)
 
-1. **Where approval happens.** A: from the online hub. B: only on a runner. Recommend A. Each runner's local allowed-owners list still decides what it will clone, and the passcode cannot change that list, so approval only catches mistakes, and A keeps it usable without a shell.
-2. **Who opens the hub-rules pull request.** A: the runner, automatically, as above. B: a normal hub task an AI does. Recommend A. It is deterministic and needs no AI usage.
-3. **Default allowed owners.** A: empty, so nothing is cloned until you add your owners on the runner. B: pre-filled with the repo owner of the hub itself. Recommend A.
-4. **Link GitHub issues on approval.** A: yes, set `github.repo` so issues become tasks. B: no, link separately. Recommend A, because that is how you would add work from GitHub too.
+1. **Approval happens in the online hub.** Each runner's local allowed-owners list still decides what it will clone, and the passcode cannot change that list.
+2. **The runner opens the hub-rules pull request** automatically, with deterministic code and no AI.
+3. **The allowed-owners list starts empty.** Nothing is cloned until the owners are set on the runner.
+4. **Link GitHub issues on approval.** Set `github.repo`, so issues become tasks.
 
 ## Out of scope
 
