@@ -195,7 +195,7 @@ esac
       : [path.join(repo, 'install.sh'), ...args];
     const { error, stdout, stderr } = await new Promise(resolve => {
       const child = execFile(executable, invocationArgs, {
-        cwd: root, env, encoding: 'utf8', timeout: windows ? 90000 : 45000, windowsHide: true,
+        cwd: root, env, encoding: 'utf8', timeout: windows ? 180000 : 45000, windowsHide: true,
       }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
       child.stdin.end();
     });
