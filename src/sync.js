@@ -17,6 +17,9 @@ import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIAT
  * never a guess from IDs mentioned in the text.
  */
 
+const AUTO_APPROVE_ASSOCIATIONS = ['OWNER', 'COLLABORATOR'];
+const associationOf = (value) => typeof value === 'string' ? value.trim().toUpperCase() : null;
+
 const CLOSED = ['done', 'cancelled'];
 const toMs = (d) => toDate(d)?.getTime() ?? 0;
 const OVERLAP_MS = 5 * 60e3; // re-read a few minutes back, in case computers' clocks differ
@@ -257,7 +260,9 @@ export async function planLink(hub, gh, project, repo, { importIssues = true } =
  * people's comments are added to task history. Then pushes tasks that need it.
  * Returns a summary.
  */
-export async function syncProject(hub, gh, project, { importIssues = true } = {}) {
+export async function syncProject(hub, gh, project, { importIssues = true, autoApprove = AUTO_APPROVE_ASSOCIATIONS } = {}) {
+  const allowed = Array.isArray(autoApprove) ? autoApprove.map(associationOf) : [];
+  const trusted = new Set(AUTO_APPROVE_ASSOCIATIONS.filter((association) => allowed.includes(association)));
   const proj = await hub.getProject(project);
   const link = proj?.github;
   const repo = link?.repo;
@@ -272,6 +277,7 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
   const actions = issueActions(tasks, await gh.issuesSince(repo, since), repo, importIssues, me);
   for (const { issue, task: existing, action } of actions) {
     let task = existing;
+    const autoApproveImport = action === 'import' && trusted.has(associationOf(issue.author_association));
     const priority = priorityFrom(issue.labels);
     if (action === 'bind') {
       const github = { repo, issue: issue.number, url: issue.html_url, postedThrough: null };
@@ -319,31 +325,44 @@ export async function syncProject(hub, gh, project, { importIssues = true } = {}
         touched.add(task.id);
       }
     }
-    // People's comments (not the ones the hub posted) go into the task's history, once each.
+    const ref = hub.col('tasks').doc(task.id);
+    // Record each comment and its gate together so dispatch cannot see unapproved text.
     if (issue.comments > 0) {
       const through = task.github?.commentsThrough || 0;
-      let max = through;
-      let added = 0;
-      const ref = hub.col('tasks').doc(task.id);
-      for (const c of await gh.commentsSince(repo, issue.number, since)) {
-        if (c.id <= through) continue;
-        max = Math.max(max, c.id);
-        if (String(c.body || '').includes(EVENT_MARKER)) continue;
-        await hub.logEvent(ref, {
-          agent: 'github', role: 'person', action: 'note', note: `@${c.user?.login || 'someone'} on GitHub: ${String(c.body || '').slice(0, 2000)}`,
+      const comments = await gh.commentsSince(repo, issue.number, action === 'import' ? null : since);
+      const pending = comments.filter((comment) => comment.id > through).sort((a, b) => a.id - b.id);
+      for (const comment of pending) {
+        const body = String(comment.body || '');
+        const fromHub = body.includes(EVENT_MARKER);
+        const added = await hub.db.runTransaction(async (tx) => {
+          const current = (await tx.get(ref)).data();
+          if (comment.id <= (current.github?.commentsThrough || 0)) return false;
+          const update = { 'github.commentsThrough': comment.id };
+          if (!fromHub) {
+            if (!trusted.has(associationOf(comment.author_association)) && (autoApproveImport || !approvalReason(current))) {
+              Object.assign(update, { githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null });
+            }
+            hub.logEvent(ref, {
+              agent: 'github', role: 'person', action: 'note', note: `@${comment.user?.login || 'someone'} on GitHub: ${body.slice(0, 2000)}`,
+            }, tx);
+          }
+          tx.update(ref, update);
+          return !fromHub;
         });
-        added++;
-        summary.comments++;
+        if (added) summary.comments++;
       }
-      if (max > through) {
-        const update = { 'github.commentsThrough': max };
-        // External text from GitHub waits for a person's approval before the hub starts an AI on it.
-        if (added > 0 && !approvalReason(task)) {
-          Object.assign(update, { githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null });
-          task = { ...task, githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null };
-        }
-        await ref.update(update);
-      }
+    }
+    // Keep a trusted import undispatchable until all its existing comments have been checked.
+    if (autoApproveImport) {
+      await hub.db.runTransaction(async (tx) => {
+        const current = (await tx.get(ref)).data();
+        if (current.githubNeedsApproval || current.approvedBy) return;
+        tx.update(ref, { approvedBy: 'github-trusted', approvedAt: hub.now() });
+        hub.logEvent(ref, {
+          agent: 'github', role: 'person', action: 'approved',
+          note: `auto-approved: @${issue.user?.login || 'someone'} (${associationOf(issue.author_association)})`,
+        }, tx);
+      });
     }
   }
 

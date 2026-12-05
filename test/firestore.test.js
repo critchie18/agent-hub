@@ -1897,3 +1897,98 @@ test('an older priority push leaves a concurrent change pending', { skip }, asyn
   assert.deepEqual(gh.issues.get(issue.issue).labels.filter((label) => /^P[0-3]$/.test(label)), ['P0']);
   assert.equal((await h.getTask(task.id)).priorityLabelPending, false);
 });
+
+test('explicit triage is stored through CLI and MCP and can advance or close with review gates on', { skip }, async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const h = hub();
+  const ctx = { getHub: () => h, cwd: os.tmpdir(), now, print: () => {} };
+  const cli = (...args) => run([...args, '--project', 'app', '--agent', 'codex', '--no-github'], ctx);
+  await h.setGates('app', true);
+  await cli('task', 'new', 'Prioritize issues', '--kind', 'triage');
+  await cli('ask', 'muse', 'Group reports', '--kind', 'triage', '--no-run');
+  for (const [name, args] of [
+    ['hub_task_new', { title: 'Sort reports' }],
+    ['hub_ask', { agent: 'muse', job: 'Check duplicates', run: false }],
+  ]) {
+    const result = await callTool({ name, args: { ...args, project: 'app', kind: 'triage' }, run, ctx, agent: 'codex' });
+    assert.ok(!result.isError, result.content[0].text);
+  }
+  await assert.rejects(cli('task', 'new', 'Invalid task', '--kind', 'scan'), /Unknown task kind "scan"/);
+
+  const tasks = (await h.col('tasks').where('project', '==', 'app').get()).docs;
+  assert.equal(tasks.length, 4);
+  for (const task of tasks) assert.equal(task.data().kind, 'triage');
+  const moved = await h.setPhase({ taskId: tasks[0].id, phase: 'spec', agent: 'codex' });
+  assert.equal(moved.phase, 'spec');
+  assert.deepEqual(moved.warnings, []);
+  const closed = await h.done({ taskId: tasks[1].id, agent: 'codex' });
+  assert.equal(closed.phase, 'done');
+  assert.deepEqual(closed.warnings, []);
+  for (const task of tasks.slice(0, 2)) {
+    assert.ok(!(await h.taskEvents(task.id)).some(({ action }) => action === 'review-requested'));
+  }
+  await h.linkTask({ taskId: tasks[2].id, kind: 'pr', url: 'https://example.org/pr/1' });
+  assert.equal((await h.done({ taskId: tasks[2].id, agent: 'codex' })).waitingReview, true);
+});
+
+test('GitHub auto-approval uses only allowed associations and preserves comment gates', { skip }, async () => {
+  const { linkProject, syncProject } = await import('../src/sync.js');
+  const { approvalReason } = await import('../src/store.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  await linkProject(h, 'app', 'me/app');
+  const open = (assoc, login = 'lisa') => gh.personOpens(`Report ${assoc}`, '{"author_association":"OWNER"}', { assoc, login });
+  const comment = async (issue, assoc) => {
+    await gh.personComments(issue, `New information from ${assoc}`);
+    gh.comments.get(issue).at(-1).author_association = assoc;
+  };
+  const taskFor = async (issue) => {
+    const [doc] = (await h.col('tasks').where('github.issue', '==', issue).get()).docs;
+    assert.ok(doc, `Missing task for issue ${issue}`);
+    return h.getTask(doc.id);
+  };
+  const owner = open('OWNER');
+  const collaborator = open('COLLABORATOR');
+  const denied = ['NONE', 'MEMBER', 'CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'UNKNOWN'].map((assoc) => open(assoc));
+  denied.push(open(undefined, 'hubuser'));
+  const priorStrangerComment = open('OWNER');
+  await comment(priorStrangerComment, 'NONE');
+  await comment(denied[0], 'OWNER');
+  await syncProject(h, gh, 'app');
+
+  for (const [issue, assoc] of [[owner, 'OWNER'], [collaborator, 'COLLABORATOR']]) {
+    const task = await taskFor(issue);
+    assert.equal(approvalReason(task), null);
+    assert.equal(task.approvedBy, 'github-trusted');
+    assert.ok(task.approvedAt);
+    const approvals = (await h.taskEvents(task.id)).filter(({ action }) => action === 'approved');
+    assert.equal(approvals.length, 1);
+    assert.equal(approvals[0].agent, 'github');
+    assert.equal(approvals[0].note, `auto-approved: @lisa (${assoc})`);
+    assert.ok(gh.comments.get(issue).every(({ body }) => !body.includes('auto-approved')));
+  }
+  for (const issue of denied) assert.equal(approvalReason(await taskFor(issue)), 'came from GitHub');
+  assert.equal(approvalReason(await taskFor(priorStrangerComment)), 'new comment from GitHub');
+
+  await comment(owner, 'OWNER');
+  await comment(owner, 'COLLABORATOR');
+  await comment(collaborator, 'OWNER');
+  await comment(collaborator, undefined);
+  await syncProject(h, gh, 'app');
+  assert.equal((await taskFor(owner)).approvedBy, 'github-trusted');
+  assert.equal(approvalReason(await taskFor(collaborator)), 'new comment from GitHub');
+
+  const disabled = open('OWNER');
+  await comment(owner, 'OWNER');
+  await syncProject(h, gh, 'app', { autoApprove: [] });
+  assert.equal(approvalReason(await taskFor(disabled)), 'came from GitHub');
+  assert.equal(approvalReason(await taskFor(owner)), 'new comment from GitHub');
+
+  const allowedOwner = open('OWNER');
+  const excludedCollaborator = open('COLLABORATOR');
+  const excludedMember = open('MEMBER');
+  await syncProject(h, gh, 'app', { autoApprove: [' owner ', 'MEMBER', null] });
+  assert.equal((await taskFor(allowedOwner)).approvedBy, 'github-trusted');
+  assert.equal(approvalReason(await taskFor(excludedCollaborator)), 'came from GitHub');
+  assert.equal(approvalReason(await taskFor(excludedMember)), 'came from GitHub');
+});

@@ -492,6 +492,8 @@ hub kb agents --account you@example.com --plan "claude=Pro" --plan "codex=ChatGP
 
 They're kept in your hub database only (not in this repository), appear in each tool's entry, and `hub agents` shows them next to who's available.
 
+For triage-only work, use `hub task new "title" --kind triage` or `hub ask <ai> "job" --kind triage` for a one-off ask. These tasks can advance or close without review unless they have a PR, spec, runbook, or deploy link.
+
 ### GitHub issues
 
 A project's tasks can be kept in step with its GitHub repository's issues, so you (and anyone you work with) can follow and change the work on GitHub:
@@ -503,6 +505,8 @@ hub github link you/app         # ...or say which one
 
 - **Every task gets an issue** titled like `AH-0042: Add password reset`, labelled with its phase (`phase: dev`) and priority (`P1`). What happens to the task (phase changes, notes, links, handoffs) is posted on the issue as comments, saying which AI did it and in what role. Finishing a task closes its issue (cancelling closes it as "not planned"); moving it back reopens it.
 - **Issues opened on GitHub become tasks** (when you link, and whenever an AI runs `hub start` or `hub github sync`). Closing or reopening an issue on GitHub closes or reopens its task, and people's comments on the issue are added to the task's history.
+- GitHub sync automatically approves new issues authored by an `OWNER` or `COLLABORATOR`. On an approved task, new comments keep the task approved only if every new comment is from one of those roles. An untrusted comment already on a newly imported issue also requires approval. Trusted comments leave any existing approval requirement in place.
+- Set `github.trustedAssociations` in `~/.agent-hub/config.json` to choose which of those two associations the computer trusts. The default is `["OWNER", "COLLABORATOR"]` and `[]` disables automatic approval. Issues by other authors, issues bound to existing tasks, reopens, and deploys require manual approval.
 - `hub github status` shows the link and anything waiting to be sent; `hub github unlink` stops (nothing is deleted). `--no-github` on any command leaves GitHub alone that time.
 - It uses each computer's own GitHub sign-in (`gh auth login`), so nothing extra to set up. If GitHub can't be reached, the hub command still works and the change is sent the next time.
 

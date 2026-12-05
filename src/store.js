@@ -14,6 +14,8 @@ export const COLLECTIONS = {
   meta: 'meta',
 };
 
+export const TASK_KINDS = ['triage'];
+
 /** A task's life cycle. Tasks can skip phases and go back; every move is logged. */
 export const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
 /** The role an AI plays while working on a task in each phase (can be overridden with --role). */
@@ -48,6 +50,7 @@ export function preferredReviewer({ work, author }, reviewers, out) {
  * Going back, cancelling, or moving dev -> review never needs a review first.
  */
 export function gateFor(task, to) {
+  if (task.kind === 'triage' && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
   const from = phaseOf(task);
   if (CLOSED_PHASES.includes(from) || to === 'cancelled' || to === from) return null;
   if (PHASES.indexOf(to) < PHASES.indexOf(from)) return null;
@@ -337,12 +340,13 @@ export class Hub {
 
   // ---------- tasks ----------
 
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null }) {
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null, kind = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
     priority = checkPriority(priority);
     project = normalizeName(project, 'project');
     phase = checkPhase(phase || 'planning');
+    if (kind !== null && !TASK_KINDS.includes(kind)) throw new HubError(`Unknown task kind "${kind}". Choose: ${TASK_KINDS.join(', ')}.`);
     const now = this.now();
     const by = agent ? normalizeName(agent, 'agent name') : 'user';
     const data = {
@@ -361,6 +365,7 @@ export class Hub {
       workedBy: {},
       links: {},
       assignee: assignee ? normalizeName(assignee, 'agent name') : null,
+      ...(kind ? { kind } : {}),
       ...(askedBy ? { askedBy: String(askedBy) } : {}),
     };
     const projectRef = this.col('projects').doc(project);
