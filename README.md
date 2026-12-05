@@ -440,6 +440,7 @@ Tasks can skip phases or go back (for example, a review sends it back to dev). E
 hub task new "Add password reset" --details "Email link, 1 hour expiry" --priority 1
 hub task board                                   # every task, by phase
 hub task show AH-0001                            # details, links, full history
+hub task priority AH-0001 1 --note "Blocks the release"  # Updates the linked GitHub issue label
 hub task phase AH-0001 review --agent claude --note "ready for review"
 hub task link AH-0001 pr https://github.com/you/app/pull/12
 ```

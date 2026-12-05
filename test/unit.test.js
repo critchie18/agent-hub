@@ -2814,3 +2814,13 @@ test('hub status reevaluates telemetry at reset and still shows a manual out', a
     else process.env.HUB_HOME = previous;
   }
 });
+
+test('MCP: hub_task_priority preserves priority zero', async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const result = await callTool({
+    name: 'hub_task_priority', args: { id: 'AH-0001', priority: 0 }, agent: 'codex',
+    ctx: { cwd: '/project' },
+    run: async (args) => assert.deepEqual(args, ['--agent', 'codex', '--', 'task', 'priority', 'AH-0001', '0']),
+  });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+});

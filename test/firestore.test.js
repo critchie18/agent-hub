@@ -8,7 +8,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
-import { Hub } from '../src/store.js';
+import { Hub, needsApproval } from '../src/store.js';
 import { run } from '../src/cli.js';
 
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
@@ -1771,4 +1771,129 @@ test('concurrent dispatches share the per-computer job limit', { skip }, async (
     if (previousHome === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = previousHome;
   }
+});
+
+test('task priority validates changes, logs history, and preserves workflow state', { skip }, async () => {
+  const h = hub();
+  const task = await h.addTask({ title: 'Triage locally', project: 'app', phase: 'dev' });
+  const ref = h.col('tasks').doc(task.id);
+  await ref.update({ claimedBy: 'codex', claimedRole: 'developer', run: { agent: 'codex' }, review: { phase: 'planning' } });
+  const before = await h.getTask(task.id);
+  for (const priority of [1.5, 4, -1, 'high', '', null, false]) {
+    await assert.rejects(h.setPriority({ taskId: task.id, priority }), /Priority must be 0/);
+  }
+  await assert.rejects(h.setPriority({ taskId: 'missing', priority: 1 }), /There's no task/);
+  assert.equal((await h.setPriority({ taskId: task.id, priority: 2 })).changed, false);
+  assert.deepEqual(await h.getTask(task.id), before);
+  assert.equal((await h.taskEvents(task.id)).length, 1);
+  advance(1);
+  assert.equal((await h.setPriority({ taskId: task.id, priority: 0, agent: 'muse', role: 'triager', note: 'Release blocker' })).changed, true);
+  const after = await h.getTask(task.id);
+  assert.deepEqual(after, { ...before, priority: 0, updatedAt: after.updatedAt });
+  assert.equal(after.updatedAt.getTime(), now().getTime());
+  const { action, agent, role, note } = (await h.taskEvents(task.id)).at(-1);
+  assert.deepEqual({ action, agent, role, note }, { action: 'priority', agent: 'muse', role: 'triager', note: 'P2 -> P0: Release blocker' });
+  for (const phase of ['done', 'cancelled']) {
+    await ref.update({ phase });
+    await assert.rejects(h.setPriority({ taskId: task.id, priority: 1 }), new RegExp(`already ${phase}`));
+  }
+});
+
+test('task priority CLI triages unapproved issues without dispatch and retries GitHub labels', { skip }, async (t) => {
+  const { linkProject, syncProject, pushTask } = await import('../src/sync.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  await linkProject(h, 'app', 'me/app');
+  await h.setLoop('app', true);
+  await h.setGates('app', true);
+  const number = gh.personOpens('Release blocker');
+  const issue = gh.issues.get(number);
+  issue.labels = ['agent-hub', 'phase: planning', 'P2', 'p3', 'bug'];
+  await syncProject(h, gh, 'app');
+  const [task] = await h.openTasks('app');
+  assert.equal(needsApproval(task), true);
+  const output = [];
+  const ctx = { getHub: () => h, getGitHub: () => gh, print: (s) => output.push(s), now, dispatch: true };
+  const cli = (...args) => run(['--project', 'app', ...args], ctx);
+  const savedEnv = { HUB_AGENT: process.env.HUB_AGENT, HUB_GITHUB: process.env.HUB_GITHUB };
+  t.after(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  delete process.env.HUB_AGENT;
+  delete process.env.HUB_GITHUB;
+  await assert.rejects(cli('task', 'priority', task.id, 'high'), /Priority must be 0/);
+  gh.fail = /^remove label$/;
+  await cli('task', 'priority', task.id, '1', '--note', 'Blocks the release');
+  assert.match(output.join('\n'), new RegExp(`Set ${task.id} to P1`));
+  assert.match(output.join('\n'), /it will be retried/);
+  const dirty = await h.getTask(task.id);
+  assert.equal(dirty.githubDirty, true);
+  assert.equal(dirty.priorityLabelPending, true);
+  assert.equal(needsApproval(dirty), true);
+  assert.equal(dirty.githubNeedsApproval, task.githubNeedsApproval);
+  assert.equal(dirty.approvedBy, task.approvedBy);
+  assert.equal(dirty.phase, task.phase);
+  assert.equal(dirty.review, task.review);
+  assert.equal(dirty.run, task.run);
+  assert.equal((await h.taskEvents(task.id)).at(-1).agent, 'user');
+
+  gh.fail = null;
+  await syncProject(h, gh, 'app');
+  assert.deepEqual(issue.labels.sort(), ['P1', 'agent-hub', 'bug', 'phase: planning']);
+  assert.equal((await h.getTask(task.id)).priorityLabelPending, false);
+  assert.equal((await h.getTask(task.id)).githubDirty, false);
+  assert.match(gh.comments.get(number).at(-1).body, /changed the priority: P2 -> P1: Blocks the release/);
+  await cli('task', 'show', task.id);
+  assert.match(output.at(-1), /priority: P2 -> P1: Blocks the release/);
+
+  const calls = gh.calls.length;
+  await cli('task', 'priority', task.id, '1');
+  assert.match(output.at(-1), /is already P1/);
+  process.env.HUB_GITHUB = 'defer';
+  await cli('task', 'priority', task.id, '1');
+  assert.equal(gh.calls.length, calls);
+  assert.equal((await h.getTask(task.id)).githubDirty, false);
+
+  issue.labels = ['agent-hub', 'phase: planning', 'P3', 'bug'];
+  await pushTask(h, gh, task.id);
+  assert.deepEqual(issue.labels, ['agent-hub', 'phase: planning', 'P3', 'bug']);
+});
+
+test('task priority skips dispatch when the project loop is on', { skip }, async () => {
+  const h = hub();
+  const task = await h.addTask({ title: 'Ready to work', project: 'app' });
+  await h.setLoop('app', true);
+  await h.setGates('app', true);
+  let hubCalls = 0;
+  await run(['--project', 'app', '--no-github', 'task', 'priority', task.id, '1'], {
+    getHub: () => { hubCalls++; return h; }, print: () => {}, now, dispatch: true,
+  });
+  assert.equal(hubCalls, 1, 'dispatch never runs');
+  assert.equal((await h.getTask(task.id)).run, undefined);
+  assert.equal((await h.getTask(task.id)).review, undefined);
+});
+
+test('an older priority push leaves a concurrent change pending', { skip }, async () => {
+  const { linkProject, pushTask } = await import('../src/sync.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  await linkProject(h, 'app', 'me/app');
+  const task = await h.addTask({ title: 'Concurrent triage', project: 'app' });
+  await pushTask(h, gh, task.id);
+  await h.setPriority({ taskId: task.id, priority: 1 });
+  const add = gh.addIssueLabels.bind(gh);
+  gh.addIssueLabels = async (...args) => {
+    await add(...args);
+    await h.setPriority({ taskId: task.id, priority: 0 });
+  };
+  await pushTask(h, gh, task.id);
+  assert.equal((await h.getTask(task.id)).priorityLabelPending, true);
+  assert.equal((await h.getTask(task.id)).githubDirty, true);
+  gh.addIssueLabels = add;
+  const issue = await pushTask(h, gh, task.id);
+  assert.deepEqual(gh.issues.get(issue.issue).labels.filter((label) => /^P[0-3]$/.test(label)), ['P0']);
+  assert.equal((await h.getTask(task.id)).priorityLabelPending, false);
 });

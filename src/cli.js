@@ -57,6 +57,7 @@ Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> 
   hub task board [--all]                       tasks by phase
   hub task show <id>                           details, links and full history
   hub task approve <id> [deploy] [--note "..."] approve a GitHub task, or approve deploying a task (person only)
+  hub task priority <id> 0|1|2|3 [--agent <name>] [--role <role>] [--note "..."]
   hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
   hub task note <id> "what happened" --agent <name> [--role <role>]
   hub task link <id> <kind> <url-or-path>      e.g. spec, pr, runbook, deploy
@@ -1141,6 +1142,14 @@ async function runCommand(argv, ctx, state = {}) {
           ? `${t.id} was already approved (${t.title}).`
           : `Approved ${t.id}: ${t.title}. The hub can work on it now.`);
       }
+      if (sub === 'priority') {
+        const id = needArg(rest[0], 'hub task priority AH-0042 1');
+        const priority = needArg(rest[1], `hub task priority ${id} 0|1|2|3`);
+        const agent = values.agent || process.env.HUB_AGENT || 'user';
+        const t = await hub().setPriority({ taskId: id, priority, agent, role: values.role, note: values.note });
+        if (!t.changed) return emit(t, `${t.id} is already P${t.priority}.`);
+        return emitTask(t, `Set ${t.id} to P${t.priority}.`, t.id);
+      }
       if (sub === 'phase' || sub === 'move') {
         const agent = requireAgent(values);
         const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
@@ -1219,7 +1228,7 @@ async function runCommand(argv, ctx, state = {}) {
         if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
         return emit(groups, lines.join('\n'));
       }
-      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | phase | review | gates | reviewers | note | link`);
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | priority | phase | review | gates | reviewers | note | link`);
     }
 
     case 'tasks': {

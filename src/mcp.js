@@ -78,6 +78,13 @@ export const TOOLS = [
     cmd: (a) => argv(['claim', a.id], { role: a.role, force: a.force }),
   },
   {
+    name: 'hub_task_priority',
+    description: 'Change an open task’s priority and update the priority label on its linked GitHub issue.',
+    props: { id: str('Task ID'), priority: { type: 'integer', enum: [0, 1, 2, 3], description: '0 critical, 1 high, 2 normal, 3 low' }, note: str('Why the priority changed'), role: str('Your role') },
+    required: ['id', 'priority'],
+    cmd: (a) => argv(['task', 'priority', a.id, a.priority], { note: a.note, role: a.role }),
+  },
+  {
     name: 'hub_task_phase',
     description: "Move a task to another phase when your phase's work is finished (it can skip phases or go back). If the project's review gates are on, it waits for a review by another AI first.",
     props: { id: str('Task ID'), phase: oneOf(PHASES, 'The phase to move it to'), note: str('What you did'), role: str('Your role, if not the usual one'), keep: bool('Keep it claimed by you for the next phase') },
