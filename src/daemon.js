@@ -59,11 +59,12 @@ export async function tick({ getHub, getGitHub, projects = [], github = true, al
   try {
     const hub = getHub();
     if (github) {
-      const localProjects = Object.keys(readConfig()?.projectFolders || {});
+      const config = readConfig();
+      const localProjects = Object.keys(config?.projectFolders || {});
       for (const project of new Set([...localProjects, ...projects])) {
         try {
           if (!(await hub.getProject(project))?.github?.repo) continue;
-          const summary = await sync(hub, getGitHub(), project);
+          const summary = await sync(hub, getGitHub(), project, { autoApprove: config?.github?.trustedAssociations });
           synced.push(project);
           for (const warning of summary.warnings) notes.push(`GitHub (${project}): ${warning}`);
           if (summary.warnings.length) ok = false;

@@ -1989,6 +1989,52 @@ Available models:
   }
 });
 
+test('Muse fresh-window subscription output allows dispatch and passes doctor', async () => {
+  const { checkCliSignIn, runnerGuardBlock } = await import('../src/signin-guard.js');
+  const usageText = 'No usage data (server_sent_no_usage): the server sent no usage data for this subscription; this can happen before your first use in a new window';
+  const usageJson = '{"allowance":null,"hint":"the server sent no usage data for this subscription; this can happen before your first use in a new window","reason":"server_sent_no_usage","schemaVersion":1}';
+  const ambiguous = '{"allowance":null,"reason":"server_sent_no_usage"}';
+  const home = tmp('doc-muse-signin-');
+  const env = { AGENT_HUB_HOME: home };
+  const runWithUsage = (out, code = 0) => fakeRun([['muse usage', { code, out }]]);
+
+  for (const [out, kind, doctorStatus] of [
+    [usageText, 'subscription', 'ok'],
+    [usageJson, 'subscription', 'ok'],
+    [ambiguous, 'unknown', 'fix'],
+  ]) {
+    const run = runWithUsage(out);
+    assert.equal((await checkCliSignIn('muse', run)).kind, kind);
+    const refusal = await runnerGuardBlock('muse', { env, config: {}, run });
+    assert.equal(refusal, kind === 'subscription' ? null : "couldn't confirm subscription sign-in");
+
+    const checks = await runDoctor({
+      run, has: () => true, env, home, cwd: home, project: 'p', config: {},
+    });
+    const row = checks.find((check) => check.group === 'Headless sign-in' && check.label.includes('(muse)'));
+    assert.equal(row.status, doctorStatus);
+  }
+
+  for (const [out, code, kind] of [
+    [usageJson.replace('this subscription', 'this account'), 0, 'unknown'],
+    [usageJson.replace(/}$/, ',"extra":true}'), 0, 'unknown'],
+    [usageJson.replace('"schemaVersion":1', '"schemaVersion":2'), 0, 'unknown'],
+    [usageJson.replace('"allowance":null', '"allowance":{}'), 0, 'unknown'],
+    [usageJson.replace('server_sent_no_usage', 'no_allowance'), 0, 'unknown'],
+    [usageText.replace('server_sent_no_usage', 'no_allowance'), 0, 'unknown'],
+    [usageText + '\nAdditional output', 0, 'unknown'],
+    [usageText, 1, 'unknown'],
+    [usageJson, 1, 'unknown'],
+    ['', 0, 'unknown'],
+    [usageJson.replace('server_sent_no_usage', 'api_key'), 0, 'api-key'],
+    ['You are not logged in.', 0, 'signed-out'],
+  ]) {
+    const run = runWithUsage(out, code);
+    assert.equal((await checkCliSignIn('muse', run)).kind, kind, JSON.stringify({ out, code }));
+    assert.ok(await runnerGuardBlock('muse', { env, config: {}, run }));
+  }
+});
+
 test('doctor: Headless sign-in checks subscription login, API-key auth/env, and unattended switch for all runners', async () => {
   const home = tmp('doc-guard-');
   const cleanRun = fakeRun([
@@ -2936,4 +2982,28 @@ test('dispatch refuses subscription runners before checking or starting tools in
     runSignIn: () => assert.fail('CI should not probe sign-in'),
   });
   assert.deepEqual(result.started, []);
+});
+
+test('MCP: hub_task_priority preserves priority zero', async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const result = await callTool({
+    name: 'hub_task_priority', args: { id: 'AH-0001', priority: 0 }, agent: 'codex',
+    ctx: { cwd: '/project' },
+    run: async (args) => assert.deepEqual(args, ['--agent', 'codex', '--', 'task', 'priority', 'AH-0001', '0']),
+  });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+});
+
+test('gateFor exempts only explicit triage without implementation links', async () => {
+  const { gateFor } = await import('../src/store.js');
+  const task = { phase: 'planning', kind: 'triage', links: { issue: 'https://example.org/1' } };
+  assert.equal(gateFor(task, 'done'), null);
+  assert.equal(gateFor(task, 'spec'), null);
+  for (const link of ['pr', 'spec', 'runbook', 'deploy']) {
+    assert.equal(gateFor({ ...task, links: { [link]: 'https://example.org/1' } }, 'done'), 'planning');
+  }
+  for (const title of ['Triage bug reports', 'Implement a scan']) {
+    assert.equal(gateFor({ phase: 'planning', title }, 'done'), 'planning');
+  }
+  assert.equal(gateFor({ phase: 'planning', kind: 'scan' }, 'done'), 'planning');
 });
