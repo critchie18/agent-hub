@@ -2870,3 +2870,17 @@ test('MCP: hub_task_priority preserves priority zero', async () => {
   });
   assert.equal(result.isError, undefined, JSON.stringify(result));
 });
+
+test('gateFor exempts only explicit triage without implementation links', async () => {
+  const { gateFor } = await import('../src/store.js');
+  const task = { phase: 'planning', kind: 'triage', links: { issue: 'https://example.org/1' } };
+  assert.equal(gateFor(task, 'done'), null);
+  assert.equal(gateFor(task, 'spec'), null);
+  for (const link of ['pr', 'spec', 'runbook', 'deploy']) {
+    assert.equal(gateFor({ ...task, links: { [link]: 'https://example.org/1' } }, 'done'), 'planning');
+  }
+  for (const title of ['Triage bug reports', 'Implement a scan']) {
+    assert.equal(gateFor({ phase: 'planning', title }, 'done'), 'planning');
+  }
+  assert.equal(gateFor({ phase: 'planning', kind: 'scan' }, 'done'), 'planning');
+});
