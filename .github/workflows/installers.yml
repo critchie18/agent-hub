@@ -33,6 +33,7 @@ jobs:
   windows:
     env:
       AGENT_HUB_SKIP: grok # The unified vendor installer is covered by isolated fixtures.
+      HUB_CODEX_NETWORK: '1' # These jobs verify the Codex network opt-in.
     name: install.ps1 on Windows
     runs-on: windows-latest
     timeout-minutes: 60
@@ -380,6 +381,7 @@ jobs:
   linux-user:
     env:
       AGENT_HUB_SKIP: grok # The unified vendor installer is covered by isolated fixtures.
+      HUB_CODEX_NETWORK: '1' # These jobs verify the Codex network opt-in.
     name: install.sh on Ubuntu (normal user with sudo)
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -425,6 +427,7 @@ jobs:
   linux-fresh:
     env:
       AGENT_HUB_SKIP: grok # The unified vendor installer is covered by isolated fixtures.
+      HUB_CODEX_NETWORK: '1' # These jobs verify the Codex network opt-in.
     name: install.sh on fresh ${{ matrix.image }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
