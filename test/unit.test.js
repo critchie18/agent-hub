@@ -1961,10 +1961,10 @@ test('daemon starts one local worker, records a heartbeat, and stops', async (t)
 
 // ---- Headless sign-in guard (issue #63) ----
 
-test('Grok grok.com sign-in allows dispatch and passes doctor', async () => {
+test('Grok grok.com and cursor.com sign-ins allow dispatch and pass doctor', async () => {
   const { checkCliSignIn, runnerGuardBlock } = await import('../src/signin-guard.js');
-  const header = 'You are logged in with grok.com.';
-  const models = `${header}
+  const grokHeader = 'You are logged in with grok.com.';
+  const grokModels = `${grokHeader}
 
 Default model: grok-4.7
 
@@ -1973,9 +1973,19 @@ Available models:
   - grok-4.7-build-fast
   - grok-4.6
   - grok-4.5`;
+  const cursorHeader = 'You are logged in with cursor.com.';
+  const cursorModels = `${cursorHeader}
+
+Default model: grok-4.7
+
+Available models:
+  - auto-smart
+  * grok-4.7 (default)
+  - grok-4.6
+  - composer-2.5`;
   const home = tmp('doc-grok-signin-');
   const env = { AGENT_HUB_HOME: home };
-  for (const out of [header, models]) {
+  for (const out of [grokHeader, grokModels, cursorHeader, cursorModels]) {
     const run = fakeRun([['grok models', { code: 0, out }]]);
     assert.equal((await checkCliSignIn('grok', run)).kind, 'subscription');
     assert.equal(await runnerGuardBlock('grok', { env, config: {}, run }), null);
@@ -1987,12 +1997,19 @@ Available models:
     assert.equal(row.status, 'ok');
     assert.match(row.detail, /signed in \(subscription\)/);
   }
-  for (const [out, kind] of [
-    [header + '\nOAuth is supported', 'unknown'],
+  for (const [out, kind, code = 0] of [
+    [grokHeader + '\nOAuth is supported', 'unknown'],
+    [cursorHeader + '\nOAuth is supported', 'unknown'],
+    ['You are logged in with example.com.', 'unknown'],
+    [`${cursorHeader}\n\nDefault model: grok-4.7\n\nAvailable models:`, 'unknown'],
+    [`${cursorHeader}\n\nDefault model: grok-4.7\n\nAvailable models:\n  - auto-smart\n  - grok-4.7`, 'unknown'],
+    [`${cursorHeader}\n\nDefault model: grok-4.7\n\nAvailable models:\n  * auto-smart (default)\n  * grok-4.7 (default)`, 'unknown'],
+    [cursorModels, 'unknown', 1],
     ['You are not logged in.', 'signed-out'],
+    ['You are not authenticated.\nDefault model: grok-4.6', 'signed-out'],
     ['{"loggedIn":true,"authMode":"api-key"}', 'api-key'],
   ]) {
-    const run = fakeRun([['grok models', { code: 0, out }]]);
+    const run = fakeRun([['grok models', { code, out }]]);
     assert.equal((await checkCliSignIn('grok', run)).kind, kind);
     assert.ok(await runnerGuardBlock('grok', { env, config: {}, run }));
   }

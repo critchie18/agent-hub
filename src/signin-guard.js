@@ -214,6 +214,11 @@ function hasMuseUsage(out) {
     && isValidPercent(Number(windowPercent)) && isValidPercent(Number(weeklyPercent));
 }
 
+const GROK_LOGGED_IN_HEADERS = new Set([
+  'You are logged in with grok.com.',
+  'You are logged in with cursor.com.',
+]);
+
 // Each probe lists the status fields that can prove paid sign-in. Model names, plan
 // labels in JSON, and generic OAuth messages cannot prove it.
 const SIGN_IN_PROBES = {
@@ -243,15 +248,20 @@ const SIGN_IN_PROBES = {
   grok: {
     command: ['grok', 'models'],
     paidText: (out) => {
-      const [header, ...modelList] = out.split(/\r?\n/).map((line) => line.trim());
-      if (header !== 'You are logged in with grok.com.') return false;
+      const [header, ...modelList] = out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      if (!GROK_LOGGED_IN_HEADERS.has(header)) return false;
       if (modelList.length === 0) return true;
 
-      const [defaultModel, availableModels, ...entries] = modelList.filter(Boolean);
-      return /^Default model: [\w./:-]+$/.test(defaultModel ?? '')
-        && availableModels === 'Available models:'
-        && /^\* [\w./:-]+ \(default\)$/.test(entries[0] ?? '')
-        && entries.slice(1).every((entry) => /^- [\w./:-]+$/.test(entry));
+      const [defaultModel, availableModels, ...entries] = modelList;
+      if (!/^Default model: [\w./:-]+$/.test(defaultModel ?? '') || availableModels !== 'Available models:') {
+        return false;
+      }
+      let defaults = 0;
+      for (const entry of entries) {
+        if (/^\* [\w./:-]+ \(default\)$/.test(entry)) defaults++;
+        else if (!/^- [\w./:-]+$/.test(entry)) return false;
+      }
+      return defaults === 1;
     },
     paidJson: (status) => modelSignIn(status)
       && hasPaidField('grok', status, ['subscription', 'subscriptionTier', 'subscription_tier', 'plan', 'tier']),
