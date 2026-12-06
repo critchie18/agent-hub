@@ -237,7 +237,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       const leased = await hub.takeRun(task.id, { agent, kind, computer, githubMode, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
       if (!leased) continue; // someone else got there first; look again
       try {
-        const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env });
+        const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env, config: settings });
         await hub.runStarted(task.id, { pid: r.pid, log: r.log });
         started.push({ task: task.id, agent, kind, reason, log: r.log });
       } catch (e) {

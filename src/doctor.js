@@ -5,13 +5,13 @@ import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
-import { readConfig } from './config.js';
+import { readConfig, grokModelFor } from './config.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
-  RUNNER_ORDER, apiKeyVarsSet, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock,
+  RUNNER_ORDER, apiKeyVarsSet, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem,
 } from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
@@ -347,7 +347,14 @@ export async function runDoctor({
           todos.push(app.signin);
         }
 
-        const switchText = verdict(signInBlock(status));
+        if (app.key === 'grok' && status.kind === 'subscription') {
+          const modelProblem = grokModelProblem(grokModelFor(resolvedConfig), status.models);
+          if (modelProblem) {
+            problems.push(modelProblem);
+            todos.push('set agents.grok.model in ~/.agent-hub/config.json to a grok-* model listed by: grok models');
+          }
+        }
+        const switchText = verdict(signInBlock(status) || (problems.find((p) => p.startsWith('Grok model')) ?? null));
         if (problems.length) {
           const parts = status.kind === 'subscription' ? [signInText, ...problems, switchText] : [...problems, switchText];
           return fix(G, label, parts.join('; '), todos.join('; '));

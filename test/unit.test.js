@@ -1151,7 +1151,7 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.ok(!claude.includes('Bash(git *)'));
   assert.deepEqual(a('codex'), ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', '/w', 'P']);
   assert.deepEqual(a('antigravity'), ['-p', 'P'], 'no --mode auto (needs Windows 11 24H2)');
-  assert.deepEqual(a('grok'), ['--prompt-file', '/f.md', '--permission-mode', 'auto']);
+  assert.deepEqual(a('grok'), ['--model', 'grok-4.7', '--prompt-file', '/f.md', '--permission-mode', 'auto']);
   assert.deepEqual(a('muse').slice(0, 3), ['exec', '--prompt-file', '/f.md']);
   assert.deepEqual(a('claude', 'review').slice(8), [
     '--permission-mode', 'plan', '--disallowedTools', 'Bash(git -c*)',
@@ -1160,7 +1160,7 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   ]);
   assert.deepEqual(a('codex', 'review'), ['--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-C', '/w', 'P']);
   assert.deepEqual(a('antigravity', 'review'), ['-p', 'P', '--mode', 'plan']);
-  assert.deepEqual(a('grok', 'review'), ['--prompt-file', '/f.md', '--permission-mode', 'plan', '--no-subagents']);
+  assert.deepEqual(a('grok', 'review'), ['--model', 'grok-4.7', '--prompt-file', '/f.md', '--permission-mode', 'plan', '--no-subagents']);
   assert.deepEqual(a('muse', 'review'), ['exec', '--prompt-file', '/f.md', '--disable-write', '--disable-shell']);
   for (const n of Object.keys(RUNNERS)) assert.ok(!a(n).some((x) => /dangerously|bypass/i.test(x)), `${n}: no bypass flags`);
   assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
@@ -1975,7 +1975,7 @@ Available models:
   - grok-4.5`;
   const home = tmp('doc-grok-signin-');
   const env = { AGENT_HUB_HOME: home };
-  for (const out of [header, models]) {
+  for (const out of [models]) {
     const run = fakeRun([['grok models', { code: 0, out }]]);
     assert.equal((await checkCliSignIn('grok', run)).kind, 'subscription');
     assert.equal(await runnerGuardBlock('grok', { env, config: {}, run }), null);
@@ -1988,6 +1988,7 @@ Available models:
     assert.match(row.detail, /signed in \(subscription\)/);
   }
   for (const [out, kind] of [
+    [header, 'unknown'],
     [header + '\nOAuth is supported', 'unknown'],
     ['You are not logged in.', 'signed-out'],
     ['{"loggedIn":true,"authMode":"api-key"}', 'api-key'],
@@ -2880,7 +2881,7 @@ test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewe
     claude: ['claude auth status', '{"loggedIn":true,"subscriptionType":"pro"}'],
     codex: ['codex login status', 'Logged in using ChatGPT'],
     antigravity: ['agy models', 'Signed in with Google account (AI Pro subscription)'],
-    grok: ['grok models', 'You are logged in with grok.com.'],
+    grok: ['grok models', 'You are logged in with grok.com.\nDefault model: grok-4.7\nAvailable models:\n* grok-4.7 (default)'],
     muse: ['muse usage', 'Allowance: 25% used'],
   };
   const cases = [
@@ -2945,7 +2946,7 @@ test('sign-in cache deduplicates probes and expires a transient Grok sign-out pr
   const results = await Promise.all([check('grok'), check('grok')]);
   assert.deepEqual(results, [{ kind: 'signed-out' }, { kind: 'signed-out' }]);
   assert.equal(calls, 1);
-  out = 'You are logged in with grok.com.';
+  out = 'You are logged in with grok.com.\nDefault model: grok-4.7\nAvailable models:\n* grok-4.7 (default)';
   now = 14_999;
   assert.equal((await check('grok')).kind, 'signed-out');
   now++;
@@ -3015,4 +3016,91 @@ test('gateFor exempts only explicit triage without implementation links', async 
     assert.equal(gateFor({ phase: 'planning', title }, 'done'), 'planning');
   }
   assert.equal(gateFor({ phase: 'planning', kind: 'scan' }, 'done'), 'planning');
+});
+
+// ---- Grok sign-in (grok.com or cursor.com) and pinned model (issue #177, AH-0173) ----
+
+const GROK_COM_OUT = `You are logged in with grok.com.
+
+Default model: grok-4.7
+
+Available models:
+  * grok-4.7 (default)
+  - grok-4.7-build-fast
+  - grok-4.6`;
+const CURSOR_COM_OUT = `You are logged in with cursor.com.
+
+Default model: auto-smart
+
+Available models:
+  - grok-4.7
+  - claude-opus-5
+  * auto-smart (default)
+  - gpt-6.2-sol
+  - grok-4.6`;
+
+test('parseGrokModels accepts grok.com and cursor.com, finds the default anywhere, and needs a real list', async () => {
+  const { parseGrokModels } = await import('../src/signin-guard.js');
+  const g = parseGrokModels(GROK_COM_OUT);
+  assert.deepEqual([g.host, g.defaultModel, g.models], ['grok.com', 'grok-4.7', ['grok-4.7', 'grok-4.7-build-fast', 'grok-4.6']]);
+  const c = parseGrokModels(CURSOR_COM_OUT);
+  assert.deepEqual([c.host, c.defaultModel], ['cursor.com', 'auto-smart'], 'the default is not the first entry');
+  assert.ok(c.models.includes('grok-4.7') && c.models.includes('claude-opus-5'));
+  assert.equal(parseGrokModels(CURSOR_COM_OUT.replace('Default model: auto-smart\n\n', '')).defaultModel, 'auto-smart', 'Default model line is optional');
+  assert.equal(parseGrokModels('You are logged in with grok.com.'), null, 'header only');
+  assert.equal(parseGrokModels('You are logged in with cursor.com.\n\nDefault model: auto-smart\n\nAvailable models:'), null, 'header and no models');
+  assert.equal(parseGrokModels('You are logged in with example.com.\nAvailable models:\n* grok-4.7 (default)'), null, 'unknown header');
+  assert.equal(parseGrokModels(`${GROK_COM_OUT}\nOAuth is supported`), null, 'unknown trailing line');
+  assert.equal(parseGrokModels(`${CURSOR_COM_OUT}\n  * grok-4.6 (default)`), null, 'two defaults');
+  assert.equal(parseGrokModels('You are not logged in.'), null);
+});
+
+test('Grok cursor.com sign-in passes the guard and doctor, and the model must be a listed grok-* model', async () => {
+  const { checkCliSignIn, runnerGuardBlock, grokModelProblem } = await import('../src/signin-guard.js');
+  const { DEFAULT_GROK_MODEL, grokModelFor } = await import('../src/config.js');
+  assert.equal(DEFAULT_GROK_MODEL, 'grok-4.7');
+  assert.equal(grokModelFor({}), 'grok-4.7');
+  assert.equal(grokModelFor({ agents: { grok: { model: ' grok-4.6 ' } } }), 'grok-4.6');
+  const home = tmp('doc-grok-cursor-');
+  const env = { AGENT_HUB_HOME: home };
+  for (const out of [GROK_COM_OUT, CURSOR_COM_OUT]) {
+    const run = fakeRun([['grok models', { code: 0, out }]]);
+    assert.equal((await checkCliSignIn('grok', run)).kind, 'subscription');
+    assert.equal(await runnerGuardBlock('grok', { env, config: {}, run }), null);
+    const checks = await runDoctor({ run, has: () => true, env, home, cwd: home, project: 'p', config: {} });
+    const row = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(grok)'));
+    assert.equal(row.status, 'ok');
+    assert.match(row.detail, /signed in \(subscription\)/);
+  }
+  // A configured model that isn't a Grok model is refused before and after the sign-in probe.
+  for (const model of ['auto-smart', 'auto', 'claude-opus-5', 'gpt-5.5']) {
+    const config = { agents: { grok: { model } } };
+    const run = fakeRun([['grok models', { code: 0, out: CURSOR_COM_OUT }]]);
+    assert.match(await runnerGuardBlock('grok', { env, config, run }), /must be a grok-\* model/);
+    const checks = await runDoctor({ run, has: () => true, env, home, cwd: home, project: 'p', config });
+    const row = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(grok)'));
+    assert.equal(row.status, 'fix');
+    assert.match(row.detail, /must be a grok-\* model/);
+  }
+  // A grok-* model that this sign-in doesn't list is refused too.
+  const missing = { agents: { grok: { model: 'grok-9' } } };
+  const run = fakeRun([['grok models', { code: 0, out: CURSOR_COM_OUT }]]);
+  assert.match(await runnerGuardBlock('grok', { env, config: missing, run }), /not in the `grok models` list/);
+  assert.equal(grokModelProblem('grok-4.7', ['grok-4.7']), null);
+  assert.equal(await runnerGuardBlock('grok', { env, config: { agents: { grok: { model: 'grok-4.6' } } }, run }), null);
+});
+
+test('startJob always passes an explicit Grok model, from config or the default', async () => {
+  const { RUNNERS } = await import('../src/delegate.js');
+  const model = (config, kind) => {
+    const args = RUNNERS.grok.args({ prompt: 'P', file: '/f.md', dir: '/w', kind, config });
+    return args[args.indexOf('--model') + 1];
+  };
+  for (const kind of ['work', 'review', 'rework']) {
+    assert.equal(model(undefined, kind), 'grok-4.7');
+    assert.equal(model({}, kind), 'grok-4.7');
+    assert.equal(model({ agents: { grok: { model: 'grok-4.6' } } }, kind), 'grok-4.6');
+  }
+  assert.throws(() => RUNNERS.grok.args({ file: '/f.md', kind: 'work', config: { agents: { grok: { model: 'auto-smart' } } } }), /must be a grok-\* model/);
+  assert.throws(() => RUNNERS.grok.args({ file: '/f.md', kind: 'work', config: { agents: { grok: { model: 'claude-opus-5' } } } }), /must be a grok-\* model/);
 });

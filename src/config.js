@@ -43,3 +43,17 @@ export function googleLoginPath() {
       : path.join(os.homedir(), '.config', 'gcloud');
   return path.join(base, 'application_default_credentials.json');
 }
+
+/** Grok model hub passes to every Grok job when `agents.grok.model` isn't set in config.json. */
+export const DEFAULT_GROK_MODEL = 'grok-4.7';
+
+/**
+ * The Grok model for hub jobs: `agents.grok.model` from config.json, else DEFAULT_GROK_MODEL.
+ * Hub always passes it to `grok --model`, never relying on the CLI's own default ("auto-smart" on a
+ * cursor.com sign-in can route to another vendor's model).
+ */
+export function grokModelFor(config) {
+  const value = config?.agents?.grok?.model;
+  if (value === undefined || value === null || String(value).trim() === '') return DEFAULT_GROK_MODEL;
+  return String(value).trim();
+}
