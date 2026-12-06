@@ -17,6 +17,7 @@ import { defaultKeyPath, hubDir, writeConfig, readConfig, reviewLimits } from '.
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents, registerMcp } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
+import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { TOPICS, topicList } from './guides.js';
 import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
@@ -85,7 +86,7 @@ The automated loop (opt-in per project; when on, after each change the hub start
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
   hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket. Off for one command: HUB_NO_DISPATCH=1
+  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore. Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
@@ -655,7 +656,7 @@ async function runCommand(argv, ctx, state = {}) {
     }
   };
   const emitTask = async (data, text, ids) => {
-    const warnings = await toGitHub(ids);
+    const warnings = [...(data?.localPathWarnings || []), ...await toGitHub(ids)];
     return emit(data, [text, ...warnings.map((w) => `Note: ${w}`)].join('\n'));
   };
 
@@ -697,6 +698,17 @@ async function runCommand(argv, ctx, state = {}) {
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
         detail: formatHeartbeat(heartbeat) });
+      // AH-0203: open tasks that name files on one computer (only when the hub answered).
+      if (checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail))) {
+        try {
+          const settings = localPathSettings(readConfig());
+          const h = hub();
+          const report = await withTimeout(localPathReport(await h.openTasks(), (id) => h.taskEvents(id), settings), 60000);
+          checks.push(...localPathChecks(report));
+        } catch (e) {
+          checks.push({ group: 'Task files', status: 'fix', label: 'Check', detail: `couldn't check tasks for files on one computer: ${e.message}`, fix: 'fix the setting named above, or run hub doctor again' });
+        }
+      }
       return emit(checks, formatDoctor(checks));
     }
 

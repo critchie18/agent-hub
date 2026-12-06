@@ -2152,6 +2152,97 @@ test('review failures across tasks trip the breaker until a person clears it', {
   assert.equal((await dispatch(h, { ...opts, allowTask: blocked.id })).started.some(({ kind }) => kind === 'review'), true);
 });
 
+// ---- AH-0203: paths on one computer ----
+test('local paths: addTask and linkTask warn, refuse or stay quiet; notes and handoffs only warn', { skip }, async () => {
+  const h = hub();
+  const warn = { mode: 'warn', ignore: ['~/.agent-hub/config.json'] };
+  const refuse = { ...warn, mode: 'refuse' };
+  const off = { ...warn, mode: 'off' };
+
+  const t = await h.addTask({ title: 'Terms review', details: 'spec at ~/.agent-hub/runs/specs/terms.md', project: 'lp', localPaths: warn });
+  assert.equal((await h.getTask(t.id)).details, 'spec at ~/.agent-hub/runs/specs/terms.md', 'warn still writes');
+  assert.match(t.localPathWarnings.join('\n'), /The details names ~\/\.agent-hub\/runs\/specs\/terms\.md, a file on one computer/);
+
+  await assert.rejects(h.addTask({ title: 'Read /home/box/x.md', project: 'lp', localPaths: refuse }), /The title names \/home\/box\/x\.md[\s\S]*Refused because tasks\.localPaths is "refuse"/);
+  assert.equal((await h.openTasks('lp')).length, 1, 'refuse writes nothing');
+
+  const quiet = await h.addTask({ title: 'Settings', details: 'edit ~/.agent-hub/config.json and run `ls /tmp`', project: 'lp', localPaths: refuse });
+  assert.equal(quiet.localPathWarnings, undefined, 'ignored paths and code are fine even under refuse');
+  assert.equal((await h.addTask({ title: 'x /tmp/y', project: 'lp', localPaths: off })).localPathWarnings, undefined);
+
+  // GitHub import never refuses.
+  const imported = await h.addTask({ title: 'From issue', details: 'see C:\\Users\\c\\a.md', project: 'lp', localPaths: refuse, mayRefuse: false });
+  assert.equal(imported.localPathWarnings.length, 1);
+  assert.ok(await h.getTask(imported.id));
+
+  const linked = await h.linkTask({ taskId: t.id, kind: 'spec', url: '~/.agent-hub/runs/specs/terms.md', localPaths: warn });
+  assert.match(linked.localPathWarnings[0], /^The spec link names ~\/\.agent-hub\/runs\/specs\/terms\.md/);
+  assert.equal((await h.getTask(t.id)).links.spec, '~/.agent-hub/runs/specs/terms.md');
+  await assert.rejects(h.linkTask({ taskId: t.id, kind: 'plan', url: '/home/box/plan.md', localPaths: refuse }), /Refused/);
+  assert.equal((await h.getTask(t.id)).links.plan, undefined, 'refused link not written');
+  assert.equal((await h.linkTask({ taskId: t.id, kind: 'pr', url: 'https://github.com/a/b/pull/1', localPaths: refuse })).localPathWarnings, undefined);
+
+  const noted = await h.addTaskNote({ taskId: t.id, agent: 'grok-bot', note: 'read /home/box/.agent-hub/runs/specs/brief.md', localPaths: refuse });
+  assert.match(noted.localPathWarnings[0], /^The note names \/home\/box\//);
+  assert.ok((await h.taskEvents(t.id)).some((e) => e.action === 'note' && /brief\.md/.test(e.note)), 'notes are written even under refuse');
+
+  const ho = await h.handoff({ agent: 'claude', project: 'lp', summary: 'half done', next: 'read ~/notes.md', taskId: t.id, localPaths: refuse });
+  assert.match(ho.localPathWarnings[0], /^The next step names ~\/notes\.md/);
+  assert.equal((await h.getTask(t.id)).lastHandoff.next, 'read ~/notes.md');
+
+  // What hub doctor reads.
+  const { localPathReport } = await import('../src/local-paths.js');
+  const report = await localPathReport(await h.openTasks(), (id) => h.taskEvents(id), warn);
+  assert.deepEqual(report.linked.map((i) => `${i.task} ${i.where}: ${i.path}`), [`${t.id} spec link: ~/.agent-hub/runs/specs/terms.md`]);
+  const mentioned = report.mentioned.map((i) => `${i.task} ${i.where.replace(/\(.*\)/, '()')}: ${i.path}`);
+  for (const line of [`${t.id} details: ~/.agent-hub/runs/specs/terms.md`, `${t.id} last handoff next step: ~/notes.md`, `${t.id} note (): /home/box/.agent-hub/runs/specs/brief.md`, `${t.id} handoff (): ~/notes.md`, `${imported.id} details: C:\\Users\\c\\a.md`]) {
+    assert.ok(mentioned.includes(line), `${line}\n${mentioned.join('\n')}`);
+  }
+});
+
+test('local paths: the MCP tools and hub ask show the note; refuse comes from config.json', { skip }, async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const h = hub();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hublp-'));
+  const proj = path.join(dir, 'lpm');
+  fs.mkdirSync(proj);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hublphome-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  const ctx = { getHub: () => h, cwd: os.tmpdir(), now };
+  const call = async (name, args = {}) => {
+    const r = await callTool({ name, args: { folder: proj, ...args }, run, ctx, agent: 'grok-bot' });
+    return { ...r, text: r.content[0].text };
+  };
+  try {
+    let r = await call('hub_task_new', { title: 'Terms review', details: 'see `~/x` for an example' });
+    assert.match(r.text, /Added LPM-0001/);
+    assert.doesNotMatch(r.text, /Note: .*one computer/);
+    r = await call('hub_task_link', { id: 'LPM-0001', kind: 'spec', url: '~/.agent-hub/runs/specs/terms-review-2026-12.md' });
+    assert.match(r.text, /Linked to LPM-0001[\s\S]*\nNote: The spec link names ~\/\.agent-hub\/runs\/specs\/terms-review-2026-12\.md, a file on one computer/);
+    r = await call('hub_ask', { agent: 'muse', job: 'Review the brief', details: 'brief at /home/box/brief.md', run: false });
+    assert.match(r.text, /\nNote: The details names \/home\/box\/brief\.md/);
+    r = await call('hub_task_note', { id: 'LPM-0001', note: 'old copy at /tmp/terms.md' });
+    assert.match(r.text, /\nNote: The note names \/tmp\/terms\.md/);
+
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ tasks: { localPaths: 'refuse' } }));
+    r = await call('hub_task_link', { id: 'LPM-0001', kind: 'plan', url: 'C:\\Users\\c\\plan.md' });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /Refused because tasks\.localPaths is "refuse"/);
+    assert.equal((await h.getTask('LPM-0001')).links.plan, undefined);
+    r = await call('hub_task_note', { id: 'LPM-0001', note: 'see /tmp/x' });
+    assert.notEqual(r.isError, true, 'notes only warn');
+
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ tasks: { localPaths: 'loud' } }));
+    r = await call('hub_task_link', { id: 'LPM-0001', kind: 'pr', url: 'https://github.com/a/b/pull/1' });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /tasks\.localPaths in ~\/\.agent-hub\/config\.json must be/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+  }
+});
+
 test('a review given a pull request copy must name the pinned commit, and a copy-less PR review can\'t pass (AH-0190)', { skip }, async () => {
   const h = hub();
   const sha = 'a'.repeat(30) + 'B1C2D3E4F5';
