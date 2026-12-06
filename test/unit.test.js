@@ -3411,6 +3411,7 @@ test('job prompt: a line about local paths only when the task names one', async 
   const prompt = promptFor({ agent: 'codex', task: { id: 'X-9', title: 'T', phase: 'dev', links: { spec: '~/.agent-hub/runs/specs/a.md' } }, dir: '/w' });
   assert.match(prompt, /<\/untrusted_task_data>\nSome of this task's links or text name files on one computer/);
   assert.doesNotMatch(promptFor({ agent: 'codex', task: { id: 'X-9', title: 'T', phase: 'dev' }, dir: '/w' }), /files on one computer/);
+});
 
 // AH-0190: review packets. A fake gh that serves one PR and records every request.
 function fakePrGitHub({ sha = 'c'.repeat(40), baseSha = 'b'.repeat(40), moveTo = null, files = null, fail = null } = {}) {

@@ -2241,6 +2241,7 @@ test('local paths: the MCP tools and hub ask show the note; refuse comes from co
     if (prevHome === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = prevHome;
   }
+});
 
 test('a review given a pull request copy must name the pinned commit, and a copy-less PR review can\'t pass (AH-0190)', { skip }, async () => {
   const h = hub();
