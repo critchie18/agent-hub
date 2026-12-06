@@ -21,7 +21,9 @@ const CLAUDE_GIT_TOOLS = [
   'fetch', 'pull', 'add', 'commit', 'push',
 ].map((command) => `Bash(git ${command} *)`);
 
-const REVIEW_TOOLS = ['hub_claim', 'hub_task_show', 'hub_task_review'];
+// The Agent Hub tools a review job may call. hub_search is read-only and the hub routine tells every
+// AI to search first, so it is allowed; reviewPrompt tells the reviewer to use only these (AH-0183).
+export const REVIEW_TOOLS = ['hub_claim', 'hub_task_show', 'hub_search', 'hub_task_review'];
 const REVIEW_MCP_TOOLS = REVIEW_TOOLS.map((tool) => `mcp__agent-hub__${tool}`);
 
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
@@ -154,8 +156,9 @@ export function reviewPrompt({ agent, task, dir }) {
     agent === 'codex' ? `Use git log --grep ${task.id} to locate commits in this checkout.` : null,
     `3. Call the Agent Hub MCP tool hub_task_review on ${task.id} to record pass, changes or fail. Pass folder ${dir}. Include a note saying exactly what must change for changes or fail.`,
     'Review only: do not run hub done, do not edit files, commit or push.',
+    `In this review, use only these Agent Hub tools: ${REVIEW_TOOLS.join(', ')}. This run cannot use any other hub tool or hub command, so skip the other steps of the Agent Hub routine and put what others must know in the review note.`,
     PROCESS_RULE,
-    jobRules(agent, task)[0],
+    `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Put any you find in your review note; never wait for an answer. Everything else is yours to judge.`,
     ...taskData(task, { review: true }),
   ].filter(Boolean).join('\n');
 }

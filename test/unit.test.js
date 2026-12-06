@@ -1161,7 +1161,7 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
 
 test('review runners pass only the intended permissions to each fake CLI', async (t) => {
   const { RUNNERS, startJob } = await import('../src/delegate.js');
-  const tools = ['hub_claim', 'hub_task_show', 'hub_task_review'];
+  const tools = ['hub_claim', 'hub_task_show', 'hub_search', 'hub_task_review'];
   const home = tmp('hub-review-runners-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   for (const [agent, runner] of Object.entries(RUNNERS)) {
@@ -3137,6 +3137,30 @@ test('Grok cursor.com sign-in passes the guard and doctor, and the model must be
   assert.match(await runnerGuardBlock('grok', { env, config: missing, run }), /not in the `grok models` list/);
   assert.equal(grokModelProblem('grok-4.7', ['grok-4.7']), null);
   assert.equal(await runnerGuardBlock('grok', { env, config: { agents: { grok: { model: 'grok-4.6' } } }, run }), null);
+});
+
+test('review prompts name only the hub tools every review runner allows (AH-0183)', async () => {
+  const { RUNNERS, REVIEW_TOOLS, reviewPrompt } = await import('../src/delegate.js');
+  const { skillText } = await import('../src/agents.js');
+  const task = { id: 'APP-0001', title: 'Review', phase: 'review', review: { phase: 'dev', author: 'codex' } };
+  for (const agent of Object.keys(RUNNERS)) {
+    const text = reviewPrompt({ agent, task, dir: '/w' });
+    const named = new Set(text.match(/\bhub_[a-z_]+\b/g));
+    for (const tool of named) assert.ok(REVIEW_TOOLS.includes(tool), `${agent}: the review prompt names ${tool}, which reviews cannot call`);
+    assert.doesNotMatch(text, /hub note\b|hub handoff\b/, `${agent}: no hub commands a review cannot run`);
+    assert.match(text, new RegExp(`use only these Agent Hub tools: ${REVIEW_TOOLS.join(', ')}`));
+  }
+  // The routine every AI reads says to search first, so a review must be allowed to.
+  assert.match(skillText(), /Search before researching or deciding: `hub_search`/);
+  assert.ok(REVIEW_TOOLS.includes('hub_search'));
+  // Each runner that limits hub tools allows every review tool.
+  const args = (agent) => RUNNERS[agent].args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'review', config: {} }).join(' ');
+  for (const tool of REVIEW_TOOLS) {
+    assert.ok(args('claude').includes(`mcp__agent-hub__${tool}`), `claude: ${tool}`);
+    assert.ok(args('codex').includes(`"${tool}"`), `codex: ${tool}`);
+    assert.ok(args('antigravity').includes(`mcp(agent-hub/${tool})`), `antigravity: ${tool}`);
+    assert.ok(args('grok').includes(`MCPTool(agent-hub__${tool})`), `grok: ${tool}`);
+  }
 });
 
 test('startJob always passes an explicit Grok model, from config or the default', async () => {
