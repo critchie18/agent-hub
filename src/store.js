@@ -424,15 +424,16 @@ export class Hub {
    */
   gateMove(tx, ref, task, { to, agent, role, note, now, force, gatesOn, warnings, verb, summary }) {
     const from = phaseOf(task);
+    const goingBack = PHASES.indexOf(to) < PHASES.indexOf(from);
+    if (task.review && !force && !goingBack && to !== 'cancelled') {
+      const update = summary && summary !== task.summary ? { summary, updatedAt: now } : null;
+      if (update) tx.update(ref, update);
+      if (task.review.next !== to) warnings.push(`It's already waiting for a review of the ${task.review.phase} work, to move to ${task.review.next}; that stays as it is.`);
+      return { ...task, ...(update || {}), from, warnings, waitingReview: true };
+    }
     const gate = gateFor(task, to);
     if (!gate) return null;
     if (gatesOn && !force) {
-      if (task.review) {
-        const update = summary && summary !== task.summary ? { summary, updatedAt: now } : null;
-        if (update) tx.update(ref, update);
-        if (task.review.next !== to) warnings.push(`It's already waiting for a review of the ${task.review.phase} work, to move to ${task.review.next}; that stays as it is.`);
-        return { ...task, ...(update || {}), from, warnings, waitingReview: true };
-      }
       const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
       const review = { phase: gate, next: to, author, requestedBy: agent, at: now, note };
       const update = { review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, [`workedBy.${from}`]: task.workedBy?.[from] || agent, ...END_RUN };

@@ -537,6 +537,39 @@ test('GitHub issues: tasks become issues, changes are posted, and GitHub closes,
   assert.equal(gh.calls.length, calls, 'unlinked: GitHub is left alone');
 });
 
+test('reviews: moving into the review phase preserves a pending dev review', { skip }, async () => {
+  const h = hub();
+  const task = await h.addTask({ title: 'Update reset flow', project: 'app', phase: 'dev' });
+  await h.setGates('app', true);
+  await h.setPhase({ taskId: task.id, phase: 'runbook', agent: 'claude' });
+  await h.claim({ agent: 'codex', project: 'app', taskId: task.id });
+  const before = await h.getTask(task.id);
+
+  const move = await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude' });
+  assert.equal(move.waitingReview, true);
+  assert.match(move.warnings.join(), /already waiting for a review of the dev work, to move to runbook/);
+  assert.deepEqual(await h.getTask(task.id), before);
+
+  const forced = await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude', force: true });
+  assert.equal(forced.phase, 'review');
+  assert.equal(forced.review, null);
+});
+
+test('reviews: hub done preserves a pending review after gates are turned off', { skip }, async () => {
+  const h = hub();
+  const task = await h.addTask({ title: 'Update reset docs', project: 'app', phase: 'dev' });
+  await h.setGates('app', true);
+  await h.done({ taskId: task.id, agent: 'claude', summary: 'Docs updated' });
+  await h.claim({ agent: 'codex', project: 'app', taskId: task.id });
+  await h.setGates('app', false);
+  const before = await h.getTask(task.id);
+
+  const done = await h.done({ taskId: task.id, agent: 'claude' });
+  assert.equal(done.waitingReview, true);
+  assert.deepEqual(await h.getTask(task.id), before);
+  assert.equal((await h.review({ taskId: task.id, agent: 'codex', verdict: 'pass' })).movedTo, 'done');
+});
+
 test('reviews: a different AI reviews; gates hold a task until it passes; changes and fail go back to the author', { skip }, async () => {
   const h = hub();
   const t = await h.addTask({ title: 'Password reset', project: 'app', phase: 'spec' });

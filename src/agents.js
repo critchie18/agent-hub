@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { parse as parseToml } from 'smol-toml';
 import { PROCESS_RULE, writeInstructionFile } from './protocol.js';
 import { runCmd, which } from './doctor.js';
 import { SERVER_NAME } from './mcp.js';
@@ -267,13 +269,13 @@ export function skillFiles({ home = os.homedir(), env = process.env } = {}) {
   ];
 }
 
-/** How each AI tool's own command adds an MCP server for every project (and removes an old entry first). */
+/** How each AI tool's own command adds a user-wide MCP server. */
 export const MCP_CLIENTS = [
-  { tool: 'Claude Code', cmd: 'claude', agent: 'claude', remove: ['mcp', 'remove', '--scope', 'user', SERVER_NAME], add: (c) => ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', ...c] },
-  { tool: 'OpenAI Codex', cmd: 'codex', agent: 'codex', remove: ['mcp', 'remove', SERVER_NAME], add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
-  { tool: 'Google Antigravity', cmd: 'agy', agent: 'antigravity', remove: null, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] }, // add also updates
-  { tool: 'Grok Build', cmd: 'grok', agent: 'grok', remove: null, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] }, // add also updates
-  { tool: 'Meta Muse Code', cmd: 'muse', agent: 'muse', remove: ['mcp', 'remove', SERVER_NAME, '--user'], add: (c) => ['mcp', 'add', SERVER_NAME, '--user', '--', ...c] },
+  { tool: 'Claude Code', cmd: 'claude', agent: 'claude', defaults: { type: 'stdio', env: {} }, add: (c) => ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', ...c] },
+  { tool: 'OpenAI Codex', cmd: 'codex', agent: 'codex', replaces: true, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
+  { tool: 'Google Antigravity', cmd: 'agy', agent: 'antigravity', replaces: true, defaults: { disabled: false }, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
+  { tool: 'Grok Build', cmd: 'grok', agent: 'grok', replaces: true, defaults: { enabled: true }, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
+  { tool: 'Meta Muse Code', cmd: 'muse', agent: 'muse', add: (c) => ['mcp', 'add', SERVER_NAME, '--user', '--', ...c] },
 ];
 
 /** The command that starts hub's MCP server for one agent: node and hub's script by full path, so no shell or PATH is needed. */
@@ -285,63 +287,41 @@ export function mcpCommand(agent, { node = process.execPath, script = path.join(
 export const skillZipPath = ({ home = os.homedir(), env = process.env } = {}) =>
   path.join(env.HUB_HOME || env.AGENT_HUB_HOME || path.join(home, '.agent-hub'), 'agent-hub-skill.zip');
 
-/** Reads a TOML string value: "double" (with \ escapes) or 'single' quoted. */
-const tomlStrings = (text) => [...String(text).matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => (m[2] !== undefined ? m[2] : m[1].replace(/\\(.)/g, '$1')));
-
-/** What currentMcpCommand returns when there's an entry it can't read or doesn't recognise. */
+/** What currentMcpEntry returns when a config cannot be read or understood. */
 export const MCP_UNKNOWN = 'unknown';
 
-/**
- * The command a tool currently runs for hub's MCP server, as [command, ...args], read from its
- * settings file (read only). null: there's no entry (or no file). MCP_UNKNOWN: there's a file or
- * entry it can't read or doesn't recognise, so nothing should be removed.
- */
-export function currentMcpCommand(cmd, { home = os.homedir(), env = process.env } = {}) {
-  const read = (file) => {
-    try {
-      return fs.readFileSync(file, 'utf8');
-    } catch (e) {
-      return e.code === 'ENOENT' ? null : MCP_UNKNOWN;
-    }
+/** Reads the entire user-wide entry, including settings the MCP add command may not support. */
+export function currentMcpEntry(cmd, { home = os.homedir(), env = process.env } = {}) {
+  const files = {
+    claude: path.join(env.CLAUDE_CONFIG_DIR || home, '.claude.json'),
+    codex: path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml'),
+    agy: path.join(home, '.gemini', 'config', 'mcp_config.json'),
+    grok: path.join(env.GROK_HOME || path.join(home, '.grok'), 'config.toml'),
+    muse: path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'muse', 'settings.json'),
   };
-  if (cmd === 'claude' || cmd === 'muse') {
-    const text = read(cmd === 'claude'
-      ? path.join(env.CLAUDE_CONFIG_DIR || home, '.claude.json')
-      : path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'muse', 'settings.json'));
-    if (text === null || text === MCP_UNKNOWN) return text;
-    let s;
-    try {
-      s = JSON.parse(text)?.mcpServers?.[SERVER_NAME];
-    } catch {
-      return MCP_UNKNOWN;
-    }
-    if (s === undefined) return null;
-    if (!s || typeof s.command !== 'string' || (s.args !== undefined && !Array.isArray(s.args))) return MCP_UNKNOWN;
-    return [s.command, ...(s.args || []).map(String)];
+  if (!Object.hasOwn(files, cmd) || (cmd === 'agy' && (env.GEMINI_CLI_HOME || env.ANTIGRAVITY_HOME))) return MCP_UNKNOWN;
+  const file = files[cmd];
+  const toml = path.extname(file) === '.toml';
+  const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
+    const config = toml ? parseToml(text) : JSON.parse(text);
+    if (!isRecord(config)) return MCP_UNKNOWN;
+    const entries = config[toml ? 'mcp_servers' : 'mcpServers'];
+    if (entries === undefined) return null;
+    if (!isRecord(entries)) return MCP_UNKNOWN;
+    if (!Object.hasOwn(entries, SERVER_NAME)) return null;
+    return isRecord(entries[SERVER_NAME]) ? entries[SERVER_NAME] : MCP_UNKNOWN;
+  } catch (e) {
+    return e.code === 'ENOENT' ? null : MCP_UNKNOWN;
   }
-  if (cmd === 'codex') {
-    const text = read(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml'));
-    if (text === null || text === MCP_UNKNOWN) return text;
-    const lines = text.split(/\r?\n/);
-    const start = lines.findIndex((l) => /^\s*\[\s*mcp_servers\.(?:"agent-hub"|agent-hub)\s*\]\s*(#.*)?$/.test(l));
-    if (start === -1) return /mcp_servers\.["']?agent-hub/.test(text) ? MCP_UNKNOWN : null;
-    let end = lines.findIndex((l, i) => i > start && /^\s*\[/.test(l));
-    if (end === -1) end = lines.length;
-    const body = lines.slice(start + 1, end).join('\n');
-    const command = body.match(/^\s*command\s*=\s*(.+)$/m);
-    const args = body.match(/^\s*args\s*=\s*\[([\s\S]*?)\]/m);
-    const c = command ? tomlStrings(command[1])[0] : null;
-    if (!c || (!args && /^\s*args\s*=/m.test(body))) return MCP_UNKNOWN;
-    return [c, ...(args ? tomlStrings(args[1]) : [])];
-  }
-  return null;
 }
 
-/**
- * Adds hub's MCP server to every AI tool installed on this computer, each with its own agent name.
- * Never throws; returns one result per tool.
- */
-export async function registerMcp({ run = runCmd, has = (c) => Boolean(which(c)), node, script, current = currentMcpCommand } = {}) {
+/** Adds hub's MCP server to installed tools, keeping any existing entry that cannot be safely updated. */
+export async function registerMcp({
+  run = runCmd, has = (c) => Boolean(which(c)), node, script, home, env,
+  current = (cmd) => currentMcpEntry(cmd, { home, env }),
+} = {}) {
   const results = [];
   for (const c of MCP_CLIENTS) {
     const what = `${c.tool}: hub tools (MCP server "${SERVER_NAME}")`;
@@ -349,38 +329,39 @@ export async function registerMcp({ run = runCmd, has = (c) => Boolean(which(c))
       results.push({ what, file: '', result: 'not installed' });
       continue;
     }
-    const want = mcpCommand(c.agent, { node, script });
-    const add = c.add(want);
-    const same = (a, b) => Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
-    const have = c.remove ? current(c.cmd) : null;
-    // Already set up exactly like this: leave it alone (nothing removed, nothing to go wrong).
-    if (same(have, want)) {
-      results.push({ what, file: `${c.cmd} mcp`, result: 'unchanged' });
-      continue;
-    }
-    // An entry that can't be read might be working: don't remove what can't be put back.
+    const file = `${c.cmd} mcp`;
+    const [command, ...args] = mcpCommand(c.agent, { node, script });
+    const defaults = { args: [], ...c.defaults };
+    const want = { ...defaults, command, args };
+    const have = current(c.cmd);
     if (have === MCP_UNKNOWN) {
-      results.push({ what, file: `${c.cmd} mcp`, result: `skipped: couldn't read its current "${SERVER_NAME}" entry, so it was left as it is (check it, then run  hub setup-agents  again)` });
+      results.push({ what, file, result: `skipped: couldn't read its current "${SERVER_NAME}" entry; check the tool's MCP settings before running hub setup-agents again` });
       continue;
     }
-    // These tools can't replace an entry in one step, so it's removed and added again, with one
-    // retry. If both tries fail, the entry that was there before is put back exactly as it was.
-    const removed = c.remove ? (await run(c.cmd, c.remove, { timeout: 60000 })).code === 0 : false;
+    if (have !== null) {
+      const existing = { ...defaults, ...have };
+      if (isDeepStrictEqual(existing, want)) {
+        results.push({ what, file, result: 'unchanged' });
+        continue;
+      }
+      if (!c.replaces || typeof existing.command !== 'string' ||
+          !Array.isArray(existing.args) || existing.args.some((arg) => typeof arg !== 'string') ||
+          !isDeepStrictEqual({ ...existing, command, args }, want)) {
+        results.push({ what, file, result: `skipped: existing "${SERVER_NAME}" entry can't be safely replaced; update its command and arguments in the tool's MCP settings if needed` });
+        continue;
+      }
+    }
+
+    // Never remove an entry first. Retrying makes sense only while the full snapshot still matches.
+    const add = c.add([command, ...args]);
     let r = await run(c.cmd, add, { timeout: 60000 });
-    if (r.code !== 0) r = await run(c.cmd, add, { timeout: 60000 });
+    if (r.code !== 0 && isDeepStrictEqual(current(c.cmd), have)) r = await run(c.cmd, add, { timeout: 60000 });
     if (r.code === 0) {
-      results.push({ what, file: `${c.cmd} mcp`, result: 'added' });
+      results.push({ what, file, result: 'added' });
       continue;
     }
     const why = String(r.out || '').split('\n').find((l) => l.trim()) || `exit code ${r.code}`;
-    let result = `failed: ${why}`;
-    if (removed && Array.isArray(have)) {
-      const back = await run(c.cmd, c.add(have), { timeout: 60000 });
-      result = back.code === 0 && same(current(c.cmd), have)
-        ? `failed: ${why}; the entry it had before was put back as it was`
-        : `failed, and it's no longer added: ${why} (putting back the old entry didn't work either; run  hub setup-agents  again)`;
-    }
-    results.push({ what, file: `${c.cmd} mcp`, result });
+    results.push({ what, file, result: `failed: ${why}` });
   }
   return results;
 }

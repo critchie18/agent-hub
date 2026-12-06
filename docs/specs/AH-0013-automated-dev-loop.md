@@ -100,7 +100,7 @@ The deploy phase prompt for a project comes from the project's runbook link (`hu
 1. Check that CI is green for the commit on main (`gh run list --commit`).
 2. Run `hub online update`.
 3. Check `/health` for the new version.
-4. Check `/health`'s `you` against a made-up `X-Forwarded-For` (AH-0003).
+4. From two distinct public source addresses, request `/health` on the direct `run.app` endpoint both without a forwarding header and with `X-Forwarded-For: 192.0.2.123`. For all four responses, verify that `you` equals the independently verified public address of the respective caller (AH-0014).
 5. Record the deploy with `hub deployed <id> "what went live"`, then move the task on. This is a new command, also available as the MCP tool `hub_deployed`. It adds a `deployed` event to the task's history and an entry to the project's `deploys` list.
 
 The deploy review checks the same things against the live service.
