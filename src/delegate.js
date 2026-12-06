@@ -95,14 +95,17 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
  * and `git status && python3 -c ...` ran under a `( .*)?` allow). Text with these characters goes
  * in a file: `git commit -F`, `gh pr create --body-file`.
  */
-const AGY_ARGS = '( [^;&|<>`$()\\n\\r\\\\]*)?';
+// Antigravity reads a backslash escape in a rule as the bare character (AH-0184 live run: deny
+// `git add \\..*` refused `git add y.md`), so shipped rules use no backslashes: [.] [*] [+] [$], and
+// real line-break characters here. A unit test enforces it.
+const AGY_ARGS = '( [^;&|<>`$()\n\r]*)?';
 
 /**
  * Antigravity's file rules don't cover commands (AH-0184 live run: `cat`, `grep` and `cp` read a
  * file under a read_file deny), so any command that names the home folder, a parent folder or a
  * secret folder is refused. These are string matches, not a sandbox.
  */
-const AGY_SECRET_PATHS = String.raw`~|\$HOME|/home/|/root|/Users/|\.\./|\.ssh|\.config|\.gemini|\.claude|\.codex|\.grok|\.agent-hub|\.git-credentials|\.netrc|\.gnupg|\.docker|service-account`;
+const AGY_SECRET_PATHS = '~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
 
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
@@ -112,10 +115,10 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
     `command(regex:gh issue (view|list)${AGY_ARGS})`,
   ]),
   deny: Object.freeze([
-    ...['-A', '--all', '-u', '--update', '\\.', ':/', '\\*'].flatMap((x) => [`command(regex:git add ${x}.*)`, `command(regex:git add .* ${x}.*)`]),
-    'command(regex:git add .*AGENTS\\.md.*)',
-    'command(regex:git add .*CLAUDE\\.md.*)',
-    ...['main', 'master', 'HEAD', '-f', '\\+'].map((x) => `command(regex:git push .* ${x}.*)`),
+    ...['-A', '--all', '-u', '--update', '[.]', ':/', '[*]'].flatMap((x) => [`command(regex:git add ${x}.*)`, `command(regex:git add .* ${x}.*)`]),
+    'command(regex:git add .*AGENTS[.]md.*)',
+    'command(regex:git add .*CLAUDE[.]md.*)',
+    ...['main', 'master', 'HEAD', '-f', '[+]'].map((x) => `command(regex:git push .* ${x}.*)`),
     ...[':main', ':master', '--force', '--delete', '--mirror', ':[A-Za-z]'].map((x) => `command(regex:git push .*${x}.*)`),
     ...['reset --hard', 'clean', 'rebase', 'merge', 'filter-branch', 'update-ref', 'remote'].map((x) => `command(regex:git ${x}.*)`),
     ...['-a', '-am', '--all'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
@@ -126,8 +129,7 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
       'pause', 'run', 'tick', 'review-reset', 'task approve', 'task review', 'task reviewers'].map((x) => `command(regex:hub ${x}.*)`),
     ...['curl', 'wget', 'rm', 'sudo', 'ssh', 'scp', 'chmod', 'chown', 'dd', 'kill', 'pkill', 'node', 'sed', 'git -c'].map((x) => `command(regex:${x} .*)`),
     `command(regex:.*(${AGY_SECRET_PATHS}).*)`,
-    // A deny hit is refused and the job goes on; a command no allow rule matches ends the whole headless run
-    // (AH-0184 live run). So shell control characters are denied outright, not only left out of allow rules.
+    // Shell control characters are denied outright too, not only left out of allow rules.
     'command(regex:.*[;&|<>`$()].*)',
     ...['~/.ssh', '~/.config'].flatMap((x) => [`read_file(${x})`, `write_file(${x})`]),
   ]),
@@ -147,6 +149,23 @@ function matchesEverything(rule, home) {
     return norm === path.parse(norm).root || norm === path.resolve(home);
   }
   return false;
+}
+
+/**
+ * A command rule refusing any absolute path argument outside `tmp`, so wildcard paths (/h then a star, then .c and a star)
+ * can't reach secret folders (AH-0184 live run). Jobs use paths relative to the project folder; the
+ * temp folder holds commit messages and PR bodies. agy rules have no lookahead, so "not under tmp"
+ * is spelled out one character at a time, with each character in a class (no backslashes).
+ */
+export function absolutePathDeny(tmp) {
+  const rest = tmp.replace(/^\//, '');
+  if (!/^[A-Za-z0-9._/-]+$/.test(rest) || tmp[0] !== '/') return `command(regex:.*[ ='"]/.*)`;
+  const cls = (c) => `[${c}]`;
+  const not = (c) => `[^${c}]`;
+  // At each point the path either leaves the temp folder's name or ends early (`/`, `/t`).
+  const alts = [...rest].map((c, i) => `${[...rest.slice(0, i)].map(cls).join('')}(${not(c)}|$)`);
+  alts.push(`${[...rest].map(cls).join('')}[^/]`);
+  return `command(regex:.*[ ='"]/(${alts.join('|')}).*)`;
 }
 
 /** `read_file(~/x)` -> `read_file(<home>/x)`; agy wants absolute paths. Other rules are unchanged. */
@@ -182,7 +201,7 @@ export function antigravityBuildPermissions(config, { dir, file, home = os.homed
     // profile, then config additions. The hub key file is never readable.
     allow: unique([`write_file(${dir})`, `read_file(${file})`, `read_file(${path.join(hub, 'runs')})`,
       `write_file(${tmp})`, `read_file(${skill})`, 'mcp(agent-hub/*)', ...DEFAULT_AGY_BUILD.allow, ...extra.allow]),
-    deny: unique([...DEFAULT_AGY_BUILD.deny, `read_file(${key})`, `write_file(${key})`, ...extra.deny]),
+    deny: unique([...DEFAULT_AGY_BUILD.deny, absolutePathDeny(tmp), `read_file(${key})`, `write_file(${key})`, ...extra.deny]),
   };
 }
 
@@ -288,8 +307,8 @@ const ANTIGRAVITY_BUILD_RULE = [
   'Your shell is limited. Run only these commands, one per call; any other command ends your job:',
   'git log, show, diff, status, grep, ls-files, blame, rev-parse, branch, fetch, worktree, switch, checkout, add <paths>, commit, restore, stash, config --get, pull --ff-only;',
   'git push -u origin <your AH- task branch>; gh pr create, edit, view, list, checks, diff, status; gh issue view, list;',
-  'npm test, npm ci, npm run test; hub claim, start, handoff, done, note, search, status, task show, note, phase, link; rg, ls, cat, head, tail, wc, grep, mkdir, cp, mv, touch, diff, hostname.',
-  'Use your own file tools to read and edit files. Commands are refused if they contain ; & | < > ` $ ( ) or a line break, or name ~, ../ or a home or settings folder; use paths relative to the project folder.',
+  'env -u HUB_AGENT npm test (plain npm test can fail while HUB_AGENT is set), npm ci; hub claim, start, handoff, done, note, search, status, task show, note, phase, link; rg, ls, cat, head, tail, wc, grep, mkdir, cp, mv, touch, diff, hostname.',
+  'Use your own file tools to read and edit files. Commands are refused if they contain ; & | < > ` $ ( ) or a line break, or name ~, ../, a home or settings folder, or an absolute path outside the temp folder: use paths relative to the project folder, and never cd.',
   `Put a commit message or PR body in a file in ${os.tmpdir()} and use git commit -F <file> or gh pr create --body-file <file>. Use the Agent Hub MCP tools for notes and handoffs with longer text.`,
 ].join(' ');
 

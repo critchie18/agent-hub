@@ -410,14 +410,17 @@ Rules for the setting:
 - These are string matches on the command text, not a sandbox. Antigravity's `read_file`
   and `write_file` rules don't cover shell commands: in a live run, `cat` read a file
   that a `read_file` deny rule covered. So the shipped profile also refuses any command
-  that names `~`, `../`, a home folder or a settings folder (`.ssh`, `.config`,
-  `.gemini` and others). Shipped allow rules accept no shell control characters
+  that names `~`, `../`, a home folder, a settings folder (`.ssh`, `.config`, `.gemini`
+  and others), or an absolute path outside the temp folder (so wildcards such as
+  `/h*/` can't reach them). Shipped allow rules accept no shell control characters
   (`; & | < > $ ( )`, backticks or line breaks), so an allowed command can't chain to
   one that isn't allowed. Antigravity build jobs are told to write commit messages and
   PR bodies to a file (`git commit -F`, `gh pr create --body-file`). Don't add
   `--sandbox` or `--mode auto` to these jobs: in the live run, `--sandbox` let every
   command run.
-- End a command deny pattern with `.*`, not `( .*)?`. In tests, Antigravity did not match
+- End a command deny pattern with `.*`, not `( .*)?`.
+- Don't use backslash escapes in a rule: Antigravity reads `\.` as `.`, which matches any
+  character. Use a character class instead, such as `[.]`, `[*]` or `[$]`. In tests, Antigravity did not match
   deny patterns that ended in `( .*)?`.
 - An invalid value stops the Antigravity work job from starting, with an error that names
   the value.
