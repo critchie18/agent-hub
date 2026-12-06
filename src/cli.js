@@ -85,7 +85,7 @@ The automated loop (opt-in per project; when on, after each change the hub start
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
   hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, reviewPacket. Off for one command: HUB_NO_DISPATCH=1
+  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket. Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]

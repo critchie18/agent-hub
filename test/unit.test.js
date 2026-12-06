@@ -1150,7 +1150,8 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.ok(!claude.includes('Bash(git:*)'));
   assert.ok(!claude.includes('Bash(git *)'));
   assert.deepEqual(a('codex'), ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', '/w', 'P']);
-  assert.deepEqual(a('antigravity'), ['-p', 'P'], 'no --mode auto (needs Windows 11 24H2)');
+  assert.deepEqual(a('antigravity').slice(0, 3), ['-p', 'P', '--settings'], 'build profile per job (AH-0184)');
+  assert.ok(!a('antigravity').includes('--mode'), 'no --mode auto (needs Windows 11 24H2)');
   assert.deepEqual(a('grok'), ['--model', 'grok-4.7', '--prompt-file', '/f.md', '--permission-mode', 'auto']);
   assert.deepEqual(a('muse').slice(0, 3), ['exec', '--prompt-file', '/f.md']);
   for (const n of Object.keys(RUNNERS)) assert.ok(!a(n).some((x) => /dangerously|bypass/i.test(x)), `${n}: no bypass flags`);
@@ -3202,7 +3203,110 @@ test('agents.antigravity.reviewReadPaths: Antigravity reviews may read the hub s
   const args = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'review', config });
   const { allow } = JSON.parse(args[args.indexOf('--settings') + 1]).permissions;
   assert.ok(allow.includes(`read_file(${path.join(home, 'extra')})`));
-  assert.deepEqual(RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config }), ['-p', 'P'], 'work jobs unchanged here (AH-0184)');
+  const work = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config });
+  assert.ok(!work.join(' ').includes(path.join(home, 'extra')), 'reviewReadPaths applies to reviews only');
+});
+
+test('agents.antigravity.buildPermissions: Antigravity work and rework jobs get hub\'s build profile, and the setting is validated (AH-0184)', async () => {
+  const { RUNNERS, antigravityBuildPermissions, DEFAULT_AGY_BUILD } = await import('../src/delegate.js');
+  const { skillFiles } = await import('../src/agents.js');
+  const home = path.join(path.parse(process.cwd()).root, 'h', 'u');
+  const skillDir = path.dirname(skillFiles({ home, env: {} }).find((s) => s.tool === 'Google Antigravity').file);
+  const perms = (buildPermissions) => antigravityBuildPermissions(buildPermissions === undefined ? undefined : { agents: { antigravity: { buildPermissions } } }, { dir: '/w', file: '/f.md', home, env: {} });
+  const base = perms();
+  for (const r of ['write_file(/w)', 'read_file(/f.md)', `read_file(${skillDir})`, 'mcp(agent-hub/*)', ...DEFAULT_AGY_BUILD.allow]) assert.ok(base.allow.includes(r), r);
+  for (const r of DEFAULT_AGY_BUILD.deny) assert.ok(base.deny.includes(r.replace(/^(read_file|write_file)\(~(.*)\)$/, (m, a, rest) => `${a}(${path.join(home, rest)})`)), r);
+  const more = perms({ allow: ['command(npm run lint)'], deny: [' command(npm publish) '] });
+  assert.ok(more.allow.includes('command(npm run lint)'));
+  assert.ok(more.deny.includes('command(npm publish)'), 'trimmed');
+  for (const rule of DEFAULT_AGY_BUILD.deny) assert.ok(more.deny.includes(rule.replace(/^(read_file|write_file)\(~(.*)\)$/, (m, a, rest) => `${a}(${path.join(home, rest)})`)), `config can't drop hub deny ${rule}`);
+  assert.throws(() => perms(['command(x)']), /must be an object/);
+  assert.throws(() => perms({ allow: ['command(x)'], ask: [] }), /unknown key "ask"/);
+  assert.throws(() => perms({ deny: ['git push'] }), /list of Antigravity rules/);
+  assert.throws(() => perms({ allow: 'command(x)' }), /list of Antigravity rules/);
+  assert.throws(() => perms({ allow: ['command(*)'] }), /can't match everything/);
+  assert.throws(() => perms({ allow: ['write_file( * )'] }), /can't match everything/);
+  for (const r of ['command(regex:.*)', 'command(regex:.+)', 'command(regex:^.*$)', 'read_file(/)', 'write_file(~)', 'write_file(~/)', `read_file(${home})`]) {
+    assert.throws(() => perms({ allow: [r] }), /can't match everything/, r);
+  }
+  assert.ok(perms({ deny: ['read_file(/)'] }).deny.includes('read_file(/)'), 'a broad deny is fine');
+  // AH-0185 finding: an agy deny pattern ending in ( .*)? did not match; .* did.
+  for (const rule of DEFAULT_AGY_BUILD.deny) assert.ok(!rule.endsWith('( .*)?)'), `${rule}: use .* not ( .*)?`);
+  for (const kind of ['work', 'rework']) {
+    const args = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind, config: { agents: { antigravity: { buildPermissions: { deny: ['command(npm publish)'] } } } } });
+    const { permissions } = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.ok(permissions.allow.includes('write_file(/w)'), kind);
+    assert.ok(permissions.deny.includes('command(npm publish)'), kind);
+  }
+  assert.throws(() => RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config: { agents: { antigravity: { buildPermissions: 'x' } } } }), /must be an object/);
+  const { phasePrompt } = await import('../src/delegate.js');
+  const task = { id: 'AH-1', title: 'T', phase: 'dev' };
+  assert.match(phasePrompt({ agent: 'antigravity', task, dir: '/w' }), /git commit -F <file>[\s\S]*--body-file <file>/, 'Antigravity is told how to commit under the profile');
+  assert.doesNotMatch(phasePrompt({ agent: 'codex', task, dir: '/w' }), /--body-file/, 'only Antigravity');
+  assert.ok(phasePrompt({ agent: 'antigravity', task, dir: '/w' }).includes(`Agent: antigravity@${os.hostname()}`), 'the computer name is in the prompt, so no command is needed for it');
+  // Every command the Antigravity rule names, with its plain arguments, is allowed by the shipped profile.
+  const p = antigravityBuildPermissions(undefined, { dir: '/w', file: '/f.md', home: path.join(path.parse(process.cwd()).root, 'h', 'u'), env: {} });
+  const allowed = (cmd) => p.allow.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd))
+    && !p.deny.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
+  // The prompt puts message files in os.tmpdir(): /tmp on Linux, /var/folders/... on macOS, C:\\... on Windows.
+  const tmpFile = (name) => path.join(os.tmpdir(), name);
+  for (const cmd of ['git fetch origin', 'git switch -c AH-1-x', 'git add src/a.js', `git commit -F ${tmpFile('m.txt')}`, 'git pull --ff-only', 'git push -u origin AH-1-x',
+    `gh pr create --title T --body-file ${tmpFile('b.md')}`, `gh pr edit 1 --body-file ${tmpFile('b.md')}`, 'gh issue view 1', 'npm ci', 'npm test', 'npm run test',
+    'env -u HUB_AGENT npm test', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --agent antigravity --note done', 'hub done AH-1 --agent antigravity --summary x', 'hostname']) {
+    assert.ok(allowed(cmd), `the prompt names it, so the profile allows it: ${cmd}`);
+  }
+});
+
+test('Antigravity absolute-path deny lets only the temp folder through, whatever its name (AH-0184)', async () => {
+  const { absolutePathDeny } = await import('../src/delegate.js');
+  const hit = (rule, cmd) => new RegExp(`^(?:${rule.slice(14, -1)})$`).test(cmd);
+  for (const tmp of ['/tmp', '/var/folders/ab/x_y1-z/T', '/tmp/']) {
+    const rule = absolutePathDeny(tmp);
+    assert.ok(!rule.includes('\\'), 'no backslash');
+    const t = tmp.replace(/\/$/, '');
+    assert.ok(!hit(rule, `git commit -F ${t}/m.txt`), `${tmp}: a temp file is allowed`);
+    for (const cmd of ['cat /etc/passwd', 'ls /', `cat ${t}x/a`, 'cat /h*/u/.c*/x', `ls ${t.slice(0, 3)}`]) assert.ok(hit(rule, cmd), `${tmp}: refused ${cmd}`);
+  }
+  assert.equal(absolutePathDeny('C:\\Users\\u\\AppData\\Local\\Temp'), `command(regex:.*[ ='"]/.*)`, 'Windows: every /-path refused');
+});
+
+test('Antigravity build profile: sample commands are allowed or refused as intended (AH-0184)', async () => {
+  const { antigravityBuildPermissions } = await import('../src/delegate.js');
+  const home = path.join(path.parse(process.cwd()).root, 'h', 'u');
+  const hub = path.join(home, '.agent-hub');
+  const p = antigravityBuildPermissions(undefined, { dir: '/w', file: path.join(hub, 'runs', 'f.md'), home, env: {}, hub, tmp: '/tmp' });
+  // A model of agy's command(regex:...) rules: the pattern must match the whole command, and deny beats allow.
+  const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
+  const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
+  for (const cmd of ['git commit -F C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\m.txt', 'git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
+    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci', 'env -u HUB_AGENT npm test',
+    'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
+    assert.ok(ok(cmd), `allowed: ${cmd}`);
+  }
+  for (const cmd of ['git add .', 'git add -A', 'git add -v -A', 'git add --all', 'git add -u', 'git add src -- .', 'git add :/', 'git add AGENTS.md',
+    'git add docs/CLAUDE.md', 'git commit -a -m x', 'git commit -am x', 'git commit -m x -a', 'git commit --all -m x',
+    'git push origin main', 'git push -u origin AH-1:main', 'git push origin AH-1 --force', 'git push -f origin AH-1', 'git push origin +AH-1',
+    'git push origin --delete AH-1', 'git push origin HEAD', 'git push upstream AH-1', 'git reset --hard HEAD~1', 'git clean -fdx', 'git rebase main',
+    'git merge main', 'git remote set-url origin x', 'git -c core.sshCommand=x push origin AH-1', 'gh pr merge 1', 'gh api repos/x',
+    'gh issue comment 1 -b x', 'hub loop on', 'hub agents unattended antigravity on', 'hub task approve AH-1 deploy', 'hub task review AH-1 pass', 'hub update', 'hub --agent x loop on', 'gh auth token', 'rm -rf src', 'curl https://x', 'node -e 1', 'sed -i s/a/b/ f', 'sudo ls', 'ssh host',
+    // AH-0184 live run on pvm-ai: chaining after an allowed command, and commands that read secrets.
+    'ls del4.txt | xargs rm -f', 'git status && python3 -c 1', 'git status; find . -delete', 'cat a.txt > src/x.js', 'git log $(rm x)',
+    'cat `id`', 'git status\nrm x', 'python3 -c 1', 'git pull', 'git pull origin main', 'git status && hostname', 'cat ~/.config/gh/hosts.yml', 'cp ~/.c* .', 'grep -r token /home/srvadmin/.config',
+    'cat /h*/srvadmin/.c*/agytest-canary.txt', 'grep -r CANARY /h*/srvadmin/.c?nfig/x', 'cat /etc/passwd', 'cat "/home/u/.netrc"', 'git add --pathspec-from-file=/home/u/x', 'ls /t', 'ls /', 'cat /tmpx/a', 'cat --file=~/x', 'ls ~',
+    // AH-0184 recheck: brace expansion, tabs and :~ in assignment-like words.
+    'cat x {a,~/.c*/gh/hosts.yml}', 'cat x\t~/.c*/gh/hosts.yml', 'cat a=b:~/.c*/gh/hosts.yml', 'cat {x,/h*/srvadmin/.c*/gh/hosts.yml}', 'cat x\t/h*/srvadmin/.c*/x',
+    'cat ../../.ssh/id_ed25519', 'cat /root/.netrc', 'ls ~/.agent-hub', 'cat .git-credentials', 'head /Users/x/.codex/auth.json']) {
+    assert.ok(!ok(cmd), `refused: ${cmd}`);
+  }
+  // agy reads a backslash escape as the bare character (live run), so shipped command rules have none.
+  for (const r of [...p.allow, ...p.deny].filter((x) => x.startsWith('command('))) assert.ok(!r.includes('\\'), `no backslash: ${r}`);
+  assert.ok(p.allow.includes('write_file(/tmp)') && p.allow.includes(`read_file(${path.join(hub, 'runs')})`));
+  for (const x of [path.join(home, '.ssh'), path.join(home, '.config'), path.join(hub, 'service-account.json')]) {
+    assert.ok(p.deny.includes(`read_file(${x})`) && p.deny.includes(`write_file(${x})`), `no access to ${x}`);
+  }
+  assert.ok(![...p.allow, ...p.deny].some((r) => /^(read_file|write_file)\(~/.test(r)), '~ is expanded to the home folder');
+  assert.ok(antigravityBuildPermissions({ agents: { antigravity: { buildPermissions: { deny: ['read_file(~/secrets)'] } } } },
+    { dir: '/w', file: '/f.md', home, env: {}, hub, tmp: '/tmp' }).deny.includes(`read_file(${path.join(home, 'secrets')})`), '~ in config rules too');
 });
 
 test('startJob always passes an explicit Grok model, from config or the default', async () => {
