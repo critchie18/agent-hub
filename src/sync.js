@@ -290,6 +290,7 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
     if (action === 'import') {
       const created = await hub.addTask({
         title: issue.title, details: String(issue.body || '').slice(0, 8000), project, priority, agent: 'github', role: 'person', phase: 'planning',
+        mayRefuse: false, // never refuse an import; hub doctor lists it (AH-0203)
       });
       const ref = hub.col('tasks').doc(created.id);
       await ref.update({ github: { repo, issue: issue.number, url: issue.html_url, postedThrough: null, commentsThrough: 0 } });
