@@ -185,8 +185,13 @@ The Linux installer works on a VM you reach over SSH (Ubuntu 22.04/24.04, Debian
       systemctl --user enable --now agent-hub.service
       ```
       Check: `systemctl --user is-active agent-hub.service` prints `active`, and after a minute `hub daemon status` shows a heartbeat.
+11. **Turn on the loop for each project.** Without it, the hub never starts AI jobs on its own. Inside the project folder:
+    ```bash
+    hub loop on
+    ```
+    It starts the first jobs right away (up to `maxJobs`, default 2, on this VM) and prints what it started and why other tasks are waiting. After that, the service keeps it going every 60 seconds. The setting is saved on the project in the shared database, so it applies on every computer that has the project's folder. `hub loop off` turns it off (running jobs finish).
 
-The automated loop can start AI jobs on this VM. It's off until you run `hub loop on` in a project. To stop this VM from starting jobs at any time, run `hub pause` (and `hub resume` to turn it back on).
+To stop just this VM from starting jobs at any time, run `hub pause` (and `hub resume` to turn it back on).
 
 ### 2. Install the tools (by hand)
 
