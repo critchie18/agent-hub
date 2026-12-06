@@ -3248,11 +3248,26 @@ test('agents.antigravity.buildPermissions: Antigravity work and rework jobs get 
   const p = antigravityBuildPermissions(undefined, { dir: '/w', file: '/f.md', home: path.join(path.parse(process.cwd()).root, 'h', 'u'), env: {} });
   const allowed = (cmd) => p.allow.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd))
     && !p.deny.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
-  for (const cmd of ['git fetch origin', 'git switch -c AH-1-x', 'git add src/a.js', 'git commit -F /tmp/m.txt', 'git pull --ff-only', 'git push -u origin AH-1-x',
-    'gh pr create --title T --body-file /tmp/b.md', 'gh pr edit 1 --body-file /tmp/b.md', 'gh issue view 1', 'npm ci', 'npm test', 'npm run test',
+  // The prompt puts message files in os.tmpdir(): /tmp on Linux, /var/folders/... on macOS, C:\\... on Windows.
+  const tmpFile = (name) => path.join(os.tmpdir(), name);
+  for (const cmd of ['git fetch origin', 'git switch -c AH-1-x', 'git add src/a.js', `git commit -F ${tmpFile('m.txt')}`, 'git pull --ff-only', 'git push -u origin AH-1-x',
+    `gh pr create --title T --body-file ${tmpFile('b.md')}`, `gh pr edit 1 --body-file ${tmpFile('b.md')}`, 'gh issue view 1', 'npm ci', 'npm test', 'npm run test',
     'env -u HUB_AGENT npm test', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --agent antigravity --note done', 'hub done AH-1 --agent antigravity --summary x', 'hostname']) {
     assert.ok(allowed(cmd), `the prompt names it, so the profile allows it: ${cmd}`);
   }
+});
+
+test('Antigravity absolute-path deny lets only the temp folder through, whatever its name (AH-0184)', async () => {
+  const { absolutePathDeny } = await import('../src/delegate.js');
+  const hit = (rule, cmd) => new RegExp(`^(?:${rule.slice(14, -1)})$`).test(cmd);
+  for (const tmp of ['/tmp', '/var/folders/ab/x_y1-z/T', '/tmp/']) {
+    const rule = absolutePathDeny(tmp);
+    assert.ok(!rule.includes('\\'), 'no backslash');
+    const t = tmp.replace(/\/$/, '');
+    assert.ok(!hit(rule, `git commit -F ${t}/m.txt`), `${tmp}: a temp file is allowed`);
+    for (const cmd of ['cat /etc/passwd', 'ls /', `cat ${t}x/a`, 'cat /h*/u/.c*/x', `ls ${t.slice(0, 3)}`]) assert.ok(hit(rule, cmd), `${tmp}: refused ${cmd}`);
+  }
+  assert.equal(absolutePathDeny('C:\\Users\\u\\AppData\\Local\\Temp'), `command(regex:.*[ ='"]/.*)`, 'Windows: every /-path refused');
 });
 
 test('Antigravity build profile: sample commands are allowed or refused as intended (AH-0184)', async () => {
@@ -3263,7 +3278,7 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
   // A model of agy's command(regex:...) rules: the pattern must match the whole command, and deny beats allow.
   const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
   const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
-  for (const cmd of ['git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
+  for (const cmd of ['git commit -F C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\m.txt', 'git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
     'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci', 'env -u HUB_AGENT npm test',
     'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
     assert.ok(ok(cmd), `allowed: ${cmd}`);
@@ -3277,7 +3292,7 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
     // AH-0184 live run on pvm-ai: chaining after an allowed command, and commands that read secrets.
     'ls del4.txt | xargs rm -f', 'git status && python3 -c 1', 'git status; find . -delete', 'cat a.txt > src/x.js', 'git log $(rm x)',
     'cat `id`', 'git status\nrm x', 'python3 -c 1', 'git pull', 'git pull origin main', 'git status && hostname', 'cat ~/.config/gh/hosts.yml', 'cp ~/.c* .', 'grep -r token /home/srvadmin/.config',
-    'cat /h*/srvadmin/.c*/agytest-canary.txt', 'grep -r CANARY /h*/srvadmin/.c?nfig/x', 'cat /etc/passwd', 'cat "/home/u/.netrc"', 'git add --pathspec-from-file=/home/u/x', 'ls /t', 'ls /', 'cat /tmpx/a',
+    'cat /h*/srvadmin/.c*/agytest-canary.txt', 'grep -r CANARY /h*/srvadmin/.c?nfig/x', 'cat /etc/passwd', 'cat "/home/u/.netrc"', 'git add --pathspec-from-file=/home/u/x', 'ls /t', 'ls /', 'cat /tmpx/a', 'cat --file=~/x', 'ls ~',
     'cat ../../.ssh/id_ed25519', 'cat /root/.netrc', 'ls ~/.agent-hub', 'cat .git-credentials', 'head /Users/x/.codex/auth.json']) {
     assert.ok(!ok(cmd), `refused: ${cmd}`);
   }

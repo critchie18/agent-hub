@@ -103,9 +103,10 @@ const AGY_ARGS = '( [^;&|<>`$()\n\r]*)?';
 /**
  * Antigravity's file rules don't cover commands (AH-0184 live run: `cat`, `grep` and `cp` read a
  * file under a read_file deny), so any command that names the home folder, a parent folder or a
- * secret folder is refused. These are string matches, not a sandbox.
+ * secret folder is refused. These are string matches, not a sandbox. `~` counts only at the start of
+ * an argument, where the shell reads it as the home folder (Windows short names like RUNNER~1 don't).
  */
-const AGY_SECRET_PATHS = '~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
+const AGY_SECRET_PATHS = '[ =]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
 
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
@@ -158,8 +159,10 @@ function matchesEverything(rule, home) {
  * is spelled out one character at a time, with each character in a class (no backslashes).
  */
 export function absolutePathDeny(tmp) {
-  const rest = tmp.replace(/^\//, '');
-  if (!/^[A-Za-z0-9._/-]+$/.test(rest) || tmp[0] !== '/') return `command(regex:.*[ ='"]/.*)`;
+  const rest = tmp.replace(/^\/+|\/+$/g, '');
+  // Any character can sit in a one-character class except ] \ ^ and line breaks. Off POSIX (Windows'
+  // C:\ temp folder) or with those characters, every argument starting with / is refused.
+  if (tmp[0] !== '/' || !rest || /[\]\\^\n\r]/.test(rest)) return `command(regex:.*[ ='"]/.*)`;
   const cls = (c) => `[${c}]`;
   const not = (c) => `[^${c}]`;
   // At each point the path either leaves the temp folder's name or ends early (`/`, `/t`).
