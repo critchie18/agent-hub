@@ -380,6 +380,56 @@ Antigravity reads that skill at its first step. Rules:
 { "agents": { "antigravity": { "reviewReadPaths": ["~/.gemini/skills/agent-hub"] } } }
 ```
 
+Set `agents.antigravity.buildPermissions` to add Antigravity permission rules for work and
+rework jobs. Hub passes a build profile with `--settings` on every one of these jobs. The
+allow and deny lists in `~/.gemini/antigravity-cli/settings.json` are ignored for these
+jobs: Antigravity replaces each list with the one hub passes (checked with Antigravity
+1.5.25). The profile has three parts:
+
+- Rules hub adds for each job: write access to the project folder and the whole temp
+  folder (`/tmp` on Linux; jobs make worktrees there), read access to hub's job files (`~/.agent-hub/runs`) and the Agent Hub
+  skill folder, the Agent Hub tools (`mcp(agent-hub/*)`), and no access to `~/.ssh`,
+  `~/.config` or hub's key file.
+- The profile that ships with hub (`DEFAULT_AGY_BUILD` in `src/delegate.js`). It allows
+  the git, GitHub and test commands a build job needs, and denies the risky ones, such as
+  pushing to main, force pushes, `git add .`, `rm`, `node -e`, `curl`, and hub commands that
+  change hub's switches or settings (`hub loop`, `hub agents`, `hub task approve`). It was tested
+  with Antigravity 1.5.25.
+- Your `allow` and `deny` rules from this setting, added after the shipped rules.
+
+Rules for the setting:
+
+- It is an object with only `allow` and `deny` lists. Each entry is an Antigravity rule
+  such as `command(npm run lint)` or `read_file(/path)`. A path that starts with `~` means
+  your home folder. See
+  [Antigravity permissions](https://antigravity.google/docs/permissions).
+- It only adds rules. It can't remove a deny rule that ships with hub, and in Antigravity
+  deny beats allow.
+- An allow rule can't match everything, so `command(*)`, `command(regex:.*)`,
+  `write_file(*)`, `write_file(/)` and `read_file(~)` are refused.
+- These are string matches on the command text, not a sandbox. Antigravity's `read_file`
+  and `write_file` rules don't cover shell commands: in a live run, `cat` read a file
+  that a `read_file` deny rule covered. So the shipped profile also refuses any command
+  that has `~` at the start of a word or after any character other than a letter or
+  digit, or names `../`, a home folder, a settings folder (`.ssh`, `.config`, `.gemini`
+  and others), or an absolute path outside the temp folder (so wildcards such as
+  `/h*/` can't reach them). Shipped allow rules accept no shell control characters
+  (`; & | < > $ ( ) { }`, backticks, tabs or line breaks), so an allowed command can't chain to
+  one that isn't allowed. Antigravity build jobs are told to write commit messages and
+  PR bodies to a file (`git commit -F`, `gh pr create --body-file`). Don't add
+  `--sandbox` or `--mode auto` to these jobs: in the live run, `--sandbox` let every
+  command run.
+- End a command deny pattern with `.*`, not `( .*)?`.
+- Don't use backslash escapes in a rule: Antigravity reads `\.` as `.`, which matches any
+  character. Use a character class instead, such as `[.]`, `[*]` or `[$]`. In tests, Antigravity did not match
+  deny patterns that ended in `( .*)?`.
+- An invalid value stops the Antigravity work job from starting, with an error that names
+  the value.
+
+```json
+{ "agents": { "antigravity": { "buildPermissions": { "deny": ["command(npm publish)"] } } } }
+```
+
 
 ### Background maintenance
 
