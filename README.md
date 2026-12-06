@@ -330,6 +330,26 @@ hub resume           # restart the loop on this computer
 
 `hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch. Deploys always wait for your OK (`hub task approve <id> deploy`).
 
+**One job per AI.** The hub never starts a job for an AI while any job process of that AI is still running on this computer, even after the job has moved its task on (an AI can keep running, for example while it waits for CI). It counts three things, and `maxJobs` counts them too:
+- jobs whose task still holds the job (the task's run lease);
+- the jobs hub started, kept in `~/.agent-hub/runs/jobs/` (one file per job; it ends when the job's process and any process left in its process group have ended);
+- any other process of this user that runs an AI's headless job command: `claude -p`, `codex exec` or `codex-linux-sandbox`, `agy -p`, `grok --prompt-file`, `muse exec`. This catches jobs started before an update, and leftovers that escaped their job (Codex's sandbox starts its own session). `codex app-server` and interactive sessions don't count, but your own `claude -p` in a terminal does.
+
+When the hub can't tell whether a job is still running (it can't read the process list, a job file is damaged, or a process's start time can't be read), that AI counts as busy, and `hub doctor` says why. A leftover blocks its AI until it ends: `hub status` and `hub doctor` list each live job with its process id, and the hub never stops one itself. Stop a leftover yourself (for example `kill <pid>`) once you know its job has finished.
+
+Settings in `~/.agent-hub/config.json` (both `true` by default; only you should change them):
+
+```json
+{ "jobs": { "countProcesses": true, "countUnregistered": true } }
+```
+
+- `jobs.countProcesses`: count the jobs in `~/.agent-hub/runs/jobs/`.
+- `jobs.countUnregistered`: count other processes running an AI's headless job command.
+
+Turning either off means an AI can get a second job while its first is still running; `hub doctor` shows it as something to fix. Hub has no command that changes these yet. Codex's sandbox and Antigravity's build profile keep their jobs from writing `~/.agent-hub`; Claude, Grok and Muse build jobs aren't checked for this yet (AH-0193). Once hub's settings commands arrive (AH-0193/AH-0194), these two will be ones only a person can change (AH-0225).
+
+The count is per computer. Until jobs are counted across computers (AH-0177), **run the loop on one computer only**: `hub status` warns when another computer is running the same AI.
+
 Set `maxRetries` in `~/.agent-hub/config.json` to a nonnegative integer. The default of
 `1` parks a task after two jobs end without moving it forward. A phase parks after
 `maxRetries + 2` fail verdicts, allowing for another round of rework. The hub records

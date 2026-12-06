@@ -18,6 +18,7 @@ import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents, registerMcp } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
+import { REAL_JOBS, jobDoctorChecks, jobSettings, jobStatusLines } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
@@ -86,7 +87,7 @@ The automated loop (opt-in per project; when on, after each change the hub start
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
   hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore. Off for one command: HUB_NO_DISPATCH=1
+  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore, jobs.countProcesses (true), jobs.countUnregistered (true). Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
@@ -698,6 +699,13 @@ async function runCommand(argv, ctx, state = {}) {
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
         detail: formatHeartbeat(heartbeat) });
+      // AH-0219: live jobs per AI on this computer.
+      try {
+        const settings = jobSettings(readConfig());
+        checks.push(...jobDoctorChecks((ctx.jobs || REAL_JOBS).scan(settings), settings));
+      } catch (e) {
+        checks.push({ group: 'Jobs', status: 'fix', label: 'Check', detail: `couldn't check live jobs: ${e.message}`, fix: 'fix the setting named above; until then hub starts no job' });
+      }
       // AH-0203: open tasks that name files on one computer (only when the hub answered).
       if (checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail))) {
         try {
@@ -993,9 +1001,22 @@ async function runCommand(argv, ctx, state = {}) {
       const blocked = Object.entries(usageBlocks);
       const reviewBlocks = agents.filter((agent) => agent.reviewBreaker?.open)
         .map((agent) => reviewBreakerReason(agent.name, agent.reviewBreaker));
-      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks }, [
+      // AH-0219: the jobs holding each AI on this computer (not on the online hub, which runs none).
+      let jobs = null;
+      let jobLines = [];
+      if (process.env.HUB_CLOUD !== '1') {
+        try {
+          jobs = (ctx.jobs || REAL_JOBS).scan(jobSettings(config));
+          const h = hub();
+          jobLines = jobStatusLines(jobs, await h.openTasks(), { computer: os.hostname(), now, isLive: (run) => h.liveRun(run, now) });
+        } catch (e) {
+          jobLines = ['', 'Jobs on this computer (one per AI)', `  couldn't check: ${e.message}`];
+        }
+      }
+      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs }, [
         fmtStatus({ ...s, agents }, now),
         formatHeartbeat(heartbeat),
+        ...jobLines,
         ...(localBlocks.length ? ['', 'Local runner restrictions', ...localBlocks.map(([agent, row]) => `  ${agent}: ${row.reason}`)] : []),
         ...(blocked.length ? ['', 'Usage pauses', ...blocked.map(([agent, reason]) => `  ${agent} — ${reason}`)] : []),
         ...reviewBlocks,

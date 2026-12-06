@@ -2275,3 +2275,43 @@ test('a review that could not start because its PR could not be read does not co
   assert.equal((await h.agents()).find((x) => x.name === 'grok')?.reviewBreaker ?? null, null, 'nothing counted');
   assert.match((await h.getTask(t.id)).runFailures.why, /^couldn't read PR/);
 });
+
+// ---- AH-0219: one job per AI counts live processes ----
+test('dispatch: a Codex job that moved its task on but still runs blocks the next Codex job until it ends', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { liveJobs, recordJob } = await import('../src/jobs.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-livejobs-'));
+  const dir = path.join(home, 'jobs');
+  await h.setLoop('lj', true);
+  const a = await h.addTask({ title: 'First', project: 'lj', phase: 'dev', priority: 1 });
+  const b = await h.addTask({ title: 'Second', project: 'lj', phase: 'dev' });
+  let procs = [];
+  const startOf = (pid) => (procs.some((p) => p.pid === pid) ? `s${pid}` : null);
+  const jobs = { scan: (settings) => liveJobs({ settings, dir, list: () => procs, startOf }), record: (e) => recordJob(e, { dir, startOf }) };
+  let nextPid = 500;
+  const spawnFn = () => {
+    const pid = ++nextPid;
+    procs.push({ pid, ppid: 1, pgid: pid, sid: pid, start: `s${pid}`, argv: ['codex', 'exec', '--sandbox', 'workspace-write'] });
+    return { pid, unref() {}, on() {} };
+  };
+  const opts = { now: now(), env: {}, computer: 'pc1', config: { maxJobs: 2, projectFolders: { lj: home } }, canRun: (x) => x === 'codex',
+    runSignIn: signedInRunner, spawnFn, alive: (pid) => procs.some((p) => p.pid === pid), jobs };
+
+  let r = await dispatch(h, opts);
+  assert.deepEqual(r.started.map((j) => [j.task, j.agent]), [[a.id, 'codex']]);
+  assert.ok(fs.existsSync(path.join(dir, 'codex-501.json')), 'the job is registered');
+
+  // The job moves its task on (its lease ends) but its process keeps running, as AH-0183's did.
+  await h.claim({ agent: 'codex', project: 'lj', taskId: a.id });
+  await h.setPhase({ taskId: a.id, phase: 'review', agent: 'codex' });
+  assert.equal((await h.getTask(a.id)).run, null, 'the lease ended');
+  r = await dispatch(h, opts);
+  assert.deepEqual(r.started, [], 'codex is still running, so it gets no second job');
+
+  // Its process ends: codex gets the next job, and the dead entry is removed.
+  procs = [];
+  r = await dispatch(h, opts);
+  assert.deepEqual(r.started.map((j) => [j.task, j.agent]), [[b.id, 'codex']]);
+  assert.deepEqual(fs.readdirSync(dir), ['codex-502.json']);
+});

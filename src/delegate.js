@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
+import { jobMatchers } from './jobs.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
@@ -217,6 +218,8 @@ export const RUNNERS = {
   // --add-dir: the job's instructions file is in the hub's runs folder, outside the project.
   claude: {
     cmd: 'claude',
+    // A process running this AI's headless job command (AH-0219: counted as busy).
+    jobMatch: jobMatchers.claude,
     // Reads the runs folder (--add-dir), which holds the review packet too.
     readScope: 'outside-cwd',
     args: ({ prompt, file, kind, config }) => {
@@ -234,6 +237,8 @@ export const RUNNERS = {
   },
   codex: {
     cmd: 'codex',
+    // A process running this AI's headless job command (AH-0219: counted as busy).
+    jobMatch: jobMatchers.codex,
     // The read-only sandbox limits writes and network, not reads (checked live, codex 0.174.0).
     readScope: 'outside-cwd',
     args: ({ prompt, dir, kind, config }) => [
@@ -246,6 +251,8 @@ export const RUNNERS = {
   // Reviews get a read-only profile; work and rework get the build profile (antigravityBuildPermissions).
   antigravity: {
     cmd: 'agy',
+    // A process running this AI's headless job command (AH-0219: counted as busy).
+    jobMatch: jobMatchers.antigravity,
     readScope: 'outside-cwd',
     args: ({ prompt, kind, dir, file, config, packet }) => ['-p', prompt, ...(kind === 'review' ? [
       '--mode', 'plan', '--settings', JSON.stringify({
@@ -260,6 +267,8 @@ export const RUNNERS = {
   },
   grok: {
     cmd: 'grok',
+    // A process running this AI's headless job command (AH-0219: counted as busy).
+    jobMatch: jobMatchers.grok,
     // Always an explicit Grok model (agents.grok.model, default grok-4.7): a cursor.com sign-in lists
     // other vendors' models and defaults to auto-smart, which could route a Grok job to one of them.
     // Grok reads outside its working folder with these review flags (checked live, Grok 2.0.13);
@@ -279,6 +288,8 @@ export const RUNNERS = {
   },
   muse: {
     cmd: 'muse',
+    // A process running this AI's headless job command (AH-0219: counted as busy).
+    jobMatch: jobMatchers.muse,
     // Muse's file tools reach only its one workspace, so a review with a PR copy runs inside the copy.
     readScope: 'cwd-only',
     args: ({ file, kind, packet }) => ['exec', '--prompt-file', file,
