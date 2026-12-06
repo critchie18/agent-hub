@@ -3226,6 +3226,10 @@ test('agents.antigravity.buildPermissions: Antigravity work and rework jobs get 
   assert.throws(() => perms({ allow: 'command(x)' }), /list of Antigravity rules/);
   assert.throws(() => perms({ allow: ['command(*)'] }), /can't match everything/);
   assert.throws(() => perms({ allow: ['write_file( * )'] }), /can't match everything/);
+  for (const r of ['command(regex:.*)', 'command(regex:.+)', 'command(regex:^.*$)', 'read_file(/)', 'write_file(~)', 'write_file(~/)', `read_file(${home})`]) {
+    assert.throws(() => perms({ allow: [r] }), /can't match everything/, r);
+  }
+  assert.ok(perms({ deny: ['read_file(/)'] }).deny.includes('read_file(/)'), 'a broad deny is fine');
   // AH-0185 finding: an agy deny pattern ending in ( .*)? did not match; .* did.
   for (const rule of DEFAULT_AGY_BUILD.deny) assert.ok(!rule.endsWith('( .*)?)'), `${rule}: use .* not ( .*)?`);
   for (const kind of ['work', 'rework']) {
@@ -3247,7 +3251,7 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
   const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
   for (const cmd of ['git status', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
     'git push -u origin AH-0184-build', 'git push origin AH-0184', 'npm test', 'npm ci', 'env -u HUB_AGENT npm test',
-    'hub task show AH-0184', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
+    'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
     assert.ok(ok(cmd), `allowed: ${cmd}`);
   }
   for (const cmd of ['git add .', 'git add -A', 'git add -v -A', 'git add --all', 'git add -u', 'git add src -- .', 'git add :/', 'git add AGENTS.md',
@@ -3255,7 +3259,7 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
     'git push origin main', 'git push -u origin AH-1:main', 'git push origin AH-1 --force', 'git push -f origin AH-1', 'git push origin +AH-1',
     'git push origin --delete AH-1', 'git push origin HEAD', 'git push upstream AH-1', 'git reset --hard HEAD~1', 'git clean -fdx', 'git rebase main',
     'git merge main', 'git remote set-url origin x', 'git -c core.sshCommand=x push origin AH-1', 'gh pr merge 1', 'gh api repos/x',
-    'gh issue comment 1 -b x', 'gh auth token', 'rm -rf src', 'curl https://x', 'node -e 1', 'sed -i s/a/b/ f', 'sudo ls', 'ssh host']) {
+    'gh issue comment 1 -b x', 'hub loop on', 'hub agents unattended antigravity on', 'hub task approve AH-1 deploy', 'hub task review AH-1 pass', 'hub update', 'hub --agent x loop on', 'gh auth token', 'rm -rf src', 'curl https://x', 'node -e 1', 'sed -i s/a/b/ f', 'sudo ls', 'ssh host']) {
     assert.ok(!ok(cmd), `refused: ${cmd}`);
   }
   assert.ok(p.allow.includes('write_file(/tmp)') && p.allow.includes(`read_file(${path.join(hub, 'runs')})`));

@@ -381,17 +381,19 @@ Antigravity reads that skill at its first step. Rules:
 ```
 
 Set `agents.antigravity.buildPermissions` to add Antigravity permission rules for work and
-rework jobs. Hub passes a build profile with `--settings` on every one of these jobs, so
-they don't depend on a hand-edited `~/.gemini/antigravity-cli/settings.json`. The profile
-has three parts:
+rework jobs. Hub passes a build profile with `--settings` on every one of these jobs. The
+allow and deny lists in `~/.gemini/antigravity-cli/settings.json` are ignored for these
+jobs: Antigravity replaces each list with the one hub passes (checked with Antigravity
+1.5.25). The profile has three parts:
 
-- Rules hub adds for each job: write access to the project folder and the temp folder
-  (for worktrees), read access to hub's job files (`~/.agent-hub/runs`) and the Agent Hub
+- Rules hub adds for each job: write access to the project folder and the whole temp
+  folder (`/tmp` on Linux; jobs make worktrees there), read access to hub's job files (`~/.agent-hub/runs`) and the Agent Hub
   skill folder, the Agent Hub tools (`mcp(agent-hub/*)`), and no access to `~/.ssh`,
   `~/.config` or hub's key file.
 - The profile that ships with hub (`DEFAULT_AGY_BUILD` in `src/delegate.js`). It allows
   the git, GitHub and test commands a build job needs, and denies the risky ones, such as
-  pushing to main, force pushes, `git add .`, `rm`, `node -e` and `curl`. It was tested
+  pushing to main, force pushes, `git add .`, `rm`, `node -e`, `curl`, and hub commands that
+  change hub's switches or settings (`hub loop`, `hub agents`, `hub task approve`). It was tested
   with Antigravity 1.5.25.
 - Your `allow` and `deny` rules from this setting, added after the shipped rules.
 
@@ -403,7 +405,8 @@ Rules for the setting:
   [Antigravity permissions](https://antigravity.google/docs/permissions).
 - It only adds rules. It can't remove a deny rule that ships with hub, and in Antigravity
   deny beats allow.
-- An allow rule can't match everything, so `command(*)` and `write_file(*)` are refused.
+- An allow rule can't match everything, so `command(*)`, `command(regex:.*)`,
+  `write_file(*)`, `write_file(/)` and `read_file(~)` are refused.
 - End a command deny pattern with `.*`, not `( .*)?`. In tests, Antigravity did not match
   deny patterns that ended in `( .*)?`.
 - An invalid value stops the Antigravity work job from starting, with an error that names

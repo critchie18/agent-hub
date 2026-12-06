@@ -91,7 +91,7 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
  */
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
-    'command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get)|hub|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|env -u HUB_AGENT npm (test|ci))( .*)?)',
+    'command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get)|hub (claim|start|handoff|done|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|env -u HUB_AGENT npm (test|ci))( .*)?)',
     'command(regex:git push (-u )?origin AH-[A-Za-z0-9._/-]+)',
     'command(regex:gh pr (create|view|list|checks|diff|status)( .*)?)',
     'command(regex:gh issue (view|list)( .*)?)',
@@ -106,12 +106,29 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
     ...['-a', '-am', '--all'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
     ...['api', 'auth', 'repo', 'secret', 'release', 'workflow', 'run', 'ruleset', 'pr merge', 'pr close', 'pr review',
       'issue create', 'issue edit', 'issue close', 'issue comment', 'issue delete'].map((x) => `command(regex:gh ${x}.*)`),
+    // Hub switches and settings are the user's (AH-0184 review F2): a build job can't change them.
+    ...['loop', 'agents', 'ask', 'daemon', 'update', 'init', 'online', 'setup-agents', 'setup-project', 'github', 'hook', 'mcp',
+      'pause', 'run', 'tick', 'review-reset', 'task approve', 'task review', 'task reviewers'].map((x) => `command(regex:hub ${x}.*)`),
     ...['curl', 'wget', 'rm', 'sudo', 'ssh', 'scp', 'chmod', 'chown', 'dd', 'kill', 'pkill', 'node', 'sed', 'git -c'].map((x) => `command(regex:${x} .*)`),
     ...['~/.ssh', '~/.config'].flatMap((x) => [`read_file(${x})`, `write_file(${x})`]),
   ]),
 });
 
 const AGY_RULE = /^(read_file|write_file|read_url|execute_url|command|unsandboxed|mcp)\((.+)\)$/s;
+
+/** An allow rule that would grant everything: `*`, a regex of only `.*` or `.+`, or a path rule on the disk root or home. */
+function matchesEverything(rule, home) {
+  const [, action, raw] = AGY_RULE.exec(rule);
+  const target = raw.trim();
+  if (target === '*') return true;
+  if (action === 'command' && /^regex:\s*\^?\(?\.[*+]\)?\$?\s*$/.test(target)) return true;
+  if (action === 'read_file' || action === 'write_file') {
+    const p = /^~[/\\]?$/.test(target) ? home : target;
+    const norm = path.resolve(p);
+    return norm === path.parse(norm).root || norm === path.resolve(home);
+  }
+  return false;
+}
 
 /** `read_file(~/x)` -> `read_file(<home>/x)`; agy wants absolute paths. Other rules are unchanged. */
 function expandHome(rule, home) {
@@ -134,7 +151,7 @@ export function antigravityBuildPermissions(config, { dir, file, home = os.homed
       }
       extra[key] = rules.map((r) => r.trim());
     }
-    const tooBroad = extra.allow.filter((r) => AGY_RULE.exec(r)[2].trim() === '*');
+    const tooBroad = extra.allow.filter((r) => matchesEverything(r, home));
     if (tooBroad.length) throw new Error(`${where}: an allow rule can't match everything: ${tooBroad.join(', ')}. Name what the job needs.`);
   }
   const skill = path.dirname(skillFiles({ home, env }).find((s) => s.tool === 'Google Antigravity').file);
