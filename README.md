@@ -431,6 +431,47 @@ Rules for the setting:
 ```
 
 
+Set `reviewPacket` to control how review jobs read a pull request. When a task under review
+links a GitHub pull request (`hub task link <id> pr <url>`), hub copies the pull request into
+a read-only folder before the review starts:
+- `pr.md`, with the head commit.
+- `diff.patch`.
+- `files.txt`, the changed-file list.
+- `checks.txt`, the CI results.
+- `comments.md`.
+- `links.txt`, links that weren't copied.
+- The changed files at that commit, under `files/`.
+
+Hub does this itself with read-only GitHub requests through this computer's `gh` sign-in.
+The reviewing AI only reads files, so it needs no shell, git, gh or network. Rules:
+
+- The core files are always written. Changed files are copied while the copy stays under
+  `maxPacketBytes`; the rest are listed in `files.txt` as not copied.
+- Only pull requests in `allowedRepos` are copied. The default is the project's own
+  repository: its hub link, or its folder's `origin` remote.
+- Everything copied is marked as untrusted data, not instructions.
+- The copy is pinned to one commit. If the pull request moves while it's copied, the review
+  doesn't start. The reviewer's verdict note must name that commit (at least 12 characters),
+  or hub refuses the verdict.
+- If the copy can't be made (GitHub error, not signed in, repository not allowed), the review
+  doesn't start and it isn't counted against the reviewer. Hub tries again after
+  `retryMinutes`.
+- With `enabled` false, reviews of pull requests run without a copy and can't pass.
+- For a pull request from a fork, the changed files are read from the main repository and
+  may not be found there; they are then listed as not copied, and the diff still covers
+  them.
+- Copies hold the pull request's code. They are kept in `~/.agent-hub/runs` with the run
+  logs, so treat that folder as private.
+- An invalid value stops review jobs from starting, with an error that names the setting.
+
+Defaults:
+
+```json
+{ "reviewPacket": { "enabled": true, "allowedRepos": null, "maxDiffBytes": 1000000,
+  "maxFileBytes": 200000, "maxFiles": 300, "maxPacketBytes": 5000000, "maxComments": 200,
+  "maxChecksBytes": 200000, "retryMinutes": 30 } }
+```
+
 ### Background maintenance
 
 `hub tick` makes one pass. It syncs GitHub for linked projects known on this computer and for the current project, reaps dead or expired run leases, dispatches available work, and records a local heartbeat. `hub tick --no-github` skips GitHub sync. The heartbeat appears in `hub status` and `hub doctor`, with a warning after three tick intervals.

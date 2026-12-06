@@ -29,7 +29,7 @@ Built from `docs/plans/AH-0203-local-path-links.md` (planning review PASS, Grok,
 - Job prompts: `taskData` (`src/delegate.js`) adds `localPathPromptLine` after the untrusted task block. A bad setting falls back to the defaults there, so the job still runs.
 
 ## Not changed
-- `unreachableLinks` in `src/review-packet.js` (AH-0190, PR #236, not yet merged): it will use `localPaths` for its shape test once #236 is on main, in this PR or a follow-up, whichever merges second.
+- `unreachableLinks` in `src/review-packet.js` (AH-0190) keeps its own test. The plan said it would use `localPaths`, but it answers a different question: is a linked file missing on this computer? For that, every absolute path counts (its test uses `/gone.md`), and `localPaths` would narrow it to the one-computer prefixes. The two don't conflict: `unreachableLinks` lists the file in the review packet's `links.txt`; `localPaths` warns when it's written.
 
 ## Tests
 - `test/unit.test.js`: detector matches and non-matches, prose vs link, ignore list and home forms, settings validation and refused entries, warn/refuse/off, linked vs mentioned, doctor text (0, 1, 25 items), prompt line.
