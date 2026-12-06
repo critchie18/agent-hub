@@ -77,7 +77,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/in
 
 It asks for your password to install system packages. (If `curl` is missing: `sudo apt install curl`, or `sudo dnf install curl` on Fedora.)
 
-It also sets up every AI tool on the computer (you can rerun this part alone with `hub setup-agents`): each tool's **global** instructions get the hub rules, so in *any* folder the AIs search and save shared research notes and pick up handoffs when you say "continue"; and Codex is allowed internet access for the commands it runs, so it can reach the hub. Finally, it signs the computer in to **GitHub** once (a code and a link appear), so the AIs can push your work, and sets git's name and email if they're missing (using GitHub's private no-reply address).
+It also sets up every AI tool on the computer (you can rerun this part alone with `hub setup-agents`): each tool's **global** instructions get the hub rules, so in *any* folder the AIs search and save shared research notes and pick up handoffs when you say "continue"; and it offers Codex internet access for the commands it runs, so it can reach the hub. That part is opt-in: run `HUB_CODEX_NETWORK=1 hub setup-agents` to turn it on. Finally, it signs the computer in to **GitHub** once (a code and a link appear), so the AIs can push your work, and sets git's name and email if they're missing (using GitHub's private no-reply address).
 
 **Log file:** every run saves a copy of everything it prints in `~/.agent-hub/logs/` (on Windows `C:\Users\<you>\.agent-hub\logs\`), keeping the last 10 runs. The end of the run shows the file's location, so you can upload the file when asking for help.
 
@@ -118,7 +118,7 @@ The review plugins use your existing Codex, Grok and Antigravity sign-ins and co
 
 ### A Linux server or cloud VM (no screen)
 
-The Linux installer works on a VM you reach over SSH (Ubuntu 22.04/24.04, Debian 12 and Fedora are tested). Everything happens in the terminal; each sign-in gives you a link or a code to open on another device, such as your phone or PC.
+The Linux installer works on a VM you reach over SSH (Ubuntu 22.04/24.04, Debian 12 and Fedora are tested; it also worked on Ubuntu 26.04.1 in December 2026). Everything happens in the terminal; each sign-in gives you a link or a code to open on another device, such as your phone or PC. Type sign-in codes only into the terminal or the sign-in page, never into a chat with an AI.
 
 1. **Use a normal user with sudo**, not root (the installer refuses to run as root). On a fresh VM, as root:
    ```bash
@@ -128,35 +128,70 @@ The Linux installer works on a VM you reach over SSH (Ubuntu 22.04/24.04, Debian
    usermod -aG sudo hubuser
    ```
    (on Fedora: `usermod -aG wheel hubuser`), then log in as that user: `su - hubuser`.
-2. **Start a `tmux` session** so the install (and later the AIs) keep running if your SSH connection drops: `tmux new -s hub` (reconnect later with `tmux attach -t hub`). Install it first if it's missing: `sudo apt install -y tmux` (or `sudo dnf install -y tmux`).
-3. **Run the installer** (it asks for your password for system packages):
+2. **Run the installer** (it asks for your password for system packages):
    ```bash
    bash <(curl -fsSL https://raw.githubusercontent.com/critchie18/agent-hub/main/install.sh)
    ```
-   Leave out what you don't want on a server, e.g. `... install.sh) --no-muse --no-docker`.
-4. **Google sign-in** (asked during the install). With no screen, `gcloud` prints a command to run on a computer that has a browser and `gcloud` (for example your Windows PC); run it there, sign in with the account that owns the Firebase project, and paste back what it prints. If you don't have such a computer at hand, skip it for now (Ctrl+C at that step) and later run:
+   Leave out what you don't want on a server, e.g. `... install.sh) --no-muse --no-docker`. If your SSH connection drops, reconnect and run the same command again: it only redoes what's needed.
+3. **Google sign-in** (asked during the install). With no screen, `gcloud` prints a command to run on a computer that has a browser and `gcloud` (for example your Windows PC); run it there, sign in with the account that owns the Firebase project, and paste back what it prints. If you don't have such a computer at hand, or the step tries to open a browser on the VM instead (for example it shows `Operation not supported` and waits), press Ctrl+C at that step and run:
    ```bash
    gcloud auth application-default login --no-launch-browser
    ```
-   (open the link it prints on any device, then paste the code back), then:
+   (open the link it prints on any device, then paste the code back), then run the installer again. It finishes the rest (`set-quota-project` and `hub init`) and skips what's already done.
+4. **GitHub sign-in:** the installer does this (a code and a link appear). By hand: `gh auth login`, choose *Login with a web browser*, open the link on another device and enter the code; then `gh auth setup-git`.
+5. **Open a new terminal** (log out and back in, or `source ~/.bashrc`) so the new commands are found.
+6. **Clone your project into a work folder.** Don't work in `~/agent-hub`: that's the installer's own copy, and every installer run updates it and sets aside changes made there. The hub names a project after its folder, so keep the repository's name as the last folder:
    ```bash
-   gcloud auth application-default set-quota-project agent-hub-rsc
+   mkdir -p ~/hub-projects
    ```
    ```bash
-   hub init agent-hub-rsc
+   git clone https://github.com/you/project ~/hub-projects/project
    ```
-5. **GitHub sign-in:** `gh auth login`, choose *Login with a web browser*, open the link on another device and enter the code; then `gh auth setup-git`.
-6. **The AIs' sign-ins**, each with a link or code for another device:
-   - `claude` (open the link it prints)
-   - `codex login --device-auth`
-   - `grok login --device-auth`
-   - `agy` (follow the prompt)
-   - `muse login`
-   - `cf auth login --no-browser`
-7. **Check it:** log out and back in (or `source ~/.bashrc`) so the new commands are found, then `hub doctor`.
-8. **Clone your projects** on the VM (`git clone https://github.com/you/project`), run `hub setup-project` in each, and start an AI there as on any computer (`claude "start"`).
+   Then go into the folder and run any hub command there without `--project`, for example `hub task board`. That tells the hub where the project lives on this computer. Check it with `cat ~/.agent-hub/config.json`: `projectFolders` should list the folder. If the project doesn't have the hub rules yet, `hub setup-project` writes them into its `AGENTS.md` and `CLAUDE.md`.
+7. **Sign in to each AI and trust the folder.** Do this inside the project folder, one AI at a time:
+   - **Claude Code:** `claude auth login`. Open the link it prints on another device and sign in; if the page shows a code, paste it at `Paste code here if prompted`. Check: `claude auth status --text`. Then start `claude` once in the folder, answer yes when it asks whether you trust the folder, and leave with `/exit`. ([Claude Code authentication](https://code.claude.com/docs/en/authentication), [trust](https://code.claude.com/docs/en/security))
+   - **OpenAI Codex:** first turn on device code login in your ChatGPT security settings. Then `codex login --device-auth`, open the link on another device, sign in and enter the one-time code. Check: `codex login status`. Then start `codex` once in the folder, choose to trust it if asked, and leave with `/exit`. ([Codex sign-in](https://learn.chatgpt.com/docs/auth), [trust](https://learn.chatgpt.com/docs/agent-approvals-security))
+   - **Grok Build:** `grok login --device-auth`. Check: `grok models`. The hub expects the first line to be `You are logged in with grok.com.`; if it says `cursor.com`, `hub doctor` can't confirm the sign-in yet ([#177](https://github.com/critchie18/agent-hub/issues/177)). ([Grok sign-in](https://docs.grok.com/build/overview))
+   - **Google Antigravity:** `agy`. Over SSH it prints a sign-in link; open it on another device, sign in, and paste the code it shows back into the terminal. ([Antigravity sign-in](https://antigravity.google/docs/install))
+   - **Meta Muse Code:** `muse`, then choose *Sign in with your browser* (`/login` reopens the choices later). Answer yes when it asks whether you trust the folder. ([Muse sign-in](https://dev.meta.ai/docs/muse-code/auth), [trust](https://dev.meta.ai/docs/muse-code/permissions))
+   - **Cloudflare (optional):** `cf auth login --no-browser`.
+8. **Give Codex internet access** for the commands it runs, so it can reach the hub. This is opt-in:
+   ```bash
+   HUB_CODEX_NETWORK=1 hub setup-agents
+   ```
+   It should report `added` (or `unchanged`) for "OpenAI Codex: internet access for commands (hub)".
+9. **Check it:** `hub doctor`.
+10. **Run the hub in the background as a service**, so it starts at boot and keeps running after you log out. First check whether the loop is on (`hub loop` only shows it): with the loop on, the service starts AI jobs on its first pass.
+    - A service doesn't get your shell's PATH, so collect what it needs: `command -v hub` and `echo "$PATH"`.
+    - Create `~/.config/systemd/user/agent-hub.service`, with your own values from those two commands in place of the examples (an nvm install puts Node's version in both paths, so update the file if you change Node versions):
+      ```ini
+      [Service]
+      Environment=PATH=/home/hubuser/.nvm/versions/node/v26.14.0/bin:/home/hubuser/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+      ExecStart=/home/hubuser/.nvm/versions/node/v26.14.0/bin/hub daemon run
+      Restart=on-failure
+      [Install]
+      WantedBy=default.target
+      ```
+    - Keep your user's services running at boot and after logout ([loginctl](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)):
+      ```bash
+      sudo loginctl enable-linger hubuser
+      ```
+      Check: `loginctl show-user hubuser --property=Linger` prints `Linger=yes`.
+    - Start it:
+      ```bash
+      systemctl --user daemon-reload
+      ```
+      ```bash
+      systemctl --user enable --now agent-hub.service
+      ```
+      Check: `systemctl --user is-active agent-hub.service` prints `active`, and after a minute `hub daemon status` shows a heartbeat.
+11. **Turn on the loop for each project.** Without it, the hub never starts AI jobs on its own. Inside the project folder:
+    ```bash
+    hub loop on
+    ```
+    It starts the first jobs right away (up to `maxJobs`, default 2, on this VM) and prints what it started and why other tasks are waiting. After that, the service keeps it going every 60 seconds. The setting is saved on the project in the shared database, so it applies on every computer that has the project's folder. `hub loop off` turns it off (running jobs finish).
 
-The automated loop can start AI jobs on this VM too. To keep it from doing that, run `hub pause` (and `hub resume` to turn it back on).
+To stop just this VM from starting jobs at any time, run `hub pause` (and `hub resume` to turn it back on).
 
 ### 2. Install the tools (by hand)
 
