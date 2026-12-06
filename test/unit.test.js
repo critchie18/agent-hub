@@ -15,6 +15,8 @@ import { HubError } from '../src/errors.js';
 const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
 // Tests never start real AI jobs (the hub command started below inherits this).
 process.env.HUB_NO_DISPATCH = '1';
+// Inside a hub job HUB_AGENT names the AI; the tests run as a person unless a test sets it (AH-0206).
+delete process.env.HUB_AGENT;
 
 test('the catalog and both installer guards use the unified Grok scripts', () => {
   const read = name => fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
@@ -3252,7 +3254,7 @@ test('agents.antigravity.buildPermissions: Antigravity work and rework jobs get 
   const tmpFile = (name) => path.join(os.tmpdir(), name);
   for (const cmd of ['git fetch origin', 'git switch -c AH-1-x', 'git add src/a.js', `git commit -F ${tmpFile('m.txt')}`, 'git pull --ff-only', 'git push -u origin AH-1-x',
     `gh pr create --title T --body-file ${tmpFile('b.md')}`, `gh pr edit 1 --body-file ${tmpFile('b.md')}`, 'gh issue view 1', 'npm ci', 'npm test', 'npm run test',
-    'env -u HUB_AGENT npm test', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --agent antigravity --note done', 'hub done AH-1 --agent antigravity --summary x', 'hostname']) {
+    'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --agent antigravity --note done', 'hub done AH-1 --agent antigravity --summary x', 'hostname']) {
     assert.ok(allowed(cmd), `the prompt names it, so the profile allows it: ${cmd}`);
   }
 });
@@ -3279,7 +3281,7 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
   const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
   const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
   for (const cmd of ['git commit -F C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\m.txt', 'git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
-    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci', 'env -u HUB_AGENT npm test',
+    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
     'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
     assert.ok(ok(cmd), `allowed: ${cmd}`);
   }
