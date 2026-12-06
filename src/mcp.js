@@ -185,7 +185,8 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
  * stdout, so anything else printed goes to stderr.
  */
 /** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
-const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage']);
+/** Tools that only read. Also the only extra tools a review job may be given (reviewTools in config.json). */
+export const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage']);
 /** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
 const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run', 'hub_usage']); // the online hub has no AI tools to start or ask
 

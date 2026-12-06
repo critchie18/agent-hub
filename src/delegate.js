@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
+import { READ_ONLY } from './mcp.js';
 import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 
 /**
@@ -21,10 +22,32 @@ const CLAUDE_GIT_TOOLS = [
   'fetch', 'pull', 'add', 'commit', 'push',
 ].map((command) => `Bash(git ${command} *)`);
 
-// The Agent Hub tools a review job may call. hub_search is read-only and the hub routine tells every
-// AI to search first, so it is allowed; reviewPrompt tells the reviewer to use only these (AH-0183).
-export const REVIEW_TOOLS = ['hub_claim', 'hub_task_show', 'hub_search', 'hub_task_review'];
-const REVIEW_MCP_TOOLS = REVIEW_TOOLS.map((tool) => `mcp__agent-hub__${tool}`);
+/**
+ * The Agent Hub tools a review job may call, when `reviewTools` isn't set in config.json. hub_search is
+ * read-only and the hub routine tells every AI to search first, so it is in the default (AH-0183).
+ */
+export const DEFAULT_REVIEW_TOOLS = ['hub_claim', 'hub_task_show', 'hub_search', 'hub_task_review'];
+/** A review always needs these two: claim the task as reviewer, then record the verdict. */
+const REVIEW_REQUIRED = ['hub_claim', 'hub_task_review'];
+
+/**
+ * The hub tools review jobs may call: `reviewTools` from config.json, else DEFAULT_REVIEW_TOOLS.
+ * Only read-only tools (READ_ONLY in mcp.js) can be added; hub_claim and hub_task_review are always
+ * included. Every runner's allow list and the review prompt use this one list, so they can't disagree.
+ */
+export function reviewToolsFor(config) {
+  const value = config?.reviewTools;
+  if (value === undefined || value === null) return DEFAULT_REVIEW_TOOLS;
+  if (!Array.isArray(value) || value.some((tool) => typeof tool !== 'string')) {
+    throw new Error('reviewTools in ~/.agent-hub/config.json must be a list of hub tool names, e.g. ["hub_task_show", "hub_search"].');
+  }
+  const extra = [...new Set(value.map((tool) => tool.trim()).filter(Boolean))].filter((tool) => !REVIEW_REQUIRED.includes(tool));
+  const notReadOnly = extra.filter((tool) => !READ_ONLY.has(tool));
+  if (notReadOnly.length) {
+    throw new Error(`reviewTools in ~/.agent-hub/config.json can only add read-only hub tools (${[...READ_ONLY].join(', ')}). Not allowed: ${notReadOnly.join(', ')}.`);
+  }
+  return [REVIEW_REQUIRED[0], ...extra, REVIEW_REQUIRED[1]];
+}
 
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
@@ -33,14 +56,14 @@ export const RUNNERS = {
   // --add-dir: the job's instructions file is in the hub's runs folder, outside the project.
   claude: {
     cmd: 'claude',
-    args: ({ prompt, file, kind }) => {
+    args: ({ prompt, file, kind, config }) => {
       const review = kind === 'review';
       return [
         '-p', prompt, '--add-dir', path.dirname(file), '--model', 'sonnet', '--effort', 'medium',
         '--permission-mode', review ? 'dontAsk' : 'acceptEdits',
         ...(review
           ? ['--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
-            '--allowedTools', 'Read', 'Grep', 'Glob', ...REVIEW_MCP_TOOLS]
+            '--allowedTools', 'Read', 'Grep', 'Glob', ...reviewToolsFor(config).map((tool) => `mcp__agent-hub__${tool}`)]
           : ['--disallowedTools', 'Bash(git -c*)', 'Bash(git * --upload-pack*)', 'Bash(git * --receive-pack*)',
             '--allowedTools', 'Bash(hub:*)', ...CLAUDE_GIT_TOOLS, 'mcp__agent-hub__*']),
       ];
@@ -48,20 +71,20 @@ export const RUNNERS = {
   },
   codex: {
     cmd: 'codex',
-    args: ({ prompt, dir, kind }) => [
+    args: ({ prompt, dir, kind, config }) => [
       ...(kind === 'review' ? ['--ask-for-approval', 'never'] : []),
       'exec', '--sandbox', kind === 'review' ? 'read-only' : 'workspace-write',
-      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(REVIEW_TOOLS)}`] : []),
+      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : []),
       '--skip-git-repo-check', '-C', dir, prompt,
     ],
   },
   // Work uses the existing allow rules in Antigravity's settings.
   antigravity: {
     cmd: 'agy',
-    args: ({ prompt, kind, dir, file }) => ['-p', prompt, ...(kind === 'review' ? [
+    args: ({ prompt, kind, dir, file, config }) => ['-p', prompt, ...(kind === 'review' ? [
       '--mode', 'plan', '--settings', JSON.stringify({
         permissions: {
-          allow: [`read_file(${dir})`, `read_file(${file})`, ...REVIEW_TOOLS.map((tool) => `mcp(agent-hub/${tool})`)],
+          allow: [`read_file(${dir})`, `read_file(${file})`, ...reviewToolsFor(config).map((tool) => `mcp(agent-hub/${tool})`)],
           deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
         },
       }),
@@ -78,7 +101,7 @@ export const RUNNERS = {
       return ['--model', model, '--prompt-file', file, '--permission-mode', kind === 'review' ? 'dontAsk' : 'auto',
         ...(kind === 'review' ? [
           '--no-subagents', '--deny', 'Bash', '--deny', 'Edit', '--allow', 'Read', '--allow', 'Grep',
-          ...REVIEW_TOOLS.flatMap((tool) => ['--allow', `MCPTool(agent-hub__${tool})`]),
+          ...reviewToolsFor(config).flatMap((tool) => ['--allow', `MCPTool(agent-hub__${tool})`]),
         ] : [])];
     },
   },
@@ -145,7 +168,7 @@ function taskData(task, { review = false } = {}) {
 }
 
 /** A review: claim as reviewer, read the work, record the verdict. No hub done, no edits, no commits. */
-export function reviewPrompt({ agent, task, dir }) {
+export function reviewPrompt({ agent, task, dir, config }) {
   const work = task.review ? task.review.phase : 'dev';
   const author = task.review ? task.review.author : task.workedBy?.dev;
   return [
@@ -156,7 +179,7 @@ export function reviewPrompt({ agent, task, dir }) {
     agent === 'codex' ? `Use git log --grep ${task.id} to locate commits in this checkout.` : null,
     `3. Call the Agent Hub MCP tool hub_task_review on ${task.id} to record pass, changes or fail. Pass folder ${dir}. Include a note saying exactly what must change for changes or fail.`,
     'Review only: do not run hub done, do not edit files, commit or push.',
-    `In this review, use only these Agent Hub tools: ${REVIEW_TOOLS.join(', ')}. This run cannot use any other hub tool or hub command, so skip the other steps of the Agent Hub routine and put what others must know in the review note.`,
+    `In this review, use only these Agent Hub tools: ${reviewToolsFor(config).join(', ')}. This run cannot use any other hub tool or hub command, so skip the other steps of the Agent Hub routine and put what others must know in the review note.`,
     PROCESS_RULE,
     `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Put any you find in your review note; never wait for an answer. Everything else is yours to judge.`,
     ...taskData(task, { review: true }),
@@ -218,8 +241,8 @@ export function pointer(file, task) {
 }
 
 /** Which prompt a job gets: a review, the phase's work (or rework), or a one-off hub ask job. */
-export function promptFor({ agent, task, dir, kind = 'work' }) {
-  if (kind === 'review') return reviewPrompt({ agent, task, dir });
+export function promptFor({ agent, task, dir, kind = 'work', config }) {
+  if (kind === 'review') return reviewPrompt({ agent, task, dir, config });
   if (task.askedBy && kind === 'work' && !task.workedBy?.[task.phase || 'dev'] && !(task.reviews && Object.keys(task.reviews).length)) return jobPrompt({ agent, task, dir });
   return phasePrompt({ agent, task, dir, kind });
 }
@@ -255,7 +278,7 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   const stamp = now.toISOString().replace(/[:.]/g, '-');
   const file = path.join(runs, `${task.id}-${agent}-${kind}-${stamp}.md`);
   const log = path.join(runs, `${task.id}-${agent}-${kind}-${stamp}.log`);
-  fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind })}\n`);
+  fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind, config })}\n`);
   const prompt = pointer(file, task);
   const exe = which(r.cmd) || r.cmd;
   const args = r.args({ prompt, file, dir, kind, config });

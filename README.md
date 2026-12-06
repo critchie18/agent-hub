@@ -341,6 +341,25 @@ valid range `1`–`1000`). A recorded verdict resets the streak until the breake
 opens. Work jobs remain eligible. After investigating, run `hub review-reset <ai>`
 from an interactive terminal to resume automated reviews.
 
+Set `reviewTools` to choose which Agent Hub tools a review job may call. The default is
+`["hub_claim", "hub_task_show", "hub_search", "hub_task_review"]`. Review jobs run with
+no one to approve anything, so each AI is started with exactly this list and nothing else:
+Claude's `--allowedTools`, Codex's `enabled_tools`, Antigravity's `--settings` allow rules
+and Grok's `--allow` rules. The review instructions name the same list. Rules:
+
+- You can add only read-only tools: `hub_status`, `hub_task_board`, `hub_tasks`,
+  `hub_task_show`, `hub_search`, `hub_memory`, `hub_kb`, `hub_show`, `hub_last`,
+  `hub_agents`, `hub_usage`. Any other tool stops the review job from starting, with an
+  error that names it.
+- `hub_claim` and `hub_task_review` are always included, because a review can't claim the
+  task or record its verdict without them.
+- `hub_search` is in the default because the hub routine tells every AI to search before
+  deciding. Without it, a review stops at its first step.
+
+```json
+{ "reviewTools": ["hub_task_show", "hub_search", "hub_kb"] }
+```
+
 
 ### Background maintenance
 

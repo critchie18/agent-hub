@@ -3140,7 +3140,7 @@ test('Grok cursor.com sign-in passes the guard and doctor, and the model must be
 });
 
 test('review prompts name only the hub tools every review runner allows (AH-0183)', async () => {
-  const { RUNNERS, REVIEW_TOOLS, reviewPrompt } = await import('../src/delegate.js');
+  const { RUNNERS, DEFAULT_REVIEW_TOOLS: REVIEW_TOOLS, reviewPrompt } = await import('../src/delegate.js');
   const { skillText } = await import('../src/agents.js');
   const task = { id: 'APP-0001', title: 'Review', phase: 'review', review: { phase: 'dev', author: 'codex' } };
   for (const agent of Object.keys(RUNNERS)) {
@@ -3161,6 +3161,26 @@ test('review prompts name only the hub tools every review runner allows (AH-0183
     assert.ok(args('antigravity').includes(`mcp(agent-hub/${tool})`), `antigravity: ${tool}`);
     assert.ok(args('grok').includes(`MCPTool(agent-hub__${tool})`), `grok: ${tool}`);
   }
+});
+
+test('reviewTools setting: read-only hub tools only, claim and review always included, used by prompt and runners', async () => {
+  const { RUNNERS, DEFAULT_REVIEW_TOOLS, reviewToolsFor, reviewPrompt } = await import('../src/delegate.js');
+  assert.deepEqual(reviewToolsFor(undefined), DEFAULT_REVIEW_TOOLS);
+  assert.deepEqual(reviewToolsFor({}), DEFAULT_REVIEW_TOOLS);
+  assert.deepEqual(reviewToolsFor({ reviewTools: [] }), ['hub_claim', 'hub_task_review'], 'claim and review are always included');
+  assert.deepEqual(reviewToolsFor({ reviewTools: ['hub_task_show', 'hub_kb', 'hub_kb', ' hub_memory ', 'hub_claim'] }),
+    ['hub_claim', 'hub_task_show', 'hub_kb', 'hub_memory', 'hub_task_review']);
+  assert.throws(() => reviewToolsFor({ reviewTools: ['hub_task_show', 'hub_note'] }), /only add read-only hub tools[\s\S]*Not allowed: hub_note/);
+  assert.throws(() => reviewToolsFor({ reviewTools: ['hub_done'] }), /Not allowed: hub_done/);
+  assert.throws(() => reviewToolsFor({ reviewTools: 'hub_search' }), /must be a list/);
+  const config = { reviewTools: ['hub_task_show', 'hub_kb'] };
+  const task = { id: 'APP-0001', title: 'Review', phase: 'review' };
+  assert.match(reviewPrompt({ agent: 'grok', task, dir: '/w', config }), /use only these Agent Hub tools: hub_claim, hub_task_show, hub_kb, hub_task_review\./);
+  const args = RUNNERS.grok.args({ file: '/f.md', dir: '/w', kind: 'review', config });
+  assert.ok(args.includes('MCPTool(agent-hub__hub_kb)'));
+  assert.ok(!args.includes('MCPTool(agent-hub__hub_search)'), 'not in this config');
+  assert.ok(RUNNERS.codex.args({ prompt: 'P', dir: '/w', kind: 'review', config }).includes(
+    'mcp_servers.agent-hub.enabled_tools=["hub_claim","hub_task_show","hub_kb","hub_task_review"]'));
 });
 
 test('startJob always passes an explicit Grok model, from config or the default', async () => {
