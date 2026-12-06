@@ -1153,19 +1153,68 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.deepEqual(a('antigravity'), ['-p', 'P'], 'no --mode auto (needs Windows 11 24H2)');
   assert.deepEqual(a('grok'), ['--model', 'grok-4.7', '--prompt-file', '/f.md', '--permission-mode', 'auto']);
   assert.deepEqual(a('muse').slice(0, 3), ['exec', '--prompt-file', '/f.md']);
-  assert.deepEqual(a('claude', 'review').slice(8), [
-    '--permission-mode', 'plan', '--disallowedTools', 'Bash(git -c*)',
-    '--tools', 'Read,Grep,Glob', '--allowedTools', 'Read', 'Grep', 'Glob',
-    'mcp__agent-hub__hub_claim', 'mcp__agent-hub__hub_task_show', 'mcp__agent-hub__hub_task_review',
-  ]);
-  assert.deepEqual(a('codex', 'review'), ['--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-C', '/w', 'P']);
-  assert.deepEqual(a('antigravity', 'review'), ['-p', 'P', '--mode', 'plan']);
-  assert.deepEqual(a('grok', 'review'), ['--model', 'grok-4.7', '--prompt-file', '/f.md', '--permission-mode', 'plan', '--no-subagents']);
-  assert.deepEqual(a('muse', 'review'), ['exec', '--prompt-file', '/f.md', '--disable-write', '--disable-shell']);
   for (const n of Object.keys(RUNNERS)) assert.ok(!a(n).some((x) => /dangerously|bypass/i.test(x)), `${n}: no bypass flags`);
   assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
   assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
   assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
+});
+
+test('review runners pass only the intended permissions to each fake CLI', async (t) => {
+  const { RUNNERS, startJob } = await import('../src/delegate.js');
+  const tools = ['hub_claim', 'hub_task_show', 'hub_task_review'];
+  const home = tmp('hub-review-runners-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const [agent, runner] of Object.entries(RUNNERS)) {
+    const exe = path.join(home, runner.cmd + (process.platform === 'win32' ? '.exe' : ''));
+    fs.writeFileSync(exe, '');
+    await t.test(agent, () => withEnv({ HUB_HOME: home, PATH: home, PATHEXT: '.EXE' }, () => {
+      let argv;
+      const job = startJob({
+        agent, task: { id: 'APP-0001', title: 'Review', phase: 'review' }, dir: home,
+        kind: 'review', now: NOW, config: {}, spawnFn: (command, args) => {
+          assert.equal(command, exe);
+          argv = args;
+          return { pid: 42 };
+        },
+      });
+      const args = argv.map((arg) => arg.includes('Read your instructions in this file') ? 'P' : arg);
+      assert.doesNotMatch(args.join(' '), /dangerously|bypass|always-approve/);
+      assert.match(fs.readFileSync(job.file, 'utf8'), /Call the Agent Hub MCP tool hub_task_review/);
+      if (agent === 'claude') {
+        assert.deepEqual(args.slice(8), [
+          '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
+          '--allowedTools', 'Read', 'Grep', 'Glob', ...tools.map((tool) => `mcp__agent-hub__${tool}`),
+        ]);
+      } else if (agent === 'codex') {
+        assert.deepEqual(args, [
+          '--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '-c',
+          `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(tools)}`, '--skip-git-repo-check', '-C', home, 'P',
+        ]);
+      } else if (agent === 'antigravity') {
+        assert.deepEqual(args.slice(0, 5), ['-p', 'P', '--mode', 'plan', '--settings']);
+        assert.deepEqual(JSON.parse(args[5]).permissions, {
+          allow: [`read_file(${home})`, `read_file(${job.file})`, ...tools.map((tool) => `mcp(agent-hub/${tool})`)],
+          deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
+        });
+      } else if (agent === 'grok') {
+        assert.deepEqual(args, [
+          '--model', 'grok-4.7', '--prompt-file', job.file, '--permission-mode', 'dontAsk', '--no-subagents',
+          '--deny', 'Bash', '--deny', 'Edit', '--allow', 'Read', '--allow', 'Grep',
+          ...tools.flatMap((tool) => ['--allow', `MCPTool(agent-hub__${tool})`]),
+        ]);
+      } else {
+        assert.deepEqual(args, ['exec', '--prompt-file', job.file, '--disable-write', '--disable-shell']);
+      }
+    }));
+  }
+});
+
+test('review limits validate config and preserve the existing defaults', async () => {
+  const { reviewLimits } = await import('../src/config.js');
+  assert.deepEqual(reviewLimits(), { failedRuns: 2, failVerdicts: 3, breaker: 3 });
+  assert.deepEqual(reviewLimits({ maxRetries: 0, reviewFailureBreaker: 1 }), { failedRuns: 1, failVerdicts: 2, breaker: 1 });
+  assert.deepEqual(reviewLimits({ maxRetries: '2', reviewFailureBreaker: -1 }), reviewLimits());
+  assert.deepEqual(reviewLimits({ maxRetries: 1.5, reviewFailureBreaker: 1001 }), reviewLimits());
 });
 
 test('nextJob: who is started on what, within the limits', async () => {
@@ -1508,7 +1557,7 @@ test('job prompts: reviews only review; phase work names the next phase; the com
   const task = { id: 'X-0002', title: 'Search', phase: 'dev', details: 'x'.repeat(8000), links: { spec: 'docs/specs/x.md' },
     review: { phase: 'dev', next: 'review', author: 'claude' }, lastReview: { by: 'codex', verdict: 'fail', note: 'add a test for empty input' } };
   const r = reviewPrompt({ agent: 'codex', task, dir: '/w' });
-  assert.match(r, /reviewer of the dev work on task X-0002[\s\S]*done by claude[\s\S]*hub task review X-0002 pass --agent codex/);
+  assert.match(r, /reviewer of the dev work on task X-0002[\s\S]*done by claude[\s\S]*hub_task_review on X-0002 to record pass, changes or fail/);
   assert.doesNotMatch(r, /hub done X-0002|^3\. Commit/m);
   assert.match(r, /do not run hub done, do not edit files, commit or push/);
   assert.match(r, /git log --grep X-0002/);
