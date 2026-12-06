@@ -1,8 +1,8 @@
 import os from 'node:os';
 import { restrictedGitHubMode } from './github-mode.js';
-import { phaseOf, reviewWork, preferredReviewer, compareTasks, LOOP_CAP, approvalReason, needsDeployApproval } from './store.js';
+import { phaseOf, reviewWork, preferredReviewer, compareTasks, taskStopReason, reviewBreakerReason, approvalReason, needsDeployApproval } from './store.js';
 import { canRun as canRunHere, RUNNERS, startJob, localSignInCheck } from './delegate.js';
-import { readConfig } from './config.js';
+import { readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { isLive, pidAlive } from './runs.js';
@@ -17,7 +17,6 @@ import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock
 export const DEFAULT_ORDER = ['claude', 'codex', 'antigravity', 'grok', 'muse'];
 export const DEFAULT_MAX_JOBS = 2;
 export const DEFAULT_DEV_RUNNER = 'codex';
-const MAX_FAILED_RUNS = 2;
 
 /** Why dispatch isn't starting anything for a task right now, or null if it could. */
 export function skipReason(t, c) {
@@ -30,9 +29,8 @@ export function skipReason(t, c) {
   if (needsDeployApproval(t)) return `ready to deploy, waiting for your OK (hub task approve ${t.id} deploy)`;
   if (!c.folders[t.project]) return `this computer doesn't know the folder of project "${t.project}" (run any hub command in it once)`;
   if (t.waitingOn?.length) return `waiting for the user to answer ${t.waitingOn.join(', ')}`;
-  if ((t.runFailures?.count || 0) >= MAX_FAILED_RUNS) return `${t.runFailures.count} jobs in a row ended without moving it on (last: ${t.runFailures.lastAgent}); it waits until someone touches it`;
-  const capped = Object.entries(t.failCount || {}).find(([, n]) => n >= LOOP_CAP);
-  if (capped) return `its ${capped[0]} work failed review ${capped[1]} times; the user was asked what to do`;
+  const stopped = taskStopReason(t, c.limits || reviewLimits());
+  if (stopped) return stopped;
   if (t.status === 'claimed' && !c.stale(t) && !c.out.has(t.claimedBy)) return `claimed by ${t.claimedBy}`;
   return null;
 }
@@ -81,10 +79,16 @@ export function nextJob(tasks, c) {
     const ph = phaseOf(t);
     if (t.review || ph === 'review') {
       const info = reviewWork(t);
-      const ok = (a) => usable(a, t) && a !== info.author;
-      const chosen = preferredReviewer(info, c.reviewers?.[t.project], c.out);
-      const candidates = rank(order.filter((a) => a !== info.author), t, info.author);
+      const excluded = (agent) => c.reviewBreakers?.has(agent);
+      const ok = (a) => !excluded(a) && usable(a, t) && a !== info.author;
+      const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
+      const chosen = excluded(configured) ? null : configured;
+      const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author);
       const considered = [chosen, ...candidates.map(({ agent }) => agent)];
+      const interrupted = [...new Set([configured, ...order])]
+        .filter((agent) => agent !== info.author && c.reviewBreakers?.has(agent))
+        .map((agent) => reviewBreakerReason(agent, c.reviewBreakers.get(agent)));
+      if (interrupted.length) c.reviewSkipped?.set(t.id, interrupted.join('; '));
       let otherVendors = [];
       if (c.routing?.otherVendorReviewer === true) {
         otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
@@ -166,6 +170,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
   const disabled = env.HUB_NO_DISPATCH === '1';
   if (detectCiOrCloud(env).length || (disabled && !maintenance)) return result;
   if (read().paused && !maintenance) return { ...result, paused: true };
+  const limits = reviewLimits(read());
   let unlock;
   try {
     unlock = await hub.takeDispatchLock(computer, pidAlive);
@@ -180,9 +185,10 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       if (!t.run || !shouldReap(t.run)) continue;
       const remote = t.run.computer && t.run.computer !== computer;
       const reason = remote || alive(t.run.pid) ? 'its run lease expired' : t.run.pid ? 'its process ended' : "it didn't start";
-      if (await hub.runFailed(t.id, t.run, reason, shouldReap)) {
+      if (await hub.runFailed(t.id, t.run, reason, shouldReap, limits)) {
         reaped.push(t.id);
-        notes.push(`${t.run.agent}'s job on ${t.id} ended without moving it on; it will go to another AI.`);
+        const parked = (t.runFailures?.count || 0) + 1 >= limits.failedRuns;
+        notes.push(`${t.run.agent}'s job on ${t.id} ended without moving it on${parked ? '; the task reached its retry limit and is parked' : ''}.`);
       }
     }
     const settings = read();
@@ -218,7 +224,8 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       // (that's a failed run for the next dispatch to count, not a reason to try again now).
       const done = new Set([...started.map((j) => j.task), ...tried]);
       const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing };
+      const reviewBreakers = await hub.reviewBreakers?.();
+      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, limits, reviewBreakers };
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
@@ -234,14 +241,14 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
-      const leased = await hub.takeRun(task.id, { agent, kind, computer, githubMode, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
+      const leased = await hub.takeRun(task.id, { agent, kind, computer, githubMode, limits, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
       if (!leased) continue; // someone else got there first; look again
       try {
         const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env, config: settings });
-        await hub.runStarted(task.id, { pid: r.pid, log: r.log });
+        await hub.runStarted(task.id, { pid: r.pid, log: r.log }, leased.run);
         started.push({ task: task.id, agent, kind, reason, log: r.log });
       } catch (e) {
-        await hub.runFailed(task.id, leased.run, `couldn't start: ${e.message}`);
+        await hub.runFailed(task.id, leased.run, `couldn't start: ${e.message}`, undefined, limits);
         if (maintenance) result.failed = true;
         notes.push(`Couldn't start ${agent} on ${task.id}: ${e.message}`);
       }
@@ -272,7 +279,9 @@ export async function explainQueue(hub, { project = null, now = hub.now(), compu
   readUsage = readAllUsage,
 } = {}) {
   const folders = config.projectFolders || {};
-  const [out, order, tasks] = await Promise.all([hub.outAgents(now), hub.agentOrder(), hub.openTasks()]);
+  const [out, order, tasks, reviewBreakers] = await Promise.all([
+    hub.outAgents(now), hub.agentOrder(), hub.openTasks(), hub.reviewBreakers?.(),
+  ]);
   const live = (run) => isLive(run, { now: now.getTime(), staleMs: hub.staleMs, computer, alive });
   const running = tasks.filter((t) => (!t.run?.computer || t.run.computer === computer) && live(t.run))
     .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind }));
@@ -289,7 +298,7 @@ export async function explainQueue(hub, { project = null, now = hub.now(), compu
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
     maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
-    routing: config.routing,
+    routing: config.routing, limits: reviewLimits(config), reviewBreakers,
   };
   const local = !detectCiOrCloud(env).length;
   if (local && usesUsage(context.routing) && candidates.some((t) => !skipReason(t, context))) {
@@ -308,8 +317,9 @@ export async function explainQueue(hub, { project = null, now = hub.now(), compu
     let why = skipReason(t, context);
     if (!why && local) {
       const guardSkipped = new Map();
-      await selectJob([t], { ...context, guardSkipped }, { guard, checked, env, config, check });
-      why = guardSkipped.get(t.id) || null;
+      const reviewSkipped = new Map();
+      const job = await selectJob([t], { ...context, guardSkipped, reviewSkipped }, { guard, checked, env, config, check });
+      if (!job) why = [reviewSkipped.get(t.id), guardSkipped.get(t.id)].filter(Boolean).join('; ') || null;
     }
     queue.push({ id: t.id, title: t.title, why });
   }

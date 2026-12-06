@@ -57,3 +57,15 @@ export function grokModelFor(config) {
   if (value === undefined || value === null || String(value).trim() === '') return DEFAULT_GROK_MODEL;
   return String(value).trim();
 }
+
+// Retry counts exclude the first attempt. The failed-verdict limit retains one extra attempt
+// for author rework, preserving the previous defaults of two failed jobs and three fail verdicts.
+function countSetting(value, fallback, minimum, maximum) {
+  return Number.isSafeInteger(value) && value >= minimum && value <= maximum ? value : fallback;
+}
+
+export function reviewLimits(config) {
+  const retries = countSetting(config?.maxRetries, 1, 0, Number.MAX_SAFE_INTEGER - 2);
+  const breaker = countSetting(config?.reviewFailureBreaker, 3, 1, 1000);
+  return { failedRuns: retries + 1, failVerdicts: retries + 2, breaker };
+}

@@ -2057,3 +2057,97 @@ test('GitHub auto-approval uses only allowed associations and preserves comment 
   assert.equal(approvalReason(await taskFor(excludedCollaborator)), 'came from GitHub');
   assert.equal(approvalReason(await taskFor(excludedMember)), 'came from GitHub');
 });
+
+test('dispatch parks a review after its configured failed runs and logs why', { skip }, async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-review-parks-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+
+  const task = await h.addTask({ title: 'Review search', project: 'app', phase: 'review' });
+  await h.col('tasks').doc(task.id).update({ github: { issue: 1 } });
+  await h.setLoop('app', true);
+  const config = { projectFolders: { app: home }, maxRetries: 0 };
+  const opts = {
+    env: {}, config, computer: 'review-host', alive: () => false, runSignIn: signedInRunner,
+    canRun: (agent) => ['codex', 'claude'].includes(agent), spawnFn: () => ({ pid: 123 }),
+  };
+  assert.equal((await dispatch(h, opts)).started.length, 1);
+  assert.equal((await dispatch(h, opts)).started.length, 0);
+  assert.equal((await dispatch(h, opts)).started.length, 0);
+  const parked = await h.getTask(task.id);
+  assert.equal(parked.runFailures.count, 1);
+  assert.equal(parked.githubDirty, true);
+  assert.match((await h.taskEvents(task.id)).at(-1).note, /Automatic dispatch stopped.*its process ended/);
+});
+
+test('review failures across tasks trip the breaker until a person clears it', { skip }, async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { reviewLimits } = await import('../src/config.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-review-breaker-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+  const config = { projectFolders: { app: home }, reviewFailureBreaker: 2 };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  const limits = reviewLimits(config);
+  const lease = { agent: 'codex', kind: 'review', computer: 'review-host', limits };
+  const addReview = (title) => h.addTask({ title, project: 'app', phase: 'review' });
+  const miss = async (task) => {
+    const run = (await h.takeRun(task.id, lease)).run;
+    assert.equal(await h.runFailed(task.id, run, 'no verdict', undefined, limits), true);
+    assert.equal(await h.runFailed(task.id, run, 'already reaped', undefined, limits), false);
+  };
+  const first = await addReview('First review');
+  await miss(first);
+  await miss(first);
+  assert.equal((await h.reviewBreakers()).size, 0, 'repeating a task does not count twice');
+  const recorded = await addReview('Recorded verdict');
+  const { callTool } = await import('../src/mcp.js');
+  const verdict = await callTool({
+    name: 'hub_task_review', args: { id: recorded.id, verdict: 'pass', project: 'app' },
+    agent: 'codex', run: (argv, ctx) => run(['--no-github', ...argv], ctx),
+    ctx: { getHub: () => h, now, dispatch: false },
+  });
+  assert.equal(verdict.isError, undefined, verdict.content[0].text);
+  await h.setPhase({ taskId: recorded.id, phase: 'cancelled', agent: 'claude' });
+
+  const second = await addReview('Second review');
+  await miss(second);
+  assert.equal((await h.reviewBreakers()).size, 0, 'recording any verdict breaks the failure streak');
+  const third = await addReview('Third review');
+  await miss(third);
+  const blocked = await addReview('Blocked review');
+  assert.deepEqual((await h.reviewBreakers()).get('codex').tasks, [second.id, third.id]);
+  assert.equal(await h.takeRun(blocked.id, lease), null, 'the lease also enforces the breaker');
+  await h.setLoop('app', true);
+
+  const opts = {
+    config, env: {}, computer: 'review-host', runSignIn: signedInRunner, alive: () => true,
+    canRun: (agent) => agent === 'codex', spawnFn: () => ({ pid: 123 }),
+  };
+  assert.ok(!(await dispatch(h, opts)).started.some(({ kind }) => kind === 'review'));
+  const out = [];
+  const ctx = { getHub: () => h, now, dispatch: false, print: (line) => out.push(line) };
+  const blockedMessage = /codex review jobs stopped.*hub review-reset codex/;
+  for (const args of [['task', 'show', blocked.id], ['run', '--all'], ['status', '--project', 'app']]) {
+    out.length = 0;
+    await run(args, ctx);
+    assert.match(out.join('\n'), blockedMessage);
+  }
+  await assert.rejects(run(['review-reset', 'codex', '--agent', 'claude'], ctx), /A person must run/);
+  await run(['review-reset', 'codex'], { ...ctx, stdin: { isTTY: true } });
+  assert.equal((await h.reviewBreakers()).size, 0);
+  assert.equal((await dispatch(h, { ...opts, allowTask: blocked.id })).started.some(({ kind }) => kind === 'review'), true);
+});

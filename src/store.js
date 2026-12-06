@@ -3,6 +3,7 @@ import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { HubError } from './errors.js';
 import { toDate } from './time.js';
 import { isLive } from './runs.js';
+import { readConfig, reviewLimits } from './config.js';
 
 export const COLLECTIONS = {
   tasks: 'tasks',
@@ -193,8 +194,24 @@ const GITHUB_ISSUE_STATE = Symbol('GitHub issue state');
 
 /** Fields that end a run lease and its failure count: any step that moves a task on clears them (AH-0013). */
 const END_RUN = { run: null, runFailures: null };
-/** Fail verdicts on one phase before the hub stops and asks the user. */
-export const LOOP_CAP = 3;
+export function taskStopReason(task, limits) {
+  const failed = task.runFailures;
+  if ((failed?.count || 0) >= limits.failedRuns) {
+    return `${failed.count} jobs in a row ended without moving it on (last: ${failed.lastAgent}${failed.why ? `, ${failed.why}` : ''}); it waits until someone touches it`;
+  }
+  const capped = Object.entries(task.failCount || {}).find(([, count]) => count >= limits.failVerdicts);
+  return capped ? `its ${capped[0]} work failed review ${capped[1]} times; the user was asked what to do` : null;
+}
+
+export function reviewBreakerReason(agent, breaker) {
+  return `${agent} review jobs stopped after failures on ${breaker.tasks.length} consecutive distinct tasks (last: ${breaker.lastTask}, ${breaker.why || 'no verdict'}). Clear with hub review-reset ${agent}`;
+}
+
+function sameRun(current, expected) {
+  return current && current.agent === expected.agent && current.kind === expected.kind
+    && current.computer === expected.computer
+    && current.startedAt?.getTime() === toDate(expected.startedAt)?.getTime();
+}
 
 /** Order open tasks: your own claimed task first, then priority, then half-done (handed-off) work, then oldest. */
 export function compareTasks(a, b) {
@@ -248,7 +265,7 @@ export class Hub {
    * Takes a run lease on a task for the job about to start: only if no other live lease is on it and
    * it's still in the state dispatch saw (status and phase). Returns the task, or null if it changed.
    */
-  async takeRun(taskId, { agent, kind, computer, expect, githubMode }, liveOpts = {}) {
+  async takeRun(taskId, { agent, kind, computer, expect, githubMode, limits = reviewLimits(readConfig()) }, liveOpts = {}) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
@@ -257,6 +274,8 @@ export class Hub {
       const task = fromDoc(snap);
       if (this.liveRun(task.run, now, liveOpts)) return null;
       if (expect && (task.status !== expect.status || phaseOf(task) !== expect.phase || Boolean(task.review) !== expect.review)) return null;
+      if (taskStopReason(task, limits)) return null;
+      if (kind === 'review' && (await tx.get(this.col('agents').doc(agent))).data()?.reviewBreaker?.open) return null;
       const run = { agent, kind, computer, pid: null, log: null, startedAt: now, ...(githubMode && { githubMode }) };
       tx.update(ref, { run, updatedAt: now });
       return { ...task, run };
@@ -264,28 +283,60 @@ export class Hub {
   }
 
   /** The job started: its process and log. */
-  async runStarted(taskId, { pid, log }) {
-    await this.col('tasks').doc(taskId).update({ 'run.pid': pid ?? null, 'run.log': log || null });
+  async runStarted(taskId, { pid, log }, expected) {
+    const ref = this.col('tasks').doc(taskId);
+    await this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      const task = fromDoc(snap);
+      if (!task.run || (expected && !sameRun(task.run, expected))) return;
+      tx.update(ref, { 'run.pid': pid ?? null, 'run.log': log || null });
+    });
   }
 
   /**
    * A job ended without moving its task on (or couldn't start): one more failed run, the AI that
    * failed is remembered (so the retry goes to another), and a claim it left behind is released.
    */
-  async runFailed(taskId, run, why = '', stillFailed = () => true) {
+  async runFailed(taskId, run, why = '', stillFailed = () => true, limits = reviewLimits(readConfig())) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) return false;
       const task = fromDoc(snap);
-      if (!task.run || !stillFailed(task.run) || task.run.agent !== run.agent || toDate(task.run.startedAt)?.getTime() !== toDate(run.startedAt)?.getTime()) return false; // a newer or now-live lease
+      if (!sameRun(task.run, run) || !stillFailed(task.run)) return false;
+      if (task.run.kind === 'review') {
+        const agentRef = this.col('agents').doc(run.agent);
+        const prior = (await tx.get(agentRef)).data()?.reviewBreaker;
+        if (!prior?.open) {
+          const tasks = [...new Set([...(prior?.tasks || []), taskId])];
+          const reviewBreaker = { tasks, open: tasks.length >= limits.breaker, lastTask: taskId, why: String(why || '') };
+          tx.set(agentRef, { name: run.agent, reviewBreaker }, { merge: true });
+        }
+      }
       const update = { run: null, runFailures: { count: (task.runFailures?.count || 0) + 1, lastAgent: run.agent, at: now, why: String(why || '') }, updatedAt: now };
       if (task.status === 'claimed' && task.claimedBy === run.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
+      const stopped = taskStopReason(update, limits);
+      if (stopped && task.github?.issue) update.githubDirty = true;
       tx.update(ref, update);
-      this.logEvent(ref, { agent: 'hub', role: null, action: 'note', note: `${run.agent}'s ${run.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}` }, tx);
+      const note = stopped
+        ? `Automatic dispatch stopped: ${stopped}.`
+        : `${run.agent}'s ${run.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}`;
+      this.logEvent(ref, { agent: 'hub', role: null, action: 'note', note }, tx);
       return true;
     });
+  }
+
+  async reviewBreakers() {
+    const agents = await this.agents();
+    return new Map(agents.filter((agent) => agent.reviewBreaker?.open)
+      .map((agent) => [agent.name, agent.reviewBreaker]));
+  }
+
+  async resetReviewBreaker(agent) {
+    agent = normalizeName(agent, 'agent name');
+    await this.col('agents').doc(agent).set({ name: agent, reviewBreaker: null }, { merge: true });
   }
 
   /** Records that a task's work went live: an event on the task and the project's latest deploys. */
@@ -541,6 +592,9 @@ export class Hub {
       } else if (restriction) {
         warnings.push(`${restriction} ${agent} recorded the verdict with --force.`);
       }
+      const agentRef = this.col('agents').doc(agent);
+      const breaker = (await tx.get(agentRef)).data()?.reviewBreaker;
+      if (breaker && !breaker.open) tx.update(agentRef, { reviewBreaker: null });
       const entry = { verdict, by: agent, at: now, note, author };
       const lastReview = { ...entry, phase: work };
       const update = { [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null, ...END_RUN };
@@ -554,8 +608,8 @@ export class Hub {
       return { task, pending, work, phase, warnings, fails };
     });
     const { task, pending, work, phase, warnings, fails } = r;
-    // Three fails on one phase: the loop stops and the user decides (AH-0013).
-    if (fails >= LOOP_CAP) {
+    // When a phase reaches its fail-verdict limit the user decides what to do (AH-0013).
+    if (fails >= reviewLimits(readConfig()).failVerdicts) {
       await this.addNote({
         title: `${task.id}'s ${work} work failed review ${fails} times: keep going, change the approach, or drop it?`,
         body: `"${task.title}" failed its ${work} review ${fails} times (latest by ${agent}: ${note}). Answer starting with "keep going" to try again, "drop it" to cancel the task, or say what to change.`,

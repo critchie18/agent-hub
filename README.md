@@ -330,6 +330,18 @@ hub resume           # restart the loop on this computer
 
 `hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch. Deploys always wait for your OK (`hub task approve <id> deploy`).
 
+Set `maxRetries` in `~/.agent-hub/config.json` to a nonnegative integer. The default of
+`1` parks a task after two jobs end without moving it forward. A phase parks after
+`maxRetries + 2` fail verdicts, allowing for another round of rework. The hub records
+the reason in the task history and sends it to the linked issue on the next GitHub sync.
+
+Set `reviewFailureBreaker` to the number of distinct tasks whose review jobs can
+fail consecutively before the hub stops assigning reviews to that AI (default `3`,
+valid range `1`–`1000`). A recorded verdict resets the streak until the breaker
+opens. Work jobs remain eligible. After investigating, run `hub review-reset <ai>`
+from an interactive terminal to resume automated reviews.
+
+
 ### Background maintenance
 
 `hub tick` makes one pass. It syncs GitHub for linked projects known on this computer and for the current project, reaps dead or expired run leases, dispatches available work, and records a local heartbeat. `hub tick --no-github` skips GitHub sync. The heartbeat appears in `hub status` and `hub doctor`, with a warning after three tick intervals.

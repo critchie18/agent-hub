@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval } from './store.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
@@ -13,7 +13,7 @@ import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
-import { defaultKeyPath, hubDir, writeConfig, readConfig } from './config.js';
+import { defaultKeyPath, hubDir, writeConfig, readConfig, reviewLimits } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents, registerMcp } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
@@ -80,6 +80,7 @@ Reviews (a different AI checks every phase's work before the task moves on: plan
 
 The automated loop (opt-in per project; when on, after each change the hub starts the next AI job):
   hub loop on|off                              turn the automated loop on or off for this project (off by default)
+  hub review-reset <ai>                        clear an AI's review failure breaker (person only)
   hub run [--all]                              start the next jobs now, and see why other tasks are waiting
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
@@ -276,13 +277,20 @@ function fmtEvent(e, now) {
 
 async function showTask(h, id, now) {
   const t = await h.getTask(id);
-  const events = await h.taskEvents(t.id);
+  const reviewing = t.review || phaseOf(t) === 'review';
+  const [events, breakers] = await Promise.all([h.taskEvents(t.id), reviewing && h.reviewBreakers()]);
+  const reviewBlocks = breakers ? [...breakers]
+    .filter(([agent]) => agent !== reviewWork(t).author)
+    .map(([agent, breaker]) => reviewBreakerReason(agent, breaker)) : [];
+  const stopped = ['done', 'cancelled'].includes(phaseOf(t)) ? null : taskStopReason(t, reviewLimits(readConfig()));
   const lines = [fmtTask({ ...t, stale: h.isStale(t, now) }, now), `Project: ${t.project}   Phase: ${phaseOf(t)}   Status: ${t.status}`];
   const need = approvalReason(t);
   if (need && !['done', 'cancelled'].includes(phaseOf(t))) lines.push(`Approval: waiting for the user (${need}; run: hub task approve ${t.id})`);
   else if (t.approvedBy) lines.push(`Approved by: ${t.approvedBy}${t.approvedAt ? ` (${relTime(t.approvedAt, now)})` : ''}`);
   if (needsDeployApproval(t)) lines.push(`Deploy: ready to deploy, waiting for your OK (run: hub task approve ${t.id} deploy)`);
   else if (t.deployApprovedBy) lines.push(`Deploy approved by: ${t.deployApprovedBy}${t.deployApprovedAt ? ` (${relTime(t.deployApprovedAt, now)})` : ''}`);
+  if (stopped) lines.push(`Stopped: ${stopped}`);
+  lines.push(...reviewBlocks);
   if (t.details) lines.push('', t.details);
   const links = Object.entries(t.links || {});
   if (links.length) lines.push('', 'Links:', ...links.map(([k, v]) => `  ${k}: ${v}`));
@@ -291,7 +299,7 @@ async function showTask(h, id, now) {
   if (t.lastHandoff) lines.push('', 'Last handoff:', indent(fmtHandoff(t.lastHandoff, now), '  '));
   if (t.summary) lines.push('', `Done summary: ${t.summary}`);
   if (events.length) lines.push('', 'History (when, who, role, what):', ...events.map((e) => fmtEvent(e, now)));
-  return { t: { ...t, events }, text: lines.join('\n') };
+  return { t: { ...t, events, ...(stopped && { stopped }), ...(reviewBlocks.length && { reviewBlocks }) }, text: lines.join('\n') };
 }
 
 function fmtMemory(m) {
@@ -528,18 +536,19 @@ export async function forYou(hub, project, now, { person = false, read = readCon
   const deploys = (proj?.deploys || []).map((d) => ({ ...d, at: d.at?.toDate ? d.at.toDate() : new Date(d.at) })).filter((d) => !since || d.at > since);
   const unapproved = open.filter((t) => needsApproval(t));
   const readyDeploy = open.filter((t) => !needsApproval(t) && needsDeployApproval(t));
-  const stopped = open.filter((t) => Object.values(t.failCount || {}).some((n) => n >= 3) || (t.runFailures?.count || 0) >= 2);
+  const limits = reviewLimits(config);
+  const stopped = open.map((task) => ({ task, reason: taskStopReason(task, limits) })).filter((row) => row.reason);
   const lines = [];
   if (asks.length || deploys.length || unapproved.length || readyDeploy.length || stopped.length) lines.push('For you (the user):');
   for (const n of asks) lines.push(`  Question ${n.id}: ${n.title}${n.taskIds?.length ? ` (${n.taskIds.join(', ')})` : ''}   answer: hub note answer ${n.id} "..."`);
   for (const d of deploys) lines.push(`  Deployed ${relTime(d.at, now)}: ${d.what} (${d.task}, by ${d.by})`);
   for (const t of unapproved) lines.push(`  Approve ${t.id}: ${t.title} (${approvalReason(t)})   hub task approve ${t.id}`);
   for (const t of readyDeploy) lines.push(`  Deploy ${t.id}: ${t.title} (ready to deploy, waiting for your OK)   hub task approve ${t.id} deploy`);
-  for (const t of stopped) lines.push(`  Stopped: ${t.id} ${t.title}: ${(t.runFailures?.count || 0) >= 2 ? `jobs keep ending without moving it on (last: ${t.runFailures.lastAgent})` : 'failed review 3 times; see the question above'}`);
+  for (const { task, reason } of stopped) lines.push(`  Stopped: ${task.id} ${task.title}: ${reason}`);
   if (person) {
     try { write({ ...config, userLastLooked: now.toISOString() }); } catch { /* never fails the command */ }
   }
-  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, needsApproval: unapproved.map((t) => t.id), readyToDeploy: readyDeploy.map((t) => t.id), stopped: stopped.map((t) => t.id) } };
+  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, needsApproval: unapproved.map((t) => t.id), readyToDeploy: readyDeploy.map((t) => t.id), stopped: stopped.map(({ task }) => task.id) } };
 }
 
 /** Commands after which the hub starts the next AI job (AH-0013): anything that changes a task or who can work. */
@@ -970,11 +979,14 @@ async function runCommand(argv, ctx, state = {}) {
       const localBlocks = Object.entries(localAvailability)
         .filter(([agent, row]) => !seen.has(agent) && row.reason && row.reason !== 'not installed');
       const blocked = Object.entries(usageBlocks);
-      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability }, [
+      const reviewBlocks = agents.filter((agent) => agent.reviewBreaker?.open)
+        .map((agent) => reviewBreakerReason(agent.name, agent.reviewBreaker));
+      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks }, [
         fmtStatus({ ...s, agents }, now),
         formatHeartbeat(heartbeat),
         ...(localBlocks.length ? ['', 'Local runner restrictions', ...localBlocks.map(([agent, row]) => `  ${agent}: ${row.reason}`)] : []),
         ...(blocked.length ? ['', 'Usage pauses', ...blocked.map(([agent, reason]) => `  ${agent} — ${reason}`)] : []),
+        ...reviewBlocks,
         ...(you.lines.length ? ['', ...you.lines] : []),
       ].join('\n'));
     }
@@ -1045,6 +1057,16 @@ async function runCommand(argv, ctx, state = {}) {
       return emit({ ...status, heartbeat }, [state, formatHeartbeat(heartbeat), ...(status.log ? [`Log: ${status.log}`] : [])].join('\n'));
     }
 
+    case 'review-reset': {
+      if (ctx.viaMcp || values.agent || process.env.HUB_AGENT || !(ctx.stdin ?? process.stdin).isTTY) {
+        throw new HubError('A person must run hub review-reset <ai> in an interactive terminal.');
+      }
+      const agent = needArg(args[0], 'hub review-reset <ai>').toLowerCase();
+      if (!Object.hasOwn(RUNNERS, agent)) throw new HubError(`Unknown AI "${agent}".`);
+      await hub().resetReviewBreaker(agent);
+      return emit({ agent, reset: true }, `Cleared the review failure breaker for ${agent}.`);
+    }
+
     case 'run': {
       // Start the next AI jobs now, and say why the others are waiting.
       const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await (ctx.dispatchJob || dispatch)(hub(), { now, env: githubDispatchEnv(githubMode) });
@@ -1054,14 +1076,19 @@ async function runCommand(argv, ctx, state = {}) {
         const pr = await hub().getProject(p);
         if (!pr?.loop) r.notes.push(`The automated loop is off for "${p}". Turn it on:  hub loop on`);
       }
-      const queue = await explainQueue(hub(), { project: p, now, ...ctx.runnerOptions });
+      const [queue, breakers] = await Promise.all([
+        explainQueue(hub(), { project: p, now, ...ctx.runnerOptions }),
+        hub().reviewBreakers?.(),
+      ]);
+      const reviewBlocks = [...(breakers || [])].map(([agent, breaker]) => reviewBreakerReason(agent, breaker));
       const lines = [
         ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`) : ['Nothing new to start.']),
         ...r.notes.map((n) => `Note: ${n}`),
+        ...reviewBlocks,
       ];
       const waiting = queue.filter((q) => q.why && q.why !== 'closed');
       if (waiting.length) lines.push('', 'Waiting:', ...waiting.map((q) => `  ${q.id}  ${q.title}: ${q.why}`));
-      return emit({ ...r, queue }, lines.join('\n'));
+      return emit({ ...r, queue, reviewBlocks }, lines.join('\n'));
     }
 
     case 'pause':
