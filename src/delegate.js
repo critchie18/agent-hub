@@ -81,16 +81,46 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
 /**
  * Antigravity's build profile: the permission rules hub passes with --settings on every Antigravity
  * work and rework job (AH-0184), so no job depends on a hand-written ~/.gemini settings file.
- * DEFAULT_AGY_BUILD is the hub-shipped profile (filled in from the profile verified with real
- * agy -p runs, AH-0185). `agents.antigravity.buildPermissions` in config.json can add allow and
- * deny rules; it can't remove a hub deny rule, and deny beats allow in agy (deny > ask > allow).
+ * DEFAULT_AGY_BUILD is the hub-shipped profile: Grok's profile, checked with real agy -p build runs
+ * on agy 1.5.25 (AH-0185), with these changes (AH-0184): node, sed and git remote are not allowed
+ * (node and GNU sed can run any command, git remote can repoint the push target); `git add` and
+ * `git commit -a` are also denied when the risky flag comes first or after other flags. A leading
+ * ~ in a path rule means the home folder. Deny patterns end in `.*`: agy did not match deny
+ * patterns ending in `( .*)?` (AH-0185). `agents.antigravity.buildPermissions` in config.json can
+ * add allow and deny rules; it can't remove a hub deny rule, and deny beats allow in agy.
  */
-export const DEFAULT_AGY_BUILD = { allow: [], deny: [] };
+export const DEFAULT_AGY_BUILD = Object.freeze({
+  allow: Object.freeze([
+    'command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get)|hub|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|env -u HUB_AGENT npm (test|ci))( .*)?)',
+    'command(regex:git push (-u )?origin AH-[A-Za-z0-9._/-]+)',
+    'command(regex:gh pr (create|view|list|checks|diff|status)( .*)?)',
+    'command(regex:gh issue (view|list)( .*)?)',
+  ]),
+  deny: Object.freeze([
+    ...['-A', '--all', '-u', '--update', '\\.', ':/', '\\*'].flatMap((x) => [`command(regex:git add ${x}.*)`, `command(regex:git add .* ${x}.*)`]),
+    'command(regex:git add .*AGENTS\\.md.*)',
+    'command(regex:git add .*CLAUDE\\.md.*)',
+    ...['main', 'master', 'HEAD', '-f', '\\+'].map((x) => `command(regex:git push .* ${x}.*)`),
+    ...[':main', ':master', '--force', '--delete', '--mirror', ':[A-Za-z]'].map((x) => `command(regex:git push .*${x}.*)`),
+    ...['reset --hard', 'clean', 'rebase', 'merge', 'filter-branch', 'update-ref', 'remote'].map((x) => `command(regex:git ${x}.*)`),
+    ...['-a', '-am', '--all'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
+    ...['api', 'auth', 'repo', 'secret', 'release', 'workflow', 'run', 'ruleset', 'pr merge', 'pr close', 'pr review',
+      'issue create', 'issue edit', 'issue close', 'issue comment', 'issue delete'].map((x) => `command(regex:gh ${x}.*)`),
+    ...['curl', 'wget', 'rm', 'sudo', 'ssh', 'scp', 'chmod', 'chown', 'dd', 'kill', 'pkill', 'node', 'sed', 'git -c'].map((x) => `command(regex:${x} .*)`),
+    ...['~/.ssh', '~/.config'].flatMap((x) => [`read_file(${x})`, `write_file(${x})`]),
+  ]),
+});
 
 const AGY_RULE = /^(read_file|write_file|read_url|execute_url|command|unsandboxed|mcp)\((.+)\)$/s;
 
+/** `read_file(~/x)` -> `read_file(<home>/x)`; agy wants absolute paths. Other rules are unchanged. */
+function expandHome(rule, home) {
+  const m = /^(read_file|write_file)\(~(?=[/\\]|\))(.*)\)$/s.exec(rule);
+  return m ? `${m[1]}(${path.join(home, m[2])})` : rule;
+}
+
 /** The --settings permissions for an Antigravity work or rework job in `dir` with instructions in `file`. */
-export function antigravityBuildPermissions(config, { dir, file, home = os.homedir(), env = process.env } = {}) {
+export function antigravityBuildPermissions(config, { dir, file, home = os.homedir(), env = process.env, hub = hubDir(), tmp = os.tmpdir() } = {}) {
   const value = config?.agents?.antigravity?.buildPermissions;
   const where = 'agents.antigravity.buildPermissions in ~/.agent-hub/config.json';
   const extra = { allow: [], deny: [] };
@@ -108,13 +138,15 @@ export function antigravityBuildPermissions(config, { dir, file, home = os.homed
     if (tooBroad.length) throw new Error(`${where}: an allow rule can't match everything: ${tooBroad.join(', ')}. Name what the job needs.`);
   }
   const skill = path.dirname(skillFiles({ home, env }).find((s) => s.tool === 'Google Antigravity').file);
-  const unique = (list) => [...new Set(list)];
+  const key = path.join(hub, 'service-account.json');
+  const unique = (list) => [...new Set(list.map((r) => expandHome(r, home)))];
   return {
-    // Hub's own job rules: the project folder, the job's instructions and the hub skill (agy reads it at
-    // its first step; AH-0183), and the hub's MCP tools. Then the shipped profile, then config additions.
-    allow: unique([`write_file(${dir})`, `read_file(${file})`, `read_file(${skill})`, 'mcp(agent-hub/*)',
-      ...DEFAULT_AGY_BUILD.allow, ...extra.allow]),
-    deny: unique([...DEFAULT_AGY_BUILD.deny, ...extra.deny]),
+    // Hub's own job rules: the project folder, hub's job files, the temp folder (worktrees), the hub
+    // skill (agy reads it at its first step; AH-0183) and the hub's MCP tools. Then the shipped
+    // profile, then config additions. The hub key file is never readable.
+    allow: unique([`write_file(${dir})`, `read_file(${file})`, `read_file(${path.join(hub, 'runs')})`,
+      `write_file(${tmp})`, `read_file(${skill})`, 'mcp(agent-hub/*)', ...DEFAULT_AGY_BUILD.allow, ...extra.allow]),
+    deny: unique([...DEFAULT_AGY_BUILD.deny, `read_file(${key})`, `write_file(${key})`, ...extra.deny]),
   };
 }
 

@@ -385,18 +385,21 @@ rework jobs. Hub passes a build profile with `--settings` on every one of these 
 they don't depend on a hand-edited `~/.gemini/antigravity-cli/settings.json`. The profile
 has three parts:
 
-- Rules hub adds for each job: write access to the project folder, read access to the
-  job's instructions file and the Agent Hub skill folder, and the Agent Hub tools
-  (`mcp(agent-hub/*)`).
+- Rules hub adds for each job: write access to the project folder and the temp folder
+  (for worktrees), read access to hub's job files (`~/.agent-hub/runs`) and the Agent Hub
+  skill folder, the Agent Hub tools (`mcp(agent-hub/*)`), and no access to `~/.ssh`,
+  `~/.config` or hub's key file.
 - The profile that ships with hub (`DEFAULT_AGY_BUILD` in `src/delegate.js`). It allows
   the git, GitHub and test commands a build job needs, and denies the risky ones, such as
-  pushing to main, force pushes, `git add .` and `rm`.
+  pushing to main, force pushes, `git add .`, `rm`, `node -e` and `curl`. It was tested
+  with Antigravity 1.5.25.
 - Your `allow` and `deny` rules from this setting, added after the shipped rules.
 
 Rules for the setting:
 
 - It is an object with only `allow` and `deny` lists. Each entry is an Antigravity rule
-  such as `command(npm run lint)` or `read_file(/path)`. See
+  such as `command(npm run lint)` or `read_file(/path)`. A path that starts with `~` means
+  your home folder. See
   [Antigravity permissions](https://antigravity.google/docs/permissions).
 - It only adds rules. It can't remove a deny rule that ships with hub, and in Antigravity
   deny beats allow.
