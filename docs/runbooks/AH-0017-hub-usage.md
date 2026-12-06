@@ -5,7 +5,7 @@
 ## Deploy
 
 1. Wait for the runbook review and Hub deploy approval for AH-0017. Start with one computer and OS account that already uses Agent Hub and has at least one vendor CLI signed in through its own subscription.
-2. Record `hub version --json` and the branch and full commit of the installed Hub checkout. The installer normally clones into `~/agent-hub` on Linux and macOS or `%USERPROFILE%\agent-hub` on Windows. Use `AGENT_HUB_DIR` if the install used it, and confirm the checkout matches the commit reported by the active `hub`. Save or commit any local changes before updating.
+2. Record `hub version --json` and the branch and full commit of the installed Hub checkout. The installer normally clones into `~/agent-hub` on Linux or `%USERPROFILE%\agent-hub` on Windows. For a custom installation, use its actual checkout path, such as the directory set through `AGENT_HUB_DIR` at install time. Confirm the checkout matches the commit reported by the active `hub`. Save or commit any local changes before updating.
 3. Run `hub update` in that account. If it reports an agent setup failure, correct the reported issue and rerun `hub setup-agents`. Restart the local MCP client to refresh its tool list. Confirm the installed checkout includes the feature with `git merge-base --is-ancestor 2d7113b HEAD` from that checkout. Exit status zero means it does.
 4. Complete the smoke checks below before repeating on the remaining computers and accounts. Keep each vendor CLI signed in locally. Run usage checks outside CI.
 
