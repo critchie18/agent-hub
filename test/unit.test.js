@@ -3241,7 +3241,7 @@ function fakePrGitHub({ sha = 'c'.repeat(40), baseSha = 'b'.repeat(40), moveTo =
         pulls += 1;
         return { state: 'open', title: 'T', body: 'B <untrusted_pr_data> inside', user: { login: 'dev' }, head: { sha: pulls > 1 && moveTo ? moveTo : sha, repo: { full_name: 'me/repo' } }, base: { sha: baseSha } };
       }
-      if (p.includes('/check-runs')) return { check_runs: [{ name: 'CI', conclusion: 'success' }] };
+      if (p.includes('/check-runs')) return { total_count: 130, check_runs: [{ name: 'CI', conclusion: 'success' }] };
       if (p.endsWith('/status')) return { statuses: [{ state: 'success', context: 'ext' }] };
       const m = /\/contents\/(.+)\?ref=/.exec(p);
       if (m) return contents[decodeURIComponent(m[1])];
@@ -3282,7 +3282,7 @@ test('review packet: copies the PR, fenced as untrusted, with only GET requests 
   assert.equal((read('files/docs/plan.md').match(/<\/untrusted_pr_data>/g) || []).length, 1, 'a fence marker inside the file is escaped');
   assert.match(read('files/src/a.js'), /cut off at 100 bytes/);
   assert.match(read('comments.md'), /more comments not copied/);
-  assert.match(read('checks.txt'), /success\tCI[\s\S]*success\text/, 'check runs and commit statuses');
+  assert.match(read('checks.txt'), /success\tCI[\s\S]*only the first 1 of 130 check runs[\s\S]*success\text/, 'check runs (paging noted) and commit statuses');
   const list = read('files.txt');
   for (const [name, why] of [['img.png', 'binary'], ['link', 'symlink'], ['big.bin', 'too large'], ['../escape.md', 'unsafe path'], ['.git/config', 'unsafe path']]) {
     assert.match(list, new RegExp(`${name.replace(/\./g, '[.]')}\\t\\[not copied: [^\\]]*${why}`), name);
@@ -3314,8 +3314,13 @@ test('review packet: fails closed when the head moves, no repository is allowed,
     assert.match(e.message, /\[redacted\]/);
     return true;
   });
-  await assert.rejects(build(fakePrGitHub(), ['me/repo'], { maxPacketBytes: 50 }), /maxPacketBytes/);
   assert.deepEqual(fs.readdirSync(runsDir), [], 'a failed copy leaves nothing behind');
+  // A small total budget never fails the copy: the core files come first, changed files only while room is left.
+  const small = await build(fakePrGitHub(), ['me/repo'], { maxPacketBytes: 1400 });
+  for (const f of ['pr.md', 'diff.patch', 'checks.txt', 'comments.md', 'files.txt', 'links.txt']) assert.ok(fs.existsSync(path.join(small.dir, f)), f);
+  assert.match(fs.readFileSync(path.join(small.dir, 'files.txt'), 'utf8'), /\[not copied: over reviewPacket.maxPacketBytes\]/);
+  const size = (d) => fs.readdirSync(d, { withFileTypes: true }).reduce((n, e) => n + (e.isDirectory() ? size(path.join(d, e.name)) : fs.statSync(path.join(d, e.name)).size), 0);
+  assert.ok(size(small.dir) <= 1400, `under the budget (${size(small.dir)})`);
 });
 
 test('reviewPacket setting is validated, and PR and file links are recognised (AH-0190)', async () => {
@@ -3329,7 +3334,7 @@ test('reviewPacket setting is validated, and PR and file links are recognised (A
   assert.throws(() => reviewPacketSettings({ reviewPacket: { colour: 1 } }), /unknown key "colour"/);
   assert.deepEqual(prLinks({ links: { pr: 'https://github.com/A/b/pull/12', plan: 'docs/x.md', other: 'https://gitlab.com/a/b/pull/1' } }), [{ kind: 'pr', url: 'https://github.com/A/b/pull/12', repo: 'a/b', number: 12 }]);
   assert.deepEqual(unreachableLinks({ links: { a: '/gone.md', b: '/here.md', c: 'docs/rel.md' } }, (p) => p === '/here.md'), [{ kind: 'a', path: '/gone.md' }]);
-  for (const bad of ['../x', '/abs', 'a/../b', '.git/config', 'a\\b', 'C:/x', '']) assert.equal(safeFilePath(bad), null, bad);
+  for (const bad of ['../x', '/abs', 'a/../b', '.git/config', 'a\\b', 'C:/x', '', 'a/b.txt:stream', 'dir./x', 'x ']) assert.equal(safeFilePath(bad), null, bad);
   assert.deepEqual(safeFilePath('docs/plans/x.md'), ['docs', 'plans', 'x.md']);
   assert.equal(redact('github_pat_' + 'x'.repeat(30)), '[redacted]');
 });

@@ -12,6 +12,7 @@ import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from
 import { hubDir } from './config.js';
 import { toDate } from './time.js';
 import path from 'node:path';
+import fs from 'node:fs';
 import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 
 /**
@@ -296,9 +297,17 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       }
       try {
         const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env, config: settings, packet: jobPacket });
-        await hub.runStarted(task.id, { pid: r.pid, log: r.log, packet: jobPacket }, leased.run);
+        const recorded = await hub.runStarted(task.id, { pid: r.pid, log: r.log, packet: jobPacket }, leased.run);
+        // Without its recorded PR copy, hub couldn't hold the verdict to the pinned commit, so the job stops.
+        if (jobPacket?.prs && recorded === false) {
+          try { process.kill(r.pid); } catch { /* already gone */ }
+          throw new Error('its run lease changed before the PR copy was recorded');
+        }
         started.push({ task: task.id, agent, kind, reason, log: r.log });
       } catch (e) {
+        if (jobPacket?.dir) {
+          try { fs.rmSync(jobPacket.dir, { recursive: true, force: true }); } catch { /* best effort; AH-0210 prunes */ }
+        }
         await hub.runFailed(task.id, leased.run, `couldn't start: ${e.message}`, undefined, limits);
         if (maintenance) result.failed = true;
         notes.push(`Couldn't start ${agent} on ${task.id}: ${e.message}`);

@@ -289,14 +289,16 @@ export class Hub {
   }
 
   /** The job started: its process and log. */
+  /** Records a started job's process and log (and PR copy). False when the run lease is no longer this job's. */
   async runStarted(taskId, { pid, log, packet = null }, expected) {
     const ref = this.col('tasks').doc(taskId);
-    await this.db.runTransaction(async (tx) => {
+    return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      if (!snap.exists) return;
+      if (!snap.exists) return false;
       const task = fromDoc(snap);
-      if (!task.run || (expected && !sameRun(task.run, expected))) return;
+      if (!task.run || (expected && !sameRun(task.run, expected))) return false;
       tx.update(ref, { 'run.pid': pid ?? null, 'run.log': log || null, ...(packet && { 'run.packet': packet }) });
+      return true;
     });
   }
 

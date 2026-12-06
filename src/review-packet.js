@@ -93,7 +93,8 @@ export function safeFilePath(name) {
   const s = String(name || '');
   if (!s || s.includes('\0') || s.includes('\\') || s.startsWith('/') || /^[A-Za-z]:/.test(s)) return null;
   const parts = s.split('/');
-  if (parts.some((p) => p === '' || p === '.' || p === '..' || p.toLowerCase() === '.git')) return null;
+  // Also no ':' (Windows alternate data streams) and no trailing dot or space (Windows drops them).
+  if (parts.some((p) => p === '' || p === '.' || p === '..' || p.toLowerCase() === '.git' || p.includes(':') || /[. ]$/.test(p))) return null;
   return parts;
 }
 
@@ -114,11 +115,16 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
   const fail = (why) => { throw new PacketError(redact(`${PACKET_FAILURE} ${fetch[0]?.url || links[0]?.url || ''}: ${why}`.replace(/  +/, ' '))); };
   if (!fetch.length) fail(`no linked pull request is in an allowed repository (${[...allowed].join(', ') || 'none set'}); set reviewPacket.allowedRepos`);
   const dir = path.join(runsDir, `${task.id}-${agent}-review-${stamp}-pr`);
-  let total = 0;
-  const write = (rel, text) => {
-    const data = String(text);
-    total += Buffer.byteLength(data);
-    if (total > settings.maxPacketBytes) throw new PacketError(`${PACKET_FAILURE} ${fetch[0].url}: the copy is over reviewPacket.maxPacketBytes (${settings.maxPacketBytes})`);
+  // The whole copy stays under maxPacketBytes. The core files are written first and cut to what's
+  // left; changed files are then copied while room remains, and the rest are listed as not copied.
+  // A fifth of the budget (at most 64 KB) is held back for the hub-made lists (files.txt, links.txt).
+  const reserved = Math.min(64_000, Math.floor(settings.maxPacketBytes / 5));
+  const budget = { content: settings.maxPacketBytes - reserved, lists: reserved };
+  const write = (rel, text, pool = 'content') => {
+    let data = String(text);
+    if (Buffer.byteLength(data) > budget[pool]) data = cap(data, Math.max(0, budget[pool] - 120), 'file (reviewPacket.maxPacketBytes)');
+    if (Buffer.byteLength(data) > budget[pool]) data = ''; // not even the cut-off note fits
+    budget[pool] -= Buffer.byteLength(data);
     const file = path.join(dir, ...rel.split('/'));
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
@@ -165,36 +171,12 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
         ...(await list(`${base}/pulls/${link.number}/comments?per_page=100`, 3000)).map((c) => ({ kind: 'line comment', c })),
       ];
       const kept = comments.slice(0, settings.maxComments);
-      const fileLines = [];
-      let copied = 0;
-      for (const f of files) {
-        const parts = safeFilePath(f.filename);
-        const line = `${f.status}\t+${f.additions ?? 0} -${f.deletions ?? 0}\t${f.filename}`;
-        if (!parts) { fileLines.push(`${line}\t[not copied: unsafe path]`); continue; }
-        if (f.status === 'removed') { fileLines.push(line); continue; }
-        if (copied >= settings.maxFiles) { fileLines.push(`${line}\t[not copied: over reviewPacket.maxFiles]`); continue; }
-        let c;
-        try {
-          c = await gh.api('GET', `${base}/contents/${parts.map(encodeURIComponent).join('/')}?ref=${sha}`);
-        } catch (e) {
-          fileLines.push(`${line}\t[not copied: ${redact(e.message)}]`);
-          continue;
-        }
-        if (!c || Array.isArray(c) || c.type !== 'file') { fileLines.push(`${line}\t[not copied: ${Array.isArray(c) ? 'folder' : c?.type || 'unknown'} (symlinks and submodules are skipped)]`); continue; }
-        if (c.encoding !== 'base64' || typeof c.content !== 'string') { fileLines.push(`${line}\t[not copied: too large for the contents API]`); continue; }
-        const buf = Buffer.from(c.content, 'base64');
-        if (isBinary(buf)) { fileLines.push(`${line}\t[not copied: binary]`); continue; }
-        write(`files${tag}/${parts.join('/')}`, fenceUntrusted(cap(buf.toString('utf8'), settings.maxFileBytes, 'file')));
-        fileLines.push(`${line}\t[copied: files${tag}/${parts.join('/')}]`);
-        copied += 1;
-      }
+      const runs = checkRuns?.check_runs || [];
       const checks = [
-        ...(checkRuns?.check_runs || []).map((r) => `${r.conclusion || r.status}\t${r.name}`),
+        ...runs.map((r) => `${r.conclusion || r.status}\t${r.name}`),
+        ...(checkRuns?.total_count > runs.length ? [`[hub: only the first ${runs.length} of ${checkRuns.total_count} check runs are listed]`] : []),
         ...(status?.statuses || []).map((s) => `${s.state}\t${s.context}${s.description ? ` - ${s.description}` : ''}`),
       ].join('\n') || '(no CI results for this commit yet)';
-      // Pin the commit: if the PR moved while it was copied, the copy is not one commit.
-      const again = await get(`${base}/pulls/${link.number}`);
-      if (again?.head?.sha !== sha) fail(`its head moved from ${sha} to ${again?.head?.sha || 'unknown'} while it was copied; it will be tried again`);
       write(`pr${tag}.md`, [
         `# Pull request ${link.repo}#${link.number}`,
         `URL: ${link.url}`,
@@ -207,12 +189,41 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
         fenceUntrusted(`${pr.title || ''}\n\n${pr.body || ''}`),
       ].join('\n'));
       write(`diff${tag}.patch`, fenceUntrusted(cap(diff, settings.maxDiffBytes, 'diff')));
-      write(`files${tag}.txt`, `${fileLines.join('\n')}\n`);
       write(`checks${tag}.txt`, fenceUntrusted(cap(checks, settings.maxChecksBytes, 'checks list')));
       write(`comments${tag}.md`, fenceUntrusted([
         ...kept.map(({ kind, c }) => `## ${kind} by ${c.user?.login || 'unknown'} (${c.submitted_at || c.created_at || ''})${c.path ? ` on ${c.path}` : ''}${c.state ? ` [${c.state}]` : ''}\n${c.body || ''}`),
         comments.length > kept.length ? `[hub: ${comments.length - kept.length} more comments not copied (reviewPacket.maxComments)]` : '',
       ].join('\n\n') || '(no comments)'));
+      const fileLines = [];
+      let copied = 0;
+      for (const f of files) {
+        const parts = safeFilePath(f.filename);
+        const line = `${f.status}\t+${f.additions ?? 0} -${f.deletions ?? 0}\t${f.filename}`;
+        if (!parts) { fileLines.push(`${line}\t[not copied: unsafe path]`); continue; }
+        if (f.status === 'removed') { fileLines.push(line); continue; }
+        if (copied >= settings.maxFiles) { fileLines.push(`${line}\t[not copied: over reviewPacket.maxFiles]`); continue; }
+        if (budget.content <= 0) { fileLines.push(`${line}\t[not copied: over reviewPacket.maxPacketBytes]`); continue; }
+        let c;
+        try {
+          c = await gh.api('GET', `${base}/contents/${parts.map(encodeURIComponent).join('/')}?ref=${sha}`);
+        } catch (e) {
+          fileLines.push(`${line}\t[not copied: ${redact(e.message)}]`);
+          continue;
+        }
+        if (!c || Array.isArray(c) || c.type !== 'file') { fileLines.push(`${line}\t[not copied: ${Array.isArray(c) ? 'folder' : c?.type || 'unknown'} (symlinks and submodules are skipped)]`); continue; }
+        if (c.encoding !== 'base64' || typeof c.content !== 'string') { fileLines.push(`${line}\t[not copied: too large for the contents API]`); continue; }
+        const buf = Buffer.from(c.content, 'base64');
+        if (isBinary(buf)) { fileLines.push(`${line}\t[not copied: binary]`); continue; }
+        const text = fenceUntrusted(cap(buf.toString('utf8'), settings.maxFileBytes, 'file'));
+        if (Buffer.byteLength(text) > budget.content) { fileLines.push(`${line}\t[not copied: over reviewPacket.maxPacketBytes]`); continue; }
+        write(`files${tag}/${parts.join('/')}`, text);
+        fileLines.push(`${line}\t[copied: files${tag}/${parts.join('/')}]`);
+        copied += 1;
+      }
+      // Pin the commit: if the PR moved while it was copied, the copy is not one commit.
+      const again = await get(`${base}/pulls/${link.number}`);
+      if (again?.head?.sha !== sha) fail(`its head moved from ${sha} to ${again?.head?.sha || 'unknown'} while it was copied; it will be tried again`);
+      write(`files${tag}.txt`, `${fileLines.join('\n')}\n`, 'lists');
       prs.push({ url: link.url, repo: link.repo, number: link.number, sha });
       summary.push(`${link.url} at ${sha}`);
     }
@@ -220,7 +231,7 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
     write('links.txt', [
       ...notFetched.map((l) => `${l.kind}: ${l.url}\tnot fetched: not in reviewPacket.allowedRepos`),
       ...missing.map((l) => `${l.kind}: ${l.path}\tnot reachable on this computer; ask for it to be moved into the repository or a pull request`),
-    ].join('\n') || '(every link was fetched or is reachable)');
+    ].join('\n') || '(every link was fetched or is reachable)', 'lists');
     return { dir, prs, notFetched: notFetched.map((l) => l.url), summary };
   } catch (e) {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }

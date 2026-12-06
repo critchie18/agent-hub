@@ -395,6 +395,8 @@ a read-only folder before the review starts:
 Hub does this itself with read-only GitHub requests through this computer's `gh` sign-in.
 The reviewing AI only reads files, so it needs no shell, git, gh or network. Rules:
 
+- The core files are always written. Changed files are copied while the copy stays under
+  `maxPacketBytes`; the rest are listed in `files.txt` as not copied.
 - Only pull requests in `allowedRepos` are copied. The default is the project's own
   repository: its hub link, or its folder's `origin` remote.
 - Everything copied is marked as untrusted data, not instructions.
@@ -405,6 +407,9 @@ The reviewing AI only reads files, so it needs no shell, git, gh or network. Rul
   doesn't start and it isn't counted against the reviewer. Hub tries again after
   `retryMinutes`.
 - With `enabled` false, reviews of pull requests run without a copy and can't pass.
+- For a pull request from a fork, the changed files are read from the main repository and
+  may not be found there; they are then listed as not copied, and the diff still covers
+  them.
 - Copies hold the pull request's code. They are kept in `~/.agent-hub/runs` with the run
   logs, so treat that folder as private.
 - An invalid value stops review jobs from starting, with an error that names the setting.
