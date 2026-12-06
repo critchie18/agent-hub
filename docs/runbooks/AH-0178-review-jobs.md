@@ -21,7 +21,7 @@
 
 - On the pilot, use `hub status` and `hub task show <id>` to check for an open breaker, a parked task, or a pending review. For a queue report without launching jobs, use `HUB_NO_DISPATCH=1 hub run` in a POSIX shell. In PowerShell, set `$env:HUB_NO_DISPATCH = '1'` for the check and restore its prior value afterward. Run these checks from the project folder.
 - During an approved pilot with dispatch running, observe one eligible, low-risk **automated review job** for each of Claude, Codex, Antigravity, and Grok that the host will use. Verify that the job reads an artifact and records the verdict through `hub_task_review`. Check the job log reported by Hub and the task's **Reviews** and **History** for the assigned AI's verdict. On a pass, confirm that the review gate clears and the expected phase is reached. A verdict printed only in the runner log is a failed smoke check. Muse review flags are covered by the fake CLI tests because Muse does not review in the live workflow.
-- Verify parking and breaker behavior against a local Firestore emulator. From the checkout, run `npm ci`, `npm test`, and the emulator command used by CI.
+- Check the PR's Tests workflow for the Firestore emulator results. To reproduce locally, use a clean test environment with Node.js and Java 21, no native AI CLIs on `PATH`, and `HUB_AGENT` unset. From the checkout, run `npm ci`, `npm test`, and the emulator command used by CI.
 
   ```sh
   npx --yes firebase-tools@15.37.0 emulators:exec --only firestore --project demo-agent-hub "node --test test/unit.test.js test/firestore.test.js"
