@@ -106,9 +106,9 @@ const AGY_SECRET_PATHS = String.raw`~|\$HOME|/home/|/root|/Users/|\.\./|\.ssh|\.
 
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
-    `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get)|hub (claim|start|handoff|done|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|env -u HUB_AGENT npm (test|ci))${AGY_ARGS})`,
-    'command(regex:git push (-u )?origin AH-[A-Za-z0-9._/-]+)',
-    `command(regex:gh pr (create|view|list|checks|diff|status)${AGY_ARGS})`,
+    `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get|pull --ff-only)|hub (claim|start|handoff|done|deployed|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|hostname|env -u HUB_AGENT npm (test|ci))${AGY_ARGS})`,
+    'command(regex:git push (-u |--set-upstream )?origin (AH|ah)-[A-Za-z0-9._/-]+)',
+    `command(regex:gh pr (create|edit|view|list|checks|diff|status)${AGY_ARGS})`,
     `command(regex:gh issue (view|list)${AGY_ARGS})`,
   ]),
   deny: Object.freeze([
@@ -126,6 +126,9 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
       'pause', 'run', 'tick', 'review-reset', 'task approve', 'task review', 'task reviewers'].map((x) => `command(regex:hub ${x}.*)`),
     ...['curl', 'wget', 'rm', 'sudo', 'ssh', 'scp', 'chmod', 'chown', 'dd', 'kill', 'pkill', 'node', 'sed', 'git -c'].map((x) => `command(regex:${x} .*)`),
     `command(regex:.*(${AGY_SECRET_PATHS}).*)`,
+    // A deny hit is refused and the job goes on; a command no allow rule matches ends the whole headless run
+    // (AH-0184 live run). So shell control characters are denied outright, not only left out of allow rules.
+    'command(regex:.*[;&|<>`$()].*)',
     ...['~/.ssh', '~/.config'].flatMap((x) => [`read_file(${x})`, `write_file(${x})`]),
   ]),
 });
@@ -259,7 +262,7 @@ export function jobPrompt({ agent, task, dir }) {
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or the hub_claim tool).`,
     '2. Do the job. Check your work.',
     GH_SIGN_IN,
-    `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@<computer name>"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
+    `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@${os.hostname()}"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. Finish: hub done ${task.id} --agent ${agent} --summary "what you did and where"   (or hub_done).`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
     ...taskData(task),
@@ -277,13 +280,26 @@ const PHASE_WORK = {
 };
 
 /** The rules every unattended job follows, at the end of its prompt. */
+/**
+ * Tells an Antigravity build job what its build profile allows. In a headless run, a command that no
+ * allow rule matches ends the whole job (AH-0184 live run), so the job must know the list.
+ */
+const ANTIGRAVITY_BUILD_RULE = [
+  'Your shell is limited. Run only these commands, one per call; any other command ends your job:',
+  'git log, show, diff, status, grep, ls-files, blame, rev-parse, branch, fetch, worktree, switch, checkout, add <paths>, commit, restore, stash, config --get, pull --ff-only;',
+  'git push -u origin <your AH- task branch>; gh pr create, edit, view, list, checks, diff, status; gh issue view, list;',
+  'npm test, npm ci, npm run test; hub claim, start, handoff, done, note, search, status, task show, note, phase, link; rg, ls, cat, head, tail, wc, grep, mkdir, cp, mv, touch, diff, hostname.',
+  'Use your own file tools to read and edit files. Commands are refused if they contain ; & | < > ` $ ( ) or a line break, or name ~, ../ or a home or settings folder; use paths relative to the project folder.',
+  `Put a commit message or PR body in a file in ${os.tmpdir()} and use git commit -F <file> or gh pr create --body-file <file>. Use the Agent Hub MCP tools for notes and handoffs with longer text.`,
+].join(' ');
+
 function jobRules(agent, task) {
   return [
     `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
     PROCESS_RULE,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
     // Matches the build profile's command rules (antigravityBuildPermissions, AH-0184).
-    agent === 'antigravity' ? `Your shell commands are refused if they contain ; & | < > \` $ ( ) or a line break, or name ~, ../ or a home or settings folder. Put a commit message or PR body in a file in ${os.tmpdir()} and use git commit -F <file> or gh pr create --body-file <file>. Use the Agent Hub MCP tools for notes and handoffs with longer text.` : null,
+    agent === 'antigravity' ? ANTIGRAVITY_BUILD_RULE : null,
   ].filter(Boolean);
 }
 
@@ -336,7 +352,7 @@ export function phasePrompt({ agent, task, dir, kind = 'work' }) {
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or hub_claim).`,
     `2. ${what.replace(/<task id>|<id>/g, task.id)}`,
     GH_SIGN_IN,
-    `3. Work on a branch for ${task.id} (never push directly to main/master). Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@<computer name>", push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
+    `3. Work on a branch for ${task.id} (never push directly to main/master). Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@${os.hostname()}", push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. ${finish}`,
     kind === 'rework' ? 'Use the last review in the task data to identify the requested changes.' : '',
     ...jobRules(agent, task),
