@@ -20,7 +20,7 @@ hub agents
 ```
 
 - The full report includes Claude Code, OpenAI Codex, Grok Build, Antigravity, and Muse Code. A populated row shows percent used for each reported window, any known reset time in the computer's local time, and the age of the reading. The JSON example returns one row with `agent: "codex"`. Populated windows have numeric `usedPercent` values and ISO timestamps for known resets.
-- Compare the Hub out/back state with `hub agents`. If Hub reports it could not reach the database, rerun after restoring the normal Hub connection. JSON returns `hub: null` while that lookup is unavailable. Usage and Hub availability can be checked without changing an agent's out/back state.
+- Compare any `OUT in hub` row and its until time with `hub agents`. The agents command can also show local runner eligibility, such as a sign-in problem, while the usage command shows the shared Hub out/back state. If Hub reports it could not reach the database, rerun after restoring the normal Hub connection. JSON returns `hub: null` while that lookup is unavailable. Usage and Hub availability can be checked without changing an agent's out/back state.
 - In a client connected to the local `agent-hub` MCP server, confirm `hub_usage` is listed and call it with `{"agents":["codex"]}`. Compare the single result to the CLI report. If the client has both local and hosted connections, select the local server.
 - On the pilot computer, confirm at least one signed-in CLI reports a populated window. Compare that window with the vendor's own usage view. Small differences can come from rounding or a newer reading. Repeat with another available agent if Codex has no usage data in that account.
 
