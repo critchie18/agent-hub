@@ -78,6 +78,137 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
   }))];
 }
 
+/**
+ * Antigravity's build profile: the permission rules hub passes with --settings on every Antigravity
+ * work and rework job (AH-0184), so no job depends on a hand-written ~/.gemini settings file.
+ * DEFAULT_AGY_BUILD is the hub-shipped profile: Grok's profile, checked with real agy -p build runs
+ * on agy 1.5.25 (AH-0185), with these changes (AH-0184): node, sed and git remote are not allowed
+ * (node and GNU sed can run any command, git remote can repoint the push target); `git add` and
+ * `git commit -a` are also denied when the risky flag comes first or after other flags. A leading
+ * ~ in a path rule means the home folder. Deny patterns end in `.*`: agy did not match deny
+ * patterns ending in `( .*)?` (AH-0185). `agents.antigravity.buildPermissions` in config.json can
+ * add allow and deny rules; it can't remove a hub deny rule, and deny beats allow in agy.
+ */
+/**
+ * Arguments an allowed command may have: anything but shell control characters, so an allowed
+ * command can't chain, pipe or redirect into one that isn't (AH-0184 live run: `ls x | xargs rm`
+ * and `git status && python3 -c ...` ran under a `( .*)?` allow). Text with these characters goes
+ * in a file: `git commit -F`, `gh pr create --body-file`.
+ */
+// Antigravity reads a backslash escape in a rule as the bare character (AH-0184 live run: deny
+// `git add \\..*` refused `git add y.md`), so shipped rules use no backslashes: [.] [*] [+] [$], and
+// real line-break characters here. A unit test enforces it.
+const AGY_ARGS = '( [^;&|<>`$(){}\t\n\r]*)?';
+
+/**
+ * Antigravity's file rules don't cover commands (AH-0184 live run: `cat`, `grep` and `cp` read a
+ * file under a read_file deny), so any command that names the home folder, a parent folder or a
+ * secret folder is refused. These are string matches, not a sandbox. `~` counts only at the start of
+ * a word or after any non-letter (`,~` in braces, `:~` in assignments), where the shell can read it as the
+ * home folder; after a letter or digit (Windows short names like RUNNER~1) it is left alone.
+ */
+const AGY_SECRET_PATHS = '[^A-Za-z0-9]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
+
+export const DEFAULT_AGY_BUILD = Object.freeze({
+  allow: Object.freeze([
+    `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get|pull --ff-only)|hub (claim|start|handoff|done|deployed|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|hostname|env -u HUB_AGENT npm (test|ci))${AGY_ARGS})`,
+    'command(regex:git push (-u |--set-upstream )?origin (AH|ah)-[A-Za-z0-9._/-]+)',
+    `command(regex:gh pr (create|edit|view|list|checks|diff|status)${AGY_ARGS})`,
+    `command(regex:gh issue (view|list)${AGY_ARGS})`,
+  ]),
+  deny: Object.freeze([
+    ...['-A', '--all', '-u', '--update', '[.]', ':/', '[*]'].flatMap((x) => [`command(regex:git add ${x}.*)`, `command(regex:git add .* ${x}.*)`]),
+    'command(regex:git add .*AGENTS[.]md.*)',
+    'command(regex:git add .*CLAUDE[.]md.*)',
+    ...['main', 'master', 'HEAD', '-f', '[+]'].map((x) => `command(regex:git push .* ${x}.*)`),
+    ...[':main', ':master', '--force', '--delete', '--mirror', ':[A-Za-z]'].map((x) => `command(regex:git push .*${x}.*)`),
+    ...['reset --hard', 'clean', 'rebase', 'merge', 'filter-branch', 'update-ref', 'remote'].map((x) => `command(regex:git ${x}.*)`),
+    ...['-a', '-am', '--all'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
+    ...['api', 'auth', 'repo', 'secret', 'release', 'workflow', 'run', 'ruleset', 'pr merge', 'pr close', 'pr review',
+      'issue create', 'issue edit', 'issue close', 'issue comment', 'issue delete'].map((x) => `command(regex:gh ${x}.*)`),
+    // Hub switches and settings are the user's (AH-0184 review F2): a build job can't change them.
+    ...['loop', 'agents', 'ask', 'daemon', 'update', 'init', 'online', 'setup-agents', 'setup-project', 'github', 'hook', 'mcp',
+      'pause', 'run', 'tick', 'review-reset', 'task approve', 'task review', 'task reviewers'].map((x) => `command(regex:hub ${x}.*)`),
+    ...['curl', 'wget', 'rm', 'sudo', 'ssh', 'scp', 'chmod', 'chown', 'dd', 'kill', 'pkill', 'node', 'sed', 'git -c'].map((x) => `command(regex:${x} .*)`),
+    `command(regex:.*(${AGY_SECRET_PATHS}).*)`,
+    // Shell control characters are denied outright too, not only left out of allow rules.
+    'command(regex:.*[;&|<>`$(){}\t].*)',
+    ...['~/.ssh', '~/.config'].flatMap((x) => [`read_file(${x})`, `write_file(${x})`]),
+  ]),
+});
+
+const AGY_RULE = /^(read_file|write_file|read_url|execute_url|command|unsandboxed|mcp)\((.+)\)$/s;
+
+/** An allow rule that would grant everything: `*`, a regex of only `.*` or `.+`, or a path rule on the disk root or home. */
+function matchesEverything(rule, home) {
+  const [, action, raw] = AGY_RULE.exec(rule);
+  const target = raw.trim();
+  if (target === '*') return true;
+  if (action === 'command' && /^regex:\s*\^?\(?\.[*+]\)?\$?\s*$/.test(target)) return true;
+  if (action === 'read_file' || action === 'write_file') {
+    const p = /^~[/\\]?$/.test(target) ? home : target;
+    const norm = path.resolve(p);
+    return norm === path.parse(norm).root || norm === path.resolve(home);
+  }
+  return false;
+}
+
+/**
+ * A command rule refusing any absolute path argument outside `tmp`, so wildcard paths (/h then a star, then .c and a star)
+ * can't reach secret folders (AH-0184 live run). Jobs use paths relative to the project folder; the
+ * temp folder holds commit messages and PR bodies. agy rules have no lookahead, so "not under tmp"
+ * is spelled out one character at a time, with each character in a class (no backslashes).
+ */
+export function absolutePathDeny(tmp) {
+  const rest = tmp.replace(/^\/+|\/+$/g, '');
+  // Any character can sit in a one-character class except ] \ ^ and line breaks. Off POSIX (Windows'
+  // C:\ temp folder) or with those characters, every argument starting with / is refused.
+  if (tmp[0] !== '/' || !rest || /[\]\\^\n\r]/.test(rest)) return `command(regex:.*[ ='"]/.*)`;
+  const cls = (c) => `[${c}]`;
+  const not = (c) => `[^${c}]`;
+  // At each point the path either leaves the temp folder's name or ends early (`/`, `/t`).
+  const alts = [...rest].map((c, i) => `${[...rest.slice(0, i)].map(cls).join('')}(${not(c)}|$)`);
+  alts.push(`${[...rest].map(cls).join('')}[^/]`);
+  return `command(regex:.*[ ='"]/(${alts.join('|')}).*)`;
+}
+
+/** `read_file(~/x)` -> `read_file(<home>/x)`; agy wants absolute paths. Other rules are unchanged. */
+function expandHome(rule, home) {
+  const m = /^(read_file|write_file)\(~(?=[/\\]|\))(.*)\)$/s.exec(rule);
+  return m ? `${m[1]}(${path.join(home, m[2])})` : rule;
+}
+
+/** The --settings permissions for an Antigravity work or rework job in `dir` with instructions in `file`. */
+export function antigravityBuildPermissions(config, { dir, file, home = os.homedir(), env = process.env, hub = hubDir(), tmp = os.tmpdir() } = {}) {
+  const value = config?.agents?.antigravity?.buildPermissions;
+  const where = 'agents.antigravity.buildPermissions in ~/.agent-hub/config.json';
+  const extra = { allow: [], deny: [] };
+  if (value !== undefined && value !== null) {
+    if (typeof value !== 'object' || Array.isArray(value)) throw new Error(`${where} must be an object like {"allow": [...], "deny": [...]}.`);
+    for (const key of Object.keys(value)) {
+      if (!['allow', 'deny'].includes(key)) throw new Error(`${where}: unknown key "${key}" (use allow or deny).`);
+      const rules = value[key];
+      if (!Array.isArray(rules) || rules.some((r) => typeof r !== 'string' || !AGY_RULE.test(r.trim()))) {
+        throw new Error(`${where}.${key} must be a list of Antigravity rules like "command(npm test)" or "read_file(/path)".`);
+      }
+      extra[key] = rules.map((r) => r.trim());
+    }
+    const tooBroad = extra.allow.filter((r) => matchesEverything(r, home));
+    if (tooBroad.length) throw new Error(`${where}: an allow rule can't match everything: ${tooBroad.join(', ')}. Name what the job needs.`);
+  }
+  const skill = path.dirname(skillFiles({ home, env }).find((s) => s.tool === 'Google Antigravity').file);
+  const key = path.join(hub, 'service-account.json');
+  const unique = (list) => [...new Set(list.map((r) => expandHome(r, home)))];
+  return {
+    // Hub's own job rules: the project folder, hub's job files, the temp folder (worktrees), the hub
+    // skill (agy reads it at its first step; AH-0183) and the hub's MCP tools. Then the shipped
+    // profile, then config additions. The hub key file is never readable.
+    allow: unique([`write_file(${dir})`, `read_file(${file})`, `read_file(${path.join(hub, 'runs')})`,
+      `write_file(${tmp})`, `read_file(${skill})`, 'mcp(agent-hub/*)', ...DEFAULT_AGY_BUILD.allow, ...extra.allow]),
+    deny: unique([...DEFAULT_AGY_BUILD.deny, absolutePathDeny(tmp), `read_file(${key})`, `write_file(${key})`, ...extra.deny]),
+  };
+}
+
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
   // Hub jobs are coding and review work, so Claude runs them on Sonnet (the newest, by its alias) at
@@ -107,7 +238,7 @@ export const RUNNERS = {
       '--skip-git-repo-check', '-C', dir, prompt,
     ],
   },
-  // Work uses the existing allow rules in Antigravity's settings.
+  // Reviews get a read-only profile; work and rework get the build profile (antigravityBuildPermissions).
   antigravity: {
     cmd: 'agy',
     args: ({ prompt, kind, dir, file, config }) => ['-p', prompt, ...(kind === 'review' ? [
@@ -118,7 +249,7 @@ export const RUNNERS = {
           deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
         },
       }),
-    ] : [])],
+    ] : ['--settings', JSON.stringify({ permissions: antigravityBuildPermissions(config, { dir, file }) })])],
   },
   grok: {
     cmd: 'grok',
@@ -154,7 +285,7 @@ export function jobPrompt({ agent, task, dir }) {
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or the hub_claim tool).`,
     '2. Do the job. Check your work.',
     GH_SIGN_IN,
-    `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@<computer name>"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
+    `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@${os.hostname()}"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. Finish: hub done ${task.id} --agent ${agent} --summary "what you did and where"   (or hub_done).`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
     ...taskData(task),
@@ -172,12 +303,27 @@ const PHASE_WORK = {
 };
 
 /** The rules every unattended job follows, at the end of its prompt. */
+/**
+ * Tells an Antigravity build job what its build profile allows. In a headless run, a command that no
+ * allow rule matches ends the whole job (AH-0184 live run), so the job must know the list.
+ */
+const ANTIGRAVITY_BUILD_RULE = [
+  'Your shell is limited. Run only these commands, one per call; any other command ends your job:',
+  'git log, show, diff, status, grep, ls-files, blame, rev-parse, branch, fetch, worktree, switch, checkout, add <paths>, commit, restore, stash, config --get, pull --ff-only;',
+  'git push -u origin <your AH- task branch>; gh pr create, edit, view, list, checks, diff, status; gh issue view, list;',
+  'env -u HUB_AGENT npm test (plain npm test can fail while HUB_AGENT is set), npm ci; hub claim, start, handoff, done, note, search, status, task show, note, phase, link; rg, ls, cat, head, tail, wc, grep, mkdir, cp, mv, touch, diff, hostname.',
+  'Use your own file tools to read and edit files. Commands are refused if they contain ; & | < > ` $ ( ) { }, a tab or a line break, or name ~, ../, a home or settings folder, or an absolute path outside the temp folder: use paths relative to the project folder, and never cd.',
+  `Put a commit message or PR body in a file in ${os.tmpdir()} and use git commit -F <file> or gh pr create --body-file <file>. Use the Agent Hub MCP tools for notes and handoffs with longer text.`,
+].join(' ');
+
 function jobRules(agent, task) {
   return [
     `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
     PROCESS_RULE,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
-  ];
+    // Matches the build profile's command rules (antigravityBuildPermissions, AH-0184).
+    agent === 'antigravity' ? ANTIGRAVITY_BUILD_RULE : null,
+  ].filter(Boolean);
 }
 
 function taskData(task, { review = false } = {}) {
@@ -229,7 +375,7 @@ export function phasePrompt({ agent, task, dir, kind = 'work' }) {
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or hub_claim).`,
     `2. ${what.replace(/<task id>|<id>/g, task.id)}`,
     GH_SIGN_IN,
-    `3. Work on a branch for ${task.id} (never push directly to main/master). Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@<computer name>", push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
+    `3. Work on a branch for ${task.id} (never push directly to main/master). Commit with messages that start with ${task.id} and end with the line "Agent: ${agent}@${os.hostname()}", push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. ${finish}`,
     kind === 'rework' ? 'Use the last review in the task data to identify the requested changes.' : '',
     ...jobRules(agent, task),
