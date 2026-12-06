@@ -78,6 +78,46 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
   }))];
 }
 
+/**
+ * Antigravity's build profile: the permission rules hub passes with --settings on every Antigravity
+ * work and rework job (AH-0184), so no job depends on a hand-written ~/.gemini settings file.
+ * DEFAULT_AGY_BUILD is the hub-shipped profile (filled in from the profile verified with real
+ * agy -p runs, AH-0185). `agents.antigravity.buildPermissions` in config.json can add allow and
+ * deny rules; it can't remove a hub deny rule, and deny beats allow in agy (deny > ask > allow).
+ */
+export const DEFAULT_AGY_BUILD = { allow: [], deny: [] };
+
+const AGY_RULE = /^(read_file|write_file|read_url|execute_url|command|unsandboxed|mcp)\((.+)\)$/s;
+
+/** The --settings permissions for an Antigravity work or rework job in `dir` with instructions in `file`. */
+export function antigravityBuildPermissions(config, { dir, file, home = os.homedir(), env = process.env } = {}) {
+  const value = config?.agents?.antigravity?.buildPermissions;
+  const where = 'agents.antigravity.buildPermissions in ~/.agent-hub/config.json';
+  const extra = { allow: [], deny: [] };
+  if (value !== undefined && value !== null) {
+    if (typeof value !== 'object' || Array.isArray(value)) throw new Error(`${where} must be an object like {"allow": [...], "deny": [...]}.`);
+    for (const key of Object.keys(value)) {
+      if (!['allow', 'deny'].includes(key)) throw new Error(`${where}: unknown key "${key}" (use allow or deny).`);
+      const rules = value[key];
+      if (!Array.isArray(rules) || rules.some((r) => typeof r !== 'string' || !AGY_RULE.test(r.trim()))) {
+        throw new Error(`${where}.${key} must be a list of Antigravity rules like "command(npm test)" or "read_file(/path)".`);
+      }
+      extra[key] = rules.map((r) => r.trim());
+    }
+    const tooBroad = extra.allow.filter((r) => AGY_RULE.exec(r)[2].trim() === '*');
+    if (tooBroad.length) throw new Error(`${where}: an allow rule can't match everything: ${tooBroad.join(', ')}. Name what the job needs.`);
+  }
+  const skill = path.dirname(skillFiles({ home, env }).find((s) => s.tool === 'Google Antigravity').file);
+  const unique = (list) => [...new Set(list)];
+  return {
+    // Hub's own job rules: the project folder, the job's instructions and the hub skill (agy reads it at
+    // its first step; AH-0183), and the hub's MCP tools. Then the shipped profile, then config additions.
+    allow: unique([`write_file(${dir})`, `read_file(${file})`, `read_file(${skill})`, 'mcp(agent-hub/*)',
+      ...DEFAULT_AGY_BUILD.allow, ...extra.allow]),
+    deny: unique([...DEFAULT_AGY_BUILD.deny, ...extra.deny]),
+  };
+}
+
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
   // Hub jobs are coding and review work, so Claude runs them on Sonnet (the newest, by its alias) at
@@ -107,7 +147,7 @@ export const RUNNERS = {
       '--skip-git-repo-check', '-C', dir, prompt,
     ],
   },
-  // Work uses the existing allow rules in Antigravity's settings.
+  // Reviews get a read-only profile; work and rework get the build profile (antigravityBuildPermissions).
   antigravity: {
     cmd: 'agy',
     args: ({ prompt, kind, dir, file, config }) => ['-p', prompt, ...(kind === 'review' ? [
@@ -118,7 +158,7 @@ export const RUNNERS = {
           deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
         },
       }),
-    ] : [])],
+    ] : ['--settings', JSON.stringify({ permissions: antigravityBuildPermissions(config, { dir, file }) })])],
   },
   grok: {
     cmd: 'grok',

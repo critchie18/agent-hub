@@ -380,6 +380,36 @@ Antigravity reads that skill at its first step. Rules:
 { "agents": { "antigravity": { "reviewReadPaths": ["~/.gemini/skills/agent-hub"] } } }
 ```
 
+Set `agents.antigravity.buildPermissions` to add Antigravity permission rules for work and
+rework jobs. Hub passes a build profile with `--settings` on every one of these jobs, so
+they don't depend on a hand-edited `~/.gemini/antigravity-cli/settings.json`. The profile
+has three parts:
+
+- Rules hub adds for each job: write access to the project folder, read access to the
+  job's instructions file and the Agent Hub skill folder, and the Agent Hub tools
+  (`mcp(agent-hub/*)`).
+- The profile that ships with hub (`DEFAULT_AGY_BUILD` in `src/delegate.js`). It allows
+  the git, GitHub and test commands a build job needs, and denies the risky ones, such as
+  pushing to main, force pushes, `git add .` and `rm`.
+- Your `allow` and `deny` rules from this setting, added after the shipped rules.
+
+Rules for the setting:
+
+- It is an object with only `allow` and `deny` lists. Each entry is an Antigravity rule
+  such as `command(npm run lint)` or `read_file(/path)`. See
+  [Antigravity permissions](https://antigravity.google/docs/permissions).
+- It only adds rules. It can't remove a deny rule that ships with hub, and in Antigravity
+  deny beats allow.
+- An allow rule can't match everything, so `command(*)` and `write_file(*)` are refused.
+- End a command deny pattern with `.*`, not `( .*)?`. In tests, Antigravity did not match
+  deny patterns that ended in `( .*)?`.
+- An invalid value stops the Antigravity work job from starting, with an error that names
+  the value.
+
+```json
+{ "agents": { "antigravity": { "buildPermissions": { "deny": ["command(npm publish)"] } } } }
+```
+
 
 ### Background maintenance
 

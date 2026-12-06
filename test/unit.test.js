@@ -1150,7 +1150,8 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.ok(!claude.includes('Bash(git:*)'));
   assert.ok(!claude.includes('Bash(git *)'));
   assert.deepEqual(a('codex'), ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', '/w', 'P']);
-  assert.deepEqual(a('antigravity'), ['-p', 'P'], 'no --mode auto (needs Windows 11 24H2)');
+  assert.deepEqual(a('antigravity').slice(0, 3), ['-p', 'P', '--settings'], 'build profile per job (AH-0184)');
+  assert.ok(!a('antigravity').includes('--mode'), 'no --mode auto (needs Windows 11 24H2)');
   assert.deepEqual(a('grok'), ['--model', 'grok-4.7', '--prompt-file', '/f.md', '--permission-mode', 'auto']);
   assert.deepEqual(a('muse').slice(0, 3), ['exec', '--prompt-file', '/f.md']);
   for (const n of Object.keys(RUNNERS)) assert.ok(!a(n).some((x) => /dangerously|bypass/i.test(x)), `${n}: no bypass flags`);
@@ -3202,7 +3203,38 @@ test('agents.antigravity.reviewReadPaths: Antigravity reviews may read the hub s
   const args = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'review', config });
   const { allow } = JSON.parse(args[args.indexOf('--settings') + 1]).permissions;
   assert.ok(allow.includes(`read_file(${path.join(home, 'extra')})`));
-  assert.deepEqual(RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config }), ['-p', 'P'], 'work jobs unchanged here (AH-0184)');
+  const work = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config });
+  assert.ok(!work.join(' ').includes(path.join(home, 'extra')), 'reviewReadPaths applies to reviews only');
+});
+
+test('agents.antigravity.buildPermissions: Antigravity work and rework jobs get hub\'s build profile, and the setting is validated (AH-0184)', async () => {
+  const { RUNNERS, antigravityBuildPermissions, DEFAULT_AGY_BUILD } = await import('../src/delegate.js');
+  const { skillFiles } = await import('../src/agents.js');
+  const home = path.join(path.parse(process.cwd()).root, 'h', 'u');
+  const skillDir = path.dirname(skillFiles({ home, env: {} }).find((s) => s.tool === 'Google Antigravity').file);
+  const perms = (buildPermissions) => antigravityBuildPermissions(buildPermissions === undefined ? undefined : { agents: { antigravity: { buildPermissions } } }, { dir: '/w', file: '/f.md', home, env: {} });
+  const base = perms();
+  assert.deepEqual(base.allow.slice(0, 4), ['write_file(/w)', 'read_file(/f.md)', `read_file(${skillDir})`, 'mcp(agent-hub/*)']);
+  assert.deepEqual(base.deny, [...new Set(DEFAULT_AGY_BUILD.deny)]);
+  const more = perms({ allow: ['command(npm run lint)'], deny: [' command(npm publish) '] });
+  assert.ok(more.allow.includes('command(npm run lint)'));
+  assert.ok(more.deny.includes('command(npm publish)'), 'trimmed');
+  for (const rule of DEFAULT_AGY_BUILD.deny) assert.ok(more.deny.includes(rule), `config can't drop hub deny ${rule}`);
+  assert.throws(() => perms(['command(x)']), /must be an object/);
+  assert.throws(() => perms({ allow: ['command(x)'], ask: [] }), /unknown key "ask"/);
+  assert.throws(() => perms({ deny: ['git push'] }), /list of Antigravity rules/);
+  assert.throws(() => perms({ allow: 'command(x)' }), /list of Antigravity rules/);
+  assert.throws(() => perms({ allow: ['command(*)'] }), /can't match everything/);
+  assert.throws(() => perms({ allow: ['write_file( * )'] }), /can't match everything/);
+  // AH-0185 finding: an agy deny pattern ending in ( .*)? did not match; .* did.
+  for (const rule of DEFAULT_AGY_BUILD.deny) assert.ok(!rule.endsWith('( .*)?)'), `${rule}: use .* not ( .*)?`);
+  for (const kind of ['work', 'rework']) {
+    const args = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind, config: { agents: { antigravity: { buildPermissions: { deny: ['command(npm publish)'] } } } } });
+    const { permissions } = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.ok(permissions.allow.includes('write_file(/w)'), kind);
+    assert.ok(permissions.deny.includes('command(npm publish)'), kind);
+  }
+  assert.throws(() => RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config: { agents: { antigravity: { buildPermissions: 'x' } } } }), /must be an object/);
 });
 
 test('startJob always passes an explicit Grok model, from config or the default', async () => {
