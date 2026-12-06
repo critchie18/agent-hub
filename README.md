@@ -389,6 +389,20 @@ reviewer from a different vendor when available.
 - Warns when auth files look copied or shared from another computer (symlinked, in a cloud-synced folder, wrong permissions/owner, or referencing another computer/home path), or when running in CI or a cloud environment.
 - Shows each runner's per-tool unattended switch (`hub may start unattended: yes/no`, defaulting to **on** for all five runners). Turn a runner off or back on with `hub agents unattended <ai> off|on` (saved under `unattended` in `~/.agent-hub/config.json`); dispatch skips any runner turned off.
 
+#### Grok sign-in and model
+
+Grok counts as signed in when `grok models` prints `You are logged in with grok.com.` or `You are logged in with cursor.com.` followed by a real model list (blank lines and a `Default model:` line are fine, and the `* ... (default)` entry can be anywhere in the list). A header with no list is not accepted. `hub doctor`, `hub agents` and dispatch all use this one parser.
+
+Hub always runs Grok on an explicit model, never the CLI's own default. A cursor.com sign-in lists Claude, GPT, Gemini and other vendors' models and defaults to `auto-smart`, which could run a "Grok" job on another vendor's model (breaking the different-vendor reviewer rule and hiding usage). Hub passes `--model <model>` on every Grok job, taken from `agents.grok.model` in `~/.agent-hub/config.json` (default `grok-4.7`):
+
+```json
+{
+  "agents": { "grok": { "model": "grok-4.7" } }
+}
+```
+
+The model must start with `grok-` and be listed by `grok models`. Otherwise `hub doctor` shows a fix, and dispatch will not start Grok jobs.
+
 ### How much usage each AI has left
 
 ```bash

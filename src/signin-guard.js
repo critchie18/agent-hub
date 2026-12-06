@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { grokModelFor } from './config.js';
 
 /**
  * Shared headless sign-in guard for Agent Hub runners (issue #63).
@@ -95,6 +96,55 @@ export function runnerConfigBlock(agent, { env = process.env, config = null } = 
   if (keys.length) {
     return `${keys.join(', ')} is set (subscription sign-in only; unset ${keys.join(' ')} to dispatch ${agent} jobs)`;
   }
+  if (agent === 'grok') return grokModelProblem(grokModelFor(config));
+  return null;
+}
+
+const GROK_SIGN_IN_HEADERS = new Set([
+  'You are logged in with grok.com.',
+  'You are logged in with cursor.com.',
+]);
+const GROK_MODEL_ID = /^[\w./:-]+$/;
+const GROK_ENTRY = /^([*-]) ([\w./:-]+)( \(default\))?$/;
+
+/**
+ * Parses `grok models`. Returns { host, defaultModel, models } for a signed-in subscription
+ * listing, or null for anything else (signed out, header only, or unknown lines).
+ * Accepts the grok.com and cursor.com sign-ins, blank lines, an optional "Default model:" line, and
+ * the "* <model> (default)" marker anywhere in the list (a cursor.com sign-in lists non-Grok models too).
+ */
+export function parseGrokModels(out) {
+  const lines = String(out ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const header = /^You are logged in with (grok\.com|cursor\.com)\.$/.exec(lines[0] ?? '');
+  if (!header || !GROK_SIGN_IN_HEADERS.has(lines[0])) return null;
+  let defaultLine = null;
+  let marked = null;
+  let listed = false;
+  const models = [];
+  for (const line of lines.slice(1)) {
+    const named = /^Default model: ([\w./:-]+)$/.exec(line);
+    if (named && !listed && defaultLine === null) { defaultLine = named[1]; continue; }
+    if (line === 'Available models:' && !listed) { listed = true; continue; }
+    const entry = listed ? GROK_ENTRY.exec(line) : null;
+    if (!entry || (entry[1] === '-' && entry[3]) || (entry[1] === '*' && !entry[3]) || (entry[3] && marked !== null)) return null;
+    models.push(entry[2]);
+    if (entry[3]) marked = entry[2];
+  }
+  if (!models.length) return null;
+  return { host: header[1], defaultModel: marked ?? defaultLine, models };
+}
+
+/**
+ * Why this Grok model can't be used for hub jobs, or null. It must be a Grok model (never auto,
+ * auto-smart or another vendor's model), and when the CLI's model list is known, be in it.
+ */
+export function grokModelProblem(model, available = null) {
+  if (typeof model !== 'string' || !/^grok-/.test(model) || !GROK_MODEL_ID.test(model)) {
+    return `Grok model "${model}" must be a grok-* model (set agents.grok.model in ~/.agent-hub/config.json; hub never runs Grok on auto or another vendor's model)`;
+  }
+  if (Array.isArray(available) && !available.includes(model)) {
+    return `Grok model "${model}" is not in the \`grok models\` list (set agents.grok.model in ~/.agent-hub/config.json)`;
+  }
   return null;
 }
 
@@ -142,7 +192,11 @@ export function createSignInCheck(run, { env = process.env, clock = Date.now } =
 export async function runnerGuardBlock(agent, { env = process.env, config = null, run,
   check = () => checkCliSignIn(agent, run, { env }),
 } = {}) {
-  return runnerConfigBlock(agent, { env, config }) || signInBlock(await check(agent));
+  const configured = runnerConfigBlock(agent, { env, config });
+  if (configured) return configured;
+  const status = await check(agent);
+  return signInBlock(status)
+    || (agent === 'grok' && status.models ? grokModelProblem(grokModelFor(config), status.models) : null);
 }
 
 /** Returns CI or cloud environment indicators currently set, or [] on a local machine. */
@@ -242,17 +296,8 @@ const SIGN_IN_PROBES = {
   },
   grok: {
     command: ['grok', 'models'],
-    paidText: (out) => {
-      const [header, ...modelList] = out.split(/\r?\n/).map((line) => line.trim());
-      if (header !== 'You are logged in with grok.com.') return false;
-      if (modelList.length === 0) return true;
-
-      const [defaultModel, availableModels, ...entries] = modelList.filter(Boolean);
-      return /^Default model: [\w./:-]+$/.test(defaultModel ?? '')
-        && availableModels === 'Available models:'
-        && /^\* [\w./:-]+ \(default\)$/.test(entries[0] ?? '')
-        && entries.slice(1).every((entry) => /^- [\w./:-]+$/.test(entry));
-    },
+    paidText: (out) => parseGrokModels(out) !== null,
+    models: (out) => parseGrokModels(out)?.models,
     paidJson: (status) => modelSignIn(status)
       && hasPaidField('grok', status, ['subscription', 'subscriptionTier', 'subscription_tier', 'plan', 'tier']),
     planInStatus: /^(?:Signed|Logged) in (?:using|with|via) (.+)$/i,
@@ -320,7 +365,7 @@ async function runSignInProbe(agent, probe, run) {
       if (isPaidPlan(agent, plan) && models.every((model) => /^[\w./:-]+$/.test(model.trim()))) {
         return { kind: 'subscription' };
       }
-      if (probe.paidText?.(out)) return { kind: 'subscription' };
+      if (probe.paidText?.(out)) return { kind: 'subscription', ...(probe.models ? { models: probe.models(out) } : {}) };
     }
   }
   return { kind: 'unknown' };

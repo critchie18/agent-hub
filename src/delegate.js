@@ -3,9 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { which, launch, runCmd } from './doctor.js';
-import { hubDir, readConfig } from './config.js';
+import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
-import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -54,8 +54,15 @@ export const RUNNERS = {
   antigravity: { cmd: 'agy', args: ({ prompt, kind }) => ['-p', prompt, ...(kind === 'review' ? ['--mode', 'plan'] : [])] },
   grok: {
     cmd: 'grok',
-    args: ({ file, kind }) => ['--prompt-file', file, '--permission-mode', kind === 'review' ? 'plan' : 'auto',
-      ...(kind === 'review' ? ['--no-subagents'] : [])],
+    // Always an explicit Grok model (agents.grok.model, default grok-4.7): a cursor.com sign-in lists
+    // other vendors' models and defaults to auto-smart, which could route a Grok job to one of them.
+    args: ({ file, kind, config }) => {
+      const model = grokModelFor(config);
+      const problem = grokModelProblem(model);
+      if (problem) throw new Error(problem);
+      return ['--model', model, '--prompt-file', file, '--permission-mode', kind === 'review' ? 'plan' : 'auto',
+        ...(kind === 'review' ? ['--no-subagents'] : [])];
+    },
   },
   muse: {
     cmd: 'muse',
@@ -223,7 +230,7 @@ export function runnerEnv(agent, env = process.env) {
  * The full instructions go in a file; the command line only says where it is, so it stays short
  * (Windows' command-line limit) whatever the task's details are.
  */
-export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env }) {
+export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig() }) {
   const r = RUNNERS[agent];
   const runs = path.join(hubDir(), 'runs');
   fs.mkdirSync(runs, { recursive: true });
@@ -233,7 +240,7 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind })}\n`);
   const prompt = pointer(file, task);
   const exe = which(r.cmd) || r.cmd;
-  const args = r.args({ prompt, file, dir, kind });
+  const args = r.args({ prompt, file, dir, kind, config });
   const [f, a, extra] = launch(exe, args);
   const out = fs.openSync(log, 'a');
   // The exact command, with the prompt shown as its file.
