@@ -2151,3 +2151,36 @@ test('review failures across tasks trip the breaker until a person clears it', {
   assert.equal((await h.reviewBreakers()).size, 0);
   assert.equal((await dispatch(h, { ...opts, allowTask: blocked.id })).started.some(({ kind }) => kind === 'review'), true);
 });
+
+test('a review given a pull request copy must name the pinned commit, and a copy-less PR review can\'t pass (AH-0190)', { skip }, async () => {
+  const h = hub();
+  const sha = 'a'.repeat(30) + 'B1C2D3E4F5';
+  const open = async () => {
+    const t = await h.addTask({ title: 'Packet review', project: 'pkt', phase: 'dev' });
+    return h.setPhase({ taskId: t.id, phase: 'review', agent: 'claude' });
+  };
+  const t = await open();
+  const run = (await h.takeRun(t.id, { agent: 'codex', kind: 'review', computer: os.hostname() })).run;
+  await h.runStarted(t.id, { pid: 1, log: 'l', packet: { dir: '/p', prs: [{ url: 'u', sha }] } }, run);
+  await assert.rejects(h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'looks fine' }), /Name the commit you reviewed/);
+  await assert.rejects(h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: `checked ${sha.slice(0, 11)}` }), /Name the commit/, 'fewer than 12 characters');
+  const v = await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: `checked ${sha.slice(0, 12).toUpperCase()}` });
+  assert.equal(v.verdict, 'pass', 'a 12-character prefix in any case is enough');
+
+  const u = await open();
+  const run2 = (await h.takeRun(u.id, { agent: 'codex', kind: 'review', computer: os.hostname() })).run;
+  await h.runStarted(u.id, { pid: 1, log: 'l', packet: { disabled: true } }, run2);
+  await assert.rejects(h.review({ taskId: u.id, agent: 'codex', verdict: 'pass', note: 'ok' }), /can't pass/);
+  assert.equal((await h.review({ taskId: u.id, agent: 'codex', verdict: 'changes', note: 'could not read the PR' })).verdict, 'changes');
+});
+
+test('a review that could not start because its PR could not be read does not count against the reviewer (AH-0190)', { skip }, async () => {
+  const h = hub();
+  const t = await h.addTask({ title: 'Packet breaker', project: 'pkt2', phase: 'dev' });
+  await h.setPhase({ taskId: t.id, phase: 'review', agent: 'claude' });
+  const run = (await h.takeRun(t.id, { agent: 'grok', kind: 'review', computer: os.hostname() })).run;
+  await h.runFailed(t.id, run, "couldn't read PR x: gone", undefined, { breaker: 1, failedRuns: 9 }, { breaker: false });
+  assert.ok(!(await h.reviewBreakers()).has('grok'), 'no breaker for grok');
+  assert.equal((await h.agents()).find((x) => x.name === 'grok')?.reviewBreaker ?? null, null, 'nothing counted');
+  assert.match((await h.getTask(t.id)).runFailures.why, /^couldn't read PR/);
+});

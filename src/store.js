@@ -193,6 +193,12 @@ function requireApprovals(task, { allowDeployReview = false, recordingDeploy = f
 const GITHUB_ISSUE_STATE = Symbol('GitHub issue state');
 
 /** Fields that end a run lease and its failure count: any step that moves a task on clears them (AH-0013). */
+/** Whether a review note names every commit a PR copy pinned (12 or more hex characters, any case; AH-0190). */
+export function noteNamesCommits(note, shas) {
+  const found = String(note || '').toLowerCase().match(/[0-9a-f]{12,40}/g) || [];
+  return shas.every((sha) => found.some((h) => sha.toLowerCase().startsWith(h)));
+}
+
 const END_RUN = { run: null, runFailures: null };
 export function taskStopReason(task, limits) {
   const failed = task.runFailures;
@@ -283,14 +289,16 @@ export class Hub {
   }
 
   /** The job started: its process and log. */
-  async runStarted(taskId, { pid, log }, expected) {
+  /** Records a started job's process and log (and PR copy). False when the run lease is no longer this job's. */
+  async runStarted(taskId, { pid, log, packet = null }, expected) {
     const ref = this.col('tasks').doc(taskId);
-    await this.db.runTransaction(async (tx) => {
+    return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      if (!snap.exists) return;
+      if (!snap.exists) return false;
       const task = fromDoc(snap);
-      if (!task.run || (expected && !sameRun(task.run, expected))) return;
-      tx.update(ref, { 'run.pid': pid ?? null, 'run.log': log || null });
+      if (!task.run || (expected && !sameRun(task.run, expected))) return false;
+      tx.update(ref, { 'run.pid': pid ?? null, 'run.log': log || null, ...(packet && { 'run.packet': packet }) });
+      return true;
     });
   }
 
@@ -298,7 +306,7 @@ export class Hub {
    * A job ended without moving its task on (or couldn't start): one more failed run, the AI that
    * failed is remembered (so the retry goes to another), and a claim it left behind is released.
    */
-  async runFailed(taskId, run, why = '', stillFailed = () => true, limits = reviewLimits(readConfig())) {
+  async runFailed(taskId, run, why = '', stillFailed = () => true, limits = reviewLimits(readConfig()), { breaker = true } = {}) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
@@ -306,7 +314,9 @@ export class Hub {
       if (!snap.exists) return false;
       const task = fromDoc(snap);
       if (!sameRun(task.run, run) || !stillFailed(task.run)) return false;
-      if (task.run.kind === 'review') {
+      // A review that couldn't start because its pull request couldn't be read (AH-0190) is not the
+      // reviewer's failure, so it doesn't count toward that AI's review breaker.
+      if (task.run.kind === 'review' && breaker) {
         const agentRef = this.col('agents').doc(run.agent);
         const prior = (await tx.get(agentRef)).data()?.reviewBreaker;
         if (!prior?.open) {
@@ -582,6 +592,15 @@ export class Hub {
       const phase = phaseOf(task);
       if (CLOSED_PHASES.includes(phase)) throw new HubError(`Task ${task.id} is already ${phase}.`);
       const pending = task.review || null;
+      // A review job given a pull request copy must name the commit it reviewed, and can't pass a
+      // pull request it couldn't read (AH-0190, AH-0114).
+      const packet = task.run?.kind === 'review' && task.run.agent === agent ? task.run.packet : null;
+      if (packet?.disabled && verdict === 'pass') {
+        throw new HubError(`${task.id} links a pull request that this review couldn't read (reviewPacket.enabled is false), so it can't pass. Record changes or fail, and say why.`);
+      }
+      if (packet?.prs?.length && !noteNamesCommits(note, packet.prs.map((x) => x.sha))) {
+        throw new HubError(`Name the commit you reviewed in the note: ${packet.prs.map((x) => x.sha.slice(0, 12)).join(', ')} (at least 12 characters of each).`);
+      }
       const { work, author } = reviewWork(task);
       const reviewers = await this.reviewerMap(tx, task.project);
       const restriction = this.reviewRestriction(task, agent, reviewers, out, now);
