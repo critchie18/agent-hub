@@ -6,6 +6,7 @@ import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { READ_ONLY } from './mcp.js';
+import { skillFiles } from './agents.js';
 import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 
 /**
@@ -49,6 +50,34 @@ export function reviewToolsFor(config) {
   return [REVIEW_REQUIRED[0], ...extra, REVIEW_REQUIRED[1]];
 }
 
+/**
+ * Extra folders an Antigravity review job may read, besides the project folder and its instructions
+ * file: `agents.antigravity.reviewReadPaths` in config.json, else the Agent Hub skill folder that
+ * hub setup-agents installs for Antigravity. agy reads that skill at its first step, and headless
+ * mode denies any read without an allow rule, so without it every review ends with no output (AH-0183).
+ * The setting replaces the default list. Paths must be absolute (a leading ~ is your home folder),
+ * with no wildcards or brackets, and can't be the whole disk or your whole home folder.
+ */
+export function antigravityReviewReadPaths(config, { home = os.homedir(), env = process.env } = {}) {
+  const value = config?.agents?.antigravity?.reviewReadPaths;
+  if (value === undefined || value === null) {
+    return [path.dirname(skillFiles({ home, env }).find((s) => s.tool === 'Google Antigravity').file)];
+  }
+  const where = 'agents.antigravity.reviewReadPaths in ~/.agent-hub/config.json';
+  if (!Array.isArray(value) || value.some((p) => typeof p !== 'string' || !p.trim())) {
+    throw new Error(`${where} must be a list of folder or file paths, e.g. ["~/.gemini/skills/agent-hub"].`);
+  }
+  return [...new Set(value.map((raw) => {
+    const p = raw.trim();
+    const expanded = p === '~' ? home : /^~[\\/]/.test(p) ? path.join(home, p.slice(2)) : p;
+    if (!path.isAbsolute(expanded)) throw new Error(`${where}: "${raw}" must be an absolute path (or start with ~).`);
+    if (/[*?()[\]]/.test(p)) throw new Error(`${where}: "${raw}" can't contain wildcards or brackets.`);
+    const full = path.resolve(expanded);
+    if (full === path.parse(full).root || full === path.resolve(home)) throw new Error(`${where}: "${raw}" is too broad; name the folder the review needs.`);
+    return full;
+  }))];
+}
+
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
   // Hub jobs are coding and review work, so Claude runs them on Sonnet (the newest, by its alias) at
@@ -84,7 +113,8 @@ export const RUNNERS = {
     args: ({ prompt, kind, dir, file, config }) => ['-p', prompt, ...(kind === 'review' ? [
       '--mode', 'plan', '--settings', JSON.stringify({
         permissions: {
-          allow: [`read_file(${dir})`, `read_file(${file})`, ...reviewToolsFor(config).map((tool) => `mcp(agent-hub/${tool})`)],
+          allow: [`read_file(${dir})`, `read_file(${file})`, ...antigravityReviewReadPaths(config).map((p) => `read_file(${p})`),
+            ...reviewToolsFor(config).map((tool) => `mcp(agent-hub/${tool})`)],
           deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
         },
       }),
