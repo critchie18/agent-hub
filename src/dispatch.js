@@ -14,6 +14,7 @@ import { toDate } from './time.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { NO_JOBS, REAL_JOBS, jobSettings } from './jobs.js';
 
 /**
  * The automated dev loop (AH-0013): after a task changes, the hub starts the right AI on the next
@@ -51,7 +52,8 @@ export function skipReason(t, c) {
 export function nextJob(tasks, c) {
   if (c.running.length >= c.maxJobs) return null;
   const busy = new Set(c.running.map((r) => r.agent));
-  const writing = new Set(c.running.filter((r) => r.kind !== 'review').map((r) => c.folders[r.project] || r.project));
+  // A job hub can't place (an unregistered process) holds its AI, not a folder.
+  const writing = new Set(c.running.filter((r) => r.kind !== 'review' && r.project).map((r) => c.folders[r.project] || r.project));
   const order = c.order?.length ? c.order : DEFAULT_ORDER;
   const blocked = (a) => usageBlock(a, c.routing, c.usage);
   const guard = (a) => (c.guard ? c.guard(a) : null);
@@ -179,7 +181,7 @@ export function projectRepos(linked, folder, origin = (dir) => execFileSync('git
  */
 export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
   canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage,
-  runSignIn, github = null } = {}) {
+  runSignIn, github = null, jobs = null } = {}) {
   const started = [];
   const notes = [];
   const reaped = [];
@@ -229,10 +231,20 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
+    // AH-0219: an AI is busy while any process of its job lives, not only while its task holds a lease.
+    // Jobs started by a test's fake spawn function aren't real processes, so they aren't registered or scanned.
+    const jobSet = jobSettings(settings);
+    const jobSource = jobs || (spawnFn ? NO_JOBS : REAL_JOBS);
     for (let round = 0; round < maxJobs + 3 && started.length < maxJobs; round++) {
       const tasks = await hub.openTasks(); // every project: the limits are for this whole computer
-      const running = tasks.filter((t) => t.run && (t.run.computer || computer) === computer && live(t.run))
-        .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind }));
+      const leases = tasks.filter((t) => t.run && (t.run.computer || computer) === computer && live(t.run))
+        .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind, pid: t.run.pid ?? null }));
+      const scan = jobSource.scan(jobSet);
+      if (round === 0) for (const problem of scan.problems) notes.push(`Job count: ${problem}.`);
+      if (scan.allBusy) break;
+      const leasePids = new Set(leases.map((r) => r.pid).filter(Boolean));
+      const running = [...leases, ...scan.jobs.filter((j) => !leasePids.has(j.pid))
+        .map((j) => ({ agent: j.agent, project: j.project, kind: j.kind, pid: j.pid, lingering: true }))];
       const reviewers = {};
       const loops = new Set();
       const repos = {};
@@ -297,6 +309,13 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       }
       try {
         const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env, config: settings, packet: jobPacket });
+        if (jobSet.countProcesses) {
+          try {
+            jobSource.record({ agent, task: task.id, project: task.project, kind, pid: r.pid, startedAt: now, log: r.log });
+          } catch (e) {
+            notes.push(`Couldn't add ${agent}'s job on ${task.id} to the job register (${e.message}); ${jobSet.countUnregistered ? 'the process scan still counts it' : 'turn jobs.countUnregistered back on so it is counted'}.`);
+          }
+        }
         const recorded = await hub.runStarted(task.id, { pid: r.pid, log: r.log, packet: jobPacket }, leased.run);
         // Without its recorded PR copy, hub couldn't hold the verdict to the pinned commit, so the job stops.
         if (jobPacket?.prs && recorded === false) {

@@ -3579,3 +3579,182 @@ test('dispatch: a review whose PR could not be read waits reviewPacket.retryMinu
   assert.deepEqual(projectRepos(null, '/w', () => 'git@github.com:Me/Repo.git\n'), ['me/repo']);
   assert.deepEqual(projectRepos(null, '/w', () => { throw new Error('not a repo'); }), []);
 });
+
+// ---- AH-0219: one job per AI counts live processes ----
+import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, jobDoctorChecks, jobStatusLines } from '../src/jobs.js';
+
+const proc = (pid, argv, extra = {}) => ({ pid, ppid: 1, pgid: pid, sid: pid, start: `s${pid}`, argv, ...extra });
+
+test('jobs: each runner\'s own launch command matches its jobMatch; other commands do not', async () => {
+  const { RUNNERS } = await import('../src/delegate.js');
+  for (const [agent, r] of Object.entries(RUNNERS)) {
+    for (const kind of ['work', 'review']) {
+      const args = r.args({ prompt: 'do it', file: '/r/x.md', dir: '/w', kind, config: {}, packet: null });
+      assert.equal(matchJob(proc(10, [`/usr/bin/${r.cmd}`, ...args]), jobMatchers), agent, `${agent} ${kind}`);
+    }
+  }
+  assert.equal(matchJob(proc(1, ['node', '/x/@openai/codex/bin/codex.js', 'exec', '--json']), jobMatchers), 'codex');
+  assert.equal(matchJob(proc(1, ['/usr/bin/node', '--no-warnings', '/a/@anthropic-ai/claude-code/cli.js', '-p', 'x']), jobMatchers), 'claude');
+  assert.equal(matchJob(proc(1, ['/opt/codex/codex-linux-sandbox', '--', 'npx', 'firebase']), jobMatchers), 'codex');
+  assert.equal(matchJob(proc(1, ['C:\\Tools\\codex.exe', 'exec']), jobMatchers), 'codex');
+  for (const argv of [
+    ['codex', 'app-server'], // the usage reader daemon
+    ['claude'], ['claude', '--preload', '/s.sock'], // interactive
+    ['agy'], ['grok'], ['muse'], ['muse', 'login'],
+    ['codex', '--ask-for-approval', 'exec'], ['bash', '-c', 'codex exec x'], ['vim', 'notes about claude -p'], ['git', 'commit', '-m', 'codex exec'],
+  ]) assert.equal(matchJob(proc(1, argv), jobMatchers), null, argv.join(' '));
+  assert.deepEqual(programName(['node', '/a/b/main.js', 'x']).name, 'b');
+  assert.deepEqual(splitCommandLine('"C:\\Program Files\\codex.exe" exec --json'), ['C:\\Program Files\\codex.exe', 'exec', '--json']);
+});
+
+test('jobs: settings', () => {
+  assert.deepEqual(jobSettings(null), { countProcesses: true, countUnregistered: true });
+  assert.deepEqual(jobSettings({ jobs: { countUnregistered: false } }), { countProcesses: true, countUnregistered: false });
+  assert.throws(() => jobSettings({ jobs: { countProcesses: 'no' } }), /jobs\.countProcesses .* true or false/);
+  assert.throws(() => jobSettings({ jobs: [] }), /"jobs" setting/);
+});
+
+test('jobs: the register, the process scan, and failing closed', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (agent, pid, extra = {}) => fs.writeFileSync(path.join(dir, `${agent}-${pid}.json`), JSON.stringify({ agent, task: 'AH-1', project: 'p', kind: 'work', pid, startedAt: '2026-12-06T21:55:00Z', procStart: `s${pid}`, ...extra }));
+  const scan = (procs, opts = {}) => liveJobs({ dir, list: () => procs, state: () => { throw new Error('the list decides'); }, startOf: (pid) => procs.find((p) => p.pid === pid)?.start ?? null, ...opts });
+
+  // recordJob: 0600, exclusive, with the start time.
+  const entry = recordJob({ agent: 'codex', task: 'AH-0183', project: 'p', kind: 'work', pid: 740995, startedAt: new Date('2026-12-06T21:55:04Z') }, { dir, startOf: () => 's740995' });
+  assert.equal(entry.procStart, 's740995');
+  assert.equal(fs.statSync(path.join(dir, 'codex-740995.json')).mode & 0o777, process.platform === 'win32' ? fs.statSync(path.join(dir, 'codex-740995.json')).mode & 0o777 : 0o600);
+  assert.throws(() => recordJob({ agent: 'codex', pid: 740995, startedAt: new Date() }, { dir, startOf: () => 'x' }), /EEXIST/);
+
+  // Released but still running (AH-0183): the entry's process lives, so codex is busy.
+  let r = scan([proc(740995, ['codex', 'exec', '--sandbox', 'workspace-write'])]);
+  assert.deepEqual(r.jobs.map((j) => [j.agent, j.pid, j.registered, j.why]), [['codex', 740995, true, null]]);
+
+  // Its leader ended but a child is left in its process group: still busy.
+  r = scan([proc(740996, ['npx', 'firebase'], { pgid: 740995, sid: 740995 })]);
+  assert.deepEqual(r.jobs.map((j) => j.pid), [740995]);
+
+  // Pid reused by another program: dead, entry deleted.
+  r = scan([proc(740995, ['bash'], { start: 'other' })]);
+  assert.deepEqual(r.jobs, []);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-740995.json')), false);
+
+  // Everything ended: dead, entry deleted.
+  write('codex', 5);
+  assert.deepEqual(scan([]).jobs, []);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-5.json')), false);
+
+  // The escaped sandbox (4:40 PM CT): no entry, own session, ppid 1 -> busy, unregistered.
+  r = scan([proc(260390, ['/usr/lib/codex/codex-linux-sandbox', '--', 'java', '-jar', 'emulator.jar'])]);
+  assert.deepEqual(r.jobs.map((j) => [j.agent, j.pid, j.registered]), [['codex', 260390, false]]);
+  assert.match(r.jobs[0].why, /unregistered codex process 260390/);
+
+  // A job running before the update (no entry).
+  assert.equal(scan([proc(7, ['codex', 'exec', 'x'])]).jobs[0].agent, 'codex');
+  // codex app-server alone: free.
+  assert.deepEqual(scan([proc(104990, ['codex', 'app-server'])]).jobs, []);
+
+  // One job counted once: entry + its matching children (session leader, ancestor).
+  write('codex', 20);
+  r = scan([proc(20, ['codex', 'exec']), proc(21, ['codex-linux-sandbox'], { ppid: 20, pgid: 21, sid: 21 }), proc(22, ['codex', 'exec'], { ppid: 21, pgid: 20, sid: 20 })]);
+  assert.deepEqual(r.jobs.map((j) => j.pid), [20]);
+  fs.rmSync(path.join(dir, 'codex-20.json'));
+
+  // Fail closed.
+  write('codex', 30, { procStart: null });
+  r = scan([proc(30, ['codex', 'exec'])]);
+  assert.match(r.jobs[0].why, /start time of process 30 can't be read/);
+  assert.match(r.problems.join('\n'), /codex counts as busy/);
+  fs.rmSync(path.join(dir, 'codex-30.json'));
+  fs.writeFileSync(path.join(dir, 'grok-40.json'), '{not json');
+  r = scan([]);
+  assert.deepEqual(r.jobs.map((j) => j.agent), ['grok']);
+  assert.match(r.problems[0], /grok counts as busy: the job register file grok-40\.json can't be read/);
+  fs.rmSync(path.join(dir, 'grok-40.json'));
+  fs.writeFileSync(path.join(dir, 'odd.json'), 'x');
+  assert.match(scan([]).allBusy, /odd\.json can't be read/);
+  fs.rmSync(path.join(dir, 'odd.json'));
+  r = liveJobs({ dir, list: () => { throw new Error('EACCES'); } });
+  assert.match(r.allBusy, /couldn't list this computer's processes \(EACCES\), so every AI counts as busy/);
+  // Without the scan, the process checks decide; EPERM counts as alive, other errors as unknown (busy).
+  write('muse', 50);
+  const err = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  const { processState } = await import('../src/jobs.js');
+  assert.equal(processState(50, { kill: err('EPERM') }), 'alive');
+  assert.equal(processState(50, { kill: err('ESRCH') }), 'dead');
+  assert.equal(processState(50, { kill: err('EINVAL') }), 'unknown');
+  r = liveJobs({ dir, settings: { countProcesses: true, countUnregistered: false }, state: (pid) => processState(pid, { kill: pid > 0 ? err('EPERM') : err('ESRCH') }), startOf: () => 's50' });
+  assert.deepEqual(r.jobs.map((j) => j.agent), ['muse']);
+  r = liveJobs({ dir, settings: { countProcesses: true, countUnregistered: false }, state: () => 'unknown', startOf: () => 's50' });
+  assert.match(r.jobs[0].why, /can't tell whether process 50 is running/);
+  fs.rmSync(path.join(dir, 'muse-50.json'));
+
+  // Settings off.
+  write('codex', 60);
+  assert.deepEqual(liveJobs({ dir, settings: { countProcesses: false, countUnregistered: false } }).jobs, []);
+  fs.rmSync(path.join(dir, 'codex-60.json'));
+});
+
+test('jobs: dispatch gives a busy AI nothing while its released job still runs, and counts lingering jobs toward maxJobs', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const NOW = new Date('2026-12-06T22:00:00Z');
+  const tasks = [
+    { id: 'AH-0183', project: 'p', title: 'Done, moved on', status: 'done', phase: 'done', run: null },
+    { id: 'AH-0193', project: 'p', title: 'Next', status: 'todo', phase: 'dev', assignee: 'codex' },
+  ];
+  const started = [];
+  const hub = {
+    now: () => NOW, openTasks: async () => tasks, outAgents: async () => new Set(), agentOrder: async () => ['codex', 'antigravity'],
+    liveRun: () => false, getProject: async () => ({ loop: true }), takeDispatchLock: async () => () => {},
+    takeRun: async (id, { agent }) => ({ ...tasks.find((x) => x.id === id), run: { agent } }), runStarted: async () => true, runFailed: async () => true,
+    reviewBreakers: async () => new Set(),
+  };
+  const lingering = { agent: 'codex', task: 'AH-0183', project: 'p', kind: 'work', pid: 740995, registered: true, why: null };
+  const recorded = [];
+  const jobs = (list, allBusy = null) => ({ scan: () => ({ jobs: list, problems: allBusy ? [allBusy] : [], allBusy }), record: (e) => recorded.push(e) });
+  const options = { env: {}, config: { maxJobs: 2, projectFolders: { p: os.tmpdir() } }, canRun: (a) => a === 'codex', runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
+    spawnFn: (...a) => { started.push(a); return { pid: 9 }; } };
+  let r = await dispatch(hub, { ...options, jobs: jobs([lingering]) });
+  assert.deepEqual(r.started, [], 'codex is still running AH-0183, so it gets nothing');
+  assert.equal(started.length, 0);
+
+  r = await dispatch(hub, { ...options, canRun: () => true, jobs: jobs([lingering, { ...lingering, agent: 'antigravity', pid: 7 }]) });
+  assert.deepEqual(r.started, [], 'two lingering jobs fill maxJobs 2');
+
+  r = await dispatch(hub, { ...options, jobs: jobs([], "couldn't list this computer's processes (x), so every AI counts as busy") });
+  assert.deepEqual(r.started, []);
+  assert.match(r.notes.join('\n'), /Job count: couldn't list/);
+
+  r = await dispatch(hub, { ...options, jobs: jobs([]) });
+  assert.deepEqual(r.started.map((j) => [j.task, j.agent]), [['AH-0193', 'codex']], 'once it ends, codex gets the next job');
+  assert.deepEqual(recorded.map((e) => [e.agent, e.task, e.pid]), [['codex', 'AH-0193', 9]], 'the new job is registered');
+});
+
+test('jobs: status lines and doctor checks', () => {
+  const now = new Date('2026-12-06T22:10:00Z');
+  const scan = { jobs: [
+    { agent: 'codex', task: 'AH-0183', pid: 740995, startedAt: '2026-12-06T21:55:00Z', registered: true, why: null },
+    { agent: 'codex', task: null, pid: 260390, startedAt: null, registered: false, why: 'unregistered codex process 260390: codex-linux-sandbox --' },
+  ], problems: [], allBusy: null };
+  const tasks = [{ id: 'AH-0183', phase: 'review', run: null }, { id: 'AH-0300', run: { agent: 'grok', computer: 'box' } }];
+  const text = jobStatusLines(scan, tasks, { computer: 'pvm-ai', now }).join('\n');
+  assert.match(text, /codex: AH-0183, process 740995, running 15 min \(lingering: its task moved on to review\)/);
+  assert.match(text, /codex: no task, process 260390, .*unregistered/);
+  assert.match(text, /grok is also running on box \(AH-0300\)\. Each computer counts only its own jobs until AH-0177, so run the loop on one computer\./);
+  const checks = jobDoctorChecks(scan, { countProcesses: true, countUnregistered: false });
+  assert.ok(checks.some((c) => c.label === 'jobs.countUnregistered' && c.status === 'fix'));
+  assert.ok(checks.some((c) => c.label === 'codex' && /2 live jobs at once/.test(c.detail)));
+  assert.ok(checks.some((c) => c.label === 'codex process 260390' && /kill 260390/.test(c.fix)));
+  assert.deepEqual(jobDoctorChecks({ jobs: [], problems: [], allBusy: null }, { countProcesses: true, countUnregistered: true }).map((c) => c.status), ['ok']);
+});
+
+test('jobs: listProcesses reads ps on macOS and CIM on Windows', () => {
+  const mac = listProcesses({ platform: 'darwin', uid: 501, run: () => [
+    '  700   1  700  501 S    Sun Dec  6 15:55:04 2026     /usr/local/bin/codex exec --sandbox read-only',
+    '  701   1  701    0 S    Sun Dec  6 15:55:04 2026     /usr/local/bin/codex exec',
+    '  702 700  700  501 Z    Sun Dec  6 15:55:05 2026     (sh)',
+  ].join('\n') });
+  assert.deepEqual(mac.map((p) => [p.pid, p.start, p.argv.slice(0, 2)]), [[700, 'Sun Dec 6 15:55:04 2026', ['/usr/local/bin/codex', 'exec']]]);
+  const win = listProcesses({ platform: 'win32', run: () => JSON.stringify([{ ProcessId: 8, ParentProcessId: 4, Start: '2026-12-06T21:55:04Z', CommandLine: '"C:\\npm\\node.exe" "C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js" exec' }, { ProcessId: 9, CommandLine: null }]) });
+  assert.deepEqual(win.map((p) => [p.pid, matchJob(p, jobMatchers)]), [[8, 'codex']]);
+});
