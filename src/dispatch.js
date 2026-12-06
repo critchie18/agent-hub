@@ -6,6 +6,12 @@ import { readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { isLive, pidAlive } from './runs.js';
+import { GitHub, parseRepo } from './github.js';
+import { execFileSync } from 'node:child_process';
+import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
+import { hubDir } from './config.js';
+import { toDate } from './time.js';
+import path from 'node:path';
 import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 
 /**
@@ -31,6 +37,8 @@ export function skipReason(t, c) {
   if (t.waitingOn?.length) return `waiting for the user to answer ${t.waitingOn.join(', ')}`;
   const stopped = taskStopReason(t, c.limits || reviewLimits());
   if (stopped) return stopped;
+  const packetWait = c.packetWait?.(t);
+  if (packetWait) return packetWait;
   if (t.status === 'claimed' && !c.stale(t) && !c.out.has(t.claimedBy)) return `claimed by ${t.claimedBy}`;
   return null;
 }
@@ -153,13 +161,24 @@ async function selectJob(tasks, context, { guard, checked, env, config, check })
   }
 }
 
+/** The project's own GitHub repository: its hub link, else its folder's origin remote (read-only git). */
+export function projectRepos(linked, folder, origin = (dir) => execFileSync('git', ['-C', dir, 'remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })) {
+  if (linked) return [linked];
+  try {
+    const repo = folder && parseRepo(origin(folder).trim());
+    return repo ? [repo.toLowerCase()] : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Starts the next jobs (up to the limit) and returns { started, notes }. Never throws: problems
  * become notes for the command that called it. Does nothing on the online hub.
  */
 export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
   canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage,
-  runSignIn } = {}) {
+  runSignIn, github = null } = {}) {
   const started = [];
   const notes = [];
   const reaped = [];
@@ -215,17 +234,28 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
         .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind }));
       const reviewers = {};
       const loops = new Set();
+      const repos = {};
       for (const p of new Set(tasks.map((t) => t.project))) {
         const pr = await hub.getProject(p);
         reviewers[p] = pr?.reviewers || {};
         if (pr?.loop) loops.add(p);
+        if (pr?.github?.repo) repos[p] = String(pr.github.repo).toLowerCase();
       }
+      // A review whose pull request couldn't be copied waits before it's tried again (AH-0190).
+      const packet = reviewPacketSettings(settings);
+      const packetWait = (t) => {
+        const f = t.runFailures;
+        if (!f?.why?.startsWith(PACKET_FAILURE)) return null;
+        const at = toDate(f.at);
+        const left = at ? packet.retryMinutes * 60_000 - (now.getTime() - at.getTime()) : 0;
+        return left > 0 ? `its pull request couldn't be read; trying again in ${Math.ceil(left / 60_000)} min (${f.why})` : null;
+      };
       // A task started in this call is never started again in it, even if its job ended at once
       // (that's a failed run for the next dispatch to count, not a reason to try again now).
       const done = new Set([...started.map((j) => j.task), ...tried]);
       const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
       const reviewBreakers = await hub.reviewBreakers?.();
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, limits, reviewBreakers };
+      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, limits, reviewBreakers, packetWait };
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
@@ -243,9 +273,30 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       tried.add(task.id);
       const leased = await hub.takeRun(task.id, { agent, kind, computer, githubMode, limits, expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
       if (!leased) continue; // someone else got there first; look again
+      // A review of a task with a GitHub pull request gets a read-only copy of it first (AH-0190).
+      // If the copy can't be made, the review doesn't start: no AI usage is spent on a review that
+      // can't verify anything, and it isn't counted against the reviewer.
+      let jobPacket = null;
+      if (kind === 'review' && prLinks(leased).length) {
+        if (!packet.enabled) {
+          jobPacket = { disabled: true };
+        } else {
+          try {
+            const built = await buildReviewPacket({
+              task: leased, agent, stamp: now.toISOString().replace(/[:.]/g, '-'), runsDir: path.join(hubDir(), 'runs'),
+              gh: github || (github = new GitHub()), settings: packet, allowedRepos: projectRepos(repos[task.project], folders[task.project]),
+            });
+            jobPacket = { dir: built.dir, prs: built.prs };
+          } catch (e) {
+            await hub.runFailed(task.id, leased.run, e.message, undefined, limits, { breaker: false });
+            notes.push(`Didn't start ${agent}'s review of ${task.id}: ${e.message}`);
+            continue;
+          }
+        }
+      }
       try {
-        const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env, config: settings });
-        await hub.runStarted(task.id, { pid: r.pid, log: r.log }, leased.run);
+        const r = startJob({ agent, task: leased, dir: folders[task.project], kind, spawnFn, now, env, config: settings, packet: jobPacket });
+        await hub.runStarted(task.id, { pid: r.pid, log: r.log, packet: jobPacket }, leased.run);
         started.push({ task: task.id, agent, kind, reason, log: r.log });
       } catch (e) {
         await hub.runFailed(task.id, leased.run, `couldn't start: ${e.message}`, undefined, limits);

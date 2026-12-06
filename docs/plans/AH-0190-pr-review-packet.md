@@ -70,7 +70,7 @@ Before a review job starts, hub copies the PR into a **review packet**: a folder
    - `runFailed` records `couldn't read PR <url>: <reason>`.
    - A retry cooldown (`reviewPacket.retryMinutes`) stops the loop from dispatching the same failing review every tick.
 10. **When `enabled` is false (review change 8).** Reviews run as today, but the prompt says the PR can't be verified, so the review can't pass.
-11. **Retention (review change 5).** Packets hold private code. They are kept with the run logs and removed with them. The README says so.
+11. **Retention (review change 5).** Packets hold private code. They are kept with the run logs; pruning both is AH-0210. The README says so.
 
 ## Settings (config.json, documented in README and `hub help`, decision n-5gd6r)
 
