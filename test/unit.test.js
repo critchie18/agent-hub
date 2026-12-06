@@ -3239,6 +3239,10 @@ test('agents.antigravity.buildPermissions: Antigravity work and rework jobs get 
     assert.ok(permissions.deny.includes('command(npm publish)'), kind);
   }
   assert.throws(() => RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config: { agents: { antigravity: { buildPermissions: 'x' } } } }), /must be an object/);
+  const { phasePrompt } = await import('../src/delegate.js');
+  const task = { id: 'AH-1', title: 'T', phase: 'dev' };
+  assert.match(phasePrompt({ agent: 'antigravity', task, dir: '/w' }), /git commit -F <file>[\s\S]*--body-file <file>/, 'Antigravity is told how to commit under the profile');
+  assert.doesNotMatch(phasePrompt({ agent: 'codex', task, dir: '/w' }), /--body-file/, 'only Antigravity');
 });
 
 test('Antigravity build profile: sample commands are allowed or refused as intended (AH-0184)', async () => {
@@ -3250,7 +3254,7 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
   const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
   const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
   for (const cmd of ['git status', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
-    'git push -u origin AH-0184-build', 'git push origin AH-0184', 'npm test', 'npm ci', 'env -u HUB_AGENT npm test',
+    'git push -u origin AH-0184-build', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci', 'env -u HUB_AGENT npm test',
     'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
     assert.ok(ok(cmd), `allowed: ${cmd}`);
   }
@@ -3259,14 +3263,18 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
     'git push origin main', 'git push -u origin AH-1:main', 'git push origin AH-1 --force', 'git push -f origin AH-1', 'git push origin +AH-1',
     'git push origin --delete AH-1', 'git push origin HEAD', 'git push upstream AH-1', 'git reset --hard HEAD~1', 'git clean -fdx', 'git rebase main',
     'git merge main', 'git remote set-url origin x', 'git -c core.sshCommand=x push origin AH-1', 'gh pr merge 1', 'gh api repos/x',
-    'gh issue comment 1 -b x', 'hub loop on', 'hub agents unattended antigravity on', 'hub task approve AH-1 deploy', 'hub task review AH-1 pass', 'hub update', 'hub --agent x loop on', 'gh auth token', 'rm -rf src', 'curl https://x', 'node -e 1', 'sed -i s/a/b/ f', 'sudo ls', 'ssh host']) {
+    'gh issue comment 1 -b x', 'hub loop on', 'hub agents unattended antigravity on', 'hub task approve AH-1 deploy', 'hub task review AH-1 pass', 'hub update', 'hub --agent x loop on', 'gh auth token', 'rm -rf src', 'curl https://x', 'node -e 1', 'sed -i s/a/b/ f', 'sudo ls', 'ssh host',
+    // AH-0184 live run on pvm-ai: chaining after an allowed command, and commands that read secrets.
+    'ls del4.txt | xargs rm -f', 'git status && python3 -c 1', 'git status; find . -delete', 'cat a.txt > src/x.js', 'git log $(rm x)',
+    'cat `id`', 'git status\nrm x', 'python3 -c 1', 'cat ~/.config/gh/hosts.yml', 'cp ~/.c* .', 'grep -r token /home/srvadmin/.config',
+    'cat ../../.ssh/id_ed25519', 'cat /root/.netrc', 'ls ~/.agent-hub', 'cat .git-credentials', 'head /Users/x/.codex/auth.json']) {
     assert.ok(!ok(cmd), `refused: ${cmd}`);
   }
   assert.ok(p.allow.includes('write_file(/tmp)') && p.allow.includes(`read_file(${path.join(hub, 'runs')})`));
   for (const x of [path.join(home, '.ssh'), path.join(home, '.config'), path.join(hub, 'service-account.json')]) {
     assert.ok(p.deny.includes(`read_file(${x})`) && p.deny.includes(`write_file(${x})`), `no access to ${x}`);
   }
-  assert.ok(![...p.allow, ...p.deny].some((r) => /\(~/.test(r)), '~ is expanded to the home folder');
+  assert.ok(![...p.allow, ...p.deny].some((r) => /^(read_file|write_file)\(~/.test(r)), '~ is expanded to the home folder');
   assert.ok(antigravityBuildPermissions({ agents: { antigravity: { buildPermissions: { deny: ['read_file(~/secrets)'] } } } },
     { dir: '/w', file: '/f.md', home, env: {}, hub, tmp: '/tmp' }).deny.includes(`read_file(${path.join(home, 'secrets')})`), '~ in config rules too');
 });

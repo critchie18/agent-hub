@@ -89,12 +89,27 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
  * patterns ending in `( .*)?` (AH-0185). `agents.antigravity.buildPermissions` in config.json can
  * add allow and deny rules; it can't remove a hub deny rule, and deny beats allow in agy.
  */
+/**
+ * Arguments an allowed command may have: anything but shell control characters, so an allowed
+ * command can't chain, pipe or redirect into one that isn't (AH-0184 live run: `ls x | xargs rm`
+ * and `git status && python3 -c ...` ran under a `( .*)?` allow). Text with these characters goes
+ * in a file: `git commit -F`, `gh pr create --body-file`.
+ */
+const AGY_ARGS = '( [^;&|<>`$()\\n\\r\\\\]*)?';
+
+/**
+ * Antigravity's file rules don't cover commands (AH-0184 live run: `cat`, `grep` and `cp` read a
+ * file under a read_file deny), so any command that names the home folder, a parent folder or a
+ * secret folder is refused. These are string matches, not a sandbox.
+ */
+const AGY_SECRET_PATHS = String.raw`~|\$HOME|/home/|/root|/Users/|\.\./|\.ssh|\.config|\.gemini|\.claude|\.codex|\.grok|\.agent-hub|\.git-credentials|\.netrc|\.gnupg|\.docker|service-account`;
+
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
-    'command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get)|hub (claim|start|handoff|done|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|env -u HUB_AGENT npm (test|ci))( .*)?)',
+    `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get)|hub (claim|start|handoff|done|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|env -u HUB_AGENT npm (test|ci))${AGY_ARGS})`,
     'command(regex:git push (-u )?origin AH-[A-Za-z0-9._/-]+)',
-    'command(regex:gh pr (create|view|list|checks|diff|status)( .*)?)',
-    'command(regex:gh issue (view|list)( .*)?)',
+    `command(regex:gh pr (create|view|list|checks|diff|status)${AGY_ARGS})`,
+    `command(regex:gh issue (view|list)${AGY_ARGS})`,
   ]),
   deny: Object.freeze([
     ...['-A', '--all', '-u', '--update', '\\.', ':/', '\\*'].flatMap((x) => [`command(regex:git add ${x}.*)`, `command(regex:git add .* ${x}.*)`]),
@@ -110,6 +125,7 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
     ...['loop', 'agents', 'ask', 'daemon', 'update', 'init', 'online', 'setup-agents', 'setup-project', 'github', 'hook', 'mcp',
       'pause', 'run', 'tick', 'review-reset', 'task approve', 'task review', 'task reviewers'].map((x) => `command(regex:hub ${x}.*)`),
     ...['curl', 'wget', 'rm', 'sudo', 'ssh', 'scp', 'chmod', 'chown', 'dd', 'kill', 'pkill', 'node', 'sed', 'git -c'].map((x) => `command(regex:${x} .*)`),
+    `command(regex:.*(${AGY_SECRET_PATHS}).*)`,
     ...['~/.ssh', '~/.config'].flatMap((x) => [`read_file(${x})`, `write_file(${x})`]),
   ]),
 });
@@ -266,7 +282,9 @@ function jobRules(agent, task) {
     `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
     PROCESS_RULE,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
-  ];
+    // Matches the build profile's command rules (antigravityBuildPermissions, AH-0184).
+    agent === 'antigravity' ? `Your shell commands are refused if they contain ; & | < > \` $ ( ) or a line break, or name ~, ../ or a home or settings folder. Put a commit message or PR body in a file in ${os.tmpdir()} and use git commit -F <file> or gh pr create --body-file <file>. Use the Agent Hub MCP tools for notes and handoffs with longer text.` : null,
+  ].filter(Boolean);
 }
 
 function taskData(task, { review = false } = {}) {
