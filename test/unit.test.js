@@ -1161,7 +1161,7 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
 
 test('review runners pass only the intended permissions to each fake CLI', async (t) => {
   const { RUNNERS, startJob } = await import('../src/delegate.js');
-  const tools = ['hub_claim', 'hub_task_show', 'hub_task_review'];
+  const tools = ['hub_claim', 'hub_task_show', 'hub_search', 'hub_task_review'];
   const home = tmp('hub-review-runners-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   for (const [agent, runner] of Object.entries(RUNNERS)) {
@@ -1193,7 +1193,8 @@ test('review runners pass only the intended permissions to each fake CLI', async
       } else if (agent === 'antigravity') {
         assert.deepEqual(args.slice(0, 5), ['-p', 'P', '--mode', 'plan', '--settings']);
         assert.deepEqual(JSON.parse(args[5]).permissions, {
-          allow: [`read_file(${home})`, `read_file(${job.file})`, ...tools.map((tool) => `mcp(agent-hub/${tool})`)],
+          allow: [`read_file(${home})`, `read_file(${job.file})`, `read_file(${path.join(os.homedir(), '.gemini', 'skills', 'agent-hub')})`,
+            ...tools.map((tool) => `mcp(agent-hub/${tool})`)],
           deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
         });
       } else if (agent === 'grok') {
@@ -3137,6 +3138,71 @@ test('Grok cursor.com sign-in passes the guard and doctor, and the model must be
   assert.match(await runnerGuardBlock('grok', { env, config: missing, run }), /not in the `grok models` list/);
   assert.equal(grokModelProblem('grok-4.7', ['grok-4.7']), null);
   assert.equal(await runnerGuardBlock('grok', { env, config: { agents: { grok: { model: 'grok-4.6' } } }, run }), null);
+});
+
+test('review prompts name only the hub tools every review runner allows (AH-0183)', async () => {
+  const { RUNNERS, DEFAULT_REVIEW_TOOLS: REVIEW_TOOLS, reviewPrompt } = await import('../src/delegate.js');
+  const { skillText } = await import('../src/agents.js');
+  const task = { id: 'APP-0001', title: 'Review', phase: 'review', review: { phase: 'dev', author: 'codex' } };
+  for (const agent of Object.keys(RUNNERS)) {
+    const text = reviewPrompt({ agent, task, dir: '/w' });
+    const named = new Set(text.match(/\bhub_[a-z_]+\b/g));
+    for (const tool of named) assert.ok(REVIEW_TOOLS.includes(tool), `${agent}: the review prompt names ${tool}, which reviews cannot call`);
+    assert.doesNotMatch(text, /hub note\b|hub handoff\b/, `${agent}: no hub commands a review cannot run`);
+    assert.match(text, new RegExp(`use only these Agent Hub tools: ${REVIEW_TOOLS.join(', ')}`));
+  }
+  // The routine every AI reads says to search first, so a review must be allowed to.
+  assert.match(skillText(), /Search before researching or deciding: `hub_search`/);
+  assert.ok(REVIEW_TOOLS.includes('hub_search'));
+  // Each runner that limits hub tools allows every review tool.
+  const args = (agent) => RUNNERS[agent].args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'review', config: {} }).join(' ');
+  for (const tool of REVIEW_TOOLS) {
+    assert.ok(args('claude').includes(`mcp__agent-hub__${tool}`), `claude: ${tool}`);
+    assert.ok(args('codex').includes(`"${tool}"`), `codex: ${tool}`);
+    assert.ok(args('antigravity').includes(`mcp(agent-hub/${tool})`), `antigravity: ${tool}`);
+    assert.ok(args('grok').includes(`MCPTool(agent-hub__${tool})`), `grok: ${tool}`);
+  }
+});
+
+test('reviewTools setting: read-only hub tools only, claim and review always included, used by prompt and runners', async () => {
+  const { RUNNERS, DEFAULT_REVIEW_TOOLS, reviewToolsFor, reviewPrompt } = await import('../src/delegate.js');
+  assert.deepEqual(reviewToolsFor(undefined), DEFAULT_REVIEW_TOOLS);
+  assert.deepEqual(reviewToolsFor({}), DEFAULT_REVIEW_TOOLS);
+  assert.deepEqual(reviewToolsFor({ reviewTools: [] }), ['hub_claim', 'hub_task_review'], 'claim and review are always included');
+  assert.deepEqual(reviewToolsFor({ reviewTools: ['hub_task_show', 'hub_kb', 'hub_kb', ' hub_memory ', 'hub_claim'] }),
+    ['hub_claim', 'hub_task_show', 'hub_kb', 'hub_memory', 'hub_task_review']);
+  assert.throws(() => reviewToolsFor({ reviewTools: ['hub_task_show', 'hub_note'] }), /only add read-only hub tools[\s\S]*Not allowed: hub_note/);
+  assert.throws(() => reviewToolsFor({ reviewTools: ['hub_done'] }), /Not allowed: hub_done/);
+  assert.throws(() => reviewToolsFor({ reviewTools: 'hub_search' }), /must be a list/);
+  const config = { reviewTools: ['hub_task_show', 'hub_kb'] };
+  const task = { id: 'APP-0001', title: 'Review', phase: 'review' };
+  assert.match(reviewPrompt({ agent: 'grok', task, dir: '/w', config }), /use only these Agent Hub tools: hub_claim, hub_task_show, hub_kb, hub_task_review\./);
+  const args = RUNNERS.grok.args({ file: '/f.md', dir: '/w', kind: 'review', config });
+  assert.ok(args.includes('MCPTool(agent-hub__hub_kb)'));
+  assert.ok(!args.includes('MCPTool(agent-hub__hub_search)'), 'not in this config');
+  assert.ok(RUNNERS.codex.args({ prompt: 'P', dir: '/w', kind: 'review', config }).includes(
+    'mcp_servers.agent-hub.enabled_tools=["hub_claim","hub_task_show","hub_kb","hub_task_review"]'));
+});
+
+test('agents.antigravity.reviewReadPaths: Antigravity reviews may read the hub skill folder by default, and the setting is validated (AH-0183)', async () => {
+  const { RUNNERS, antigravityReviewReadPaths } = await import('../src/delegate.js');
+  const { skillFiles } = await import('../src/agents.js');
+  const home = path.join(path.parse(process.cwd()).root, 'h', 'u');
+  const skillDir = path.dirname(skillFiles({ home, env: {} }).find((s) => s.tool === 'Google Antigravity').file);
+  assert.deepEqual(antigravityReviewReadPaths(undefined, { home, env: {} }), [skillDir], 'default: the skill folder hub setup-agents installs');
+  const set = (reviewReadPaths) => antigravityReviewReadPaths({ agents: { antigravity: { reviewReadPaths } } }, { home, env: {} });
+  assert.deepEqual(set(['~/.gemini/skills/agent-hub', path.join(home, 'notes')]), [skillDir, path.join(home, 'notes')]);
+  assert.deepEqual(set([]), [], 'the setting replaces the default');
+  assert.throws(() => set(['relative/dir']), /must be an absolute path/);
+  assert.throws(() => set([path.join(home, '*')]), /wildcards or brackets/);
+  assert.throws(() => set(['~']), /too broad/);
+  assert.throws(() => set([path.parse(home).root]), /too broad/);
+  assert.throws(() => set('~/x'), /must be a list/);
+  const config = { agents: { antigravity: { reviewReadPaths: [path.join(home, 'extra')] } } };
+  const args = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'review', config });
+  const { allow } = JSON.parse(args[args.indexOf('--settings') + 1]).permissions;
+  assert.ok(allow.includes(`read_file(${path.join(home, 'extra')})`));
+  assert.deepEqual(RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config }), ['-p', 'P'], 'work jobs unchanged here (AH-0184)');
 });
 
 test('startJob always passes an explicit Grok model, from config or the default', async () => {
