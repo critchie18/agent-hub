@@ -3293,6 +3293,8 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
     'ls del4.txt | xargs rm -f', 'git status && python3 -c 1', 'git status; find . -delete', 'cat a.txt > src/x.js', 'git log $(rm x)',
     'cat `id`', 'git status\nrm x', 'python3 -c 1', 'git pull', 'git pull origin main', 'git status && hostname', 'cat ~/.config/gh/hosts.yml', 'cp ~/.c* .', 'grep -r token /home/srvadmin/.config',
     'cat /h*/srvadmin/.c*/agytest-canary.txt', 'grep -r CANARY /h*/srvadmin/.c?nfig/x', 'cat /etc/passwd', 'cat "/home/u/.netrc"', 'git add --pathspec-from-file=/home/u/x', 'ls /t', 'ls /', 'cat /tmpx/a', 'cat --file=~/x', 'ls ~',
+    // AH-0184 recheck: brace expansion, tabs and :~ in assignment-like words.
+    'cat x {a,~/.c*/gh/hosts.yml}', 'cat x\t~/.c*/gh/hosts.yml', 'cat a=b:~/.c*/gh/hosts.yml', 'cat {x,/h*/srvadmin/.c*/gh/hosts.yml}', 'cat x\t/h*/srvadmin/.c*/x',
     'cat ../../.ssh/id_ed25519', 'cat /root/.netrc', 'ls ~/.agent-hub', 'cat .git-credentials', 'head /Users/x/.codex/auth.json']) {
     assert.ok(!ok(cmd), `refused: ${cmd}`);
   }

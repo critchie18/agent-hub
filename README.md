@@ -410,10 +410,11 @@ Rules for the setting:
 - These are string matches on the command text, not a sandbox. Antigravity's `read_file`
   and `write_file` rules don't cover shell commands: in a live run, `cat` read a file
   that a `read_file` deny rule covered. So the shipped profile also refuses any command
-  that names `~`, `../`, a home folder, a settings folder (`.ssh`, `.config`, `.gemini`
+  that has `~` at the start of a word or after any character other than a letter or
+  digit, or names `../`, a home folder, a settings folder (`.ssh`, `.config`, `.gemini`
   and others), or an absolute path outside the temp folder (so wildcards such as
   `/h*/` can't reach them). Shipped allow rules accept no shell control characters
-  (`; & | < > $ ( )`, backticks or line breaks), so an allowed command can't chain to
+  (`; & | < > $ ( ) { }`, backticks, tabs or line breaks), so an allowed command can't chain to
   one that isn't allowed. Antigravity build jobs are told to write commit messages and
   PR bodies to a file (`git commit -F`, `gh pr create --body-file`). Don't add
   `--sandbox` or `--mode auto` to these jobs: in the live run, `--sandbox` let every

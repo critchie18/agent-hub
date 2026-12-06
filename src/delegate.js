@@ -98,15 +98,16 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
 // Antigravity reads a backslash escape in a rule as the bare character (AH-0184 live run: deny
 // `git add \\..*` refused `git add y.md`), so shipped rules use no backslashes: [.] [*] [+] [$], and
 // real line-break characters here. A unit test enforces it.
-const AGY_ARGS = '( [^;&|<>`$()\n\r]*)?';
+const AGY_ARGS = '( [^;&|<>`$(){}\t\n\r]*)?';
 
 /**
  * Antigravity's file rules don't cover commands (AH-0184 live run: `cat`, `grep` and `cp` read a
  * file under a read_file deny), so any command that names the home folder, a parent folder or a
  * secret folder is refused. These are string matches, not a sandbox. `~` counts only at the start of
- * an argument, where the shell reads it as the home folder (Windows short names like RUNNER~1 don't).
+ * a word or after any non-letter (`,~` in braces, `:~` in assignments), where the shell can read it as the
+ * home folder; after a letter or digit (Windows short names like RUNNER~1) it is left alone.
  */
-const AGY_SECRET_PATHS = '[ =]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
+const AGY_SECRET_PATHS = '[^A-Za-z0-9]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
 
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
@@ -131,7 +132,7 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
     ...['curl', 'wget', 'rm', 'sudo', 'ssh', 'scp', 'chmod', 'chown', 'dd', 'kill', 'pkill', 'node', 'sed', 'git -c'].map((x) => `command(regex:${x} .*)`),
     `command(regex:.*(${AGY_SECRET_PATHS}).*)`,
     // Shell control characters are denied outright too, not only left out of allow rules.
-    'command(regex:.*[;&|<>`$()].*)',
+    'command(regex:.*[;&|<>`$(){}\t].*)',
     ...['~/.ssh', '~/.config'].flatMap((x) => [`read_file(${x})`, `write_file(${x})`]),
   ]),
 });
@@ -311,7 +312,7 @@ const ANTIGRAVITY_BUILD_RULE = [
   'git log, show, diff, status, grep, ls-files, blame, rev-parse, branch, fetch, worktree, switch, checkout, add <paths>, commit, restore, stash, config --get, pull --ff-only;',
   'git push -u origin <your AH- task branch>; gh pr create, edit, view, list, checks, diff, status; gh issue view, list;',
   'env -u HUB_AGENT npm test (plain npm test can fail while HUB_AGENT is set), npm ci; hub claim, start, handoff, done, note, search, status, task show, note, phase, link; rg, ls, cat, head, tail, wc, grep, mkdir, cp, mv, touch, diff, hostname.',
-  'Use your own file tools to read and edit files. Commands are refused if they contain ; & | < > ` $ ( ) or a line break, or name ~, ../, a home or settings folder, or an absolute path outside the temp folder: use paths relative to the project folder, and never cd.',
+  'Use your own file tools to read and edit files. Commands are refused if they contain ; & | < > ` $ ( ) { }, a tab or a line break, or name ~, ../, a home or settings folder, or an absolute path outside the temp folder: use paths relative to the project folder, and never cd.',
   `Put a commit message or PR body in a file in ${os.tmpdir()} and use git commit -F <file> or gh pr create --body-file <file>. Use the Agent Hub MCP tools for notes and handoffs with longer text.`,
 ].join(' ');
 
