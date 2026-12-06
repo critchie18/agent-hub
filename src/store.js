@@ -4,6 +4,7 @@ import { HubError } from './errors.js';
 import { toDate } from './time.js';
 import { isLive } from './runs.js';
 import { readConfig, reviewLimits } from './config.js';
+import { checkLocalPaths, localPathSettings } from './local-paths.js';
 
 export const COLLECTIONS = {
   tasks: 'tasks',
@@ -391,9 +392,17 @@ export class Hub {
 
   // ---------- tasks ----------
 
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null, kind = null }) {
+  /**
+   * localPaths: the tasks.localPaths settings (default: read from config.json). mayRefuse false
+   * (GitHub import) only ever warns. Warnings come back as localPathWarnings (AH-0203).
+   */
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null, kind = null, localPaths = undefined, mayRefuse = true }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
+    const localPathWarnings = checkLocalPaths([
+      { where: 'The title', text: title, mode: 'prose' },
+      { where: 'The details', text: details, mode: 'prose' },
+    ], localPaths ?? localPathSettings(readConfig()), { mayRefuse });
     priority = checkPriority(priority);
     project = normalizeName(project, 'project');
     phase = checkPhase(phase || 'planning');
@@ -443,7 +452,7 @@ export class Hub {
       this.logEvent(taskRef, { agent: by, role: role || 'creator', action: 'created', to: phase, note: title }, tx);
       return taskId;
     });
-    return { id, ...data };
+    return { id, ...data, ...(localPathWarnings.length ? { localPathWarnings } : {}) };
   }
 
   /** The history of a task, oldest first. */
@@ -707,27 +716,30 @@ export class Hub {
     });
   }
 
-  async addTaskNote({ taskId, agent, role = null, note }) {
+  /** Notes only ever warn about local paths (they record what happened). */
+  async addTaskNote({ taskId, agent, role = null, note, localPaths = undefined }) {
     agent = normalizeName(agent, 'agent name');
     note = String(note || '').trim();
     if (!note) throw new HubError('What should the note say? e.g. hub task note AH-0042 "Found the cause" --agent claude');
     const task = await this.getTask(taskId);
+    const localPathWarnings = checkLocalPaths([{ where: 'The note', text: note, mode: 'prose' }], localPaths ?? localPathSettings(readConfig()), { mayRefuse: false });
     const ref = this.col('tasks').doc(task.id);
     await ref.update({ updatedAt: this.now() });
     await this.logEvent(ref, { agent, role: role || task.claimedRole || PHASE_ROLES[phaseOf(task)], action: 'note', note });
-    return task;
+    return localPathWarnings.length ? { ...task, localPathWarnings } : task;
   }
 
   /** Attaches a link to a task (spec, pr, runbook, deploy, ... or any name). */
-  async linkTask({ taskId, kind, url, agent = 'user' }) {
+  async linkTask({ taskId, kind, url, agent = 'user', localPaths = undefined }) {
     kind = normalizeName(kind, 'link name');
     url = String(url || '').trim();
     if (!url) throw new HubError('Which link? e.g. hub task link AH-0042 pr https://github.com/...');
     const task = await this.getTask(taskId);
+    const localPathWarnings = checkLocalPaths([{ where: `The ${kind} link`, text: url, mode: 'link' }], localPaths ?? localPathSettings(readConfig()));
     const ref = this.col('tasks').doc(task.id);
     await ref.update({ [`links.${kind}`]: url, updatedAt: this.now() });
     await this.logEvent(ref, { agent: normalizeName(agent, 'agent name'), role: null, action: 'link', note: `${kind}: ${url}` });
-    return { ...task, links: { ...(task.links || {}), [kind]: url } };
+    return { ...task, links: { ...(task.links || {}), [kind]: url }, ...(localPathWarnings.length ? { localPathWarnings } : {}) };
   }
 
   /** Open tasks plus recently finished ones, grouped by phase. */
@@ -950,11 +962,13 @@ export class Hub {
    * Records where `agent` left off. Any tasks it still has claimed in the project
    * (or the one given) go back to the queue, carrying the handoff so the next agent continues them first.
    */
-  async handoff({ agent, project, summary, next = '', taskId = null, files = [] }) {
+  async handoff({ agent, project, summary, next = '', taskId = null, files = [], localPaths = undefined }) {
     agent = normalizeName(agent, 'agent name');
     project = normalizeName(project, 'project');
     summary = String(summary || '').trim();
     if (!summary) throw new HubError('A handoff needs a summary: --summary "what you did".');
+    // Handoffs only ever warn (they record what happened).
+    const localPathWarnings = checkLocalPaths([{ where: 'The next step', text: next, mode: 'prose' }], localPaths ?? localPathSettings(readConfig()), { mayRefuse: false });
     const now = this.now();
     const entry = { agent, summary, next: String(next || ''), at: now };
     const handoffRef = this.col('handoffs').doc();
@@ -989,7 +1003,7 @@ export class Hub {
       tx.set(projectRef, { name: project, lastHandoff: { ...entry, taskIds: out.map((t) => t.id) }, updatedAt: now }, { merge: true });
       return out;
     });
-    return { id: handoffRef.id, ...entry, project, released };
+    return { id: handoffRef.id, ...entry, project, released, ...(localPathWarnings.length ? { localPathWarnings } : {}) };
   }
 
   async handoffHistory({ project, limit = 10 }) {

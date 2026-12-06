@@ -599,6 +599,32 @@ hub memory                                       # what every AI is shown at the
 hub note edit n-abc12 --status fixed             # changes it; the old version is kept
 ```
 
+### Files a task points to: put them where every AI can read them
+
+A spec, plan or other file a task needs must be in the project repository (`docs/specs/`, `docs/plans/`, through a pull request) or in the knowledge base (`hub note ... --task <id>`). A path on one computer, such as `~/.agent-hub/runs/specs/x.md`, `/home/...` or `C:\Users\...`, means nothing to an AI on another computer, and a denied read can end its job.
+
+Hub checks for such paths when a task is written: the title and details (`hub add`, `hub task new`, `hub ask`, GitHub issue import), a link (`hub task link`), a history note (`hub task note`) and a handoff's next step (`hub handoff --next`). This is the same through the command line, the MCP tools and the online hub. Two settings in `~/.agent-hub/config.json` control it:
+
+```json
+{ "tasks": { "localPaths": "warn", "localPathsIgnore": ["~/.agent-hub/config.json"] } }
+```
+
+- `tasks.localPaths` (default `"warn"`):
+  - `"warn"`: the write is saved and the result adds a `Note:` line naming the path.
+  - `"refuse"`: a new task or a link that names such a path is refused and nothing is saved. Notes, handoffs and GitHub issue imports are still saved, with the note: they record what happened.
+  - `"off"`: no check.
+- `tasks.localPathsIgnore` (default `["~/.agent-hub/config.json"]`): paths that are fine to name, such as the settings file itself. Your list replaces the default, so keep `~/.agent-hub/config.json` in it. An entry ending in `/` covers everything in that folder. Home folders compare as `~`, so `~/x`, `$HOME/x`, `/home/<name>/x`, `/Users/<name>/x` and `C:\Users\<name>\x` are the same entry. An entry that covers `~/` or `~/.agent-hub/runs/` is refused, since those are the files this check is for.
+
+What counts: paths under `/home/`, `/Users/`, `/root`, `/tmp`, `/var/`, `/opt/`, `/mnt/`, `/srv/`; `~/`, `$HOME`, `%USERPROFILE%`; Windows drive paths (`C:\...`); network paths (`\\server\share\...`); and `file://` links. Web addresses (`https://...`), paths inside the repository (`docs/specs/x.md`) and `HEAD~1` don't count. In titles, details, notes and handoffs, text in `` `code` `` or a code block is skipped, so command examples are fine; a link is always checked in full.
+
+The online hub has no `config.json`, so writes through it (for example from an AI connected to the online hub) always use the defaults: warn, and ignore `~/.agent-hub/config.json`.
+
+`hub doctor` lists open tasks that name such paths under **Task files**:
+- **Linked** (to do): a link that is a path on one computer. Move the file, then `hub task link <id> <kind> <new place>`.
+- **Mentioned** (for information): a path in a task's title, details, a history note or its last handoff.
+
+`hub doctor --json` gives both lists in full. A job whose task names such a path is told not to try to read it.
+
 ### Each AI tool in the knowledge base
 
 `hub setup-agents` also adds an entry to the knowledge base for each AI tool (Claude Code, Codex, Antigravity, Grok Build, Muse Code): a link to its official docs, how it's installed and signed in, where it reads the hub, how to get a review from it, and its gotchas, so every AI can look the others up (`hub search "AI agent"`). Add your plan and account for each, once, from any computer:

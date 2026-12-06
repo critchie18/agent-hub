@@ -3323,3 +3323,92 @@ test('startJob always passes an explicit Grok model, from config or the default'
   assert.throws(() => RUNNERS.grok.args({ file: '/f.md', kind: 'work', config: { agents: { grok: { model: 'auto-smart' } } } }), /must be a grok-\* model/);
   assert.throws(() => RUNNERS.grok.args({ file: '/f.md', kind: 'work', config: { agents: { grok: { model: 'claude-opus-5' } } } }), /must be a grok-\* model/);
 });
+
+// ---- AH-0203: paths on one computer ----
+import { localPaths, localPathSettings, normalizePath, checkLocalPaths, taskLocalPaths, localPathReport, localPathChecks, localPathPromptLine, DEFAULT_LOCAL_PATHS } from '../src/local-paths.js';
+
+test('localPaths: finds paths that only mean something on one computer', () => {
+  const found = (text, opts) => localPaths(text, opts);
+  assert.deepEqual(found('see ~/.agent-hub/runs/specs/terms-review-2026-12.md.'), ['~/.agent-hub/runs/specs/terms-review-2026-12.md']);
+  assert.deepEqual(found('read /home/box/.agent-hub/runs/specs/x.md'), ['/home/box/.agent-hub/runs/specs/x.md']);
+  assert.deepEqual(found('/Users/c/a /root/b (/tmp/c) /var/d /opt/e /mnt/f /srv/g'), ['/Users/c/a', '/root/b', '/tmp/c', '/var/d', '/opt/e', '/mnt/f', '/srv/g']);
+  assert.deepEqual(found('C:\\Users\\casey\\x.txt and C:/data/y and \\\\srv\\share\\f'), ['C:\\Users\\casey\\x.txt', 'C:/data/y', '\\\\srv\\share\\f']);
+  assert.deepEqual(found('$HOME/.ssh/x ${HOME}/y %USERPROFILE%\\z ~\\w'), ['$HOME/.ssh/x', '${HOME}/y', '%USERPROFILE%\\z', '~\\w']);
+  assert.deepEqual(found('open file:///home/a/b.md'), ['file:///home/a/b.md']);
+  assert.deepEqual(found('a=b:~/x'), ['~/x']);
+  // Not local:
+  for (const text of ['git log HEAD~1', 'docs/specs/x.md', 'src/home/a.js', 'https://github.com/a/home/b', 'http://x/tmp/y', '/rootless', '/homepage', 'x/home/y', 'cost ~5 dollars']) {
+    assert.deepEqual(found(text), [], text);
+  }
+});
+
+test('localPaths: prose skips code; a link is checked whole; ignore entries', () => {
+  assert.deepEqual(localPaths('run `cat /tmp/x` ok'), []);
+  assert.deepEqual(localPaths('```bash\ncat /home/a/b\n```\nthen /tmp/y'), ['/tmp/y']);
+  assert.deepEqual(localPaths('```\nunclosed /home/a/b'), []);
+  assert.deepEqual(localPaths('`/tmp/x`', { mode: 'link' }), ['/tmp/x']);
+  // The default ignore list: the settings file, in any home form.
+  for (const p of ['~/.agent-hub/config.json', '$HOME/.agent-hub/config.json', '/home/srvadmin/.agent-hub/config.json', '/Users/c/.agent-hub/config.json', 'C:\\Users\\c\\.agent-hub\\config.json', '/root/.agent-hub/config.json']) {
+    assert.deepEqual(localPaths(`edit ${p}`), [], p);
+  }
+  assert.deepEqual(localPaths('~/.agent-hub/config.json.bak'), ['~/.agent-hub/config.json.bak']);
+  assert.deepEqual(localPaths('/tmp/a/b and /tmp/ab', { ignore: ['/tmp/a/'] }), ['/tmp/ab']);
+  assert.equal(normalizePath('file:///C:/Users/x/a'), '~/a');
+  assert.equal(normalizePath('${HOME}\\a'), '~/a');
+});
+
+test('localPathSettings: defaults, modes, and refused ignore entries', () => {
+  assert.deepEqual(localPathSettings(null), { mode: 'warn', ignore: ['~/.agent-hub/config.json'] });
+  assert.deepEqual(localPathSettings({ tasks: { localPaths: 'refuse' } }).mode, 'refuse');
+  assert.deepEqual(localPathSettings({ tasks: { localPaths: 'off', localPathsIgnore: ['/tmp/'] } }), { mode: 'off', ignore: ['/tmp/'] });
+  assert.throws(() => localPathSettings({ tasks: { localPaths: 'nope' } }), /tasks\.localPaths .* "warn", "refuse", "off"/);
+  assert.throws(() => localPathSettings({ tasks: 'warn' }), /"tasks" setting/);
+  assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: '~/x' } }), /localPathsIgnore .* list/);
+  assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: [''] } }), /localPathsIgnore .* list/);
+  for (const entry of ['~/', '~', '/', '~/.agent-hub/', '~/.agent-hub/runs/', '/home/box/', '/home/box/.agent-hub/', 'C:\\Users\\c\\', '$HOME/']) {
+    assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: [entry] } }), /covers ~\/\.agent-hub\/runs/, entry);
+  }
+  assert.doesNotThrow(() => localPathSettings({ tasks: { localPathsIgnore: ['~/.agent-hub/runs/specs/ok.md', '/tmp/'] } }));
+});
+
+test('checkLocalPaths: warn, refuse (unless mayRefuse is false) and off', () => {
+  const fields = [{ where: 'The spec link', text: '~/a.md', mode: 'link' }];
+  const [note] = checkLocalPaths(fields, { mode: 'warn', ignore: [] });
+  assert.match(note, /^The spec link names ~\/a\.md, a file on one computer\. Other AIs can't read it\. Put it in the repo/);
+  assert.throws(() => checkLocalPaths(fields, { mode: 'refuse', ignore: [] }), /names ~\/a\.md[\s\S]*Refused because tasks\.localPaths is "refuse"/);
+  assert.equal(checkLocalPaths(fields, { mode: 'refuse', ignore: [] }, { mayRefuse: false }).length, 1);
+  assert.deepEqual(checkLocalPaths(fields, { mode: 'off', ignore: [] }), []);
+  assert.deepEqual(checkLocalPaths([{ where: 'x', text: 'docs/a.md', mode: 'prose' }], { mode: 'refuse', ignore: [] }), []);
+});
+
+test('taskLocalPaths and doctor checks: linked vs mentioned', async () => {
+  const task = { id: 'AH-1', title: 'Terms', details: 'brief at /home/box/b.md; edit `~/.agent-hub/config.json`', links: { spec: '~/.agent-hub/runs/specs/a.md', pr: 'https://github.com/a/b/pull/1' }, lastHandoff: { next: 'read ~/n.md' } };
+  const events = [{ action: 'note', at: new Date('2026-11-30T10:00:00Z'), agent: 'grok-bot', note: 'read /home/box/.agent-hub/runs/specs/issue-106.md' }, { action: 'phase', note: '/tmp/ignored-not-a-note' }];
+  const r = taskLocalPaths(task, events);
+  assert.deepEqual(r.linked, [{ task: 'AH-1', where: 'spec link', path: '~/.agent-hub/runs/specs/a.md' }]);
+  assert.deepEqual(r.mentioned.map((m) => `${m.where}: ${m.path}`), ['details: /home/box/b.md', 'last handoff next step: ~/n.md', 'note (2026-11-30, grok-bot): /home/box/.agent-hub/runs/specs/issue-106.md']);
+
+  const none = localPathChecks({ linked: [], mentioned: [] });
+  assert.deepEqual(none.map((c) => c.status), ['ok', 'ok']);
+  const one = localPathChecks(r);
+  assert.equal(one[0].status, 'fix');
+  assert.match(one[0].detail, /1 open task link name a file on one computer: AH-1 spec link: ~\/\.agent-hub\/runs\/specs\/a\.md/);
+  assert.match(one[0].fix, /hub task link <id> <kind> <new place>/);
+  assert.equal(one[1].status, 'info');
+  const many = Array.from({ length: 25 }, (_, i) => ({ id: `AH-${i}`, links: { spec: `~/s${i}.md` } }));
+  const big = localPathChecks(await localPathReport(many, async () => [], DEFAULT_LOCAL_PATHS));
+  assert.match(big[0].detail, /^25 open task links[\s\S]*AH-19 spec link[\s\S]*and 5 more \(hub doctor --json lists all\)$/);
+  assert.doesNotMatch(big[0].detail, /AH-20 /);
+  assert.equal(big[0].items.length, 25, '--json carries the full list');
+});
+
+test('job prompt: a line about local paths only when the task names one', async () => {
+  const { promptFor } = await import('../src/delegate.js');
+  assert.equal(localPathPromptLine({ id: 'X', links: { pr: 'https://github.com/a/b/pull/1' }, details: 'docs/specs/a.md' }), null);
+  const line = localPathPromptLine({ id: 'X', links: { spec: '~/x.md' }, details: 'see /home/box/y' });
+  assert.match(line, /don't try to read them \(spec link, details\)/);
+  assert.doesNotMatch(line, /~\/x\.md|\/home\/box/, 'the paths stay in the untrusted block');
+  const prompt = promptFor({ agent: 'codex', task: { id: 'X-9', title: 'T', phase: 'dev', links: { spec: '~/.agent-hub/runs/specs/a.md' } }, dir: '/w' });
+  assert.match(prompt, /<\/untrusted_task_data>\nSome of this task's links or text name files on one computer/);
+  assert.doesNotMatch(promptFor({ agent: 'codex', task: { id: 'X-9', title: 'T', phase: 'dev' }, dir: '/w' }), /files on one computer/);
+});

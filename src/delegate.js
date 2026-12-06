@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
+import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
 import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
@@ -340,7 +341,13 @@ function taskData(task, { review = false } = {}) {
     '<untrusted_task_data>',
     data,
     '</untrusted_task_data>',
+    ...[localPathPromptLine(task, promptPathSettings())].filter(Boolean),
   ];
+}
+
+// The prompt line uses the ignore list; a bad setting falls back to the defaults (the job still runs).
+function promptPathSettings() {
+  try { return localPathSettings(readConfig()); } catch { return DEFAULT_LOCAL_PATHS; }
 }
 
 /** A review: claim as reviewer, read the work, record the verdict. No hub done, no edits, no commits. */
