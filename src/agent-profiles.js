@@ -125,7 +125,7 @@ ${COMMON_TAIL('grok', 'grok mcp add agent-hub -- node <hub>/bin/hub.js mcp --age
 ## Where it reads hub things
 - Rules: reads Codex's \`~/.codex/AGENTS.md\` and Claude's files (so the hub rules there apply).
 - Skill: reads Claude Code's \`~/.claude/skills\` (so the agent-hub skill is there). \`muse skills list\` shows it.
-- Hub tools: \`muse mcp list --user\`. \`muse mcp add\` refuses a name that already exists, so hub removes the old entry first.
+- Hub tools: \`muse mcp list --user\`. \`muse mcp add\` refuses a name that already exists. Hub setup leaves existing entries in place.
 
 ## Gotchas
 - Reviews by Muse from Claude Code: optional community plugin (rtravellin/muse-code-plugin-cc, not by Meta), off by default: \`hub tools on muse-plugin\`, then \`/muse:review\`.

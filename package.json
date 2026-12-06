@@ -18,7 +18,8 @@
     "test:emulator": "firebase emulators:exec --only firestore --project demo-agent-hub \"node --test test/unit.test.js test/firestore.test.js\""
   },
   "dependencies": {
-    "firebase-admin": "^13.10.0"
+    "firebase-admin": "^13.10.0",
+    "smol-toml": "^1.9.1"
   },
   "license": "MIT",
   "private": true
