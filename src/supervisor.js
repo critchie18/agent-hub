@@ -97,16 +97,27 @@ async function retire() {
   // verified members that outlive a wrapper, including Windows launchers without POSIX groups.
   let ended = false;
   exited.then(() => { ended = true; });
+  const scanOptions = {
+    settings: { countProcesses: false, countUnregistered: false },
+    onlyRunId: runId,
+  };
   for (;;) {
-    let occupied = true;
-    const checked = await withLock(Date.now() + 1500, async () => {
-      if (!recorded) await publish();
-      const scan = liveJobs({ settings: { countProcesses: false, countUnregistered: true }, prune: true });
-      occupied = Boolean(scan.allBusy || scan.jobs.some((entry) => entry.runId === runId));
-    });
-    if (ended && !readReservation(agent, runId)) break;
-    if (ended && checked && !occupied) break;
-    await (ended ? delay(250) : Promise.race([exited, delay(1500)]));
+    const entry = readReservation(agent, runId);
+    if (!entry && ended) break;
+    const observed = liveJobs({ ...scanOptions, prune: false });
+    const known = new Set([entry?.runner?.pid, entry?.supervisor?.pid, ...(entry?.descendants || []).map((member) => member.pid)]);
+    const newMembers = observed.jobs.some((row) => row.trackedPids?.some((pid) => !known.has(pid)));
+    if (ended || !recorded || newMembers) {
+      let occupied = true;
+      const checked = await withLock(Date.now() + 1500, async () => {
+        if (!recorded) await publish();
+        const scan = liveJobs({ ...scanOptions, prune: true });
+        occupied = Boolean(scan.allBusy || scan.jobs.length);
+      });
+      if (ended && (checked && !occupied || !readReservation(agent, runId))) break;
+    }
+    if (ended) await delay(250);
+    else await Promise.race([exited, delay(1500, undefined, { ref: false })]);
   }
   const env = { ...process.env };
   delete env.HUB_RUN_ID;

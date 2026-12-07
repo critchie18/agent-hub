@@ -385,6 +385,7 @@ export function liveJobs({
   fakeAlive = null,
   tasksById = null,
   computer = null,
+  onlyRunId = null,
 } = {}) {
   const jobs = [];
   const problems = [];
@@ -428,6 +429,7 @@ export function liveJobs({
   for (const name of names) {
     if (name.startsWith('.tmp-') || name.startsWith('.launch-')) continue;
     const resMatch = name.match(RESERVATION_FILE_RE);
+    if (onlyRunId && resMatch?.[2] !== onlyRunId) continue;
     if (!resMatch && !name.startsWith('res-')) continue;
     const file = path.join(dir, name);
     const agentFromName = resMatch?.[1] || null;
