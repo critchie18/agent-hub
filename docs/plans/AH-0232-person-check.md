@@ -30,9 +30,15 @@ Each refuses when `HUB_AGENT` or `--agent` is set, or the call comes through MCP
    - It walks up from the hub process through its parents in this user's process list. The first ancestor that is a registered job (the register's pids) or matches a runner's headless job command (`jobMatch`) is the job.
    - It also checks the hub process's own session and process group: if either is a registered or matching job's pid, that counts too. This catches a child left in the job's session after its parent ended.
    - Ancestors owned by another user (root's `runuser`, the gateway) aren't in the list, so the walk stops there. The pvm-ai operator shell stays a person.
+1a. **Sandbox check (Linux; Grok's review of 8a2dbbc, R1).** Codex's command sandbox on pvm-ai runs tool commands under `bwrap` with `--unshare-pid`, a fresh `/proc`, `--new-session` and `--unshare-user`. A hub process started there sees only the sandbox's processes. So `codex exec` is not an ancestor, the session is new, and the list reads fine: steps 1's checks would all pass. So hub also checks whether it runs in the host's own namespaces:
+   - **User namespace:** `/proc/self/uid_map` must be the full identity map `0 0 4294967295` (whitespace ignored). Anything else means a user namespace.
+   - **PID namespace:** the `NSpid` line in `/proc/self/status` must have one value. More than one means a nested PID namespace. (Grok saw `NSpid: 888650 1` for the sandboxed process; the gateway shell has a single value.)
+   - If either says sandbox, or either file can't be read on Linux, the command is refused: `"<what> is for a person; hub is running inside a sandbox (user or PID namespace), so it can't tell whether this is an AI's job."`
+   - A computer where hub legitimately runs in a container uses the same switch, `person.checkProcesses: false`.
+   - New `inSandbox({ proc = '/proc', platform })` in `src/jobs.js`: `{ sandbox: bool, why }`. Off Linux it returns `false`. Codex on macOS uses Seatbelt, which doesn't hide processes, so the ancestry check works there.
 2. **One shared check: `requirePerson(what, ctx, values)` in `src/cli.js`:**
    - The current refusals stay as they are.
-   - Then, when the setting is on, it adds `insideHubJob`. A match is refused: `"<what> is for a person; this runs inside <ai>'s hub job (process <pid>)."`
+   - Then, when the setting is on, it adds `inSandbox` and then `insideHubJob`. A match is refused: `"<what> is for a person; this runs inside <ai>'s hub job (process <pid>)."`
    - If the process list can't be read, it fails closed. The refusal names the setting to switch off if that's wrong on this computer.
    - Used by `hub run <id>`, `hub task approve` and `hub review-reset`.
    - `run.agentsMayStartOne: true` still lets AIs use `hub run <id>`, so the check is skipped then.
@@ -47,7 +53,8 @@ Each refuses when `HUB_AGENT` or `--agent` is set, or the call comes through MCP
 
 - A job that deliberately leaves both its process tree and its session (for example a double fork plus `setsid`) isn't caught. Only operating-system isolation would catch it. Such a job would still pass every dispatch guard.
 - The check covers this computer's processes only.
-- `HUB_RUN_ID` (AH-0164) isn't built yet. It can become a third signal later.
+- `HUB_RUN_ID` arrives with #285 (AH-0164). Once that merges, it can become another signal.
+- A job that deliberately leaves its process tree and session is OS isolation, which Grok filed as AH-0241 (Casey's decision).
 
 ## Tests
 
@@ -60,5 +67,12 @@ Each refuses when `HUB_AGENT` or `--agent` is set, or the call comes through MCP
   - an ancestor of another user (missing from the list), so the walk stops;
   - an interactive `claude` (not a job) as parent;
   - an unreadable list.
-- CLI: `hub run <id>`, `hub task approve` and `hub review-reset` with `HUB_AGENT` unset but a fake job ancestor are refused with the new message. With no ancestor, the person path works. With `person.checkProcesses: false`, only the old checks apply. A bad setting value is refused. An unreadable list is refused, naming the setting.
+- Unit, `inSandbox` with sample `/proc` folders:
+  - the host (identity `uid_map`, one `NSpid`);
+  - Codex's bwrap sandbox (`uid_map` `1000 1000 1`, `NSpid: 888650 1`);
+  - only the user namespace;
+  - only the PID namespace;
+  - a missing `uid_map` or `status`, which fails closed;
+  - off Linux, always `false`.
+- CLI: `hub run <id>`, `hub task approve` and `hub review-reset` with `HUB_AGENT` unset but a fake job ancestor, or a sandbox, are refused with the new message. With no ancestor, the person path works. With `person.checkProcesses: false`, only the old checks apply. A bad setting value is refused. An unreadable list is refused, naming the setting.
 - Doctor: the `fix` line when the setting is off.
