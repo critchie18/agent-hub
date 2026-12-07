@@ -1626,6 +1626,17 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
   assert.deepEqual(leased, [['P-0001', 'codex']]);
 });
 
+test('Hub.liveRun without options: a lease on this computer with a start time is checked, not a crash (AH-0244)', async () => {
+  const { procStartOf } = await import('../src/jobs.js');
+  const now = new Date();
+  const hub = new Hub(null, { now: () => now, staleHours: 6 });
+  const here = { agent: 'codex', pid: process.pid, startedAt: now, computer: os.hostname(), procStart: procStartOf(process.pid) };
+  // Store callers (claim, review, the queue) call liveRun(run, now) with no options.
+  assert.equal(hub.liveRun(here, now), true, 'this process, same start time: live');
+  if (here.procStart) assert.equal(hub.liveRun({ ...here, procStart: 'not-its-start' }, now), false, 'pid reused: not live');
+  assert.equal(hub.liveRun({ ...here, computer: 'another-computer' }, now), true, "another computer's lease: live until stale");
+});
+
 test('isLive: a lease is live while its process runs, briefly before it starts, and from another computer until stale', async () => {
   const { isLive, START_GRACE_MS } = await import('../src/runs.js');
   const at = new Date('2026-11-29T12:00:00Z');

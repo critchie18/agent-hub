@@ -12,7 +12,7 @@ import { parallelCapSettings } from './settings.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
-  RUNNER_ORDER, apiKeyVarsSet, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem,
+  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem,
 } from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
