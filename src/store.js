@@ -7,6 +7,7 @@ import { isLive } from './runs.js';
 import { procStartOf } from './jobs.js';
 import { readConfig, reviewLimits } from './config.js';
 import { checkLocalPaths, localPathSettings } from './local-paths.js';
+import { guardFields, safeGuardSettings, scrubText } from './guard.js';
 
 export const COLLECTIONS = {
   tasks: 'tasks',
@@ -250,10 +251,20 @@ export class Hub {
    * @param {FirebaseFirestore.Firestore} db
    * @param {{ now?: () => Date, staleHours?: number }} [opts]
    */
-  constructor(db, { now = () => new Date(), staleHours = DEFAULT_STALE_HOURS } = {}) {
+  constructor(db, { now = () => new Date(), staleHours = DEFAULT_STALE_HOURS, guard = null } = {}) {
     this.db = db;
     this.now = now;
     this.staleMs = staleHours * 3600e3;
+    this.guardConfig = guard;
+  }
+
+  /**
+   * AH-0115: checks text about to be stored (and mirrored to GitHub) for secrets and hidden text.
+   * fields: [{ key, where, text }]. Returns { values, notes }; throws when the guard refuses.
+   */
+  guardText(fields, { mayRefuse = true } = {}) {
+    // A malformed setting falls back to the defaults (refuse), never to a weaker check; hub config list shows it.
+    return guardFields(fields, this.guardConfig ?? safeGuardSettings(readConfig()), { mayRefuse });
   }
 
   col(name) {
@@ -396,6 +407,7 @@ export class Hub {
   /** Records that a task's work went live: an event on the task and the project's latest deploys. */
   async deployed({ taskId, agent, what }) {
     agent = normalizeName(agent, 'agent name');
+    ({ what } = this.guardText([{ key: 'what', where: 'What went live', text: what }]).values);
     const now = this.now();
     const taskRef = this.col('tasks').doc(String(taskId || '').trim() || '_');
     return this.db.runTransaction(async (tx) => {
@@ -452,6 +464,12 @@ export class Hub {
   async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null, kind = null, askRun = false, localPaths = undefined, mayRefuse = true }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
+    // A GitHub import (mayRefuse false) is redacted and stripped instead of refused.
+    const guarded = this.guardText([
+      { key: 'title', where: 'The title', text: title },
+      { key: 'details', where: 'The details', text: String(details || '') },
+    ], { mayRefuse });
+    ({ title, details } = guarded.values);
     const localPathWarnings = checkLocalPaths([
       { where: 'The title', text: title, mode: 'prose' },
       { where: 'The details', text: details, mode: 'prose' },
@@ -506,7 +524,7 @@ export class Hub {
       this.logEvent(taskRef, { agent: by, role: role || 'creator', action: 'created', to: phase, note: title }, tx);
       return taskId;
     });
-    return { id, ...data, ...(localPathWarnings.length ? { localPathWarnings } : {}) };
+    return { id, ...data, ...(localPathWarnings.length ? { localPathWarnings } : {}), ...(guarded.notes.length ? { guardNotes: guarded.notes } : {}) };
   }
 
   /** The history of a task, oldest first. */
@@ -524,7 +542,10 @@ export class Hub {
     EVENT_SEQ = (EVENT_SEQ + 1) % 1e6;
     const id = `${String(at.getTime()).padStart(15, '0')}-${String(EVENT_SEQ).padStart(6, '0')}-${crypto.randomBytes(3).toString('hex')}`;
     const ref = taskRef.collection('events').doc(id);
-    const data = { at, ...event };
+    // AH-0115 backstop: history is posted to GitHub, so a note that reached here unchecked is
+    // redacted and stripped (never refused: the write it belongs to is already under way).
+    const note = typeof event.note === 'string' ? scrubText(event.note, this.guardConfig ?? safeGuardSettings(readConfig())) : event.note;
+    const data = { at, ...event, ...(note !== event.note ? { note } : {}) };
     if (tx) tx.create(ref, data);
     else return ref.create(data);
   }
@@ -581,6 +602,7 @@ export class Hub {
   async setPhase({ taskId, phase, agent, role = null, note = '', keep = false, force = false, byReviewer = false, keepReview = false, [GITHUB_ISSUE_STATE]: issueState }) {
     agent = normalizeName(agent, 'agent name');
     phase = checkPhase(phase);
+    ({ note } = this.guardText([{ key: 'note', where: 'The note', text: note }]).values);
     const now = this.now();
     const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
     return this.db.runTransaction(async (tx) => {
@@ -638,6 +660,7 @@ export class Hub {
    */
   async review({ taskId, agent, verdict, note = '', then = null, force = false }) {
     agent = normalizeName(agent, 'agent name');
+    ({ note } = this.guardText([{ key: 'note', where: 'The review note', text: note }]).values);
     verdict = String(verdict || '').trim().toLowerCase();
     if (verdict === 'pass-with-changes') verdict = 'changes';
     if (!VERDICTS.includes(verdict)) throw new HubError(`The verdict is pass, changes (pass with changes) or fail, e.g. hub task review AH-0042 pass --agent ${agent}`);
@@ -763,6 +786,7 @@ export class Hub {
     priority = checkPriority(priority);
     agent = normalizeName(agent, 'agent name');
     note = String(note || '').trim();
+    ({ note } = this.guardText([{ key: 'note', where: 'The note', text: note }]).values);
     const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
@@ -793,12 +817,14 @@ export class Hub {
     agent = normalizeName(agent, 'agent name');
     note = String(note || '').trim();
     if (!note) throw new HubError('What should the note say? e.g. hub task note AH-0042 "Found the cause" --agent claude');
+    const guarded = this.guardText([{ key: 'note', where: 'The note', text: note }]);
+    note = guarded.values.note;
     const task = await this.getTask(taskId);
     const localPathWarnings = checkLocalPaths([{ where: 'The note', text: note, mode: 'prose' }], localPaths ?? localPathSettings(readConfig()), { mayRefuse: false });
     const ref = this.col('tasks').doc(task.id);
     await ref.update({ updatedAt: this.now() });
     await this.logEvent(ref, { agent, role: role || task.claimedRole || PHASE_ROLES[phaseOf(task)], action: 'note', note });
-    return localPathWarnings.length ? { ...task, localPathWarnings } : task;
+    return { ...task, ...(localPathWarnings.length ? { localPathWarnings } : {}), ...(guarded.notes.length ? { guardNotes: guarded.notes } : {}) };
   }
 
   /** Attaches a link to a task (spec, pr, runbook, deploy, ... or any name). */
@@ -806,12 +832,14 @@ export class Hub {
     kind = normalizeName(kind, 'link name');
     url = String(url || '').trim();
     if (!url) throw new HubError('Which link? e.g. hub task link AH-0042 pr https://github.com/...');
+    const guarded = this.guardText([{ key: 'url', where: `The ${kind} link`, text: url }]);
+    url = guarded.values.url;
     const task = await this.getTask(taskId);
     const localPathWarnings = checkLocalPaths([{ where: `The ${kind} link`, text: url, mode: 'link' }], localPaths ?? localPathSettings(readConfig()));
     const ref = this.col('tasks').doc(task.id);
     await ref.update({ [`links.${kind}`]: url, updatedAt: this.now() });
     await this.logEvent(ref, { agent: normalizeName(agent, 'agent name'), role: null, action: 'link', note: `${kind}: ${url}` });
-    return { ...task, links: { ...(task.links || {}), [kind]: url }, ...(localPathWarnings.length ? { localPathWarnings } : {}) };
+    return { ...task, links: { ...(task.links || {}), [kind]: url }, ...(localPathWarnings.length ? { localPathWarnings } : {}), ...(guarded.notes.length ? { guardNotes: guarded.notes } : {}) };
   }
 
   /** Open tasks plus recently finished ones, grouped by phase. */
@@ -863,6 +891,7 @@ export class Hub {
   async approveTask({ taskId, scope = null, by = 'user', note = '' }) {
     by = normalizeName(by, 'name');
     note = String(note || '').trim();
+    ({ note } = this.guardText([{ key: 'note', where: 'The note', text: note }]).values);
     const now = this.now();
     const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
     return this.db.runTransaction(async (tx) => {
@@ -985,6 +1014,7 @@ export class Hub {
    */
   async done({ taskId, agent, summary = '', force = false }) {
     agent = normalizeName(agent, 'agent name');
+    ({ summary } = this.guardText([{ key: 'summary', where: 'The summary', text: summary }]).values);
     if (!taskId) throw new HubError('Which task? e.g. hub done t-abc12 --agent claude --summary "..."');
     const now = this.now();
     const ref = this.col('tasks').doc(String(taskId).trim());
@@ -1038,11 +1068,19 @@ export class Hub {
    * Records where `agent` left off. Any tasks it still has claimed in the project
    * (or the one given) go back to the queue, carrying the handoff so the next agent continues them first.
    */
-  async handoff({ agent, project, summary, next = '', taskId = null, files = [], localPaths = undefined }) {
+  /** mayRefuse false (the automatic handoff when an AI hits its limit) redacts and strips instead of refusing. */
+  async handoff({ agent, project, summary, next = '', taskId = null, files = [], localPaths = undefined, mayRefuse = true }) {
     agent = normalizeName(agent, 'agent name');
     project = normalizeName(project, 'project');
     summary = String(summary || '').trim();
     if (!summary) throw new HubError('A handoff needs a summary: --summary "what you did".');
+    const guarded = this.guardText([
+      { key: 'summary', where: 'The handoff summary', text: summary },
+      { key: 'next', where: 'The next step', text: String(next || '') },
+      ...files.filter(Boolean).map((f, i) => ({ key: `file${i}`, where: 'A file name', text: f })),
+    ], { mayRefuse });
+    ({ summary, next } = guarded.values);
+    files = files.filter(Boolean).map((_, i) => guarded.values[`file${i}`]);
     // Handoffs only ever warn (they record what happened).
     const localPathWarnings = checkLocalPaths([{ where: 'The next step', text: next, mode: 'prose' }], localPaths ?? localPathSettings(readConfig()), { mayRefuse: false });
     const now = this.now();
@@ -1079,7 +1117,7 @@ export class Hub {
       tx.set(projectRef, { name: project, lastHandoff: { ...entry, taskIds: out.map((t) => t.id) }, updatedAt: now }, { merge: true });
       return out;
     });
-    return { id: handoffRef.id, ...entry, project, released, ...(localPathWarnings.length ? { localPathWarnings } : {}) };
+    return { id: handoffRef.id, ...entry, project, released, ...(localPathWarnings.length ? { localPathWarnings } : {}), ...(guarded.notes.length ? { guardNotes: guarded.notes } : {}) };
   }
 
   async handoffHistory({ project, limit = 10 }) {
@@ -1104,6 +1142,13 @@ export class Hub {
     confidence = null, evidence = null, method = null, status = null, severity = null, replaces = null, key = null, loop = null }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A note needs a title, e.g. hub note "Competitor pricing" --body "...".');
+    const guarded = this.guardText([
+      { key: 'title', where: 'The title', text: title },
+      { key: 'body', where: 'The body', text: String(body || '') },
+      { key: 'source', where: 'The source', text: String(source || '') },
+      { key: 'evidence', where: 'The evidence', text: evidence },
+    ]);
+    ({ title, body, source, evidence } = guarded.values);
     type = String(type || 'note').toLowerCase();
     if (!NOTE_TYPES.includes(type)) throw new HubError(`Unknown note type "${type}". Types: ${NOTE_TYPES.join(', ')}.`);
     tags = tags.map((t) => normalizeName(t, 'tag'));
@@ -1151,7 +1196,7 @@ export class Hub {
       // An open question on a task is for the user: the task waits until every one is answered.
       if (type === 'question' && data.status === 'open') await ref.update({ waitingOn: FieldValue.arrayUnion(id), updatedAt: now });
     }
-    return { id, ...data };
+    return { id, ...data, ...(guarded.notes.length ? { guardNotes: guarded.notes } : {}) };
   }
 
   /** A question was answered: its tasks stop waiting on it, and a loop question acts on the answer. */
@@ -1177,6 +1222,12 @@ export class Hub {
    * status (decision/finding/question), severity, adds evidence, or answers a question.
    */
   async editNote({ id, title, body, tags, type, agent = 'user', confidence, status, severity, evidence, method, answer, settledBy, supersededBy }) {
+    ({ title, body, evidence, answer } = this.guardText([
+      { key: 'title', where: 'The title', text: title },
+      { key: 'body', where: 'The body', text: body },
+      { key: 'evidence', where: 'The evidence', text: evidence },
+      { key: 'answer', where: 'The answer', text: answer },
+    ]).values);
     const ref = this.col('notes').doc(String(id).trim());
     const now = this.now();
     if (settledBy) await this.getNote(settledBy); // must exist
@@ -1363,6 +1414,7 @@ export class Hub {
 
   async setOut({ agent, until = null, note = '' }) {
     agent = normalizeName(agent, 'agent name');
+    ({ note } = this.guardText([{ key: 'note', where: 'The note', text: String(note || '') }]).values);
     const data = { name: agent, status: 'out', until, note: String(note || ''), updatedAt: this.now() };
     await this.col('agents').doc(agent).set(data, { merge: true });
     return data;

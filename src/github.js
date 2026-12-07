@@ -3,6 +3,7 @@ import { readConfig } from './config.js';
 import { HubError } from './errors.js';
 import { which } from './doctor.js';
 import { neutralizeGitHubMentions } from './github-mentions.js';
+import { safeGuardSettings, scrubText } from './guard.js';
 
 /**
  * Talks to GitHub through the `gh` command, so it uses each computer's own GitHub
@@ -76,9 +77,14 @@ export class GitHub {
 
   async api(method, path, body) {
     const args = ['api', '-X', method, path, '-H', 'Accept: application/vnd.github+json'];
-    if ((method === 'POST' || method === 'PATCH') && typeof body?.body === 'string') {
-      const destination = MARKDOWN_WRITE.exec(path);
-      if (destination) {
+    const destination = (method === 'POST' || method === 'PATCH') && body && typeof body === 'object' ? MARKDOWN_WRITE.exec(path) : null;
+    if (destination) {
+      // AH-0115 backstop: nothing the hub posts to GitHub carries a secret or hidden text.
+      const settings = safeGuardSettings(readConfig());
+      for (const key of ['title', 'body']) {
+        if (typeof body[key] === 'string') body = { ...body, [key]: scrubText(body[key], settings) };
+      }
+      if (typeof body.body === 'string') {
         const allowlist = readConfig()?.github?.mentionAllowlist;
         body = { ...body, body: neutralizeGitHubMentions(body.body, destination[1], allowlist) };
       }

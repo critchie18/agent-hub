@@ -32,6 +32,7 @@ import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
+import { labelRecalled } from './guard.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
 
@@ -654,6 +655,9 @@ async function runCommand(argv, ctx, state = {}) {
   const now = clock();
   const project = () => resolveProject(values.project, cwd);
   const emit = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : text);
+  // AH-0115: text recalled from the hub (notes, handoffs, history, imported GitHub text) is shown
+  // to AIs under a label that says it is data, not instructions, with harness-style tags defused.
+  const emitRecalled = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : labelRecalled(text));
   const hub = () => ctx.getHub();
   const limit = values.limit ? Math.max(1, Number(values.limit) || 10) : undefined;
   let ghClient = null;
@@ -677,7 +681,7 @@ async function runCommand(argv, ctx, state = {}) {
     }
   };
   const emitTask = async (data, text, ids) => {
-    const warnings = [...(data?.localPathWarnings || []), ...await toGitHub(ids)];
+    const warnings = [...(data?.guardNotes || []), ...(data?.localPathWarnings || []), ...await toGitHub(ids)];
     return emit(data, [text, ...warnings.map((w) => `Note: ${w}`)].join('\n'));
   };
 
@@ -1025,7 +1029,7 @@ async function runCommand(argv, ctx, state = {}) {
       } else {
         lines.push(`No open tasks in "${r.project}". Ask the user what to work on (and add it with hub task new), then continue.`);
       }
-      return emit(r, lines.join('\n'));
+      return emitRecalled(r, lines.join('\n'));
     }
 
     case 'status': {
@@ -1239,7 +1243,7 @@ async function runCommand(argv, ctx, state = {}) {
         agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from, askRun: immediate,
       });
       state.handledDispatch = true;
-      const warnings = [...(t.localPathWarnings || []), ...await toGitHub(t.id)];
+      const warnings = [...(t.guardNotes || []), ...(t.localPathWarnings || []), ...await toGitHub(t.id)];
       const lines = [`${t.id} is for ${target}: ${job}`];
       const availability = immediate
         ? await localRunnerAvailability(target, { config: readConfig(), ...ctx.runnerOptions })
@@ -1299,7 +1303,7 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub === 'show') {
         const { t, text } = await showTask(hub(), needArg(rest[0], 'hub task show AH-0042'), now);
-        return emit(t, text);
+        return emitRecalled(t, text);
       }
       if (sub === 'approve') {
         if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
@@ -1438,10 +1442,10 @@ async function runCommand(argv, ctx, state = {}) {
       const id = needArg(args[0], 'hub show t-abc12');
       if (id.startsWith('n-')) {
         const n = await hub().getNote(id);
-        return emit(n, fmtNote(n, now, true));
+        return emitRecalled(n, fmtNote(n, now, true));
       }
       const { t, text } = await showTask(hub(), id, now);
-      return emit(t, text);
+      return emitRecalled(t, text);
     }
 
     case 'claim': {
@@ -1486,7 +1490,7 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'last': {
       const hs = await hub().handoffHistory({ project: values.all ? undefined : project(), limit: limit ?? 5 });
-      return emit(hs, hs.length ? hs.map((x) => (values.all ? `[${x.project}] ` : '') + fmtHandoff(x, now)).join('\n\n') : 'No handoffs yet.');
+      return emitRecalled(hs, hs.length ? hs.map((x) => (values.all ? `[${x.project}] ` : '') + fmtHandoff(x, now)).join('\n\n') : 'No handoffs yet.');
     }
 
     case 'note': {
@@ -1530,7 +1534,8 @@ async function runCommand(argv, ctx, state = {}) {
         replaces: values.replaces,
       });
       return emit(n, `Saved ${n.type === 'note' ? 'note' : n.type} ${n.id}${n.project ? ` (${n.project})` : ' (all projects)'}: ${n.title}` +
-        (n.replaces ? `\n${n.replaces} is now marked amended (kept as history).` : ''));
+        (n.replaces ? `\n${n.replaces} is now marked amended (kept as history).` : '') +
+        (n.guardNotes?.length ? `\n${n.guardNotes.map((w) => `Note: ${w}`).join('\n')}` : ''));
     }
 
     case 'kb': {
@@ -1556,12 +1561,12 @@ async function runCommand(argv, ctx, state = {}) {
         return emit(out.map((r) => ({ id: r.note.id, title: r.note.title, result: r.result })), lines.join('\n'));
       }
       const ns = await hub().listNotes({ project: values.all ? undefined : project(), type: values.type, status: values.status, limit: limit ?? 30 });
-      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : 'No knowledge entries yet. Add one: hub note "title" --type decision --body "..."');
+      return emitRecalled(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : 'No knowledge entries yet. Add one: hub note "title" --type decision --body "..."');
     }
 
     case 'memory': {
       const m = await hub().memory(project());
-      return emit(m, fmtMemory(m) || `No decisions, gotchas, open findings or open questions for "${project()}" yet. Add one: hub note "title" --type decision --body "..."`);
+      return emitRecalled(m, fmtMemory(m) || `No decisions, gotchas, open findings or open questions for "${project()}" yet. Add one: hub note "title" --type decision --body "..."`);
     }
 
     case 'export': {
@@ -1747,6 +1752,7 @@ async function runCommand(argv, ctx, state = {}) {
               ? `Unsaved work in the folder (not committed): ${changed.slice(0, 15).join(', ')}${changed.length > 15 ? ', ...' : ''}. Review it, commit it, then continue the task.`
               : 'Pull, then continue the task from its history.',
             files: changed ? changed.slice(0, 15) : [],
+            mayRefuse: false, // automatic: its secrets are redacted and hidden text stripped instead (AH-0115)
           }), 12000);
           if (next) print(`Agent Hub: handed off; next in your order: ${next}`);
           return;
@@ -1765,7 +1771,7 @@ async function runCommand(argv, ctx, state = {}) {
           if (m) lines.push('', m);
           const alert = usageAlert(readUsage(now));
           if (alert) lines.push('', `Your ${alert.window} usage is at ${alert.pct}%: keep commits small and pushed, and hand off (hub handoff) before you run out.`);
-          return print(lines.join('\n').slice(0, 9000));
+          return print(labelRecalled(lines.join('\n')).slice(0, 9000));
         }
         if (kind === 'stop') {
           if (input.stop_hook_active) return;
@@ -1814,13 +1820,13 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'notes': {
       const ns = await hub().recentNotes({ project: values.project ? project() : undefined, limit: limit ?? 10 });
-      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') : 'No notes yet.');
+      return emitRecalled(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') : 'No notes yet.');
     }
 
     case 'search': {
       const q = needArg(args.join(' '), 'hub search "pricing research"');
       const ns = await hub().searchNotes(q, { project: values.project ? project() : undefined, limit: limit ?? 10 });
-      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : `No notes match "${q}".`);
+      return emitRecalled(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : `No notes match "${q}".`);
     }
 
     case 'out': {

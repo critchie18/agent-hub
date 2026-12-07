@@ -295,6 +295,11 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
       const ref = hub.col('tasks').doc(created.id);
       await ref.update({ github: { repo, issue: issue.number, url: issue.html_url, postedThrough: null, commentsThrough: 0 } });
       await hub.logEvent(ref, { agent: 'github', role: 'person', action: 'note', note: `from issue #${issue.number}, opened by @${issue.user?.login || 'someone'}` });
+      // AH-0115: what the guard took out of the issue's title or text (kinds only, never the text).
+      if (created.guardNotes?.length) {
+        await hub.logEvent(ref, { agent: 'agent-hub', role: null, action: 'guard', note: `issue #${issue.number}: ${created.guardNotes.join(' ')}` });
+        summary.warnings.push(`${created.id} (#${issue.number}): ${created.guardNotes.join(' ')}`);
+      }
       await gh.comment(repo, issue.number, `Tracked in Agent Hub as **${created.id}**.\n\n${taskMarker(created.id)}\n${EVENT_MARKER}`);
       summary.imported.push(`${created.id} (#${issue.number})`);
       task = { ...created, github: { repo, issue: issue.number, commentsThrough: 0 } };
@@ -333,8 +338,11 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
       const comments = await gh.commentsSince(repo, issue.number, action === 'import' ? null : since);
       const pending = comments.filter((comment) => comment.id > through).sort((a, b) => a.id - b.id);
       for (const comment of pending) {
-        const body = String(comment.body || '');
-        const fromHub = body.includes(EVENT_MARKER);
+        const raw = String(comment.body || '');
+        const fromHub = raw.includes(EVENT_MARKER);
+        // AH-0115: an imported comment is redacted and stripped (it already exists on GitHub, so it isn't refused).
+        const guarded = fromHub ? null : hub.guardText([{ key: 'body', where: 'The comment', text: raw.slice(0, 2000) }], { mayRefuse: false });
+        const body = fromHub ? raw : `${guarded.values.body}${guarded.notes.length ? ` (Agent Hub: ${guarded.notes.join(' ')})` : ''}`;
         const added = await hub.db.runTransaction(async (tx) => {
           const current = (await tx.get(ref)).data();
           if (comment.id <= (current.github?.commentsThrough || 0)) return false;
@@ -344,7 +352,7 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
               Object.assign(update, { githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null });
             }
             hub.logEvent(ref, {
-              agent: 'github', role: 'person', action: 'note', note: `@${comment.user?.login || 'someone'} on GitHub: ${body.slice(0, 2000)}`,
+              agent: 'github', role: 'person', action: 'note', note: `@${comment.user?.login || 'someone'} on GitHub: ${body}`,
             }, tx);
           }
           tx.update(ref, update);
