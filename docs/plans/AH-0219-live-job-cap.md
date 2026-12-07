@@ -1,6 +1,15 @@
 # AH-0219 One job per AI must count live processes, not only task leases
 
-## Problem
+## Current plan and repository status
+
+- **Goal.** Keep an AI's local dispatch slot occupied when its task moves on and its job process is still running. Launch jobs in detached sessions so a runner or its Hub MCP process can exit independently.
+- **Changes.** The fix introduced the live-job register, process discovery, and status and doctor output. AH-0164 added versioned reservations and detached supervision. Dispatch counts each live job once against the computer limit and `agents.<ai>.maxParallel`, which defaults to one. [Original fix](https://github.com/critchie18/agent-hub/pull/267), [AH-0164 integration](https://github.com/critchie18/agent-hub/pull/285), [spec](../specs/AH-0219-live-job-cap.md).
+- **Scope.** This covers dispatch on one computer. AH-0177 covers shared limits across computers, AH-0224 covers process cleanup, and AH-0196 covers job time limits. Live rollout remains a separate step.
+- **Verification.** The Firestore emulator regression advances a Codex task while its fake runner stays alive, checks that a second Codex job waits, then checks that dispatch starts it after exit. AH-0164 also exercises exit-driven dispatch with a supervised stand-in runner. The GitHub Actions OS and Node matrices passed for both implementation PRs. The live pvm-ai acceptance checks below are separate from CI.
+
+## Original plan and review findings
+
+### Problem
 
 Casey's rule: never more than one job per AI at a time on a computer.
 
@@ -8,13 +17,13 @@ Dispatch counts running jobs from task run leases (`run` on the task; `running` 
 
 Live evidence (AH-0219, 2026-12-06, pvm-ai, loop on from 3:54 to 4:03 PM CT): the Codex job on AH-0183 (pid 740995) moved its task to review at about 3:57 PM, then kept polling CI with `gh run view` for 8+ minutes. Its lease had ended, so dispatch started Codex on AH-0193 (3:56), AH-0177 (3:59) and AH-0180 (4:01) while it ran. `ps` showed 3 to 4 `codex exec` processes at once.
 
-## What the code does today (read on main at d8b04ee)
+### Launch behavior before the fix (main at d8b04ee)
 
 - `startJob` (`src/delegate.js`) spawns every job with `detached: true` and `child.unref()`, output to a log file and stdin ignored. On Linux and macOS that makes the job a new session and process group leader (its pgid and sid equal its pid). The process that started it (often another job's `hub mcp`) can exit without waiting for it.
 - So the chain Grok saw in `ps` (a job's parent is the previous job's `hub mcp`) is a parent link only. It should not keep the old session alive. **Grok, please confirm on pvm-ai** with `ps -o pid,ppid,pgid,sid,etime,args` during the next run: each `codex exec` should have pgid = sid = its own pid. If not, detaching is broken and this plan grows a step.
 - The real gap is the count: nothing remembers a job's process once its lease ends.
 
-## Approach
+### Approach
 
 Review changes from Grok's plan review of 43c5e90 are marked (R1) to (R4).
 
@@ -61,7 +70,7 @@ Review changes from Grok's plan review of 43c5e90 are marked (R1) to (R4).
 7. **Visible.** `hub status` lists each live job: AI, task (or "unregistered"), pid, how long it has run, and whether its task has moved on (`lingering: task moved to review 6 min ago`). `hub doctor` adds a "Jobs" group: one line per AI that has more than one live job process tree, each unregistered match, and each fail-closed reason.
 8. **Not in this task:** stopping a lingering job. Hub never kills a job's process here; a person or a later task decides (AH-0177 may cover it). Per-AI caps above one (AH-0164, one key per AH-0222) will count the same `running` list.
 
-## Tests
+### Tests
 
 - Unit (`test/unit.test.js`), with a fake register folder, fake process list and fake start times:
   - **Released but still running (the AH-0183 case):** the task's lease ended (`run` null, phase moved to review) while its register entry is alive for `codex` → `nextJob` gives Codex nothing, and gives another runner the work if one can do it.
@@ -78,7 +87,7 @@ Review changes from Grok's plan review of 43c5e90 are marked (R1) to (R4).
   - `startJob` writes the entry with mode 0600 and spawns with `detached: true` (already true; the test pins it).
 - Emulator (`test/firestore.test.js`): one `dispatch()` run where a Codex task moves to review through `hub task phase` while its fake process stays alive; a second dispatch starts no Codex job; after the fake process ends, it does.
 
-## Acceptance (live, Grok, on pvm-ai, loop on)
+### Acceptance (live, Grok, on pvm-ai, loop on)
 
 - A Codex job that moves its task on and keeps running blocks the next Codex job until it exits; `hub status` shows it as lingering.
 - `ps` never shows two hub-started sessions of one AI at once.
