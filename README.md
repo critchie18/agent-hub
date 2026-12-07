@@ -682,7 +682,7 @@ The online hub has no `config.json`, so writes through it (for example from an A
 
 `hub doctor` lists open tasks that name such paths under **Task files**:
 - **Linked** (to do): a link that is a path on one computer. Move the file, then `hub task link <id> <kind> <new place>`.
-- **Mentioned** (for information): a path in a task's title, details, a history note or its last handoff.
+- **Mentioned** (for information): a path in a task's title, details, a history note or its last handoff. The text view groups them by task and lists first, in full, the tasks naming a file only one computer has (another user's home folder, or `~/.agent-hub/runs`); `--json` lists every mention.
 
 `hub doctor --json` gives both lists in full. A job whose task names such a path is told not to try to read it.
 

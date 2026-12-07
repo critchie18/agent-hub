@@ -3325,7 +3325,7 @@ test('startJob always passes an explicit Grok model, from config or the default'
 });
 
 // ---- AH-0203: paths on one computer ----
-import { localPaths, localPathSettings, normalizePath, checkLocalPaths, taskLocalPaths, localPathReport, localPathChecks, localPathPromptLine, DEFAULT_LOCAL_PATHS } from '../src/local-paths.js';
+import { localPaths, localPathSettings, normalizePath, checkLocalPaths, taskLocalPaths, localPathReport, localPathChecks, localPathPromptLine, oneComputerOnly, DEFAULT_LOCAL_PATHS } from '../src/local-paths.js';
 
 test('localPaths: finds paths that only mean something on one computer', () => {
   const found = (text, opts) => localPaths(text, opts);
@@ -3400,6 +3400,37 @@ test('taskLocalPaths and doctor checks: linked vs mentioned', async () => {
   assert.match(big[0].detail, /^25 open task links[\s\S]*AH-19 spec link[\s\S]*and 5 more \(hub doctor --json lists all\)$/);
   assert.doesNotMatch(big[0].detail, /AH-20 /);
   assert.equal(big[0].items.length, 25, '--json carries the full list');
+});
+
+test('doctor Mentioned: grouped by task, one-computer-only paths never cut off (AH-0223)', async () => {
+  for (const [p, user, want] of [
+    ['/home/box/.agent-hub/runs/specs/issue-106-planning-brief.md', 'srvadmin', true], ['/home/box/.gemini/antigravity-cli/settings.json', 'srvadmin', true],
+    ['/home/box/notes.md', 'box', false], ['~/.agent-hub/runs/specs/a.md', 'box', true], ['/home/srvadmin/.agent-hub/runs/x', 'srvadmin', true],
+    ['/tmp/a.md', 'box', false], ['~/.claude/settings.json', 'box', false], ['~/.agent-hub/reviews/r.md', 'box', false],
+    ['C:\\Users\\Bob\\a.md', 'casey', true], ['C:\\Users\\Casey\\a.md', 'casey', false], ['/Users/Bob/a.md', 'bob', false],
+  ]) assert.equal(oneComputerOnly(p, { user }), want, `${p} as ${user}`);
+
+  // As on pvm-ai: 110 generic mentions in other tasks, then AH-0095's planner note near the end (item 87 there).
+  const tasks = [];
+  for (let i = 0; i < 55; i += 1) tasks.push({ id: `AH-${String(i).padStart(4, '0')}`, details: `logs in /tmp/run-${i}.log and ~/.claude/p${i}.md` });
+  tasks.push({ id: 'AH-0095', title: 'Issue 106', details: 'Plan it.' });
+  const events = async (id) => (id === 'AH-0095'
+    ? [{ action: 'note', at: new Date('2026-12-03T10:00:00Z'), agent: 'grok-bot', note: 'Planning brief (local): /home/box/.agent-hub/runs/specs/issue-106-planning-brief.md. Write the plan from it.' },
+      { action: 'note', at: new Date('2026-12-04T10:00:00Z'), agent: 'grok-bot', note: 'Again: /home/box/.agent-hub/runs/specs/issue-106-planning-brief.md, and /tmp/x.log' }]
+    : []);
+  const report = await localPathReport(tasks, events, DEFAULT_LOCAL_PATHS);
+  assert.equal(report.mentioned.length, 113);
+  const [, m] = localPathChecks(report, { user: 'srvadmin' });
+  assert.equal(m.status, 'info');
+  assert.match(m.detail, /^113 mentions of a file on one computer in 56 tasks \(for information\); tasks naming a file only one computer has \(another user's home folder or ~\/\.agent-hub\/runs\) come first \(1\): AH-0095: \/home\/box\/\.agent-hub\/runs\/specs\/issue-106-planning-brief\.md, \/tmp\/x\.log; AH-0000: \/tmp\/run-0\.log, ~\/\.claude\/p0\.md; /);
+  assert.equal((m.detail.match(/issue-106-planning-brief/g) || []).length, 1, 'each path once per task');
+  assert.match(m.detail, /AH-0019: [^;]*; and 35 more tasks \(hub doctor --json lists all\)$/);
+  assert.doesNotMatch(m.detail, /AH-0020:/);
+  assert.equal(m.items.length, 113, '--json keeps every mention, with where it was');
+
+  // Nothing only one computer has: no "come first" part; a short list is not cut.
+  const [, small] = localPathChecks({ linked: [], mentioned: [{ task: 'AH-1', where: 'details', path: '/tmp/a' }] }, { user: 'box' });
+  assert.equal(small.detail, '1 mention of a file on one computer in 1 task (for information): AH-1: /tmp/a');
 });
 
 test('job prompt: a line about local paths only when the task names one', async () => {
@@ -3581,7 +3612,7 @@ test('dispatch: a review whose PR could not be read waits reviewPacket.retryMinu
 });
 
 // ---- AH-0219: one job per AI counts live processes ----
-import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, jobDoctorChecks, jobStatusLines } from '../src/jobs.js';
+import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, jobDoctorChecks, jobStatusLines, startDate, linuxClock } from '../src/jobs.js';
 
 const proc = (pid, argv, extra = {}) => ({ pid, ppid: 1, pgid: pid, sid: pid, start: `s${pid}`, argv, ...extra });
 
@@ -3746,6 +3777,44 @@ test('jobs: status lines and doctor checks', () => {
   assert.ok(checks.some((c) => c.label === 'codex' && /2 live jobs at once/.test(c.detail)));
   assert.ok(checks.some((c) => c.label === 'codex process 260390' && /kill 260390/.test(c.fix)));
   assert.deepEqual(jobDoctorChecks({ jobs: [], problems: [], allBusy: null }, { countProcesses: true, countUnregistered: true }).map((c) => c.status), ['ok']);
+});
+
+test('jobs: an unregistered job shows how long it has run (AH-0226)', async (t) => {
+  // Linux: boot time + start ticks / ticks per second. Booted 2026-12-06 00:00:00Z, 100 ticks a second.
+  const clock = { btime: Date.parse('2026-12-06T00:00:00Z') / 1000, hz: 100 };
+  assert.equal(startDate('7920000', { platform: 'linux', clock }), '2026-12-06T22:00:00.000Z');
+  assert.equal(startDate('7920000', { platform: 'linux', clock: () => clock }), '2026-12-06T22:00:00.000Z');
+  assert.equal(startDate('7920000', { platform: 'linux', clock: null }), null, 'no clock: unknown');
+  assert.equal(startDate('abc', { platform: 'linux', clock }), null);
+  assert.equal(startDate(null, { platform: 'linux', clock }), null);
+  assert.equal(startDate('2026-12-06T21:55:04Z', { platform: 'win32' }), '2026-12-06T21:55:04.000Z');
+  assert.equal(startDate('Sun Dec 6 15:55:04 2026', { platform: 'darwin' }), new Date(2026, 11, 6, 15, 55, 4).toISOString(), 'macOS lstart is local time');
+  assert.equal(startDate('not a date', { platform: 'darwin' }), null);
+
+  // linuxClock reads btime from /proc/stat and CLK_TCK from getconf.
+  const procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proc-'));
+  t.after(() => fs.rmSync(procDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  1 2 3\nbtime 1765000000\nprocesses 9\n');
+  assert.deepEqual(linuxClock({ proc: procDir, run: (cmd, args) => (cmd === 'getconf' && args[0] === 'CLK_TCK' ? '100\n' : '') }), { btime: 1765000000, hz: 100 });
+  assert.equal(linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } }), null);
+  assert.equal(linuxClock({ proc: path.join(procDir, 'missing'), run: () => '100' }), null);
+
+  // The scan converts the start for display; the clock is read once; the raw tick still decides pid reuse.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let reads = 0;
+  const now = new Date('2026-12-06T23:05:00Z');
+  const scan = liveJobs({ dir, platform: 'linux', now, clock: () => { reads += 1; return clock; },
+    list: () => [proc(781524, ['codex', 'exec', 'x'], { start: '7920000' }), proc(781600, ['claude', '-p', 'y'], { start: '8100000' })], state: () => 'dead', startOf: () => null });
+  assert.deepEqual(scan.jobs.map((j) => [j.agent, j.startedAt]), [['codex', '2026-12-06T22:00:00.000Z'], ['claude', '2026-12-06T22:30:00.000Z']]);
+  assert.equal(reads, 1);
+  assert.match(jobStatusLines(scan, [], { computer: 'pvm-ai', now }).join('\n'), /codex: no task, process 781524, running 1 h 5 min \(unregistered/);
+  const check = jobDoctorChecks(scan, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524');
+  assert.match(check.detail, /unregistered codex process 781524: codex exec x; running 1 h 5 min; it holds codex until it ends/);
+  // No clock: still listed and busy, the time just unknown.
+  const blind = liveJobs({ dir, platform: 'linux', now, clock: () => null, list: () => [proc(781524, ['codex', 'exec', 'x'], { start: '7920000' })], state: () => 'dead', startOf: () => null });
+  assert.equal(blind.jobs[0].startedAt, null);
+  assert.match(jobDoctorChecks(blind, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail, /running unknown time/);
 });
 
 test('jobs: listProcesses reads ps on macOS and CIM on Windows', () => {

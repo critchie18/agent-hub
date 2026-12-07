@@ -14,7 +14,7 @@ Built from `docs/plans/AH-0203-local-path-links.md` (planning review PASS, Grok,
 - `localPathSettings(config)`: validates and returns `{ mode, ignore }`.
 - `checkLocalPaths(fields, settings, { mayRefuse })`: the notes for a write; throws under `refuse` when `mayRefuse`.
 - `taskLocalPaths(task, events, settings)`: `{ linked, mentioned }` for one task. Linked: link values. Mentioned: title, details, the last handoff's next step, and history entries whose action is `note` or `handoff`.
-- `localPathReport(tasks, events, settings)`, `localPathChecks(report)`: the doctor's "Task files" checks (Linked: `fix` when any, else `ok`; Mentioned: `info` when any, else `ok`). Each check carries `items`, the full list, for `--json`.
+- `localPathReport(tasks, events, settings)`, `localPathChecks(report)`: the doctor's "Task files" checks (Linked: `fix` when any, else `ok`; Mentioned: `info` when any, else `ok`). Each check carries `items`, the full list, for `--json`. Mentioned's text (AH-0223): grouped by task, each path once; tasks with a path only one computer has (`oneComputerOnly`: `~/.agent-hub/runs/...`, or a home folder of a user other than this one) come first and are never cut; the rest are cut after 20 tasks.
 - `localPathPromptLine(task, settings)`: one prompt line naming where (never the paths), or null.
 
 ## Where it's checked (`src/store.js`)

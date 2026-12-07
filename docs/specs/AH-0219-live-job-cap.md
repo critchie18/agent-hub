@@ -32,6 +32,7 @@ Built from `docs/plans/AH-0219-live-job-cap.md` (planning review PASS, Grok, 202
 - After `startJob`, when `countProcesses`: `record(...)`. A failed write is a note; the scan still counts the job when `countUnregistered` is on.
 
 ## Output
+- An unregistered job's run time comes from its process start (AH-0226): on Linux, `/proc/stat` btime plus the start tick over `getconf CLK_TCK` (`linuxClock`, read once per scan); unknown if either can't be read. The raw start stays what pid reuse is checked against.
 - `hub status`: "Jobs on this computer (one per AI)": each live job (AI, task or "no task", pid, run time, lingering or unregistered), and a warning for each live lease of another computer (run the loop on one computer until AH-0177). JSON: `jobs`.
 - `hub doctor`: "Jobs" group: settings off, an AI with more than one live job, each unregistered match (with `kill <pid>` as the fix; hub never stops it), each fail-closed reason; `ok` otherwise.
 

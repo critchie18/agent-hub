@@ -1,6 +1,7 @@
 // AH-0203: finds paths in task text that only mean something on one computer
 // (~/..., /home/..., C:\Users\..., file://...). Specs and plans a job needs must live in the
 // repo or the knowledge base, where every runner can read them.
+import os from 'node:os';
 import { HubError } from './errors.js';
 
 export const LOCAL_PATH_MODES = ['warn', 'refuse', 'off'];
@@ -165,15 +166,60 @@ const lines = (items) => {
   return out.join('; ');
 };
 
+function currentUser() {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return process.env.USER || process.env.USERNAME || null;
+  }
+}
+
+/**
+ * AH-0223: a path only one computer has, which needs moving before other AIs can read it:
+ * hub's run folder (~/.agent-hub/runs/...) or another user's home folder. Generic places
+ * (/tmp, ~/.claude, ~/.agent-hub/reviews) are not.
+ */
+export function oneComputerOnly(p, { user = currentUser() } = {}) {
+  if (/^~\/\.agent-hub\/runs(?:\/|$)/.test(normalizePath(p))) return true;
+  const s = String(p ?? '').replace(/^file:\/\/(localhost)?/i, '').replace(/\\/g, '/').replace(/^\/(?=[A-Za-z]:\/)/, '');
+  const owner = /^(?:\/home|\/Users|[A-Za-z]:\/Users)\/([^/]+)/i.exec(s)?.[1];
+  return Boolean(owner) && owner.toLowerCase() !== String(user ?? '').toLowerCase();
+}
+
+/**
+ * Mentions grouped by task, each path once. Tasks with a one-computer-only path come first and are
+ * all listed; the others are cut after SHOW tasks (--json lists all).
+ */
+const mentionLines = (items, { user }) => {
+  const byTask = new Map();
+  for (const i of items) {
+    if (!byTask.has(i.task)) byTask.set(i.task, []);
+    const paths = byTask.get(i.task);
+    if (!paths.some((x) => x.path === i.path)) paths.push({ path: i.path, only: oneComputerOnly(i.path, { user }) });
+  }
+  const groups = [...byTask].map(([task, paths]) => ({ task, only: paths.some((x) => x.only), paths: [...paths.filter((x) => x.only), ...paths.filter((x) => !x.only)] }));
+  const text = (g) => `${g.task}: ${g.paths.map((x) => x.path).join(', ')}`;
+  const first = groups.filter((g) => g.only);
+  const rest = groups.filter((g) => !g.only);
+  const out = [...first.map(text), ...rest.slice(0, SHOW).map(text)];
+  if (rest.length > SHOW) out.push(`and ${rest.length - SHOW} more task${rest.length - SHOW === 1 ? '' : 's'} (hub doctor --json lists all)`);
+  return { first: first.length, tasks: groups.length, text: out.join('; ') };
+};
+
 /** hub doctor's "Task files" checks from a report. */
-export function localPathChecks(report) {
+export function localPathChecks(report, { user = currentUser() } = {}) {
   const G = 'Task files';
   const linked = report.linked.length
     ? { group: G, status: 'fix', label: 'Linked', detail: `${report.linked.length} open task link${report.linked.length === 1 ? '' : 's'} name a file on one computer: ${lines(report.linked)}`,
       fix: 'put each file in the repo (docs/specs or docs/plans, through a PR) or the knowledge base, then hub task link <id> <kind> <new place>', items: report.linked }
     : { group: G, status: 'ok', label: 'Linked', detail: 'no open task links a file on one computer', items: [] };
   const mentioned = report.mentioned.length
-    ? { group: G, status: 'info', label: 'Mentioned', detail: `${report.mentioned.length} mention${report.mentioned.length === 1 ? '' : 's'} of a file on one computer (for information): ${lines(report.mentioned)}`, items: report.mentioned }
+    ? (() => {
+      const m = mentionLines(report.mentioned, { user });
+      const n = report.mentioned.length;
+      const lead = m.first ? `; tasks naming a file only one computer has (another user's home folder or ~/.agent-hub/runs) come first (${m.first})` : '';
+      return { group: G, status: 'info', label: 'Mentioned', detail: `${n} mention${n === 1 ? '' : 's'} of a file on one computer in ${m.tasks} task${m.tasks === 1 ? '' : 's'} (for information)${lead}: ${m.text}`, items: report.mentioned };
+    })()
     : { group: G, status: 'ok', label: 'Mentioned', detail: 'none', items: [] };
   return [linked, mentioned];
 }
