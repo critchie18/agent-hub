@@ -477,13 +477,19 @@ const RUNNER_ENV = new Set([
 ]);
 
 /** Minimal allowlisted environment for a delegated runner (never includes API keys or GH tokens). */
-export function runnerEnv(agent, env = process.env) {
+export function runnerEnv(agent, env = process.env, runId = null) {
   const filtered = Object.fromEntries(Object.entries(env).filter(([name]) => {
     const key = name.toUpperCase();
     if (ALL_API_KEY_ENVS.has(key)) return false;
-    return RUNNER_ENV.has(key) || (key.startsWith('HUB_') && key !== 'HUB_NO_DISPATCH' && key !== 'HUB_AGENT');
+    return RUNNER_ENV.has(key) || (key.startsWith('HUB_') && key !== 'HUB_NO_DISPATCH' && key !== 'HUB_AGENT' && key !== 'HUB_RUN_ID');
   }));
-  return { ...filtered, HUB_AGENT: agent };
+  return { ...filtered, HUB_AGENT: agent, ...(runId && { HUB_RUN_ID: runId }) };
+}
+
+/** Paths are predictable from the reservation ID so a restart can identify a launch. */
+export function jobFiles(task, agent, kind, stamp) {
+  const stem = path.join(hubDir(), 'runs', `${task.id}-${agent}-${kind}-${stamp}`);
+  return { file: stem + '.md', log: stem + '.log' };
 }
 
 /**
@@ -491,25 +497,28 @@ export function runnerEnv(agent, env = process.env) {
  * The full instructions go in a file; the command line only says where it is, so it stays short
  * (Windows' command-line limit) whatever the task's details are.
  */
-export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null }) {
+export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null }) {
+  if (spawnFn === spawn && !watch) throw new Error('Use dispatch to start a runner.');
   const r = RUNNERS[agent];
-  const runs = path.join(hubDir(), 'runs');
-  fs.mkdirSync(runs, { recursive: true });
-  const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const file = path.join(runs, `${task.id}-${agent}-${kind}-${stamp}.md`);
-  const log = path.join(runs, `${task.id}-${agent}-${kind}-${stamp}.log`);
-  fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind, config, packet })}\n`);
+  const { file, log } = jobFiles(task, agent, kind, runId || now.toISOString().replace(/[:.]/g, '-'));
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind, config, packet })}\n`, { mode: 0o600 });
   const prompt = pointer(file, task);
-  const exe = which(r.cmd) || r.cmd;
+  const exe = which(r.cmd, env) || r.cmd;
   const args = r.args({ prompt, file, dir, kind, config, packet });
   const [f, a, extra] = launch(exe, args);
-  const out = fs.openSync(log, 'a');
+  const out = fs.openSync(log, 'a', 0o600);
   // The exact command, with the prompt shown as its file.
   fs.writeSync(out, `# ${agent} ${kind} on ${task.id} in ${dir}, started ${now.toISOString()}\n# command: ${[exe, ...args.map((x) => (x === prompt ? `<instructions in ${file}>` : x))].join(' ')}\n`);
   // The job's own hub commands keep the loop going, so dispatch is never switched off for it.
   // A runner whose file tools reach only its working folder runs a review inside the PR copy.
   const cwd = kind === 'review' && packet?.dir && r.readScope === 'cwd-only' ? packet.dir : dir;
-  const child = spawnFn(f, a, { cwd, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: runnerEnv(agent, env), ...extra });
+  let child;
+  try {
+    child = spawnFn(f, a, { cwd, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: runnerEnv(agent, env, runId), ...extra });
+  } finally {
+    fs.closeSync(out);
+  }
   child.on?.('error', (e) => {
     try {
       fs.appendFileSync(log, `\nCouldn't start ${r.cmd}: ${e.message}\n`);
@@ -517,7 +526,7 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
       // nothing more to do
     }
   });
-  child.unref?.();
-  fs.closeSync(out);
+  if (watch) watch(child);
+  else child.unref?.();
   return { pid: child.pid, log, file, computer: os.hostname() };
 }

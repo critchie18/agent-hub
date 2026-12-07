@@ -3,6 +3,7 @@ import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { HubError } from './errors.js';
 import { toDate } from './time.js';
 import { isLive } from './runs.js';
+import { procStartOf } from './jobs.js';
 import { readConfig, reviewLimits } from './config.js';
 import { checkLocalPaths, localPathSettings } from './local-paths.js';
 
@@ -200,6 +201,14 @@ export function noteNamesCommits(note, shas) {
   return shas.every((sha) => found.some((h) => sha.toLowerCase().startsWith(h)));
 }
 
+/** True when a queued CLI/MCP `hub ask` immediate-run grant still applies to this task's initial work step. */
+export function hasAskRunGrant(task) {
+  if (!task?.askRun || typeof task.askRun !== 'object') return false;
+  const ph = phaseOf(task);
+  if (CLOSED_PHASES.includes(ph) || ph === 'review' || task.review || task.returnedTo) return false;
+  return task.askRun.phase === ph;
+}
+
 const END_RUN = { run: null, runFailures: null };
 export function taskStopReason(task, limits) {
   const failed = task.runFailures;
@@ -215,7 +224,11 @@ export function reviewBreakerReason(agent, breaker) {
 }
 
 function sameRun(current, expected) {
-  return current && current.agent === expected.agent && current.kind === expected.kind
+  if (!current || !expected) return false;
+  if (current.id || expected.id) {
+    return Boolean(current.id && expected.id && current.id === expected.id);
+  }
+  return current.agent === expected.agent && current.kind === expected.kind
     && current.computer === expected.computer
     && current.startedAt?.getTime() === toDate(expected.startedAt)?.getTime();
 }
@@ -265,40 +278,56 @@ export class Hub {
 
   /** Is this run lease live (see runs.js)? */
   liveRun(run, now = this.now(), opts = {}) {
-    return isLive(run, { now: now.getTime(), staleMs: this.staleMs, ...opts });
+    if (!isLive(run, { now: now.getTime(), staleMs: this.staleMs, ...opts })) return false;
+    if (!run.procStart || opts.alive || (run.computer && run.computer !== (opts.computer || os.hostname()))) return true;
+    const actual = procStartOf(run.pid);
+    return !actual || actual === run.procStart;
   }
 
   /**
    * Takes a run lease on a task for the job about to start: only if no other live lease is on it and
    * it's still in the state dispatch saw (status and phase). Returns the task, or null if it changed.
    */
-  async takeRun(taskId, { agent, kind, computer, expect, githubMode, limits = reviewLimits(readConfig()) }, liveOpts = {}) {
+  async takeRun(taskId, { id = null, agent, kind, computer, expect, githubMode, limits = reviewLimits(readConfig()) }, liveOpts = {}) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) return null;
       const task = fromDoc(snap);
+      if (id && task.run?.id === id) return task;
       if (this.liveRun(task.run, now, liveOpts)) return null;
       if (expect && (task.status !== expect.status || phaseOf(task) !== expect.phase || Boolean(task.review) !== expect.review)) return null;
-      if (taskStopReason(task, limits)) return null;
+      if (approvalReason(task) || needsDeployApproval(task) || task.waitingOn?.length || taskStopReason(task, limits)) return null;
       if (kind === 'review' && (await tx.get(this.col('agents').doc(agent))).data()?.reviewBreaker?.open) return null;
-      const run = { agent, kind, computer, pid: null, log: null, startedAt: now, ...(githubMode && { githubMode }) };
-      tx.update(ref, { run, updatedAt: now });
-      return { ...task, run };
+      const run = { ...(id ? { id } : {}), agent, kind, computer, pid: null, log: null, startedAt: now, ...(githubMode && { githubMode }) };
+      const bindAsk = Boolean(id && kind === 'work' && hasAskRunGrant(task));
+      const askRun = bindAsk ? { ...task.askRun, runId: id } : task.askRun;
+      tx.update(ref, { run, ...(bindAsk ? { askRun } : {}), updatedAt: now });
+      return { ...task, run, ...(bindAsk ? { askRun } : {}) };
     });
   }
 
   /** The job started: its process and log. */
   /** Records a started job's process and log (and PR copy). False when the run lease is no longer this job's. */
-  async runStarted(taskId, { pid, log, packet = null }, expected) {
+  async runStarted(taskId, { pid, log, procStart, packet = null }, expected) {
     const ref = this.col('tasks').doc(taskId);
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) return false;
       const task = fromDoc(snap);
-      if (!task.run || (expected && !sameRun(task.run, expected))) return false;
-      tx.update(ref, { 'run.pid': pid ?? null, 'run.log': log || null, ...(packet && { 'run.packet': packet }) });
+      const consumeAsk = Boolean(expected?.id && task.askRun?.runId === expected.id);
+      if (!task.run || (expected && !sameRun(task.run, expected))) {
+        if (consumeAsk) tx.update(ref, { askRun: FieldValue.delete() });
+        return false;
+      }
+      tx.update(ref, {
+        'run.pid': pid ?? null,
+        'run.log': log || null,
+        ...(procStart && { 'run.procStart': procStart }),
+        ...(packet && { 'run.packet': packet }),
+        ...(consumeAsk && { askRun: FieldValue.delete() }),
+      });
       return true;
     });
   }
@@ -307,33 +336,46 @@ export class Hub {
    * A job ended without moving its task on (or couldn't start): one more failed run, the AI that
    * failed is remembered (so the retry goes to another), and a claim it left behind is released.
    */
-  async runFailed(taskId, run, why = '', stillFailed = () => true, limits = reviewLimits(readConfig()), { breaker = true } = {}) {
+  async runFailed(taskId, run, why = '', stillFailed = () => true, limits = reviewLimits(readConfig()), { breaker = true, preSpawn = false } = {}) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) return false;
       const task = fromDoc(snap);
-      if (!sameRun(task.run, run) || !stillFailed(task.run)) return false;
+      const expectedId = run?.id || null;
+      const resetAsk = Boolean(expectedId && task.askRun?.runId === expectedId && (preSpawn || task.run?.pid == null));
+      if (!sameRun(task.run, run) || !stillFailed(task.run)) {
+        if (preSpawn && expectedId && task.askRun?.runId === expectedId) {
+          tx.update(ref, { askRun: { ...task.askRun, runId: null } });
+        }
+        return false;
+      }
+      const failedRun = task.run;
       // A review that couldn't start because its pull request couldn't be read (AH-0190) is not the
       // reviewer's failure, so it doesn't count toward that AI's review breaker.
-      if (task.run.kind === 'review' && breaker) {
-        const agentRef = this.col('agents').doc(run.agent);
+      if (failedRun.kind === 'review' && breaker) {
+        const agentRef = this.col('agents').doc(failedRun.agent);
         const prior = (await tx.get(agentRef)).data()?.reviewBreaker;
         if (!prior?.open) {
           const tasks = [...new Set([...(prior?.tasks || []), taskId])];
           const reviewBreaker = { tasks, open: tasks.length >= limits.breaker, lastTask: taskId, why: String(why || '') };
-          tx.set(agentRef, { name: run.agent, reviewBreaker }, { merge: true });
+          tx.set(agentRef, { name: failedRun.agent, reviewBreaker }, { merge: true });
         }
       }
-      const update = { run: null, runFailures: { count: (task.runFailures?.count || 0) + 1, lastAgent: run.agent, at: now, why: String(why || '') }, updatedAt: now };
-      if (task.status === 'claimed' && task.claimedBy === run.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
+      const update = {
+        run: null,
+        runFailures: { count: (task.runFailures?.count || 0) + 1, lastAgent: failedRun.agent, at: now, why: String(why || '') },
+        ...(resetAsk ? { askRun: { ...task.askRun, runId: null } } : {}),
+        updatedAt: now,
+      };
+      if (task.status === 'claimed' && task.claimedBy === failedRun.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       const stopped = taskStopReason(update, limits);
       if (stopped && task.github?.issue) update.githubDirty = true;
       tx.update(ref, update);
       const note = stopped
         ? `Automatic dispatch stopped: ${stopped}.`
-        : `${run.agent}'s ${run.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}`;
+        : `${failedRun.agent}'s ${failedRun.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}`;
       this.logEvent(ref, { agent: 'hub', role: null, action: 'note', note }, tx);
       return true;
     });
@@ -406,7 +448,7 @@ export class Hub {
    * localPaths: the tasks.localPaths settings (default: read from config.json). mayRefuse false
    * (GitHub import) only ever warns. Warnings come back as localPathWarnings (AH-0203).
    */
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null, kind = null, localPaths = undefined, mayRefuse = true }) {
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = 'planning', assignee = null, askedBy = null, kind = null, askRun = false, localPaths = undefined, mayRefuse = true }) {
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
     const localPathWarnings = checkLocalPaths([
@@ -437,6 +479,7 @@ export class Hub {
       assignee: assignee ? normalizeName(assignee, 'agent name') : null,
       ...(kind ? { kind } : {}),
       ...(askedBy ? { askedBy: String(askedBy) } : {}),
+      ...(askRun && !['done', 'cancelled', 'review'].includes(phase) ? { askRun: { phase, runId: null } } : {}),
     };
     const projectRef = this.col('projects').doc(project);
     const id = await this.db.runTransaction(async (tx) => {
@@ -505,12 +548,18 @@ export class Hub {
       }
       const author = task.workedBy?.[gate] || (task.status === 'claimed' ? task.claimedBy : null) || agent;
       const review = { phase: gate, next: to, author, requestedBy: agent, at: now, note };
-      const update = { review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, [`workedBy.${from}`]: task.workedBy?.[from] || agent, ...END_RUN };
+      const update = {
+        review, updatedAt: now, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null,
+        [`workedBy.${from}`]: task.workedBy?.[from] || agent, ...END_RUN,
+        ...(task.askRun ? { askRun: FieldValue.delete() } : {}),
+      };
       if (summary !== undefined) update.summary = summary || task.summary || '';
       tx.update(ref, update);
       this.logEvent(ref, { agent, role, action: 'review-requested', from: gate, to, note }, tx);
-      const { [`workedBy.${from}`]: _w, ...plain } = update;
-      return { ...task, ...plain, workedBy: { ...(task.workedBy || {}), [from]: task.workedBy?.[from] || agent }, from, warnings, waitingReview: true };
+      const { [`workedBy.${from}`]: _w, askRun: _a, ...plain } = update;
+      const baseTask = { ...task };
+      if (task.askRun) delete baseTask.askRun;
+      return { ...baseTask, ...plain, workedBy: { ...(task.workedBy || {}), [from]: task.workedBy?.[from] || agent }, from, warnings, waitingReview: true };
     }
     warnings.push(
       gatesOn
@@ -552,7 +601,8 @@ export class Hub {
         warnings.push(`The review was done by the same AI that developed it (${workedBy.dev}). A review by a different AI catches more.`);
       }
       const closed = CLOSED_PHASES.includes(phase);
-      const update = { phase, workedBy, updatedAt: now, review: null, ...END_RUN };
+      const clearAsk = Boolean(task.askRun && (from !== phase || closed));
+      const update = { phase, workedBy, updatedAt: now, review: null, ...END_RUN, ...(clearAsk ? { askRun: FieldValue.delete() } : {}) };
       // Coming back to a phase means its work changes, so it needs a fresh review (and a fresh deploy OK).
       if (from !== phase && GATED.includes(phase) && task.reviews?.[phase] && !keepReview) update[`reviews.${phase}`] = FieldValue.delete();
       const enteringDeploy = from !== phase && phase === 'deploy';
@@ -563,10 +613,12 @@ export class Hub {
       else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: role || (byReviewer ? 'reviewer' : PHASE_ROLES[from]) || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
-      const { [`reviews.${phase}`]: _r, ...plain } = update;
+      const { [`reviews.${phase}`]: _r, askRun: _a, ...plain } = update;
       const reviews = { ...(task.reviews || {}) };
       if (`reviews.${phase}` in update) delete reviews[phase];
-      return { ...task, ...plain, reviews, from, warnings };
+      const baseTask = { ...task };
+      if (clearAsk) delete baseTask.askRun;
+      return { ...baseTask, ...plain, reviews, from, warnings };
     });
   }
 
@@ -625,7 +677,7 @@ export class Hub {
       if (breaker && !breaker.open) tx.update(agentRef, { reviewBreaker: null });
       const entry = { verdict, by: agent, at: now, note, author };
       const lastReview = { ...entry, phase: work };
-      const update = { [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null, ...END_RUN };
+      const update = { [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null, ...END_RUN, ...(task.askRun ? { askRun: FieldValue.delete() } : {}) };
       // Fails are counted per phase (reviews.<phase> is replaced each time); a pass clears the count.
       const fails = verdict === 'fail' ? (task.failCount?.[work] || 0) + 1 : verdict === 'pass' ? 0 : task.failCount?.[work] || 0;
       update[`failCount.${work}`] = fails ? fails : FieldValue.delete();
@@ -951,10 +1003,14 @@ export class Hub {
       const workedBy = { ...(task.workedBy || {}) };
       if (!CLOSED_PHASES.includes(from)) workedBy[from] = agent;
       const update = { status: 'done', phase: 'done', doneBy: agent, doneAt: now, summary, updatedAt: now,
-        claimedBy: null, claimedAt: null, claimedRole: null, workedBy, review: null, ...END_RUN };
+        claimedBy: null, claimedAt: null, claimedRole: null, workedBy, review: null, ...END_RUN,
+        ...(task.askRun ? { askRun: FieldValue.delete() } : {}) };
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: task.claimedRole || PHASE_ROLES[from], action: 'done', from, to: 'done', note: summary }, tx);
-      return { ...task, ...update, from, warnings };
+      const { askRun: _a, ...plain } = update;
+      const baseTask = { ...task };
+      if (task.askRun) delete baseTask.askRun;
+      return { ...baseTask, ...plain, from, warnings };
     });
   }
 

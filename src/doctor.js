@@ -8,6 +8,7 @@ import { claudeDesktopConfigFiles } from './desktop.js';
 import { readConfig, grokModelFor } from './config.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
+import { parallelCapSettings } from './settings.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
@@ -168,6 +169,9 @@ export async function runDoctor({
   const checkSignIn = createSignInCheck((cmd, args) => run(cmd, args, { env }), { env });
   const getSignIn = (app) => checkSignIn(app.key);
   const jobs = [];
+  for (const { path, message, fix } of parallelCapSettings(resolvedConfig).diagnostics) {
+    jobs.push({ group: 'Jobs', status: 'fix', label: path, detail: message, fix });
+  }
 
   // ---- Hub ----
   jobs.push((async () => ok('Hub', 'Version', hubVersion().text.replace(/^hub /, '')))());
