@@ -8,14 +8,16 @@
   },
   "files": [
     "bin",
-    "src"
+    "src",
+    "THIRD_PARTY_NOTICES.md",
+    "third_party"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/unit.test.js test/firestore.test.js test/installers-grok.test.js",
-    "test:emulator": "firebase emulators:exec --only firestore --project demo-agent-hub \"node --test test/unit.test.js test/firestore.test.js\""
+    "test": "node --test test/unit.test.js test/guard.test.js test/firestore.test.js test/installers-grok.test.js",
+    "test:emulator": "firebase emulators:exec --only firestore --project demo-agent-hub \"node --test test/unit.test.js test/guard.test.js test/firestore.test.js\""
   },
   "dependencies": {
     "firebase-admin": "^13.10.0"
