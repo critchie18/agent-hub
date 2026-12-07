@@ -3681,7 +3681,7 @@ test('dispatch: a review whose PR could not be read waits reviewPacket.retryMinu
 });
 
 // ---- AH-0219: one job per AI counts live processes ----
-import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, jobDoctorChecks, jobStatusLines, startDate, linuxClock } from '../src/jobs.js';
+import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, procStartOf, jobDoctorChecks, jobStatusLines, startDate, linuxClock } from '../src/jobs.js';
 
 const proc = (pid, argv, extra = {}) => ({ pid, ppid: 1, pgid: pid, sid: pid, start: `s${pid}`, argv, ...extra });
 
@@ -3860,13 +3860,17 @@ test('jobs: an unregistered job shows how long it has run (AH-0226)', async (t) 
   assert.equal(startDate('Sun Dec 6 15:55:04 2026', { platform: 'darwin' }), new Date(2026, 11, 6, 15, 55, 4).toISOString(), 'macOS lstart is local time');
   assert.equal(startDate('not a date', { platform: 'darwin' }), null);
 
-  // linuxClock reads btime from /proc/stat and CLK_TCK from getconf.
+  // linuxClock reads btime from /proc/stat and CLK_TCK from getconf, falling back to 100.
   const procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proc-'));
   t.after(() => fs.rmSync(procDir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  1 2 3\nbtime 1765000000\nprocesses 9\n');
   assert.deepEqual(linuxClock({ proc: procDir, run: (cmd, args) => (cmd === 'getconf' && args[0] === 'CLK_TCK' ? '100\n' : '') }), { btime: 1765000000, hz: 100 });
-  assert.equal(linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } }), null);
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } }), { btime: 1765000000, hz: 100 });
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => 'nope\n' }), { btime: 1765000000, hz: 100 });
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => '250\n' }), { btime: 1765000000, hz: 250 });
   assert.equal(linuxClock({ proc: path.join(procDir, 'missing'), run: () => '100' }), null);
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  1 2 3\n');
+  assert.equal(linuxClock({ proc: procDir, run: () => '100' }), null, 'no boot time');
 
   // The scan converts the start for display; the clock is read once; the raw tick still decides pid reuse.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
@@ -3879,11 +3883,81 @@ test('jobs: an unregistered job shows how long it has run (AH-0226)', async (t) 
   assert.equal(reads, 1);
   assert.match(jobStatusLines(scan, [], { computer: 'pvm-ai', now }).join('\n'), /codex: no task, process 781524, running 1 h 5 min \(unregistered/);
   const check = jobDoctorChecks(scan, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524');
-  assert.match(check.detail, /unregistered codex process 781524: codex exec x; running 1 h 5 min; it holds codex until it ends/);
+  assert.match(check.detail, /unregistered codex process 781524: codex exec x; started 2026-12-06 22:00 UTC, running 1 h 5 min; it holds codex until it ends/);
   // No clock: still listed and busy, the time just unknown.
   const blind = liveJobs({ dir, platform: 'linux', now, clock: () => null, list: () => [proc(781524, ['codex', 'exec', 'x'], { start: '7920000' })], state: () => 'dead', startOf: () => null });
   assert.equal(blind.jobs[0].startedAt, null);
-  assert.match(jobDoctorChecks(blind, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail, /running unknown time/);
+  const blindDetail = jobDoctorChecks(blind, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail;
+  assert.match(blindDetail, /running unknown time/);
+  assert.doesNotMatch(blindDetail, /started /);
+});
+
+test('jobs: Linux /proc text keeps the raw start tick and shows a start time (AH-0226)', async (t) => {
+  const procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proc-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
+  t.after(() => {
+    fs.rmSync(procDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const btime = Date.parse('2026-12-06T00:00:00Z') / 1000;
+  fs.writeFileSync(path.join(procDir, 'stat'), `cpu  1 2 3 4\nbtime ${btime}\nprocesses 3\n`);
+  // Field 22 is starttime and is not the last field, so the newline stays off the tick.
+  // The comm contains parentheses; the cut is the last ')'.
+  const statLine = (pid, state, start) => {
+    const rest = Array.from({ length: 24 }, () => '0');
+    rest[0] = state;
+    rest[1] = '1';
+    rest[2] = String(pid);
+    rest[3] = String(pid);
+    rest[19] = String(start);
+    return `${pid} (codex (exec)) ${rest.join(' ')}\n`;
+  };
+  const writePid = (pid, state, start, argv) => {
+    const d = path.join(procDir, String(pid));
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, 'stat'), statLine(pid, state, start));
+    fs.writeFileSync(path.join(d, 'cmdline'), argv.length ? `${argv.join('\0')}\0` : '');
+  };
+  writePid(781524, 'S', '7920000', ['codex', 'exec', 'x']);
+  writePid(781525, 'Z', '1', ['codex', 'exec', 'zombie']);
+  writePid(2, 'S', '1', []); // kernel thread: empty cmdline
+
+  const list = () => listProcesses({ platform: 'linux', uid: null, proc: procDir });
+  const readStart = (pid) => procStartOf(pid, { platform: 'linux', proc: procDir });
+  const clock = () => linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } });
+  assert.deepEqual(list().map((p) => [p.pid, p.ppid, p.pgid, p.sid, p.start, p.argv]), [
+    [781524, 1, 781524, 781524, '7920000', ['codex', 'exec', 'x']],
+  ]);
+  assert.equal(readStart(781524), '7920000');
+  assert.deepEqual(clock(), { btime, hz: 100 });
+
+  const now = new Date('2026-12-06T23:05:00Z');
+  const opts = { dir, platform: 'linux', now, clock, list, state: () => 'dead', startOf: readStart };
+  let scan = liveJobs(opts);
+  assert.deepEqual(scan.jobs.map((j) => [j.agent, j.pid, j.registered, j.startedAt]), [
+    ['codex', 781524, false, '2026-12-06T22:00:00.000Z'],
+  ]);
+  assert.equal(list()[0].start, '7920000', 'display conversion does not replace the raw tick');
+  assert.match(jobStatusLines(scan, [], { computer: 'pvm-ai', now }).join('\n'), /codex: no task, process 781524, running 1 h 5 min \(unregistered/);
+  assert.match(jobDoctorChecks(scan, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail, /started 2026-12-06 22:00 UTC, running 1 h 5 min/);
+
+  // The same raw tick still belongs to the registered job.
+  fs.writeFileSync(path.join(dir, 'codex-781524.json'), `${JSON.stringify({
+    agent: 'codex', task: 'AH-1', project: 'p', kind: 'work', pid: 781524,
+    startedAt: '2026-12-06T22:00:00.000Z', procStart: '7920000',
+  })}\n`);
+  scan = liveJobs(opts);
+  assert.deepEqual(scan.jobs.map((j) => [j.pid, j.registered, j.startedAt]), [[781524, true, '2026-12-06T22:00:00.000Z']]);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-781524.json')), true);
+
+  // A different tick is a reused pid: the register entry goes, and the new start is display-only.
+  fs.writeFileSync(path.join(procDir, '781524', 'stat'), statLine(781524, 'S', '1'));
+  scan = liveJobs(opts);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-781524.json')), false);
+  assert.equal(list()[0].start, '1');
+  assert.equal(readStart(781524), '1');
+  assert.equal(scan.jobs.find((j) => j.pid === 781524).startedAt, new Date((btime + 1 / 100) * 1000).toISOString());
+  assert.equal(scan.jobs.find((j) => j.pid === 781524).registered, false);
 });
 
 test('jobs: listProcesses reads ps on macOS and CIM on Windows', () => {
