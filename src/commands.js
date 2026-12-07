@@ -1,0 +1,163 @@
+import { TOPICS } from './guides.js';
+import { KNOWN_AGENTS } from './protocol.js';
+
+// Each row is [command, arguments, description, { aliases, access }].
+// Keep command names separate from their arguments so tests can check the CLI's routes.
+export const COMMAND_GROUPS = [
+  ['Help and setup', [
+    ['help', '', 'List available commands.', { aliases: ['--help', '-h'] }],
+    ...Object.entries(TOPICS).map(([name, { summary }]) => [
+      `help ${name}`, '', summary[0].toUpperCase() + summary.slice(1) + '.',
+    ]),
+    ['version', '', 'Show the installed Hub version.', { aliases: ['--version', '-v'] }],
+    ['doctor', '', 'Check this computer and project and report what needs attention.'],
+    ['update', '', 'Update the local Hub installation.'],
+    ['update all', '', 'Update the local Hub and then the online Hub.', { aliases: ['update --all'] }],
+    ['init', '', 'Test the configured database connection.'],
+    ['init', '<firebase-project-id>', 'Connect this computer to Firebase using your Google sign-in.'],
+    ['init', '--key <downloaded-key.json>', 'Connect this computer to Firebase using a downloaded key file.'],
+    ['setup-project', '', 'Add the Hub instructions for agents in the current project.'],
+    ['setup-agents', '', 'Install global agent instructions, MCP tools, and supported hooks.'],
+    ['protocol', '[--agent <name>]', 'Print the rules that agents follow.'],
+  ]],
+  ['Start, finish, and hand off work', [
+    ['start', '--agent <name>', 'Check in, see the last handoff and project memory, and get a task.'],
+    ['done', '<id> --agent <name> [--summary "..."] [--force]', 'Finish a task with a summary, subject to review gates.'],
+    ['handoff', '--agent <name> --summary "..." [--next "..."] [--task <id>] [--files a,b]', 'Save progress and next steps, and return claimed work to the queue.'],
+    ['last', '[--all] [--limit <n>]', 'Show recent handoffs for this project or all projects.'],
+    ['status', '', 'Show project work, live jobs, usage pauses, and deploys.'],
+  ]],
+  ['Tasks and reviews', [
+    ['task new', '"title" [--details "..."] [--priority 0|1|2|3] [--phase <phase>] [--kind triage] [--role <role>]', 'Create a task, starting in planning by default.', { aliases: ['add', 'task add'] }],
+    ['ask', '<ai> "job" [--details "..."] [--kind triage] [--priority 0|1|2|3] [--phase <phase>] [--no-run]', 'Assign a job to another AI and request a local start unless --no-run is set.'],
+    ['task board', '[--all]', 'List tasks by phase.', { aliases: ['task', 'task list'] }],
+    ['task show', '<id>', "Show a task's details, links, and history."],
+    ['show', '<task-or-note-id>', 'Show a task or knowledge entry in full.'],
+    ['task approve', '<id> [deploy] [--note "..."]', 'Approve a GitHub task for work or approve a task for deployment.', { access: 'Person only, with interactive confirmation' }],
+    ['task priority', '<id> 0|1|2|3 [--agent <name>] [--role <role>] [--note "..."]', 'Change the priority of a task.'],
+    ['task phase', '<id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep] [--force]', 'Move a task to a phase, subject to review gates.', { aliases: ['task move'] }],
+    ['task note', '<id> "what happened" --agent <name> [--role <role>]', "Add a note to a task's history."],
+    ['task link', '<id> <kind> <url-or-path>', 'Attach a related link, such as a PR, spec, runbook, or deploy.'],
+    ['tasks', '[--done] [--all] [--limit <n>]', 'List open tasks, or finished tasks with --done.'],
+    ['claim', '[<id>] --agent <name> [--role <role>] [--force]', 'Claim a specific task or the next available task.'],
+    ['release', '<id> --agent <name>', 'Release a claimed task back to the queue.'],
+    ['task review', '<id> pass|changes|fail --agent <name> [--note "..."] [--then <phase>] [--force]', 'Record a passing review, request changes, or return work for a redo and another review.'],
+    ['task gates', '[on|off]', 'Show or change whether work must pass review before moving on.'],
+    ['task reviewers', '[phase=agent ...]', 'Show or set the reviewer for each phase, or clear an assignment with phase=.'],
+    ['review-reset', '<ai>', "Clear an AI's review failure breaker.", { access: 'Person only, from an interactive terminal' }],
+  ]],
+  ['Automated loop and settings', [
+    ['loop status', '', 'Show whether the project loop is enabled and whether this computer is paused.', { aliases: ['loop'] }],
+    ['loop on', '', 'Enable automatic jobs for this project.'],
+    ['loop off', '', 'Disable new automatic jobs for this project.'],
+    ['run', '[--all]', 'Start eligible queued jobs and show why other tasks are waiting.'],
+    ['run', '<id>', 'Start just the named task, even with the project loop off.', { access: 'Person only by default, unless run.agentsMayStartOne is enabled' }],
+    ['deployed', '<id> "what went live" --agent <name>', 'Record a deployment for the task and show it in hub status.'],
+    ['pause', '["why"]', 'Pause new jobs on this computer while running jobs finish.'],
+    ['resume', '', 'Resume automatic job starts on this computer.'],
+    ['tick', '[--interval <seconds>]', 'Run one maintenance pass to sync, reap expired runs, dispatch jobs, and record a heartbeat.'],
+    ['daemon start', '[--interval <seconds>]', 'Start background maintenance ticks (every 60 seconds by default).'],
+    ['daemon stop', '', 'Stop the local background daemon after its current pass.'],
+    ['daemon status', '', 'Show local daemon status and the latest heartbeat.', { aliases: ['daemon'] }],
+    ['daemon setup', '', 'Print instructions for scheduling the daemon at login or startup.'],
+    ['daemon run', '[--interval <seconds>]', 'Run the daemon in the foreground for a scheduler.'],
+    ['config list', '', 'List supported local settings and their values.', { aliases: ['config'] }],
+    ['config get', '<key>', 'Read a supported local setting.'],
+    ['config set', '<key> <value>', 'Set a supported local setting.', { access: "Person only in an interactive terminal when raising an AI's parallel cap to 2" }],
+    ['config unset', '<key>', 'Restore the default value of a supported local setting.'],
+  ]],
+  ['Knowledge base', [
+    ['note', '"title" [--body "..."] [--type <type>] [--tags a,b] [--source <url>] [--task <id>] [--global] [--confidence <level>] [--evidence "..."] [--method <method>] [--severity <level>] [--status <status>] [--replaces <note-id>]', 'Save a knowledge entry, such as a decision, finding, or question.'],
+    ['note answer', '<note-id> ["the answer"] [--settled-by <note-id>]', 'Answer a question with text, a link to the note that settled it, or both.'],
+    ['note edit', '<note-id> [--title "..."] [--body "..."] [--type <type>] [--tags a,b] [--status <status>] [--confidence <level>] [--evidence "..."] [--method <method>] [--severity <level>]', 'Update a note while keeping its previous version.'],
+    ['search', '"words" [--limit <n>]', 'Search notes across projects, or narrow the search with --project.'],
+    ['kb', '[--type <type>] [--status <status>] [--all] [--limit <n>]', 'List knowledge entries for this project and global entries, or list all projects.'],
+    ['kb agents', '[--plan "ai=plan" ...] [--account <email>]', 'Add or update shared AI tool profiles and optional plan and account information.'],
+    ['memory', '', 'Show active decisions, gotchas, open findings, and open questions.'],
+    ['notes', '[--limit <n>]', 'Show recent notes across projects, or filter them with --project.'],
+  ]],
+  ['GitHub issues and export', [
+    ['github link', '[owner/repo] [--no-import] [--dry-run]', 'Link a repository to this project, or preview issue and task changes.'],
+    ['github sync', '[--no-import]', 'Sync tasks and issues for the linked repository.'],
+    ['github status', '', 'Show the linked repository, sync status, and pending updates.', { aliases: ['github'] }],
+    ['github unlink', '', 'Unlink the repository and keep existing issues and tasks.'],
+    ['export setup', '<owner/repo> [--to <folder>]', 'Connect a private GitHub repository for Markdown exports.'],
+    ['export', '[--no-push] [--to <folder>]', 'Write knowledge and task boards as Markdown, with Git commit and push for a Git destination.'],
+  ]],
+  ['Online Hub and agent integrations', [
+    ['online setup', '[--region <region>]', 'Deploy the online Hub to Cloud Run and show how apps can connect.'],
+    ['online update', '[--region <region>]', "Update the online Hub to this computer's Hub version."],
+    ['online status', '', 'Show the online Hub address and connection instructions.', { aliases: ['online'] }],
+    ['online passcode', '[--keep]', 'Rotate the online Hub passcode and sign out apps unless --keep is set.'],
+    ['online token', '--agent <name> [--note "..."]', 'Create a fixed token for an app that authenticates with a header.'],
+    ['online signout', '', 'Sign all apps out of the online Hub.'],
+    ['online off', '', 'Remove the online service and keep the Hub data.'],
+    ['serve', '', 'Start the online Hub server used by the Cloud Run container.'],
+    ['mcp', '[--agent <name>] [--desktop]', 'Serve Hub tools over MCP on standard input and output.'],
+    ['statusline', '', 'Show usage in the Claude Code status line and save a local usage snapshot.'],
+    ['hook session-start', '', 'Provide project memory when a Claude Code session starts.'],
+    ['hook stop', '', 'Remind Claude Code to hand off or finish claimed work before stopping.'],
+    ['hook stop-failure', '', 'Record a Claude Code usage-limit interruption and save a handoff.'],
+  ]],
+  ['Installer tools', [
+    ['tools list', '', 'Show which tools are enabled and installed on this computer.', { aliases: ['tools', 'tools ls'] }],
+    ['tools on', '<name> [...]', 'Enable tools for subsequent installer runs.'],
+    ['tools off', '<name> [...]', 'Disable tools for subsequent installer runs.'],
+    ['tools add', '<name> [--winget <id>] [--apt <pkgs>] [--dnf <pkgs>] [--npm <pkg>] [--uv <pkg>] [--script-windows <url>] [--script-linux <url>] [--command <cmd>] [--description "..."] [--off]', 'Add a custom tool to the installer catalog for this computer.'],
+    ['tools remove', '<name>', "Remove a custom tool from this computer's installer catalog.", { aliases: ['tools rm'] }],
+  ]],
+  ['Agents and usage limits', [
+    ['out', '<name> [--until 3pm|2h|"tomorrow 9am"] [--note "..."]', 'Mark an agent out of usage until a reset time or until hub back.'],
+    ['back', '<name>', 'Mark an agent available again.'],
+    ['agents', '', 'List agents, their usage availability, and local runner status.'],
+    ['agents order', '[<ai> ...]', 'Show or set the order of agents that take over when one runs out of usage.'],
+    ['agents unattended', '[<ai> on|off]', 'Show or set which tools the Hub may start unattended on this computer.'],
+    ['usage', '[<name> ...] [--json]', 'Show usage limits and reset times from supported sources for each AI.'],
+  ]],
+];
+
+function usage(command, args) {
+  return args ? `hub ${command} ${args}` : `hub ${command}`;
+}
+
+export function renderHelp() {
+  const groups = COMMAND_GROUPS.map(([title, commands]) => [
+    `${title}:`,
+    ...commands.map(([command, args, description, { aliases, access } = {}]) => {
+      const help = [description, aliases && `(also ${aliases.map((alias) => `hub ${alias}`).join(', ')})`, access && `(${access})`]
+        .filter(Boolean).join(' ');
+      const syntax = usage(command, args);
+      return syntax.length <= 48 ? `  ${syntax.padEnd(50)}${help}` : `  ${syntax}\n    ${help}`;
+    }),
+  ].join('\n'));
+  return [
+    'hub - a shared database so several AI agents can take turns on the same work',
+    ...groups,
+    'Options: --project <name> (default: this folder\'s name), --json for supported output, --agent (or set HUB_AGENT).\n' +
+      'Use --no-github to skip GitHub syncing for a command.\n' +
+      `Agent names: ${KNOWN_AGENTS.join(', ')} (any other lowercase name works too).`,
+  ].join('\n\n');
+}
+
+export function renderCommandReference() {
+  const code = (value) => '`' + value.replaceAll('|', '\\|') + '`';
+  const groups = COMMAND_GROUPS.map(([title, commands]) => [
+    `## ${title}`,
+    '',
+    '| Command | Description |',
+    '| --- | --- |',
+    ...commands.map(([command, args, description, { aliases, access } = {}]) => {
+      const aliasText = aliases ? ` Also available as ${aliases.map((alias) => code(`hub ${alias}`)).join(', ')}.` : '';
+      const accessText = access ? ` **${access}.**` : '';
+      return `| ${code(usage(command, args))} | ${description}${aliasText}${accessText} |`;
+    }),
+  ].join('\n'));
+  return [
+    '# Hub command reference',
+    '<!-- Generated from src/commands.js by node scripts/generate-command-reference.js. -->',
+    'Run `hub help` for the same command list in your terminal. Square brackets indicate optional arguments. Aliases accept the same arguments as the listed command.',
+    'Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to identify an agent, and `--json` for supported machine-readable output. Use `--no-github` to skip GitHub syncing for a command.',
+    ...groups,
+    'See [settings.md](settings.md) for local settings and the [README](../README.md#everyday-use) for workflow examples.',
+  ].join('\n\n') + '\n';
+}

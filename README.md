@@ -600,7 +600,9 @@ The rules also ask every AI to start commit messages with the task ID and end th
 
 ## Help and checking your setup
 
-- `hub help` lists every command. Two plain-language guides are built in:
+- The [Hub command reference](docs/commands.md) lists every command and marks person-only actions.
+- `hub help` lists commands in your terminal. The built-in guides cover these topics.
+  - `hub help process` follows the Hub workflow from task to deploy.
   - `hub help project`: turn the hub on for a project, and do your first handoff between two AIs.
   - `hub help signin`: sign in to each AI app, GitHub and Google, and what to do when a sign-in expires.
 - `hub version` shows which version you have; `hub update` updates just `hub` (the installer updates it too, along with everything else).
