@@ -106,6 +106,34 @@ export function procStartOf(pid, { platform = process.platform, run = runText, p
   }
 }
 
+/** Linux: the boot time (seconds) and clock ticks per second, to turn a /proc start tick into a date; null if unknown. */
+export function linuxClock({ proc = '/proc', run = runText } = {}) {
+  try {
+    const btime = Number(/^btime\s+(\d+)/m.exec(fs.readFileSync(path.join(proc, 'stat'), 'utf8'))?.[1]);
+    const hz = Number(run('getconf', ['CLK_TCK']).trim());
+    return Number.isFinite(btime) && btime > 0 && Number.isInteger(hz) && hz > 0 ? { btime, hz } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A process start time as listProcesses reports it, as an ISO date for display (AH-0226), or null.
+ * The raw value stays the one compared for pid reuse.
+ */
+export function startDate(start, { platform = process.platform, clock = null } = {}) {
+  if (start == null || start === '') return null;
+  let d;
+  if (platform === 'linux') {
+    const c = typeof clock === 'function' ? clock() : clock;
+    if (!c || !/^\d+$/.test(String(start))) return null;
+    d = new Date((c.btime + Number(start) / c.hz) * 1000);
+  } else {
+    d = new Date(start); // macOS lstart ("Sun Dec 6 16:40:00 2026", local time); Windows ISO
+  }
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 /**
  * The program a process runs: the base name of its first word without extension, or of the script
  * for node/bun. A script called cli/index/main is named after its package folder.
@@ -185,7 +213,7 @@ export function processState(target, { kill = process.kill.bind(process) } = {})
  * { jobs: [{ agent, task, project, kind, pid, startedAt, registered, why }], problems: [text], allBusy: reason|null }.
  * Dead register entries are deleted.
  */
-export function liveJobs({ settings = DEFAULT_JOBS, matchers = jobMatchers, dir = jobsDir(), list = listProcesses, state = processState, startOf = procStartOf, platform = process.platform, now = new Date() } = {}) {
+export function liveJobs({ settings = DEFAULT_JOBS, matchers = jobMatchers, dir = jobsDir(), list = listProcesses, state = processState, startOf = procStartOf, platform = process.platform, clock = linuxClock, now = new Date() } = {}) {
   const jobs = [];
   const problems = [];
   let allBusy = null;
@@ -267,11 +295,13 @@ export function liveJobs({ settings = DEFAULT_JOBS, matchers = jobMatchers, dir 
       }
       return null;
     };
+    let clockRead; // the clock is read at most once per scan, and only when needed
+    const readClock = () => (clockRead === undefined ? (clockRead = typeof clock === 'function' ? clock() : clock) : clockRead);
     for (const [pid, agent] of matched) {
       if (registered.has(pid)) continue;
       const p = byPid.get(pid);
       if (owner(p, agent) !== null) continue;
-      jobs.push({ agent, task: null, project: null, kind: null, pid, startedAt: p.start || null, registered: false,
+      jobs.push({ agent, task: null, project: null, kind: null, pid, startedAt: startDate(p.start, { platform, clock: readClock }), registered: false,
         why: `unregistered ${agent} process ${pid}: ${p.argv.slice(0, 3).join(' ')}` });
     }
   }
@@ -337,7 +367,7 @@ export function jobDoctorChecks(scan, settings) {
     if (n > 1) out.push({ group: G, status: 'fix', label: agent, detail: `${n} live jobs at once (processes ${scan.jobs.filter((j) => j.agent === agent).map((j) => j.pid).join(', ')}); there should never be more than one`, fix: 'report it as a hub bug, and stop the extra process if it is left over' });
   }
   for (const j of scan.jobs.filter((x) => !x.registered)) {
-    out.push({ group: G, status: 'fix', label: `${j.agent} process ${j.pid}`, detail: `${j.why}; it holds ${j.agent} until it ends`, fix: `if it's left over from a finished job, stop it (kill ${j.pid}); hub never stops it itself` });
+    out.push({ group: G, status: 'fix', label: `${j.agent} process ${j.pid}`, detail: `${j.why}; running ${ago(j.startedAt, scan.checkedAt || new Date())}; it holds ${j.agent} until it ends`, fix: `if it's left over from a finished job, stop it (kill ${j.pid}); hub never stops it itself` });
   }
   for (const p of scan.problems.filter((x) => !scan.jobs.some((j) => !j.registered && x.includes(`process ${j.pid}:`)))) {
     out.push({ group: G, status: 'fix', label: 'Check', detail: p, fix: 'fix the cause, or ask for help; until then hub starts no job for that AI' });
