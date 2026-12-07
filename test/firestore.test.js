@@ -1688,7 +1688,11 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     const h = hub();
     const dir = path.join(home, 'site');
     fs.mkdirSync(dir);
-    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { site: dir } }));
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+      projectFolders: { site: dir },
+      unattended: { claude: false, codex: false, antigravity: false, grok: false },
+      jobs: { countProcesses: false, countUnregistered: false },
+    }));
     const out = [];
     const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: dir, now, dispatch: true, runnerOptions: { env: { ...process.env } } };
     const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
@@ -1764,7 +1768,7 @@ test('concurrent dispatches share the per-computer job limit', { skip }, async (
   process.env.HUB_HOME = home;
   try {
     const projectFolders = {};
-    for (const project of ['app', 'site']) {
+    for (const project of ['cap-one', 'cap-two']) {
       projectFolders[project] = fs.mkdtempSync(path.join(home, project));
       await h.addTask({ title: 'Ready work', project, phase: 'dev' });
       await h.setLoop(project, true);
@@ -1775,8 +1779,8 @@ test('concurrent dispatches share the per-computer job limit', { skip }, async (
       spawnFn: () => ({ pid: 100, on() {}, unref() {} }),
     };
     const results = await Promise.all([
-      dispatch(h, { ...opts, project: 'app' }),
-      dispatch(h, { ...opts, project: 'site', maintenance: true }),
+      dispatch(h, { ...opts, project: 'cap-one' }),
+      dispatch(h, { ...opts, project: 'cap-two', maintenance: true }),
     ]);
     assert.equal(results.flatMap((result) => result.started).length, 1);
     assert.equal((await h.openTasks()).filter((task) => task.run).length, 1, JSON.stringify(results));
@@ -2392,7 +2396,10 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
     'i=0; while [ ! -f release ] && [ "$i" -lt 300 ]; do i=$((i+1)); sleep 0.05; done',
   ].join('\n') + '\n', { mode: 0o755 });
   const settings = { countProcesses: false, countUnregistered: false };
-  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { app, site }, maxJobs: 3, jobs: settings }));
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+    projectFolders: { app, site }, maxJobs: 3, jobs: settings,
+    unattended: { claude: false, codex: false, antigravity: false, grok: false },
+  }));
   const env = { ...process.env, HUB_HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HUB_RUN_ID: 'r-stale-parent', HUB_GITHUB: 'off' };
   delete env.HUB_NO_DISPATCH;
   for (const name of detectCiOrCloud(env)) delete env[name];
