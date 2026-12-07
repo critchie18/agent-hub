@@ -8,7 +8,7 @@ import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from 
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
-import { dispatch, explainQueue } from './dispatch.js';
+import { dispatch, explainQueue, runSettings } from './dispatch.js';
 import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
@@ -84,10 +84,11 @@ The automated loop (opt-in per project; when on, after each change the hub start
   hub loop on|off                              turn the automated loop on or off for this project (off by default)
   hub review-reset <ai>                        clear an AI's review failure breaker (person only)
   hub run [--all]                              start the next jobs now, and see why other tasks are waiting
+  hub run <id>                                 start that one task now, even with the loop off (a person only; nothing else starts)
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
   hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore, jobs.countProcesses (true), jobs.countUnregistered (true). Off for one command: HUB_NO_DISPATCH=1
+  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore, jobs.countProcesses (true), jobs.countUnregistered (true), run.agentsMayStartOne (false). Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
@@ -1101,6 +1102,32 @@ async function runCommand(argv, ctx, state = {}) {
     }
 
     case 'run': {
+      if (args[0]) {
+        // AH-0218: start one named task now, even with the loop off. Every other check still applies,
+        // and nothing else starts. The loop switch is a person's, so AIs need run.agentsMayStartOne.
+        const id = args[0];
+        const settings = runSettings(readConfig());
+        if ((ctx.viaMcp || values.agent || process.env.HUB_AGENT) && !settings.agentsMayStartOne) {
+          throw new HubError(`Only a person can start one task with hub run <id> (the loop switch is theirs). Ask them to run  hub run ${id}  (or set run.agentsMayStartOne to true in ~/.agent-hub/config.json).`);
+        }
+        const task = await hub().getTask(id);
+        if (['done', 'cancelled'].includes(phaseOf(task))) throw new HubError(`${task.id} is closed (${phaseOf(task)}), so there's nothing to start.`);
+        const r = ctx.dispatch === false
+          ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] }
+          : await (ctx.dispatchJob || dispatch)(hub(), { now, env: githubDispatchEnv(githubMode), only: task.id });
+        if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
+        let why = null;
+        if (!r.started.length) {
+          const queue = await explainQueue(hub(), { project: task.project, allowTask: task.id, now, ...ctx.runnerOptions });
+          why = queue.find((q) => q.id === task.id)?.why || (r.notes.length ? null : 'nothing to start for it right now (hub status lists live jobs)');
+        }
+        const lines = [
+          ...r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`),
+          ...(r.started.length ? [] : [`${task.id} didn't start${why ? `: ${why}` : ''}.`]),
+          ...r.notes.map((n) => `Note: ${n}`),
+        ];
+        return emit({ ...r, task: { id: task.id, why } }, lines.join('\n'));
+      }
       // Start the next AI jobs now, and say why the others are waiting.
       const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await (ctx.dispatchJob || dispatch)(hub(), { now, env: githubDispatchEnv(githubMode) });
       if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);

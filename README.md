@@ -330,6 +330,15 @@ hub resume           # restart the loop on this computer
 
 `hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch. Deploys always wait for your OK (`hub task approve <id> deploy`).
 
+**One task with the loop off.** `hub run <id>` starts just that task now, even when the loop is off for its project, and starts nothing else. Every other check still applies: one job per AI, `maxJobs`, one writer per folder, usage limits, a reviewer from a different company, approvals, the review breakers, `hub pause`, and the runner and sign-in checks. If it can't start, it says why. To get one pull request reviewed with the loop off:
+
+```
+hub task link AH-0042 pr https://github.com/you/repo/pull/7
+hub run AH-0042
+```
+
+The loop switch is yours, so by default only a person can use `hub run <id>`. It is refused inside an AI's job (`HUB_AGENT` or `--agent` set) and through MCP. To let AIs use it too, set `{ "run": { "agentsMayStartOne": true } }` in `~/.agent-hub/config.json` (default `false`).
+
 **One job per AI.** The hub never starts a job for an AI while any job process of that AI is still running on this computer, even after the job has moved its task on (an AI can keep running, for example while it waits for CI). It counts three things, and `maxJobs` counts them too:
 - jobs whose task still holds the job (the task's run lease);
 - the jobs hub started, kept in `~/.agent-hub/runs/jobs/` (one file per job; it ends when the job's process and any process left in its process group have ended);
