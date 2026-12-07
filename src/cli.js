@@ -22,6 +22,7 @@ import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS
   requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
 import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
+import { renderHelp } from './commands.js';
 import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
 import { which, launch } from './doctor.js';
@@ -35,148 +36,7 @@ import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './a
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
 
-export const HELP = `hub - a shared database so several AI agents can take turns on the same work
-
-Guides (start here):
-  hub help process                             follow the hub workflow, from task to deploy
-  hub help project                             turn the hub on for a project; your first handoff
-  hub help signin                              sign in to each AI app, GitHub and Google
-  hub doctor                                   check this computer: what's ready, what to do
-  hub version                                  which version of hub you have (also: hub --version)
-  hub update                                   update just hub to the latest version
-  hub update all                               update hub and then your online hub
-
-Start and stop (what agents run):
-  hub start --agent <name>                     the last handoff, project memory, and a task to work on
-  hub done <task-id> --agent <name> --summary "..."
-  hub handoff --agent <name> --summary "what I did" --next "next step"
-
-Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done, or cancelled;
-       tasks can skip phases or go back, and every change is logged with who and in what role):
-  hub task new "title" [--details "..."] [--priority 0|1|2|3] [--phase planning] [--kind triage]   (also: hub add)
-  hub ask <ai> "job" [--details "..."] [--kind triage]   send a job to another AI (e.g. hub ask muse "create a web page"):
-                                               it starts now in the background if that AI is on this computer
-                                               (--no-run: just leave it for that AI); otherwise it gets the
-                                               job first the next time it starts
-  Use --kind triage for triage-only work to close without review when there are no PR, spec, runbook, or deploy links.
-  hub task board [--all]                       tasks by phase
-  hub task show <id>                           details, links and full history
-  hub task approve <id> [deploy] [--note "..."] approve a GitHub task, or approve deploying a task (person only)
-  hub task priority <id> 0|1|2|3 [--agent <name>] [--role <role>] [--note "..."]
-  hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
-  hub task note <id> "what happened" --agent <name> [--role <role>]
-  hub task link <id> <kind> <url-or-path>      e.g. spec, pr, runbook, deploy
-  hub tasks [--done] [--all]                   the to-do list
-  hub claim [task-id] --agent <name> [--role <role>] [--force]
-  hub release <task-id> --agent <name>
-  Roles by phase: planning=planner, spec=spec-writer, design=designer, dev=developer, review=reviewer,
-                  runbook=runbook-writer, deploy=deployer
-
-Reviews (a different AI checks every phase's work before the task moves on: planning, spec, design, dev, runbook, deploy):
-  hub task review <id> pass|changes|fail --agent <name> [--note "what must change"] [--then <phase>] [--force]
-                                               pass: accepted (a task waiting for review moves on by itself)
-                                               changes: back to its author to make the changes, then it moves on
-                                               fail: back to its author to redo, then another review
-  hub task gates on|off                        on: a task can't move on until its work passes a review
-                                               (it waits, and moves on once passed); off: just a warning
-  hub task reviewers [phase=agent ...]         who reviews a phase's work, e.g. planning=antigravity spec=antigravity
-                                               (others: any other AI; phase= clears it)
-
-The automated loop (opt-in per project; when on, after each change the hub starts the next AI job):
-  hub loop on|off                              turn the automated loop on or off for this project (off by default)
-  hub review-reset <ai>                        clear an AI's review failure breaker (person only)
-  hub run [--all]                              start the next jobs now, and see why other tasks are waiting
-  hub run <id>                                 start that one task now, even with the loop off (a person only; nothing else starts)
-  hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
-  hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
-  hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
-  hub config [list|get <key>|set <key> <value>|unset <key>]
-          Read or change settings such as agents.<ai>.maxParallel (default 1, maximum 2).
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore, jobs.countProcesses (true), jobs.countUnregistered (true), run.agentsMayStartOne (false). Off for one command: HUB_NO_DISPATCH=1
-
-Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
-  hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
-            [--confidence confirmed|proposed|unknown] [--evidence "what showed it" --method tested|read-code|docs|observed]
-  hub note "title" --type decision --replaces <note-id>     a new decision that amends an earlier one
-  hub note "title" --type finding --severity high|medium|low   a problem found (status open, fixed, wontfix)
-  hub note "title" --type question                          an open question someone must settle
-  hub note answer <note-id> "the answer" [--settled-by <note-id>]
-  hub note edit <note-id> [--title "..."] [--body "..."] [--type ...] [--tags ...] [--status ...] [--confidence ...]
-            [--evidence "..." --method ...] [--severity ...]   (keeps the old version)
-  Decision status: active, amended, reversed, expired (only active ones are shown at hub start)
-  hub search "words"                           search every note
-  hub kb [--type decision] [--status open]     this project's knowledge (and global)
-  hub kb agents [--plan "claude=Pro"]... [--account you@example.com]
-                                               add or update an entry for each AI tool (all projects),
-                                               with your plan and account for each (kept in your database)
-  hub memory                                   active decisions, gotchas, open findings and questions
-  hub notes                                    most recent notes everywhere
-
-GitHub issues (each task gets an issue; changes are posted as comments; closing an issue closes its task):
-  hub github link [owner/repo] [--no-import] [--dry-run]   once per project (default: this folder's GitHub repository);
-                                               open issues become tasks unless --no-import (approve them with hub task approve)
-                                               --dry-run previews creations, imports and marker bindings
-  hub github sync                              bring both sides up to date (hub start does this too)
-  hub github status                            which repository, and anything waiting to be sent
-  hub github unlink                            stop (issues and tasks are kept)
-  Add --no-github to any command to leave GitHub alone that time.
-
-Online hub (for apps that can't run hub on your computer: the ChatGPT app, Grok Bot):
-  hub online setup [--region us-central1]      put the hub online (Google Cloud Run in your project;
-                                               needs billing on, stays in the free amounts); shows your
-                                               passcode and how to connect each app
-  hub online update                            update it to this computer's hub version
-  hub online status                            its address and how to connect apps
-  hub online passcode [--keep]                 a new passcode (signs every app out, unless --keep)
-  hub online token --agent grok-bot            a fixed token for apps that send a header
-  hub online signout                           sign every app out
-  hub online off                               remove it (your hub data stays)
-
-Export to GitHub (Markdown files: knowledge base + task boards):
-  hub export setup <owner/repo>                once: link an (empty, private) GitHub repository
-  hub export [--no-push] [--to <folder>]       write, commit and push
-
-Tools the installer installs and updates (your choices on this computer):
-  hub tools                                    list every tool: on or off, installed or not
-  hub tools on <name> [...]                    install it from now on (e.g. hub tools on docker)
-  hub tools off <name> [...]                   stop installing/updating it (e.g. hub tools off muse)
-  hub tools add <name> [--winget <id>] [--apt <pkgs>] [--dnf <pkgs>] [--npm <pkg>] [--uv <pkg>]
-            [--script-windows <url>] [--script-linux <url>] [--command <cmd>] [--description "..."] [--off]
-                                               add a tool of your own
-  hub tools remove <name>                      remove a tool you added
-
-Usage limits:
-  hub out <name> [--until 3pm|2h|"tomorrow 9am"] [--note "..."]
-  hub back <name>
-  hub agents
-  hub usage [<name> ...] [--json]              how much of each AI's 5-hour/weekly limit is used and when it
-                                               resets (from each AI's own usage command; spends no usage)
-  hub agents order claude grok ...         who takes over when one runs out of usage, in order
-
-Overview and setup:
-  hub status                                   everything about this project
-  hub tick                                     sync linked projects, reap expired runs, dispatch, and record a heartbeat
-  hub daemon start [--interval <seconds>]       start local background ticks (default: 60 seconds)
-  hub daemon stop|status                        stop the daemon or check it
-  hub daemon setup                              print login/startup scheduler instructions
-  hub daemon run [--interval <seconds>]         run in the foreground for a scheduler
-  hub last                                     recent handoffs here
-  hub init <firebase-project-id>               connect this computer using your Google sign-in
-  hub init --key <downloaded-key.json>         ...or using a downloaded key file
-  hub init                                     test the connection
-  hub setup-project                            add the hub rules to this folder for every agent
-  hub setup-agents                             set up every AI tool on this computer: hub rules in
-                                               every folder, internet access for Codex's sandbox, Claude Code hooks
-  hub protocol [--agent <name>]                print the rules agents follow
-  hub mcp [--agent <name>]                     the hub as an MCP server (tools like hub_start, hub_handoff,
-                                               hub_search); hub setup-agents adds it to every AI tool
-  hub statusline                               Claude Code's status line (shows usage; installed by hub setup-agents)
-  hub hook session-start|stop|stop-failure     run by Claude Code (installed by hub setup-agents): project
-                                               memory when a session starts; a reminder to hand off or finish
-                                               a claimed task before stopping (once per session)
-
-Options: --project <name> (default: this folder's name), --json, --agent (or set HUB_AGENT).
-Agent names: ${KNOWN_AGENTS.join(', ')} (any other lowercase name works too).`;
+export const HELP = renderHelp();
 
 const OPTIONS = {
   project: { type: 'string', short: 'p' },
@@ -829,7 +689,8 @@ async function runCommand(argv, ctx, state = {}) {
       ];
       if (rules) lines.push(rules);
       if (after.commit !== before.commit) lines.push('Projects pick up new hub rules when you run  hub setup-project  in them again.');
-      const updateOnline = (args[0] || '').toLowerCase() === 'all' || values.all;
+      const sub = (args[0] || '').toLowerCase();
+      const updateOnline = sub === 'all' || values.all;
       const onlineUrl = (readConfig() || {}).onlineUrl;
       if (!updateOnline && after.commit !== before.commit && onlineUrl) lines.push('Your online hub still runs the earlier version. Update it too:  hub online update   (or next time:  hub update all)');
       if (!updateOnline) return emit({ before, after }, lines.join('\n'));
@@ -1085,8 +946,8 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'loop': {
       const p = project();
-      const want = (args[0] || '').toLowerCase();
-      if (!want || want === 'status') {
+      const sub = (args[0] || '').toLowerCase();
+      if (!sub || sub === 'status') {
         const pr = await hub().getProject(p);
         const on = Boolean(pr?.loop);
         const paused = Boolean((readConfig() || {}).paused);
@@ -1095,8 +956,8 @@ async function runCommand(argv, ctx, state = {}) {
           (on && paused ? '\nNote: the loop is paused on this computer (restart with  hub resume).' : '') +
           '\nChange:  hub loop on|off');
       }
-      if (!['on', 'off'].includes(want)) throw new HubError(`Unknown: hub loop ${args[0]}. Use: hub loop on|off`);
-      const on = await hub().setLoop(p, want === 'on');
+      if (sub !== 'on' && sub !== 'off') throw new HubError(`Unknown: hub loop ${args[0]}. Use: hub loop on|off`);
+      const on = await hub().setLoop(p, sub === 'on');
       const paused = Boolean((readConfig() || {}).paused);
       return emit({ project: p, loop: on }, on
         ? `Automated loop ON for "${p}": after each change, the hub starts the next AI job.${paused ? '\nNote: the loop is paused on this computer (restart with  hub resume).' : ''}`

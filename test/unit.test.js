@@ -10,6 +10,8 @@ import { writeInstructionFile, setupProject, protocolText, PROCESS_RULE } from '
 import { resolveProject } from '../src/project.js';
 import { readKey } from '../src/db.js';
 import { run } from '../src/cli.js';
+import { COMMAND_GROUPS, renderCommandReference } from '../src/commands.js';
+import { TOPICS } from '../src/guides.js';
 import { HubError } from '../src/errors.js';
 import { fakePrGitHub } from './helpers/fake-github.js';
 
@@ -50,6 +52,61 @@ test('all agent instructions and help process use the shared process rule', asyn
   for (const [name, text] of Object.entries(texts)) {
     assert.ok(text.includes(PROCESS_RULE), `${name} should include the shared process rule`);
   }
+});
+
+test('CLI routes all have a one-line help description', async () => {
+  const output = [];
+  await run(['help'], {
+    getHub: () => { throw new Error('help should not connect to the hub'); },
+    print: (line) => output.push(line),
+  });
+
+  const helpLines = output.join('\n').split('\n');
+  const documented = new Set();
+  for (const [, commands] of COMMAND_GROUPS) {
+    for (const [name, args, description, { aliases = [] } = {}] of commands) {
+      const syntax = ['hub', name, args].filter(Boolean).join(' ');
+      assert.match(description ?? '', /^\S[^\r\n]*$/, `${syntax} needs a one-line description`);
+      const start = helpLines.findIndex((line) => line === `  ${syntax}` || line.startsWith(`  ${syntax}  `));
+      assert.notEqual(start, -1, `${syntax} is missing from hub help`);
+      const details = helpLines[start] === `  ${syntax}` ? helpLines[start + 1] : helpLines[start].slice(syntax.length + 2);
+      assert.ok(details.trimStart().startsWith(description), `${syntax} description is missing from hub help`);
+      for (const alias of aliases) assert.ok(details.includes(`hub ${alias}`), `hub ${alias} is missing from hub help`);
+      for (const command of [name, ...aliases]) documented.add(command);
+    }
+  }
+
+  // Read the dispatch branches independently of the table so adding a CLI route
+  // without updating the table fails even if help and the reference still agree.
+  const source = fs.readFileSync(new URL('../src/cli.js', import.meta.url), 'utf8');
+  const [early, ...branches] = source.slice(source.indexOf('async function runCommand('))
+    .split(/^    case '([\w-]+)':/gm);
+  const implemented = new Set([
+    ...Array.from(early.matchAll(/\bcmd === '([\w-]+)'/g), ([, name]) => name),
+    ...Object.keys(TOPICS).map((topic) => `help ${topic}`),
+  ]);
+  for (let i = 0; i < branches.length; i += 2) {
+    const [name, body] = branches.slice(i, i + 2);
+    // The hook is a group; only the named events do work on invocation.
+    if (name !== 'hook') implemented.add(name);
+    const subcommands = body.matchAll(/\b(?:sub|action|kind|args\[0\])\s*!?={2,3}\s*'([\w-]+)'/g);
+    for (const [, sub] of subcommands) implemented.add(`${name} ${sub}`);
+  }
+  for (const command of implemented) {
+    assert.ok(documented.has(command), `hub ${command} needs a command table entry`);
+  }
+  for (const command of documented) {
+    // Flag aliases use parseArgs instead of positional command dispatch.
+    if (!command.split(' ').some((word) => word.startsWith('-'))) {
+      assert.ok(implemented.has(command), `hub ${command} has no CLI route`);
+    }
+  }
+});
+
+test('the checked-in command reference matches the help table', () => {
+  const reference = fs.readFileSync(new URL('../docs/commands.md', import.meta.url), 'utf8');
+  assert.equal(reference.replaceAll('\r\n', '\n'), renderCommandReference(),
+    'Regenerate docs/commands.md with node scripts/generate-command-reference.js');
 });
 
 test('parseUntil: relative times', () => {
@@ -540,7 +597,6 @@ test('global rules name every agent and the key routines', () => {
 
 // ---- hub doctor and help guides ----
 import { runDoctor, formatDoctor, which } from '../src/doctor.js';
-import { TOPICS } from '../src/guides.js';
 
 function fakeRun(table) {
   return async (cmd, args) => {
