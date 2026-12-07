@@ -8,7 +8,7 @@ import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from 
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
-import { dispatch, explainQueue, runSettings } from './dispatch.js';
+import { DEFAULT_MAX_JOBS, dispatch, explainQueue, runSettings } from './dispatch.js';
 import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
@@ -18,14 +18,16 @@ import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents, registerMcp } from './agents.js';
 import { runDoctor, formatDoctor } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
-import { REAL_JOBS, jobDoctorChecks, jobSettings, jobStatusLines } from './jobs.js';
+import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
+  requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
+import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
 import { which, launch } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
-import { restrictedGitHubMode } from './github-mode.js';
+import { restrictedGitHubMode, strictestGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
@@ -88,6 +90,8 @@ The automated loop (opt-in per project; when on, after each change the hub start
   hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
   hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
   hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
+  hub config [list|get <key>|set <key> <value>|unset <key>]
+          Read or change settings such as agents.<ai>.maxParallel (default 1, maximum 2).
   Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore, jobs.countProcesses (true), jobs.countUnregistered (true), run.agentsMayStartOne (false). Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
@@ -556,7 +560,7 @@ export async function forYou(hub, project, now, { person = false, read = readCon
 
 /** Commands after which the hub starts the next AI job (AH-0013): anything that changes a task or who can work. */
 const DISPATCH_AFTER = {
-  add: true, ask: true, done: true, claim: true, start: true, handoff: true, release: true, out: true, back: true,
+  add: true, done: true, claim: true, start: true, handoff: true, release: true, out: true, back: true,
   loop: ['on'], task: ['new', 'phase', 'review', 'approve'], note: ['answer', 'edit'], github: ['sync'], hook: ['stop-failure'],
 };
 
@@ -569,7 +573,7 @@ const DISPATCH_AFTER = {
 export async function run(argv, ctx) {
   const state = {};
   const result = await runCommand(argv, ctx, state);
-  if (ctx.dispatch && !state.dryRun) await afterCommand(argv, ctx, state);
+  if (ctx.dispatch && !state.dryRun && !state.handledDispatch) await afterCommand(argv, ctx, state);
   return result;
 }
 
@@ -585,8 +589,8 @@ export function rememberFolder(values, cwd, { env = process.env, read = readConf
   return project;
 }
 
-function githubDispatchEnv(mode) {
-  return mode ? { ...process.env, HUB_GITHUB: mode } : process.env;
+function githubDispatchEnv(mode, env = process.env) {
+  return mode ? { ...env, HUB_GITHUB: mode } : env;
 }
 
 async function afterCommand(argv, ctx, state = {}) {
@@ -605,14 +609,29 @@ async function afterCommand(argv, ctx, state = {}) {
   }
   const when = DISPATCH_AFTER[cmd];
   if (!when || (Array.isArray(when) && !when.includes(sub)) || (cmd === 'ask' && values['no-run'])) return;
-  const { started, notes } = await dispatch(ctx.getHub(), { env: githubDispatchEnv(state.githubMode), now: (ctx.now || (() => new Date()))(), allowTask: state.allowTask || null });
+  const result = await dispatchAfterCommand(ctx, state.githubMode);
   if (values.json || cmd === 'hook') return; // keep machine-readable output clean
   const print = ctx.print || ((s) => console.log(s));
-  const lines = [
+  const lines = dispatchLines(result);
+  if (lines.length) print(lines.join('\n'));
+}
+
+function dispatchAfterCommand(ctx, mode, now = (ctx.now || (() => new Date()))(), reasons) {
+  return (ctx.dispatchJob || dispatch)(ctx.getHub(), { ...ctx.runnerOptions, env: githubDispatchEnv(mode, ctx.runnerOptions?.env), now, reasons });
+}
+
+function dispatchLines({ started, notes }) {
+  return [
     ...started.map((j) => `Started ${j.agent} on ${j.kind === 'review' ? 'the review of ' : j.kind === 'rework' ? 'the changes to ' : ''}${j.task} in the background (log: ${j.log}).`),
     ...notes.map((n) => `Note: ${n}`),
   ];
-  if (lines.length) print(lines.join('\n'));
+}
+
+function localJobSnapshot(ctx, config, tasks, now) {
+  return jobSnapshot({
+    settings: jobSettings(config), tasks, folders: config?.projectFolders,
+    scan: ctx.jobs?.scan(jobSettings(config)), liveLease: (run) => ctx.getHub().liveRun(run, now),
+  });
 }
 
 /** Runs one hub command (without the after-command steps). */
@@ -642,7 +661,7 @@ async function runCommand(argv, ctx, state = {}) {
   const envMode = values['no-github'] ? 'off' : restrictedGitHubMode(process.env.HUB_GITHUB);
   const jobMode = ctx.viaMcp && ctx.jobGitHubMode && envMode !== 'off'
     ? await ctx.jobGitHubMode(project()) : null;
-  const githubMode = jobMode || envMode;
+  const githubMode = strictestGitHubMode(jobMode, envMode);
   state.githubMode = githubMode;
   // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
   const toGitHub = async (ids) => {
@@ -687,6 +706,28 @@ async function runCommand(argv, ctx, state = {}) {
       );
     }
 
+    case 'config': {
+      const [action = 'list', key, value] = args;
+      if (action === 'list' && args.length <= 1) {
+        const data = listConfigSettings(readConfig());
+        return emit(data, [
+          ...data.settings.map((setting) => `${setting.key} = ${setting.value} (${setting.source})`),
+          ...data.warnings.map((warning) => `Warning: ${warning}`),
+        ].join('\n'));
+      }
+      const writeOptions = { ctx, values, now };
+      let setting;
+      if (action === 'get' && args.length === 2) setting = getConfigSetting(key, readConfig());
+      else if (action === 'set' && args.length === 3) setting = setConfigSetting(key, value, writeOptions);
+      else if (action === 'unset' && args.length === 2) setting = unsetConfigSetting(key, writeOptions);
+      else throw new HubError('Use hub config list, get <key>, set <key> <value>, or unset <key>.');
+      return emit(setting, [
+        `${setting.key} = ${setting.value} (${setting.source})`,
+        ...(setting.warning ? [`Warning: ${setting.warning}`] : []),
+        ...(setting.backup ? [`Backup: ${setting.backup}`] : []),
+      ].join('\n'));
+    }
+
     case 'doctor': {
       const pingHub = async () => {
         const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('ETIMEDOUT')), 25000).unref());
@@ -702,8 +743,12 @@ async function runCommand(argv, ctx, state = {}) {
         detail: formatHeartbeat(heartbeat) });
       // AH-0219: live jobs per AI on this computer.
       try {
-        const settings = jobSettings(readConfig());
-        checks.push(...jobDoctorChecks((ctx.jobs || REAL_JOBS).scan(settings), settings));
+        const config = readConfig();
+        const settings = jobSettings(config);
+        const connected = checks.some((check) => check.group === 'Hub' && check.label === 'Database' && check.status === 'ok');
+        const tasks = connected ? await withTimeout(hub().openTasks(), 25000) : [];
+        const scan = localJobSnapshot(ctx, config, tasks, now);
+        checks.push(...jobDoctorChecks(scan, settings, { caps: parallelCapSettings(config).caps }));
       } catch (e) {
         checks.push({ group: 'Jobs', status: 'fix', label: 'Check', detail: `couldn't check live jobs: ${e.message}`, fix: 'fix the setting named above; until then hub starts no job' });
       }
@@ -985,6 +1030,8 @@ async function runCommand(argv, ctx, state = {}) {
       const you = await forYou(hub(), project(), now, { person });
       const heartbeat = readHeartbeat(clock());
       const config = readConfig();
+      const parallelCaps = parallelCapSettings(config);
+      const maxJobs = Number(config?.maxJobs) || DEFAULT_MAX_JOBS;
       const usageBlocks = {};
       if (process.env.HUB_CLOUD !== '1' && usesUsage(config?.routing)) {
         const rows = await readAllUsage({ now, clock, config, readers: ctx.usageReaders });
@@ -1007,17 +1054,23 @@ async function runCommand(argv, ctx, state = {}) {
       let jobLines = [];
       if (process.env.HUB_CLOUD !== '1') {
         try {
-          jobs = (ctx.jobs || REAL_JOBS).scan(jobSettings(config));
           const h = hub();
-          jobLines = jobStatusLines(jobs, await h.openTasks(), { computer: os.hostname(), now, isLive: (run) => h.liveRun(run, now) });
+          const tasks = await h.openTasks();
+          const isLive = (run) => h.liveRun(run, now);
+          jobs = localJobSnapshot(ctx, config, tasks, now);
+          jobLines = jobStatusLines(jobs, tasks, { computer: os.hostname(), now, isLive, caps: parallelCaps.caps,
+            maxJobs });
+          const { countsByAgent, activeTasks: _activeTasks, ...status } = jobs;
+          jobs = { ...status, countsByAgent: Object.fromEntries(countsByAgent), maxJobs };
         } catch (e) {
-          jobLines = ['', 'Jobs on this computer (one per AI)', `  couldn't check: ${e.message}`];
+          jobLines = ['', 'Jobs on this computer', `  couldn't check: ${e.message}`];
         }
       }
-      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs }, [
+      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps }, [
         fmtStatus({ ...s, agents }, now),
         formatHeartbeat(heartbeat),
         ...jobLines,
+        ...parallelCaps.errors.map((warning) => `Warning: ${warning}`),
         ...(localBlocks.length ? ['', 'Local runner restrictions', ...localBlocks.map(([agent, row]) => `  ${agent}: ${row.reason}`)] : []),
         ...(blocked.length ? ['', 'Usage pauses', ...blocked.map(([agent, reason]) => `  ${agent} — ${reason}`)] : []),
         ...reviewBlocks,
@@ -1092,9 +1145,7 @@ async function runCommand(argv, ctx, state = {}) {
     }
 
     case 'review-reset': {
-      if (ctx.viaMcp || values.agent || process.env.HUB_AGENT || !(ctx.stdin ?? process.stdin).isTTY) {
-        throw new HubError('A person must run hub review-reset <ai> in an interactive terminal.');
-      }
+      requireInteractivePerson(ctx, values, 'hub review-reset <ai>');
       const agent = needArg(args[0], 'hub review-reset <ai>').toLowerCase();
       if (!Object.hasOwn(RUNNERS, agent)) throw new HubError(`Unknown AI "${agent}".`);
       await hub().resetReviewBreaker(agent);
@@ -1177,27 +1228,43 @@ async function runCommand(argv, ctx, state = {}) {
       const target = aliases[raw] || raw;
       const job = needArg(args.slice(1).join(' ').trim(), `hub ask ${target} "what to do"`);
       const from = values.agent || process.env.HUB_AGENT || 'user';
+      const immediate = !values['no-run'] && Object.hasOwn(RUNNERS, target);
       const t = await hub().addTask({
         title: job, details: values.details, project: project(), priority: values.priority ?? 2, kind: values.kind,
-        agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from,
+        agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from, askRun: immediate,
       });
-      if (!values['no-run']) state.allowTask = t.id;
+      state.handledDispatch = true;
+      const warnings = [...(t.localPathWarnings || []), ...await toGitHub(t.id)];
       const lines = [`${t.id} is for ${target}: ${job}`];
-      // The job is started by the hub's dispatch step right after this command, with the same
-      // limits as every other job (one per AI, two at once, one writer per folder).
-      const availability = !values['no-run'] && Object.hasOwn(RUNNERS, target)
+      const availability = immediate
         ? await localRunnerAvailability(target, { config: readConfig(), ...ctx.runnerOptions })
         : null;
-      if (availability?.available) {
-        lines.push(ctx.dispatch ? `Follow it: hub task show ${t.id}` : `The hub starts ${target} on it with the next hub command run on this computer (or: hub run).`);
-      } else if (availability?.reason === 'not installed') {
-        lines.push(`${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);
-      } else if (availability) {
-        lines.push(`The hub will not start ${target} automatically: ${availability.reason}.`);
-      } else {
-        lines.push(`${target} gets this task first the next time you open it in this project and say "start".`);
+      let result;
+      const reasons = new Map();
+      if (ctx.dispatch) {
+        try { rememberFolder(values, cwd); } catch { /* folder registration is best effort */ }
+        if (!values['no-run']) result = await dispatchAfterCommand(ctx, githubMode, now, reasons);
       }
-      return emitTask(availability ? { ...t, localAvailability: availability } : t, lines.join('\n'), t.id);
+      const started = result?.started.find(({ task }) => task === t.id);
+      let launch;
+      if (!immediate) {
+        launch = { status: 'task-only', reason: values['no-run'] ? 'immediate dispatch was not requested' : 'the target has no runnable CLI' };
+        lines.push(`${target} gets this task first the next time you open it in this project and say "start".`);
+      } else if (started) {
+        launch = { status: 'started', reason: started.reason, agent: started.agent };
+        lines.push(`Follow it: hub task show ${t.id}`);
+      } else {
+        const reason = reasons.get(t.id) || (result?.paused ? 'the loop is paused on this computer'
+          : result?.notes.find((note) => note.includes('dispatch is in progress'))
+            || availability?.reason || (!ctx.dispatch ? 'automatic dispatch is disabled here' : 'waiting for an eligible local runner'));
+        launch = { status: 'queued', reason, agent: target };
+        lines.push(`Queued: ${reason}.`);
+      }
+      if (result) lines.push(...dispatchLines(result));
+      lines.push(...warnings.map((warning) => `Note: ${warning}`));
+      const data = { ...t, ...(availability && { localAvailability: availability }), launch };
+      emit(data, lines.join('\n'));
+      return data;
     }
 
     case 'add': {
@@ -1828,9 +1895,18 @@ async function runCommand(argv, ctx, state = {}) {
       // every AI tool hub knows about, plus any other agent that has checked in
       const names = [...new Set([...AGENT_PROFILES.map((p) => p.agent), ...seen.map((a) => a.name)])];
       const as = names.map((n) => ({ ...(seen.find((a) => a.name === n) || { name: n, status: 'never' }), ...(accounts[n]?.plan ? { plan: accounts[n].plan } : {}) }));
-      const local = await runnerAvailability(as, readConfig(), ctx.runnerOptions);
-      const rows = as.map((a) => withRunnerAvailability(a, local));
-      return emit(rows, rows.map((a) => fmtAgent(a, now)).join('\n'));
+      const config = readConfig();
+      const { caps, errors } = parallelCapSettings(config);
+      const local = await runnerAvailability(as, config, ctx.runnerOptions);
+      const rows = as.map((a) => ({
+        ...withRunnerAvailability(a, local),
+        ...(Object.hasOwn(RUNNERS, a.name) && { maxParallel: caps[a.name] }),
+      }));
+      const warnings = errors.map((warning) => `Warning: ${warning}`);
+      if (values.json && warnings.length) (ctx.stderr || process.stderr).write(warnings.join('\n') + '\n');
+      return emit(rows, [
+        ...rows.map((a) => fmtAgent(a, now)), '', PARALLEL_CAPS_LABEL, ...formatParallelCaps(config), ...warnings,
+      ].join('\n'));
     }
 
     default:

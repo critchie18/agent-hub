@@ -313,8 +313,8 @@ Later: `hub update all` updates hub on your computer and then the online hub (or
 
 Tell any AI "**ask muse to create a web page**" (or codex, antigravity, grok, claude, grok-bot, chatgpt). It becomes a hub task for that AI (`hub ask muse "create a web page"` does the same):
 
-- **If that AI is installed on this computer**, it starts on the job right away, in the background, in the project's folder, and marks it done in the hub when finished. Follow it with `hub task show <id>`; its output is saved under `~/.agent-hub/runs/`. Each runs in its own no-questions mode, limited to the folder: Claude Code may edit files and run only `hub` and `git`; Codex stays in its workspace sandbox; Muse keeps its sandbox on; Antigravity and Grok Build use their automatic-approval mode.
-- **Otherwise** (Grok Bot, ChatGPT, or asked from the online hub), the job waits for that AI: no other AI takes it, and it gets it first the next time you open it in the project and say "start".
+- **If that AI can run on this computer and has capacity**, it starts on the job right away, in the background, in the project's folder, and marks it done in the hub when finished. Follow it with `hub task show <id>`; its output is saved under `~/.agent-hub/runs/`. Each runs in its own no-questions mode, limited to the folder: Claude Code may edit files and run only `hub` and `git`; Codex stays in its workspace sandbox; Muse keeps its sandbox on; Antigravity and Grok Build use their automatic-approval mode.
+- **If local capacity is full**, the request stays queued and dispatch can start it when a slot opens, even with the project loop off. Use `--no-run` to create a task without authorizing a background start. Grok Bot and ChatGPT assignments are picked up when that AI next opens the project.
 
 ### The automated loop
 
@@ -330,7 +330,7 @@ hub resume           # restart the loop on this computer
 
 `hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch. Deploys always wait for your OK (`hub task approve <id> deploy`).
 
-**One task with the loop off.** `hub run <id>` starts just that task now, even when the loop is off for its project, and starts nothing else. Every other check still applies: one job per AI, `maxJobs`, one writer per folder, usage limits, a reviewer from a different company, approvals, the review breakers, `hub pause`, and the runner and sign-in checks. If it can't start, it says why. To get one pull request reviewed with the loop off:
+**One task with the loop off.** `hub run <id>` starts just that task now, even when the loop is off for its project, and starts nothing else. Every other check still applies: the per-AI cap, `maxJobs`, one writer per folder, usage limits, a reviewer from a different company, approvals, the review breakers, `hub pause`, and the runner and sign-in checks. If it can't start, it says why. To get one pull request reviewed with the loop off:
 
 ```
 hub task link AH-0042 pr https://github.com/you/repo/pull/7
@@ -339,23 +339,18 @@ hub run AH-0042
 
 The loop switch is yours, so by default only a person can use `hub run <id>`. It is refused inside an AI's job (`HUB_AGENT` or `--agent` set) and through MCP. To let AIs use it too, set `{ "run": { "agentsMayStartOne": true } }` in `~/.agent-hub/config.json` (default `false`).
 
-**One job per AI.** The hub never starts a job for an AI while any job process of that AI is still running on this computer, even after the job has moved its task on (an AI can keep running, for example while it waits for CI). It counts three things, and `maxJobs` counts them too:
-- jobs whose task still holds the job (the task's run lease);
-- the jobs hub started, kept in `~/.agent-hub/runs/jobs/` (one file per job; it ends when the job's process and any process left in its process group have ended);
-- any other process of this user that runs an AI's headless job command: `claude -p`, `codex exec` or `codex-linux-sandbox`, `agy -p`, `grok --prompt-file`, `muse exec`. This catches jobs started before an update, and leftovers that escaped their job (Codex's sandbox starts its own session). `codex app-server` and interactive sessions don't count, but your own `claude -p` in a terminal does.
+**Per-AI parallel limits.** Agent Hub defaults to one run per AI on each computer. The cap applies across projects and alongside `maxJobs` and the one-writer-per-folder limit. A reservation holds capacity before spawn and until the runner and its remaining job processes exit, including after the task moves on.
 
-When the hub can't tell whether a job is still running (it can't read the process list, a job file is damaged, or a process's start time can't be read), that AI counts as busy, and `hub doctor` says why. A leftover blocks its AI until it ends: `hub status` and `hub doctor` list each live job with its process id, and the hub never stops one itself. Stop a leftover yourself (for example `kill <pid>`) once you know its job has finished.
-
-Settings in `~/.agent-hub/config.json` (both `true` by default; only you should change them):
-
-```json
-{ "jobs": { "countProcesses": true, "countUnregistered": true } }
+```bash
+hub agents
+hub config get agents.codex.maxParallel
+hub config set agents.codex.maxParallel 2
+hub config unset agents.codex.maxParallel
 ```
 
-- `jobs.countProcesses`: count the jobs in `~/.agent-hub/runs/jobs/`.
-- `jobs.countUnregistered`: count other processes running an AI's headless job command.
+Set a cap of 2 from a person's interactive terminal. Lowering it leaves admitted jobs running and blocks new starts until usage drops below the cap. `hub status` shows occupied slots, and `hub doctor` explains malformed settings or unreadable job records.
 
-Turning either off means an AI can get a second job while its first is still running; `hub doctor` shows it as something to fix. Hub has no command that changes these yet. Codex's sandbox and Antigravity's build profile keep their jobs from writing `~/.agent-hub`; Claude, Grok and Muse build jobs aren't checked for this yet (AH-0193). Once hub's settings commands arrive (AH-0193/AH-0194), these two will be ones only a person can change (AH-0225).
+Agent Hub also counts live legacy leases and jobs from the pre-upgrade register. `jobs.countProcesses` controls legacy register counting. `jobs.countUnregistered` controls discovery of other headless CLI processes by this user. Both default to `true`. New reservations always count. See [settings](docs/settings.md) for the configuration details.
 
 The count is per computer. Until jobs are counted across computers (AH-0177), **run the loop on one computer only**: `hub status` warns when another computer is running the same AI.
 
