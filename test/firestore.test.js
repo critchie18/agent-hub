@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { Hub, needsApproval } from '../src/store.js';
 import { run } from '../src/cli.js';
+import { fakePrGitHub } from './helpers/fake-github.js';
 
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
 // Tests never start real AI jobs.
@@ -2316,4 +2317,47 @@ test('dispatch: a Codex job that moved its task on but still runs blocks the nex
   r = await dispatch(h, opts);
   assert.deepEqual(r.started.map((j) => [j.task, j.agent]), [[b.id, 'codex']]);
   assert.deepEqual(fs.readdirSync(dir), ['codex-502.json']);
+});
+
+test('hub run <id> with the loop off: link a PR, then exactly one cross-vendor review starts, with the PR copy (AH-0218)', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { execFileSync } = await import('node:child_process');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-runone-'));
+  const folder = path.join(home, 'repo');
+  fs.mkdirSync(folder);
+  execFileSync('git', ['init', '-q', folder]);
+  execFileSync('git', ['-C', folder, 'remote', 'add', 'origin', 'https://github.com/me/repo.git']);
+  await h.setLoop('one', false);
+  const review = await h.addTask({ title: 'Build it', project: 'one', phase: 'dev', priority: 1 });
+  await h.setPhase({ taskId: review.id, phase: 'review', agent: 'claude' });
+  const other = await h.addTask({ title: 'Other work', project: 'one', phase: 'dev', priority: 1 });
+  await h.addTask({ title: 'More work', project: 'one', phase: 'dev', priority: 1 });
+  let pid = 700;
+  const spawned = [];
+  const opts = { env: {}, computer: 'pc1', config: { maxJobs: 2, projectFolders: { one: folder } },
+    canRun: (a) => ['codex', 'claude'].includes(a), runSignIn: signedInRunner, github: fakePrGitHub(), alive: () => true,
+    spawnFn: (cmd, args) => { spawned.push(cmd); return { pid: ++pid, unref() {}, on() {} }; } };
+  const out = [];
+  const ctx = { getHub: () => h, print: (x) => out.push(x), now, dispatchJob: (target, o) => dispatch(target, { ...opts, now: o.now, only: o.only }) };
+  const saved = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    // The loop is off, so a normal dispatch starts nothing.
+    assert.deepEqual((await dispatch(h, { ...opts, now: now() })).started, []);
+    await run(['task', 'link', review.id, 'pr', 'https://github.com/me/repo/pull/7'], ctx);
+    out.length = 0;
+    await run(['run', review.id], ctx);
+  } finally {
+    if (saved === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = saved;
+  }
+  assert.match(out.join('\n'), new RegExp(`Started codex on ${review.id} \\(review\\)`));
+  assert.equal(spawned.length, 1, 'exactly one job started');
+  const t = await h.getTask(review.id);
+  assert.equal(t.run.agent, 'codex', 'a reviewer from another company than the author (claude)');
+  assert.equal(t.run.kind, 'review');
+  assert.deepEqual(t.run.packet.prs.map((p) => [p.repo, p.number, p.sha]), [['me/repo', 7, 'c'.repeat(40)]], 'the review got the PR copy');
+  assert.ok(!(await h.getTask(other.id)).run, 'nothing else started');
+  fs.rmSync(home, { recursive: true, force: true });
 });

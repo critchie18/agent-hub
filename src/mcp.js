@@ -107,7 +107,7 @@ export const TOOLS = [
   { name: 'hub_done', description: 'Mark a task finished.', props: { id: str('Task ID'), summary: str('What was done') }, required: ['id', 'summary'], cmd: (a) => argv(['done', a.id], { summary: a.summary }) },
   { name: 'hub_release', description: 'Put a task you claimed back in the queue.', props: { id: str('Task ID') }, required: ['id'], cmd: (a) => argv(['release', a.id]) },
   { name: 'hub_deployed', description: "Record that a task's work went live (in the deploy phase, after checking it works). The user is told about it.", props: { id: str('Task ID'), what: str('What went live, e.g. "online hub revision 00009"') }, required: ['id', 'what'], cmd: (a) => argv(['deployed', a.id, a.what]) },
-  { name: 'hub_run', description: 'Start the next AI jobs now (reviews, rework, next phases) and see why other tasks are waiting.', props: {}, required: [], cmd: () => argv(['run']) },
+  { name: 'hub_run', description: 'Start the next AI jobs now (reviews, rework, next phases) and see why other tasks are waiting. With id: start only that task, even with the loop off (only if the person set run.agentsMayStartOne).', props: { id: str('Task ID (optional)') }, required: [], cmd: (a) => argv(a.id ? ['run', a.id] : ['run']) },
   {
     name: 'hub_handoff',
     description: 'Record where you left off, so another AI can continue. Do this before you stop mid-task or when you are near a usage limit (commit and push first).',

@@ -15,6 +15,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 import { NO_JOBS, REAL_JOBS, jobSettings } from './jobs.js';
+import { HubError } from './errors.js';
 
 /**
  * The automated dev loop (AH-0013): after a task changes, the hub starts the right AI on the next
@@ -25,6 +26,19 @@ import { NO_JOBS, REAL_JOBS, jobSettings } from './jobs.js';
 export const DEFAULT_ORDER = ['claude', 'codex', 'antigravity', 'grok', 'muse'];
 export const DEFAULT_MAX_JOBS = 2;
 export const DEFAULT_DEV_RUNNER = 'codex';
+
+export const DEFAULT_RUN = Object.freeze({ agentsMayStartOne: false });
+
+/** AH-0218: the "run" settings in config.json, checked. */
+export function runSettings(config) {
+  const run = config?.run;
+  if (run !== undefined && run !== null && (typeof run !== 'object' || Array.isArray(run))) {
+    throw new HubError('The "run" setting in ~/.agent-hub/config.json must be an object, e.g. { "agentsMayStartOne": false }.');
+  }
+  const v = run?.agentsMayStartOne ?? DEFAULT_RUN.agentsMayStartOne;
+  if (typeof v !== 'boolean') throw new HubError(`run.agentsMayStartOne in ~/.agent-hub/config.json must be true or false (default false), not ${JSON.stringify(v)}.`);
+  return { agentsMayStartOne: v };
+}
 
 /** Why dispatch isn't starting anything for a task right now, or null if it could. */
 export function skipReason(t, c) {
@@ -179,7 +193,7 @@ export function projectRepos(linked, folder, origin = (dir) => execFileSync('git
  * Starts the next jobs (up to the limit) and returns { started, notes }. Never throws: problems
  * become notes for the command that called it. Does nothing on the online hub.
  */
-export async function dispatch(hub, { project = null, allowTask = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
+export async function dispatch(hub, { project = null, allowTask = null, only = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
   canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage,
   runSignIn, github = null, jobs = null } = {}) {
   const started = [];
@@ -235,7 +249,10 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
     // Jobs started by a test's fake spawn function aren't real processes, so they aren't registered or scanned.
     const jobSet = jobSettings(settings);
     const jobSource = jobs || (spawnFn ? NO_JOBS : REAL_JOBS);
-    for (let round = 0; round < maxJobs + 3 && started.length < maxJobs; round++) {
+    // AH-0218: hub run <id> may start only that task, once, past the loop switch; every other check applies.
+    if (only) allowTask = only;
+    const startLimit = only ? 1 : maxJobs;
+    for (let round = 0; round < maxJobs + 3 && started.length < startLimit; round++) {
       const tasks = await hub.openTasks(); // every project: the limits are for this whole computer
       const leases = tasks.filter((t) => t.run && (t.run.computer || computer) === computer && live(t.run))
         .map((t) => ({ agent: t.run.agent, project: t.project, kind: t.run.kind, pid: t.run.pid ?? null }));
@@ -266,7 +283,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
       // A task started in this call is never started again in it, even if its job ended at once
       // (that's a failed run for the next dispatch to count, not a reason to try again now).
       const done = new Set([...started.map((j) => j.task), ...tried]);
-      const candidates = (project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
+      const candidates = (only ? tasks.filter((t) => t.id === only) : project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
       const reviewBreakers = await hub.reviewBreakers?.();
       const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, limits, reviewBreakers, packetWait };
       // An available slot can still need usage data when the assigned runner is busy.
@@ -353,7 +370,7 @@ export async function dispatch(hub, { project = null, allowTask = null, now = hu
 }
 
 /** Why each open task isn't being started (for hub run). */
-export async function explainQueue(hub, { project = null, now = hub.now(), computer = os.hostname(),
+export async function explainQueue(hub, { project = null, allowTask = null, now = hub.now(), computer = os.hostname(),
   config = readConfig() || {}, alive = pidAlive, env = process.env, canRun, runSignIn,
   readUsage = readAllUsage,
 } = {}) {
@@ -373,7 +390,7 @@ export async function explainQueue(hub, { project = null, now = hub.now(), compu
     reviewers[p] = pr?.reviewers || {};
   }
   const context = {
-    folders, loops, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running,
+    folders, loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running,
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
     maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
