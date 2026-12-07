@@ -1,12 +1,17 @@
-// AH-0219: one job per AI counts live processes, not only task leases.
-// A register of the jobs hub started on this computer, plus a backstop scan of this user's processes
-// for each AI's headless job command. Plan and spec: docs/plans/AH-0219-live-job-cap.md,
-// docs/specs/AH-0219-live-job-cap.md. When unsure, an AI counts as busy (fail closed).
+// AH-0219 & AH-0164: per-AI live job register, reservations, and process-scan backstop.
+// Tracks pending (`reserved`, `launching`) and live (`running`) reservations in `<hubDir>/runs/jobs/`,
+// legacy `<agent>-<pid>.json` records, local task leases, and unregistered headless vendor processes.
+// When unsure, an AI counts as busy (fail closed).
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { hubDir } from './config.js';
 import { HubError } from './errors.js';
+import { START_GRACE_MS, pidAlive } from './runs.js';
+import { RUNNER_ORDER } from './signin-guard.js';
+import { DEFAULT_MAX_PARALLEL } from './settings.js';
 
 export const DEFAULT_JOBS = Object.freeze({ countProcesses: true, countUnregistered: true });
 
@@ -27,6 +32,20 @@ export function jobSettings(config) {
 
 export function jobsDir() {
   return path.join(hubDir(), 'runs', 'jobs');
+}
+
+export function newRunId(now = new Date()) {
+  const stamp = Math.max(0, Math.trunc(now.getTime())).toString(36);
+  return `r-${stamp}-${crypto.randomBytes(5).toString('hex')}`;
+}
+
+export function canonicalFolder(folder) {
+  if (!folder) return null;
+  try {
+    return fs.realpathSync(String(folder));
+  } catch {
+    return path.resolve(String(folder));
+  }
 }
 
 // ---- processes ----
@@ -104,6 +123,27 @@ export function procStartOf(pid, { platform = process.platform, run = runText, p
   } catch {
     return null;
   }
+}
+
+export function processIdentity(pid, { procs = null, startOf = procStartOf, platform = process.platform, proc = '/proc' } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const fromList = procs?.find((p) => p.pid === pid) || null;
+  if (fromList) {
+    return { pid, procStart: fromList.start ?? null, pgid: fromList.pgid ?? null, sid: fromList.sid ?? null };
+  }
+  let pgid = null;
+  let sid = null;
+  if (platform === 'linux') {
+    try {
+      const stat = fs.readFileSync(path.join(proc, String(pid), 'stat'), 'utf8');
+      const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      pgid = Number(rest[2]) || null;
+      sid = Number(rest[3]) || null;
+    } catch {
+      // process may have ended or /proc unavailable
+    }
+  }
+  return { pid, procStart: startOf(pid), pgid, sid };
 }
 
 /** Linux: the boot time (seconds) and clock ticks per second, to turn a /proc start tick into a date; null if unknown. */
@@ -189,7 +229,94 @@ export const jobMatchers = {
 
 // ---- the register ----
 
-/** Records a job hub started. Returns the entry, or throws (the backstop scan still finds the job). */
+const SAFE_AGENT_RE = /^[a-z][a-z0-9-]*$/;
+const SAFE_RUN_ID_RE = /^r-[a-z0-9-]+$/;
+const RESERVATION_FILE_RE = /^res-([a-z][a-z0-9-]*)-(r-[a-z0-9-]+)\.json$/;
+const LEGACY_FILE_RE = /^([a-z][a-z0-9-]*)-(\d+)\.json$/;
+
+export function reservationPath(agent, runId, dir = jobsDir()) {
+  if (!SAFE_AGENT_RE.test(String(agent || ''))) throw new Error(`invalid reservation agent "${agent}"`);
+  if (!SAFE_RUN_ID_RE.test(String(runId || ''))) throw new Error(`invalid reservation runId "${runId}"`);
+  return path.join(dir, `res-${agent}-${runId}.json`);
+}
+
+export function launchFile(agent, runId, dir = jobsDir()) {
+  return path.join(dir, `.launch-${agent}-${runId}.json`);
+}
+
+function writeAtomicJson(file, data) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, `.tmp-${crypto.randomUUID()}.json`);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/** Writes or atomically replaces a versioned AH-0164 reservation entry in `<hubDir>/runs/jobs/`. */
+export function writeReservation(entry, { dir = jobsDir() } = {}) {
+  const record = {
+    version: 2,
+    runId: entry.runId,
+    computer: entry.computer || os.hostname(),
+    task: entry.task ?? null,
+    project: entry.project ?? null,
+    agent: entry.agent,
+    kind: entry.kind ?? 'work',
+    folder: entry.folder ? canonicalFolder(entry.folder) : null,
+    githubMode: entry.githubMode ?? null,
+    reservedAt: new Date(entry.reservedAt || Date.now()).toISOString(),
+    updatedAt: new Date(entry.updatedAt || entry.reservedAt || Date.now()).toISOString(),
+    state: entry.state || 'reserved',
+    fake: Boolean(entry.fake),
+    trackExit: Boolean(entry.trackExit),
+    promptFile: entry.promptFile ?? null,
+    log: entry.log ?? null,
+    supervisor: entry.supervisor ?? null,
+    runner: entry.runner ?? null,
+    descendants: Array.isArray(entry.descendants) ? entry.descendants.slice(0, 32) : [],
+  };
+  const file = reservationPath(record.agent, record.runId, dir);
+  writeAtomicJson(file, record);
+  return record;
+}
+
+export function readReservation(agent, runId, { dir = jobsDir() } = {}) {
+  try {
+    const file = reservationPath(agent, runId, dir);
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed?.runId === runId ? parsed : null;
+  } catch (e) {
+    if (e.code === 'ENOENT' || /invalid reservation/.test(e.message)) return null;
+    throw e;
+  }
+}
+
+export function updateReservation(agent, runId, patchOrFn, { dir = jobsDir(), now = new Date() } = {}) {
+  const current = readReservation(agent, runId, { dir });
+  if (!current) return null;
+  const patch = typeof patchOrFn === 'function' ? patchOrFn(current) : patchOrFn;
+  if (!patch) return null;
+  return writeReservation({ ...current, ...patch, runId: current.runId, agent: current.agent, updatedAt: now.toISOString() }, { dir });
+}
+
+export function removeReservation(agent, runId, { dir = jobsDir() } = {}) {
+  try {
+    const file = reservationPath(agent, runId, dir);
+    const current = readReservation(agent, runId, { dir });
+    if (current && current.runId !== runId) return false;
+    fs.rmSync(file, { force: true });
+    fs.rmSync(launchFile(agent, runId, dir), { force: true });
+    return Boolean(current);
+  } catch {
+    return false;
+  }
+}
+
+/** Records a legacy job hub started. Returns the entry, or throws (the backstop scan still finds the job). */
 export function recordJob({ agent, task, project, kind, pid, startedAt, log }, { dir = jobsDir(), startOf = procStartOf } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) throw new Error('no process id');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -208,36 +335,404 @@ export function processState(target, { kill = process.kill.bind(process) } = {})
   }
 }
 
+function matchesReservationPointer(proc, entry) {
+  const argv = proc?.argv || [];
+  if (!argv.length) return false;
+  return argv.some((arg) => {
+    const text = String(arg || '');
+    return (entry.promptFile && text.includes(entry.promptFile))
+      || (entry.runId && text.includes(entry.runId));
+  });
+}
+
+function collectJobMembers(procs, seeds, groupLeaders = []) {
+  const members = new Map();
+  for (const p of seeds) if (p) members.set(p.pid, p);
+  const leaderSet = new Set(groupLeaders.filter((id) => Number.isInteger(id) && id > 1));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const p of procs) {
+      if (members.has(p.pid)) continue;
+      const inGroup = (p.pgid && leaderSet.has(p.pgid)) || (p.sid && leaderSet.has(p.sid));
+      const childOfMember = p.ppid > 1 && members.has(p.ppid);
+      if (inGroup || childOfMember) {
+        members.set(p.pid, p);
+        if (p.pid > 1) leaderSet.add(p.pid);
+        changed = true;
+      }
+    }
+  }
+  return [...members.values()];
+}
+
 /**
  * Every live job on this computer that holds an AI. Returns
- * { jobs: [{ agent, task, project, kind, pid, startedAt, registered, why }], problems: [text], allBusy: reason|null }.
- * Dead register entries are deleted.
+ * { jobs: [{ agent, task, project, kind, pid, startedAt, registered, why, ... }], problems: [text], allBusy: reason|null }.
+ * When `prune` is true (default for direct mutating callers), confirmed dead entries are deleted.
  */
-export function liveJobs({ settings = DEFAULT_JOBS, matchers = jobMatchers, dir = jobsDir(), list = listProcesses, state = processState, startOf = procStartOf, platform = process.platform, clock = linuxClock, now = new Date() } = {}) {
+export function liveJobs({
+  settings = DEFAULT_JOBS,
+  matchers = jobMatchers,
+  dir = jobsDir(),
+  list = listProcesses,
+  state = processState,
+  startOf = procStartOf,
+  platform = process.platform,
+  clock = linuxClock,
+  now = new Date(),
+  prune = true,
+  fakeAlive = null,
+  tasksById = null,
+  computer = null,
+} = {}) {
   const jobs = [];
   const problems = [];
   let allBusy = null;
   let procs = null;
+  let procListTried = false;
+  let procListError = null;
+
+  const ensureProcs = () => {
+    if (!procListTried) {
+      procListTried = true;
+      try {
+        procs = list();
+      } catch (e) {
+        procListError = e;
+      }
+    }
+    return { ok: !procListError, procs, error: procListError };
+  };
+
   if (settings.countUnregistered) {
-    try {
-      procs = list();
-    } catch (e) {
-      allBusy = `couldn't list this computer's processes (${e.message}), so every AI counts as busy`;
+    const res = ensureProcs();
+    if (!res.ok) {
+      allBusy = `couldn't list this computer's processes (${res.error.message}), so every AI counts as busy`;
       problems.push(allBusy);
     }
   }
+
   const registered = new Set();
-  if (settings.countProcesses) {
-    let names = [];
+  let names = [];
+  let dirReadError = null;
+  try {
+    names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  } catch (e) {
+    dirReadError = e;
+    allBusy = allBusy || `couldn't read the job register ${dir} (${e.message}), so every AI counts as busy`;
+    problems.push(allBusy);
+  }
+
+  // 1. Mandatory accounting for versioned AH-0164 reservations (`res-*.json`), even when legacy switches are off.
+  for (const name of names) {
+    if (name.startsWith('.tmp-') || name.startsWith('.launch-')) continue;
+    const resMatch = name.match(RESERVATION_FILE_RE);
+    if (!resMatch && !name.startsWith('res-')) continue;
+    const file = path.join(dir, name);
+    const agentFromName = resMatch?.[1] || null;
+    const runIdFromName = resMatch?.[2] || null;
+    let entry;
     try {
-      names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+      entry = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!entry || entry.version !== 2 || entry.agent !== agentFromName || entry.runId !== runIdFromName
+        || !['reserved', 'launching', 'running'].includes(entry.state)) {
+        throw new Error('not a valid reservation entry');
+      }
     } catch (e) {
-      allBusy = allBusy || `couldn't read the job register ${dir} (${e.message}), so every AI counts as busy`;
-      problems.push(allBusy);
+      if (e.code === 'ENOENT') continue;
+      const why = `the job reservation file ${name} can't be read (${e.message})`;
+      problems.push(agentFromName ? `${agentFromName} counts as busy: ${why}` : `${why}; every AI counts as busy`);
+      allBusy ||= why;
+      if (agentFromName) {
+        jobs.push({
+          runId: runIdFromName, agent: agentFromName, task: null, project: null, kind: null, folder: null,
+          githubMode: null, hasKnownMode: false, state: 'running', pid: null, startedAt: null, registered: true, why,
+        });
+      }
+      continue;
     }
+
+    if (computer && entry.computer !== computer) continue;
+
+    // Injected fake `spawnFn` test seam: uses `fakeAlive` (or `pidAlive`) without OS `procStart` mismatch.
+    if (entry.fake) {
+      const checkFake = fakeAlive || pidAlive;
+      const pid = entry.runner?.pid ?? null;
+      if (pid === null) {
+        const age = now.getTime() - Date.parse(entry.reservedAt);
+        if (!Number.isFinite(age) || age > START_GRACE_MS) {
+          if (prune) { try { fs.rmSync(file, { force: true }); } catch { /* fine */ } }
+          continue;
+        }
+      } else {
+        if (!checkFake(pid)) {
+          if (prune) { try { fs.rmSync(file, { force: true }); } catch { /* fine */ } }
+          continue;
+        }
+        if (!entry.trackExit && tasksById && entry.task) {
+          const t = tasksById.get(entry.task);
+          if (!t?.run || (t.run.id && t.run.id !== entry.runId)) {
+            if (prune) { try { fs.rmSync(file, { force: true }); } catch { /* fine */ } }
+            continue;
+          }
+        }
+        registered.add(pid);
+      }
+      jobs.push({
+        runId: entry.runId,
+        agent: entry.agent,
+        task: entry.task ?? null,
+        project: entry.project ?? null,
+        kind: entry.kind ?? null,
+        folder: entry.folder ?? null,
+        githubMode: entry.githubMode ?? null,
+        hasKnownMode: true,
+        state: entry.state,
+        fake: true,
+        pid,
+        startedAt: entry.reservedAt ?? null,
+        registered: true,
+        why: null,
+        trackedPids: pid ? [pid] : [],
+      });
+      continue;
+    }
+
+    if (entry.state === 'reserved') {
+      const reservedMs = Date.parse(entry.reservedAt);
+      const age = now.getTime() - reservedMs;
+      if (!Number.isFinite(age)) {
+        const why = `reservation ${entry.runId} has an invalid timestamp`;
+        problems.push(`${entry.agent} counts as busy: ${why}`);
+        jobs.push({
+          runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+          kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+          hasKnownMode: true, state: 'reserved', pid: null, startedAt: null, registered: true, why, trackedPids: [],
+        });
+        continue;
+      }
+      if (age <= START_GRACE_MS) {
+        jobs.push({
+          runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+          kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+          hasKnownMode: true, state: 'reserved', pid: null, startedAt: entry.reservedAt, registered: true, why: null, trackedPids: [],
+        });
+        continue;
+      }
+      // Abandoned `reserved` past START_GRACE_MS: reconcile against process list before freeing.
+      const res = ensureProcs();
+      if (!res.ok) {
+        const why = `expired reservation ${entry.runId} couldn't be reconciled (${res.error.message})`;
+        problems.push(`${entry.agent} counts as busy: ${why}`);
+        jobs.push({
+          runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+          kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+          hasKnownMode: true, state: 'reserved', pid: null, startedAt: entry.reservedAt, registered: true, why, trackedPids: [],
+        });
+        continue;
+      }
+      const matchedProcs = collectJobMembers(res.procs, res.procs.filter((p) => matchesReservationPointer(p, entry)));
+      if (!matchedProcs.length) {
+        if (prune) removeReservation(entry.agent, entry.runId, { dir });
+        continue;
+      }
+      for (const mp of matchedProcs) registered.add(mp.pid);
+      if (prune) {
+        try {
+          writeReservation({
+            ...entry,
+            state: 'running',
+            runner: { pid: matchedProcs[0].pid, procStart: matchedProcs[0].start ?? null, pgid: matchedProcs[0].pgid ?? null, sid: matchedProcs[0].sid ?? null },
+            descendants: matchedProcs.slice(1, 33).map((p) => ({ pid: p.pid, procStart: p.start ?? null, pgid: p.pgid ?? null, sid: p.sid ?? null })),
+            updatedAt: now.toISOString(),
+          }, { dir });
+        } catch { /* best effort */ }
+      }
+      jobs.push({
+        runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+        kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+        hasKnownMode: true, state: 'running', pid: matchedProcs[0].pid, startedAt: entry.reservedAt,
+        registered: true, why: null, trackedPids: matchedProcs.map((p) => p.pid),
+      });
+      continue;
+    }
+
+    if (entry.state === 'launching') {
+      const sup = entry.supervisor;
+      let supVerifiedAlive = false;
+      let supReused = false;
+      let why = null;
+
+      if (sup?.pid) {
+        const supState = procs ? (procs.some((p) => p.pid === sup.pid) ? 'alive' : 'dead') : state(sup.pid);
+        if (supState === 'unknown') {
+          supVerifiedAlive = true;
+          why = `can't tell whether supervisor process ${sup.pid} is running`;
+        } else if (supState === 'alive') {
+          const nowSupStart = procs ? (procs.find((p) => p.pid === sup.pid)?.start ?? null) : startOf(sup.pid);
+          if (sup.procStart && nowSupStart && sup.procStart !== nowSupStart) {
+            supReused = true;
+          } else {
+            supVerifiedAlive = true;
+            if (!sup.procStart || !nowSupStart) why = `the start time of supervisor process ${sup.pid} can't be read`;
+          }
+        }
+      }
+
+      if (supVerifiedAlive) {
+        if (procs) {
+          const linked = collectJobMembers(procs, procs.filter((proc) => matchesReservationPointer(proc, entry)));
+          for (const member of linked) registered.add(member.pid);
+        }
+        registered.add(sup.pid);
+        if (entry.runner?.pid) registered.add(entry.runner.pid);
+        if (why) problems.push(`${entry.agent} counts as busy: ${why}`);
+        jobs.push({
+          runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+          kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+          hasKnownMode: true, state: 'launching', pid: entry.runner?.pid ?? sup.pid, startedAt: entry.reservedAt,
+          registered: true, why, supervisor: sup, runner: entry.runner ?? null,
+          trackedPids: [sup.pid, ...(entry.runner?.pid ? [entry.runner.pid] : [])],
+        });
+        continue;
+      }
+
+      // Supervisor disappeared during `launching`: reconcile with process list even if `countUnregistered` is off.
+      const res = ensureProcs();
+      if (!res.ok) {
+        const failWhy = `supervisor for ${entry.runId} ended during launch and processes couldn't be listed (${res.error.message})`;
+        problems.push(`${entry.agent} counts as busy: ${failWhy}`);
+        jobs.push({
+          runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+          kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+          hasKnownMode: true, state: 'launching', pid: sup?.pid ?? null, startedAt: entry.reservedAt,
+          registered: true, why: failWhy, trackedPids: [],
+        });
+        continue;
+      }
+      const seeds = [];
+      const groupLeaders = [];
+      if (!supReused && sup?.pid) groupLeaders.push(sup.pid);
+      if (entry.runner?.pid) {
+        const rp = res.procs.find((p) => p.pid === entry.runner.pid);
+        const rReused = Boolean(rp && entry.runner.procStart && rp.start && rp.start !== entry.runner.procStart);
+        if (rp && !rReused) seeds.push(rp);
+        if (!rReused) groupLeaders.push(entry.runner.pid);
+      }
+      for (const d of entry.descendants || []) {
+        const dp = res.procs.find((p) => p.pid === d.pid);
+        if (dp && (!d.procStart || !dp.start || dp.start === d.procStart)) seeds.push(dp);
+      }
+      for (const p of res.procs) {
+        if (matchesReservationPointer(p, entry)) seeds.push(p);
+      }
+      const members = collectJobMembers(res.procs, seeds, groupLeaders);
+      if (!members.length) {
+        if (prune) { try { fs.rmSync(file, { force: true }); } catch { /* fine */ } }
+        continue;
+      }
+      for (const mp of members) {
+        registered.add(mp.pid);
+        if (!mp.start) why ||= `the start time of process ${mp.pid} can't be read`;
+      }
+      if (prune) {
+        try {
+          writeReservation({
+            ...entry,
+            state: 'running',
+            runner: entry.runner?.pid ? entry.runner : { pid: members[0].pid, procStart: members[0].start ?? null, pgid: members[0].pgid ?? null, sid: members[0].sid ?? null },
+            descendants: members.slice(0, 32).map((p) => ({ pid: p.pid, procStart: p.start ?? null, pgid: p.pgid ?? null, sid: p.sid ?? null })),
+            updatedAt: now.toISOString(),
+          }, { dir });
+        } catch { /* best effort */ }
+      }
+      if (why) problems.push(`${entry.agent} counts as busy: ${why}`);
+      jobs.push({
+        runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+        kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+        hasKnownMode: true, state: 'running', pid: members[0].pid, startedAt: entry.reservedAt,
+        registered: true, why, runner: entry.runner ?? null, trackedPids: members.map((p) => p.pid),
+      });
+      continue;
+    }
+
+    // Enumerate members even when the optional scan for unrelated headless jobs is off.
+    const reservationProcesses = ensureProcs();
+    if (!reservationProcesses.ok) {
+      const why = `reservation ${entry.runId} couldn't be reconciled (${reservationProcesses.error.message})`;
+      problems.push(`${entry.agent} counts as busy: ${why}`);
+      jobs.push({
+        runId: entry.runId, agent: entry.agent, task: entry.task, project: entry.project,
+        kind: entry.kind, folder: entry.folder, githubMode: entry.githubMode, hasKnownMode: true,
+        state: 'running', pid: entry.runner?.pid ?? null, startedAt: entry.reservedAt, registered: true, why,
+        supervisor: entry.supervisor, runner: entry.runner,
+      });
+      continue;
+    }
+    const rnr = entry.runner;
+    const sup = entry.supervisor;
+    let why = null;
+    const seeds = [];
+    const groupLeaders = [];
+    if (rnr?.pid) {
+      const rp = procs.find((p) => p.pid === rnr.pid);
+      const reused = Boolean(rp && rnr.procStart && rp.start && rp.start !== rnr.procStart);
+      if (rp && !reused) {
+        seeds.push(rp);
+        if (!rnr.procStart || !rp.start) why = `the start time of process ${rnr.pid} can't be read`;
+      }
+      if (!reused) groupLeaders.push(rnr.pid);
+    }
+    for (const d of entry.descendants || []) {
+      const dp = procs.find((p) => p.pid === d.pid);
+      if (dp && (!d.procStart || !dp.start || dp.start === d.procStart)) {
+        seeds.push(dp);
+        if (!d.procStart || !dp.start) why ||= `the start time of process ${dp.pid} can't be read`;
+      }
+    }
+    for (const p of procs) {
+      if (matchesReservationPointer(p, entry)) seeds.push(p);
+    }
+    const members = collectJobMembers(procs, seeds, groupLeaders);
+    if (!members.length) {
+      if (prune) { try { fs.rmSync(file, { force: true }); } catch { /* fine */ } }
+      continue;
+    }
+    for (const mp of members) registered.add(mp.pid);
+    if (sup?.pid) {
+      const sp = procs.find((p) => p.pid === sup.pid);
+      if (sp && (!sup.procStart || sp.start === sup.procStart)) registered.add(sp.pid);
+    }
+    if (prune) {
+      const knownDescPids = new Set((entry.descendants || []).map((d) => d.pid));
+      const extraMembers = members.filter((m) => m.pid !== rnr?.pid && !knownDescPids.has(m.pid));
+      if (extraMembers.length) {
+        try {
+          writeReservation({
+            ...entry,
+            descendants: [...(entry.descendants || []), ...extraMembers.map((p) => ({ pid: p.pid, procStart: p.start ?? null, pgid: p.pgid ?? null, sid: p.sid ?? null }))].slice(0, 32),
+            updatedAt: now.toISOString(),
+          }, { dir });
+        } catch { /* best effort */ }
+      }
+    }
+    if (why) problems.push(`${entry.agent} counts as busy: ${why}`);
+    jobs.push({
+      runId: entry.runId, agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null,
+      kind: entry.kind ?? null, folder: entry.folder ?? null, githubMode: entry.githubMode ?? null,
+      hasKnownMode: true, state: 'running', pid: members.find((member) => member.pid === rnr?.pid)?.pid ?? members[0].pid, startedAt: entry.reservedAt,
+      registered: true, why, supervisor: sup ?? null, runner: rnr ?? null,
+      trackedPids: [...members.map((p) => p.pid), ...(sup?.pid && registered.has(sup.pid) ? [sup.pid] : [])],
+    });
+  }
+
+  // 2. Legacy `<agent>-<pid>.json` register (controlled by `settings.countProcesses`).
+  if (settings.countProcesses && !dirReadError) {
     for (const name of names) {
+      if (name.startsWith('.tmp-') || name.startsWith('.launch-') || name.startsWith('res-')) continue;
       const file = path.join(dir, name);
-      const fromName = name.match(/^([a-z][a-z0-9-]*)-(\d+)\.json$/);
+      const fromName = name.match(LEGACY_FILE_RE);
       let entry;
       try {
         entry = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -246,46 +741,47 @@ export function liveJobs({ settings = DEFAULT_JOBS, matchers = jobMatchers, dir 
         const agent = fromName?.[1] || null;
         const why = `the job register file ${name} can't be read (${e.message})`;
         problems.push(agent ? `${agent} counts as busy: ${why}` : `${why}; every AI counts as busy`);
-        if (agent) jobs.push({ agent, task: null, project: null, kind: null, pid: Number(fromName[2]), startedAt: null, registered: true, why });
+        if (agent) jobs.push({ agent, task: null, project: null, kind: null, pid: Number(fromName[2]), startedAt: null, registered: true, hasKnownMode: false, why });
         else allBusy = allBusy || why;
         continue;
       }
-      // The job's own process, and (POSIX) any process left in its process group or session. The process
-      // list, when there is one, is the truth (it leaves out finished processes still waiting to be cleared).
+      if (registered.has(entry.pid)) continue;
       const leader = procs ? (procs.some((p) => p.pid === entry.pid) ? 'alive' : 'dead') : state(entry.pid);
       const group = procs
         ? (procs.some((p) => p.pid !== entry.pid && (p.pgid === entry.pid || p.sid === entry.pid)) ? 'alive' : 'dead')
         : platform === 'win32' ? 'dead' : state(-entry.pid);
       let why = null;
       if (leader === 'dead' && group === 'dead') {
-        try { fs.rmSync(file, { force: true }); } catch { /* another hub process may have removed it */ }
+        if (prune) { try { fs.rmSync(file, { force: true }); } catch { /* another hub process may have removed it */ } }
         continue;
       }
       if (leader === 'unknown' || (leader === 'dead' && group === 'unknown')) {
         why = `can't tell whether process ${entry.pid} is running`;
       } else if (leader === 'alive') {
-        const nowStart = startOf(entry.pid);
+        const nowStart = procs ? (procs.find((p) => p.pid === entry.pid)?.start ?? null) : startOf(entry.pid);
         if (entry.procStart && nowStart && nowStart !== entry.procStart) {
-          // The pid now belongs to another program: the job ended. Any leftover of it is found by the scan.
-          try { fs.rmSync(file, { force: true }); } catch { /* fine */ }
+          if (prune) { try { fs.rmSync(file, { force: true }); } catch { /* fine */ } }
           continue;
         }
         if (!entry.procStart || !nowStart) why = `the start time of process ${entry.pid} can't be read`;
       }
       registered.add(entry.pid);
-      jobs.push({ agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null, kind: entry.kind ?? null, pid: entry.pid, startedAt: entry.startedAt ?? null, registered: true, why });
+      jobs.push({
+        agent: entry.agent, task: entry.task ?? null, project: entry.project ?? null, kind: entry.kind ?? null,
+        pid: entry.pid, startedAt: entry.startedAt ?? null, registered: true, hasKnownMode: false, why,
+      });
       if (why) problems.push(`${entry.agent} counts as busy: ${why}`);
     }
   }
-  if (procs) {
+
+  // 3. Unregistered headless vendor processes (`settings.countUnregistered`).
+  if (settings.countUnregistered && procs) {
     const byPid = new Map(procs.map((p) => [p.pid, p]));
     const matched = new Map(); // pid -> agent
     for (const p of procs) {
       const agent = matchJob(p, matchers);
       if (agent) matched.set(p.pid, agent);
     }
-    // A match belongs to a registered job, or to an earlier match of the same AI, when that one is
-    // its process group or session leader or one of its ancestors.
     const owner = (p, agent) => {
       for (const id of [p.pgid, p.sid]) if (id && id !== p.pid && (registered.has(id) || matched.get(id) === agent)) return id;
       const seen = new Set([p.pid]);
@@ -295,28 +791,136 @@ export function liveJobs({ settings = DEFAULT_JOBS, matchers = jobMatchers, dir 
       }
       return null;
     };
-    let clockRead; // the clock is read at most once per scan, and only when needed
+    let clockRead;
     const readClock = () => (clockRead === undefined ? (clockRead = typeof clock === 'function' ? clock() : clock) : clockRead);
     for (const [pid, agent] of matched) {
       if (registered.has(pid)) continue;
       const p = byPid.get(pid);
       if (owner(p, agent) !== null) continue;
-      jobs.push({ agent, task: null, project: null, kind: null, pid, startedAt: startDate(p.start, { platform, clock: readClock }), registered: false,
-        why: `unregistered ${agent} process ${pid}: ${p.argv.slice(0, 3).join(' ')}` });
+      jobs.push({
+        agent, task: null, project: null, kind: null, pid,
+        startedAt: startDate(p.start, { platform, clock: readClock }),
+        registered: false, hasKnownMode: false,
+        why: `unregistered ${agent} process ${pid}: ${p.argv.slice(0, 3).join(' ')}`,
+      });
     }
   }
   return { jobs, problems, allBusy, checkedAt: now };
 }
 
 /**
- * The jobs dispatch counts: the real register and process scan, or none (for tests whose jobs are
- * started by a fake spawn function and so are not real processes).
+ * Unified occupancy snapshot merging reservations, legacy register records, local live leases,
+ * and the process scan. Deduplicates by `runId` first, then verified process identity / `pid`,
+ * then matching legacy lease + job record.
+ */
+export function jobSnapshot({
+  settings = DEFAULT_JOBS,
+  tasks = [],
+  folders = {},
+  computer = os.hostname(),
+  liveLease = () => false,
+  fakeAlive = null,
+  prune = false,
+  scan = null,
+  ...scanOpts
+} = {}) {
+  const tasksById = new Map(tasks.map((t) => [t.id, t]));
+  let baseScan = liveJobs({ settings: scan ? { countProcesses: false, countUnregistered: false } : settings,
+    prune, fakeAlive, tasksById, computer, ...scanOpts });
+  if (scan) {
+    const registeredPids = new Set(baseScan.jobs.flatMap((job) => [job.pid, ...(job.trackedPids || [])]).filter(Boolean));
+    baseScan = {
+      ...baseScan, jobs: [...baseScan.jobs, ...scan.jobs.filter((job) => !registeredPids.has(job.pid))],
+      problems: [...baseScan.problems, ...scan.problems], allBusy: baseScan.allBusy || scan.allBusy,
+    };
+  }
+  const merged = baseScan.jobs.map((j) => ({
+    ...j,
+    folder: j.folder ?? (j.project && folders[j.project] ? canonicalFolder(folders[j.project]) : null),
+  }));
+
+  const byRunId = new Map();
+  const byPid = new Map();
+  for (const item of merged) {
+    if (item.runId) byRunId.set(item.runId, item);
+    if (item.pid) byPid.set(item.pid, item);
+    for (const tp of item.trackedPids || []) byPid.set(tp, item);
+  }
+
+  for (const t of tasks) {
+    if (!t.run || (t.run.computer || computer) !== computer || !liveLease(t.run)) continue;
+    const runId = t.run.id ?? null;
+    const pid = t.run.pid ?? null;
+    const existing = (runId && byRunId.get(runId))
+      || (pid && !runId && byPid.get(pid))
+      || (!runId && !pid ? merged.find((j) => !j.runId && j.registered && j.task === t.id && j.agent === t.run.agent) : null);
+    if (existing) {
+      existing.task ??= t.id;
+      existing.project ??= t.project;
+      existing.kind ??= t.run.kind ?? null;
+      existing.folder ??= folders[t.project] ? canonicalFolder(folders[t.project]) : null;
+      if (!existing.hasKnownMode && Object.hasOwn(t.run, 'githubMode')) {
+        existing.githubMode = t.run.githubMode ?? null;
+        existing.hasKnownMode = true;
+      } else if (!existing.hasKnownMode) {
+        existing.githubMode = null;
+        existing.hasKnownMode = true;
+      }
+      existing.leaseLive = true;
+      continue;
+    }
+    const startedIso = t.run.startedAt instanceof Date
+      ? t.run.startedAt.toISOString()
+      : (t.run.startedAt ? new Date(t.run.startedAt).toISOString() : null);
+    const leaseItem = {
+      runId,
+      agent: t.run.agent,
+      task: t.id,
+      project: t.project,
+      kind: t.run.kind ?? null,
+      folder: folders[t.project] ? canonicalFolder(folders[t.project]) : null,
+      githubMode: t.run.githubMode ?? null,
+      hasKnownMode: true,
+      state: pid ? 'running' : 'reserved',
+      pid,
+      startedAt: startedIso,
+      registered: true,
+      leaseLive: true,
+      why: null,
+    };
+    merged.push(leaseItem);
+    if (runId) byRunId.set(runId, leaseItem);
+    if (pid) byPid.set(pid, leaseItem);
+  }
+
+  const countsByAgent = new Map();
+  const activeTasks = new Map();
+  for (const item of merged) {
+    if (item.agent) countsByAgent.set(item.agent, (countsByAgent.get(item.agent) || 0) + 1);
+    if (item.task) activeTasks.set(item.task, item);
+  }
+
+  return {
+    jobs: merged,
+    problems: baseScan.problems,
+    allBusy: baseScan.allBusy,
+    checkedAt: baseScan.checkedAt || new Date(),
+    countsByAgent,
+    activeTasks,
+  };
+}
+
+/**
+ * The jobs dispatch counts: the real register and process scan, or none (for legacy unit tests).
  */
 export const REAL_JOBS = Object.freeze({
-  scan: (settings) => liveJobs({ settings }),
+  isReal: true,
+  scan: (settings, extra = {}) => liveJobs({ settings, prune: false, ...extra }),
   record: (entry) => recordJob(entry),
 });
+
 export const NO_JOBS = Object.freeze({
+  isNoop: true,
   scan: () => ({ jobs: [], problems: [], allBusy: null }),
   record: () => null,
 });
@@ -329,49 +933,93 @@ const ago = (from, now) => {
 };
 
 /**
- * Lines for hub status: each live job on this computer, and AIs another computer is also running
- * (the count is per computer until AH-0177). tasks: open tasks; isLive(run) for other computers' leases.
+ * Lines for hub status: each live job on this computer, occupied vs configured limits, and AIs
+ * another computer is also running (cross-computer counting belongs to AH-0177).
  */
-export function jobStatusLines(scan, tasks, { computer, now = new Date(), isLive = () => true } = {}) {
+export function jobStatusLines(scan, tasks, { computer, now = new Date(), isLive = () => true, caps = null, maxJobs = null } = {}) {
   const lines = [];
   for (const j of scan.jobs) {
     const t = j.task ? tasks.find((x) => x.id === j.task) : null;
     let state = '';
     if (!j.registered) state = ' (unregistered: not started by this hub, or left over from a job; it holds the AI until it ends)';
+    else if (j.state === 'reserved' || j.state === 'launching') state = ` (${j.state}: starting up)`;
     else if (j.task && !t) state = ' (lingering: its task is closed)';
-    else if (t && t.run?.pid !== j.pid) state = ` (lingering: its task moved on to ${t.phase})`;
+    else if (t && (!t.run || (j.runId ? t.run.id !== j.runId : t.run.pid !== j.pid))) state = ` (lingering: its task moved on to ${t.phase})`;
     if (j.why && j.registered) state += ` (${j.why})`;
-    lines.push(`  ${j.agent}: ${j.task || 'no task'}, process ${j.pid}, running ${ago(j.startedAt, now)}${state}`);
+    const procLabel = j.pid ? `process ${j.pid}` : `reservation ${j.runId || 'pending'}`;
+    lines.push(`  ${j.agent}: ${j.task || 'no task'}, ${procLabel}, running ${ago(j.startedAt, now)}${state}`);
   }
   if (scan.allBusy) lines.push(`  every AI counts as busy: ${scan.allBusy}`);
-  const busyHere = new Set(scan.jobs.map((j) => j.agent));
   for (const t of tasks) {
     if (t.run?.computer && t.run.computer !== computer && isLive(t.run)) {
-      busyHere.add(t.run.agent);
       lines.push(`  ${t.run.agent} is also running on ${t.run.computer} (${t.id}). Each computer counts only its own jobs until AH-0177, so run the loop on one computer.`);
     }
   }
-  return lines.length ? ['', 'Jobs on this computer (one per AI)', ...lines] : [];
+  const headingBits = [];
+  if (Number.isInteger(maxJobs) && maxJobs > 0) headingBits.push(`${scan.jobs.length}/${maxJobs} maxJobs`);
+  if (caps) {
+    const counts = new Map();
+    for (const j of scan.jobs) if (j.agent) counts.set(j.agent, (counts.get(j.agent) || 0) + 1);
+    headingBits.push(RUNNER_ORDER.map((a) => `${a} ${counts.get(a) || 0}/${caps[a] ?? DEFAULT_MAX_PARALLEL}`).join(', '));
+  }
+  const heading = headingBits.length
+    ? `Jobs on this computer (${headingBits.join('; ')})`
+    : 'Jobs on this computer (per-AI parallel caps)';
+  if (!lines.length && !caps) return [];
+  if (!lines.length && caps) return ['', heading, '  (none running)'];
+  return ['', heading, ...lines];
 }
 
-/** hub doctor's "Jobs" checks. */
-export function jobDoctorChecks(scan, settings) {
+/** hub doctor's "Jobs" checks, comparing observed counts against each runner's effective `maxParallel` cap. */
+export function jobDoctorChecks(scan, settings, { caps = null } = {}) {
   const G = 'Jobs';
   const out = [];
-  for (const key of Object.keys(DEFAULT_JOBS)) {
-    if (settings[key] === false) out.push({ group: G, status: 'fix', label: `jobs.${key}`, detail: 'off, so an AI can get a second job while its first is still running (the one-job-per-AI rule)', fix: `set jobs.${key} to true in ~/.agent-hub/config.json` });
+  if (settings.countProcesses === false) {
+    out.push({
+      group: G, status: 'fix', label: 'jobs.countProcesses',
+      detail: 'off, so legacy pre-upgrade `<agent>-<pid>.json` job entries are ignored while new Hub reservations still count',
+      fix: 'set jobs.countProcesses to true in ~/.agent-hub/config.json',
+    });
+  }
+  if (settings.countUnregistered === false) {
+    out.push({
+      group: G, status: 'fix', label: 'jobs.countUnregistered',
+      detail: 'off, so unregistered headless AI processes are not counted toward agents.<ai>.maxParallel (new Hub reservations still count)',
+      fix: 'set jobs.countUnregistered to true in ~/.agent-hub/config.json',
+    });
   }
   const counts = new Map();
   for (const j of scan.jobs) counts.set(j.agent, (counts.get(j.agent) || 0) + 1);
   for (const [agent, n] of counts) {
-    if (n > 1) out.push({ group: G, status: 'fix', label: agent, detail: `${n} live jobs at once (processes ${scan.jobs.filter((j) => j.agent === agent).map((j) => j.pid).join(', ')}); there should never be more than one`, fix: 'report it as a hub bug, and stop the extra process if it is left over' });
+    const cap = caps?.[agent] ?? DEFAULT_MAX_PARALLEL;
+    if (n > cap) {
+      const pids = scan.jobs.filter((j) => j.agent === agent).map((j) => j.pid ?? j.runId).join(', ');
+      out.push({
+        group: G, status: 'fix', label: agent,
+        detail: `${n} live jobs at once (processes ${pids}); exceeds agents.${agent}.maxParallel (${cap})`,
+        fix: 'report it as a hub bug, and stop the extra process if it is left over',
+      });
+    }
   }
   for (const j of scan.jobs.filter((x) => !x.registered)) {
-    out.push({ group: G, status: 'fix', label: `${j.agent} process ${j.pid}`, detail: `${j.why}; running ${ago(j.startedAt, scan.checkedAt || new Date())}; it holds ${j.agent} until it ends`, fix: `if it's left over from a finished job, stop it (kill ${j.pid}); hub never stops it itself` });
+    out.push({
+      group: G, status: 'fix', label: `${j.agent} process ${j.pid}`,
+      detail: `${j.why}; running ${ago(j.startedAt, scan.checkedAt || new Date())}; it holds ${j.agent} until it ends`,
+      fix: `if it's left over from a finished job, stop it (kill ${j.pid}); hub never stops it itself`,
+    });
   }
   for (const p of scan.problems.filter((x) => !scan.jobs.some((j) => !j.registered && x.includes(`process ${j.pid}:`)))) {
-    out.push({ group: G, status: 'fix', label: 'Check', detail: p, fix: 'fix the cause, or ask for help; until then hub starts no job for that AI' });
+    out.push({
+      group: G, status: 'fix', label: 'Check',
+      detail: p,
+      fix: 'fix the cause, or ask for help; until then hub starts no job for that AI',
+    });
   }
-  if (!out.length) out.push({ group: G, status: 'ok', label: 'Live jobs', detail: scan.jobs.length ? scan.jobs.map((j) => `${j.agent} (${j.task || 'no task'})`).join(', ') : 'none running' });
+  if (!out.length) {
+    out.push({
+      group: G, status: 'ok', label: 'Live jobs',
+      detail: scan.jobs.length ? scan.jobs.map((j) => `${j.agent} (${j.task || 'no task'})`).join(', ') : 'none running',
+    });
+  }
   return out;
 }

@@ -2,8 +2,10 @@
 
 Built from `docs/plans/AH-0219-live-job-cap.md` (planning review PASS, Grok, 2026-12-06, at 8fb0218).
 
+[AH-0164](AH-0164-per-ai-parallel-cap.md) adds versioned reservations and makes the per-AI cap configurable. The legacy register and discovery described below remain available during upgrades.
+
 ## Settings (`~/.agent-hub/config.json`)
-- `jobs.countProcesses` (default `true`): count the job register.
+- `jobs.countProcesses` (default `true`): count the legacy PID-keyed register. Versioned reservations always count.
 - `jobs.countUnregistered` (default `true`): count the process scan.
 - Anything but `true`/`false` stops dispatch (`jobSettings` throws, naming the setting). `false` gives a `fix` line in `hub doctor`.
 
@@ -26,15 +28,14 @@ Built from `docs/plans/AH-0219-live-job-cap.md` (planning review PASS, Grok, 202
 - `REAL_JOBS` (`scan`, `record`) and `NO_JOBS`.
 
 ## Dispatch (`src/dispatch.js`)
-- New option `jobs`. Default `REAL_JOBS`, except `NO_JOBS` when a test passes `spawnFn` (its jobs aren't real processes).
-- Each round: `running` = live leases on this computer, plus scan jobs whose pid isn't a lease's pid. Scan problems become notes (first round). `allBusy` ends the dispatch (nothing starts).
-- `nextJob`: unchanged except that a running entry without a project holds its AI but no folder.
-- After `startJob`, when `countProcesses`: `record(...)`. A failed write is a note; the scan still counts the job when `countUnregistered` is on.
+- `jobSnapshot` merges reservations, legacy entries, live leases and process discovery into one count. Each dispatch round uses the snapshot under the per-computer lock.
+- The scheduler applies `maxJobs`, `agents.<ai>.maxParallel` and the writer limit to that snapshot. An unregistered process with no known project or folder holds the AI and computer slots.
+- The test injection seam can supply a process scan and liveness predicate. Production spawn uses the supervisor and a versioned reservation.
 
 ## Output
 - An unregistered job's run time comes from its process start (AH-0226): on Linux, `/proc/stat` btime plus the start tick over `getconf CLK_TCK` (`linuxClock`, read once per scan); unknown if either can't be read. The raw start stays what pid reuse is checked against.
-- `hub status`: "Jobs on this computer (one per AI)": each live job (AI, task or "no task", pid, run time, lingering or unregistered), and a warning for each live lease of another computer (run the loop on one computer until AH-0177). JSON: `jobs`.
-- `hub doctor`: "Jobs" group: settings off, an AI with more than one live job, each unregistered match (with `kill <pid>` as the fix; hub never stops it), each fail-closed reason; `ok` otherwise.
+- `hub status`: "Jobs on this computer" with current occupancy and the configured limits: each live job (AI, task or "no task", pid, run time, lingering or unregistered), and a warning for each live lease of another computer (run the loop on one computer until AH-0177). JSON: `jobs`.
+- `hub doctor`: "Jobs" group: settings off, an AI above its configured cap, each unregistered match (with `kill <pid>` as the fix; hub never stops it), each fail-closed reason; `ok` otherwise.
 
 ## Not in this task
 - Stopping lingering jobs; cross-computer counts (AH-0177); person-only settings (AH-0225 with AH-0193/AH-0194).

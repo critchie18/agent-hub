@@ -2,6 +2,9 @@ import os from 'node:os';
 import readline from 'node:readline';
 import { explain } from './explain.js';
 import { TASK_KINDS } from './store.js';
+import { readConfig } from './config.js';
+import { jobSettings, jobSnapshot, listProcesses } from './jobs.js';
+import { strictestGitHubMode } from './github-mode.js';
 import { hubVersion } from './version.js';
 
 /**
@@ -68,7 +71,7 @@ export const TOOLS = [
       kind: oneOf(TASK_KINDS, 'Mark triage-only work'),
     },
     required: ['agent', 'job'],
-    cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, kind: a.kind, 'no-run': a.run === false || !a.folder }),
+    cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, kind: a.kind, 'no-run': a.run === false }),
   },
   { name: 'hub_task_board', description: 'Tasks by phase.', props: { all: bool('All projects') }, cmd: (a) => argv(['task', 'board'], { all: a.all }) },
   { name: 'hub_tasks', description: 'The to-do list (or finished tasks with done: true).', props: { done: bool('Finished tasks instead'), all: bool('All projects') }, cmd: (a) => argv(['tasks'], { done: a.done, all: a.all }) },
@@ -173,8 +176,13 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
   if (agent) flags.push('--agent', agent);
   if (args.project) flags.push('--project', String(args.project));
   try {
-    await run([...flags, ...tool.cmd(args, agent)], { ...ctx, cwd: args.folder || ctx.cwd, print: (s) => out.push(s), viaMcp: true });
-    return { content: [{ type: 'text', text: out.join('\n') || 'Done.' }] };
+    const data = await run([...flags, ...tool.cmd(args, agent)], { ...ctx, cwd: args.folder || ctx.cwd, print: (s) => out.push(s), viaMcp: true });
+    const ask = name === 'hub_ask' && data?.launch;
+    const text = out.join('\n') || 'Done.';
+    return {
+      content: [{ type: 'text', text: ask ? `${text}\nLaunch: ${data.launch.status} (${data.launch.reason}).` : text }],
+      ...(ask && { structuredContent: data }),
+    };
   } catch (e) {
     return { content: [{ type: 'text', text: [out.join('\n'), explain(e)].filter(Boolean).join('\n') }], isError: true };
   }
@@ -237,28 +245,59 @@ export async function handleRpc(msg, { run, ctx, agent, desktop = false, online 
   }
 }
 
-/**
- * Serves MCP over stdin/stdout until stdin closes. Nothing but protocol messages may reach
- * stdout, so anything else printed goes to stderr.
- */
+/** Resolve the launching job before falling back to project-scoped candidates. */
+export function resolveJobGitHubMode(jobs, { agent, project, runId, ppid, processes = listProcesses }) {
+  const matches = jobs.filter((job) => job.agent === agent);
+  const direct = runId && matches.find((job) => job.runId === runId && job.hasKnownMode);
+  if (direct) return { confirmed: true, mode: direct.githubMode };
+  if (ppid && matches.some((job) => job.runner || job.supervisor)) {
+    try {
+      const byPid = new Map(processes().map((proc) => [proc.pid, proc]));
+      const seen = new Set();
+      let parent = byPid.get(ppid);
+      while (parent && !seen.has(parent.pid)) {
+        seen.add(parent.pid);
+        const ancestors = matches.filter((job) => job.hasKnownMode && [job.runner, job.supervisor]
+          .some((identity) => identity?.pid === parent.pid && identity.procStart && identity.procStart === parent.start));
+        if (ancestors.length === 1) return { confirmed: true, mode: ancestors[0].githubMode };
+        if (ancestors.length > 1) return { confirmed: false, mode: strictestGitHubMode(...ancestors.map((job) => job.githubMode)) };
+        parent = byPid.get(parent.ppid);
+      }
+    } catch {
+      // The local register may still identify this MCP session without a process listing.
+    }
+  }
+  const candidates = matches.filter((job) => !job.project || job.project === project);
+  return {
+    confirmed: candidates.length === 1 && candidates[0].hasKnownMode && candidates[0].project === project,
+    mode: strictestGitHubMode(...candidates.map((job) => job.githubMode)),
+  };
+}
+
+/** Serves newline-delimited MCP over stdio until the input closes. */
 export function serveMcp({ run, ctx, agent, desktop = false, input = process.stdin, output = process.stdout }) {
   console.log = (...a) => console.error(...a);
   if (agent && !desktop) {
     const computer = os.hostname();
-    const lookups = new Map();
-    let jobMode;
-    // There is at most one dispatched job per agent on this computer. Read its
-    // lease even if the runner stripped the environment. Keep the mode for this
-    // session after a tool such as hub_done clears the lease.
+    const runId = process.env.HUB_RUN_ID;
+    let mode = strictestGitHubMode(process.env.HUB_GITHUB);
+    let confirmed = false;
     const jobGitHubMode = async (project) => {
-      if (jobMode) return jobMode;
-      if (!lookups.has(project)) {
-        const hub = ctx.getHub();
-        lookups.set(project, hub.openTasks(project).then((tasks) => tasks.find(({ run }) =>
-          run?.githubMode && run.agent === agent && run.computer === computer && hub.liveRun(run))?.run.githubMode));
-      }
-      jobMode ||= await lookups.get(project);
-      return jobMode;
+      if (confirmed) return mode;
+      const hub = ctx.getHub();
+      const config = readConfig();
+      const tasks = await hub.openTasks();
+      if (confirmed) return mode;
+      const settings = jobSettings(config);
+      const scan = jobSnapshot({
+        settings, tasks, computer, folders: config?.projectFolders,
+        scan: ctx.jobs?.scan(settings), fakeAlive: ctx.runnerOptions?.alive,
+        liveLease: (lease) => hub.liveRun(lease),
+      });
+      const resolved = resolveJobGitHubMode(scan.jobs, { agent, project, runId, ppid: process.ppid });
+      mode = strictestGitHubMode(mode, resolved.mode);
+      confirmed = resolved.confirmed;
+      return mode;
     };
     ctx = { ...ctx, jobGitHubMode };
   }

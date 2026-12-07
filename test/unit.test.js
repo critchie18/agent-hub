@@ -1595,6 +1595,7 @@ test('hub run <id>: a person only by default, the run.agentsMayStartOne setting,
 
 test('dispatch reports usage waits and falls back when usage cannot be read', async () => {
   const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
   const task = { id: 'P-0001', project: 'p', title: 'Update feature', status: 'todo', phase: 'dev', assignee: 'codex' };
   const leased = [];
   const hub = {
@@ -1608,7 +1609,7 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
     takeRun: async (id, { agent }) => { leased.push([id, agent]); },
   };
   const options = {
-    env: {}, config: { projectFolders: { p: os.tmpdir() }, routing: { maxUsedPercent: 80 } },
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() }, routing: { maxUsedPercent: 80 } },
     canRun: (agent) => agent === 'codex',
     runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
   };
@@ -2699,6 +2700,7 @@ test('doctor: Headless sign-in warns when auth files look copied and never leaks
 test('dispatch and canRun refuse jobs when an API-key env var is set or unattended switch is off', async () => {
   const { canRun, runnerEnv } = await import('../src/delegate.js');
   const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
 
   // Default: all five runners (including antigravity) are allowed unattended.
   for (const agent of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
@@ -2741,7 +2743,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   const apiRefused = makeHub([assignedCodex]);
   const r1 = await dispatch(apiRefused.hub, {
     env: { OPENAI_API_KEY: 'sk-123' },
-    config: { projectFolders: { p: os.tmpdir() } },
+    jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() } },
     canRun: () => true,
   });
   assert.deepEqual(apiRefused.leased, []);
@@ -2756,7 +2758,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
     const attempt = makeHub([assignedCodex]);
     const result = await dispatch(attempt.hub, {
       env: {},
-      config: { projectFolders: { p: os.tmpdir() } },
+      jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() } },
       canRun: () => true,
       runSignIn: fakeRun([['codex login status', { code: 0, out }]]),
     });
@@ -2782,7 +2784,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   try {
     r2 = await dispatch(fallback.hub, {
       env: { OPENAI_API_KEY: 'sk-123' },
-      config: { projectFolders: { p: home }, devRunner: 'codex' },
+      jobs: NO_JOBS, config: { projectFolders: { p: home }, devRunner: 'codex' },
       canRun: () => true,
       runSignIn: fakeRun([['claude auth status', { code: 0, out: '{"loggedIn":true,"subscriptionType":"pro"}' }]]),
       spawnFn: () => ({ pid: 99, on() {}, unref() {} }),
@@ -2800,7 +2802,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   const agyRefused = makeHub([assignedAgy]);
   const r3 = await dispatch(agyRefused.hub, {
     env: {},
-    config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
+    jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
     canRun: () => true,
   });
   assert.deepEqual(agyRefused.leased, []);
@@ -2811,7 +2813,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   await dispatch(revFallback.hub, {
     runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
     env: {},
-    config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
+    jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
     canRun: () => true,
   });
   assert.deepEqual(revFallback.leased, [['P-0004', 'codex']]);
@@ -3056,7 +3058,7 @@ test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewe
     ]));
     const available = kind === 'subscription';
     const check = createSignInCheck(probe, { env });
-    const runnerOptions = { env, config, check, has: () => true, canRun: () => true, runSignIn: probe };
+    const runnerOptions = { jobs: (await import('../src/jobs.js')).NO_JOBS, env, config, check, has: () => true, canRun: () => true, runSignIn: probe };
     const outputs = [];
     const ctx = { getHub: () => db, cwd: home, dispatch: false, runnerOptions, print: (line) => outputs.push(line) };
 
@@ -3882,4 +3884,111 @@ test('jobs: listProcesses reads ps on macOS and CIM on Windows', () => {
   assert.deepEqual(mac.map((p) => [p.pid, p.start, p.argv.slice(0, 2)]), [[700, 'Sun Dec 6 15:55:04 2026', ['/usr/local/bin/codex', 'exec']]]);
   const win = listProcesses({ platform: 'win32', run: () => JSON.stringify([{ ProcessId: 8, ParentProcessId: 4, Start: '2026-12-06T21:55:04Z', CommandLine: '"C:\\npm\\node.exe" "C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js" exec' }, { ProcessId: 9, CommandLine: null }]) });
   assert.deepEqual(win.map((p) => [p.pid, matchJob(p, jobMatchers)]), [[8, 'codex']]);
+});
+
+test('AH-0164: config caps are validated, elevation is interactive, and writes keep sibling settings', async () => {
+  const { parallelCapSettings } = await import('../src/settings.js');
+  const home = tmp('parallel-config-');
+  const original = { agents: { grok: { model: 'grok-4.7' }, muse: { maxParallel: 2 } }, maxJobs: 4 };
+  const file = path.join(home, 'config.json');
+  const prev = process.env.HUB_HOME;
+  const oldAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  fs.writeFileSync(file, JSON.stringify(original));
+  const output = [];
+  const ctx = { print: (line) => output.push(line), getHub: () => assert.fail('config is local'), stdin: { isTTY: true } };
+  const cli = async (...args) => {
+    output.length = 0;
+    await run(['config', ...args, '--json'], ctx);
+    return JSON.parse(output[0]);
+  };
+  try {
+    assert.equal((await cli()).settings.length, 5);
+    assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
+    assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
+    await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
+    await assert.rejects(cli('set', 'agents.grok.maxParallel', '2', '--agent', 'codex'), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'agents.grok.maxParallel', '2'], { ...ctx, viaMcp: true }), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'agents.grok.maxParallel', '2'], { ...ctx, stdin: { isTTY: false } }), /interactive terminal/);
+    assert.equal(fs.existsSync(path.join(home, 'backups')), false);
+    const change = await cli('set', 'agents.grok.maxParallel', '2');
+    assert.deepEqual(JSON.parse(fs.readFileSync(change.backup, 'utf8')), original);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).agents.grok.model, 'grok-4.7');
+    assert.equal((await cli('set', 'agents.codex.maxParallel', '1', '--agent', 'codex')).source, 'custom');
+    await cli('unset', 'agents.grok.maxParallel', '--agent', 'codex');
+    const actions = fs.readFileSync(change.audit, 'utf8').trim().split('\n').map((line) => JSON.parse(line).action);
+    assert.deepEqual(actions, ['set', 'set', 'unset']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).agents.grok, original.agents.grok);
+    for (const invalid of [null, '2', 1.5, 0, 3, true, {}]) {
+      const { caps, diagnostics } = parallelCapSettings({ agents: { codex: { maxParallel: invalid }, muse: { maxParallel: 2 } } });
+      assert.deepEqual([caps.codex, caps.muse], [1, 2]);
+      assert.equal(diagnostics[0].path, 'agents.codex.maxParallel');
+    }
+    assert.deepEqual(parallelCapSettings({ agents: null }).diagnostics.map((item) => item.path), ['agents']);
+    assert.deepEqual(parallelCapSettings({ agents: { muse: null, 'grok-bot': { maxParallel: 2 } } }).diagnostics.map((item) => item.path), ['agents.grok-bot', 'agents.muse']);
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prev;
+    if (oldAgent !== undefined) process.env.HUB_AGENT = oldAgent;
+  }
+});
+
+test('AH-0164: reservations survive lease clearance and share the AI, folder and global limits', async () => {
+  const { canonicalFolder, jobSnapshot, writeReservation } = await import('../src/jobs.js');
+  const { nextJob } = await import('../src/dispatch.js');
+  const dir = tmp('parallel-jobs-');
+  const p = tmp('parallel-project-');
+  const q = tmp('parallel-project-');
+  const now = new Date();
+  const settings = { countProcesses: false, countUnregistered: false };
+  writeReservation({ runId: 'r-one', agent: 'muse', task: 'P-1', project: 'p', folder: p, reservedAt: now, fake: true }, { dir });
+  const first = { id: 'P-1', project: 'p', run: { id: 'r-one', agent: 'muse', pid: null, startedAt: now } };
+  assert.equal(jobSnapshot({ dir, settings, tasks: [first], liveLease: () => true }).jobs.length, 1, 'lease and pending reservation occupy one slot');
+  const second = { id: 'Q-1', project: 'q', assignee: 'muse', phase: 'dev', status: 'todo', askRun: { phase: 'dev', runId: null } };
+  const reasons = new Map();
+  const snapshot = jobSnapshot({ dir, settings });
+  const context = {
+    folders: { p, q }, loops: new Set(), out: new Set(), canRun: () => true, live: () => false,
+    running: snapshot.jobs, activeTasks: snapshot.activeTasks, reasons, maxJobs: 1,
+  };
+  assert.equal(nextJob([second], context), null);
+  assert.equal(reasons.get(second.id), 'waiting on muse at maxParallel capacity (1/1)');
+  assert.equal(nextJob([second], { ...context, caps: { muse: 2 } }), null);
+  assert.equal(reasons.get(second.id), 'waiting at maxJobs capacity (1/1)');
+  assert.equal(nextJob([second], { ...context, caps: { muse: 2 }, maxJobs: 3 }).agent, 'muse');
+  assert.equal(nextJob([second], { ...context, caps: { muse: 2 }, maxJobs: 3, folders: { q: path.join(p, '.') } }), null);
+  assert.equal(reasons.get(second.id), 'waiting for the writer in this project folder');
+  assert.equal(snapshot.jobs[0].folder, canonicalFolder(p));
+
+  writeReservation({ runId: 'r-two', agent: 'muse', project: 'q', folder: q, reservedAt: now, state: 'running',
+    runner: { pid: 500, procStart: 'original' }, descendants: [{ pid: 501, procStart: 'descendant' }] }, { dir });
+  const processes = [
+    { pid: 500, pgid: 500, start: 'reused', argv: ['unrelated'] },
+    { pid: 501, pgid: 501, start: 'descendant', argv: ['worker'] },
+  ];
+  const live = jobSnapshot({ dir, settings, list: () => processes });
+  assert.equal(live.countsByAgent.get('muse'), 2);
+  assert.deepEqual(live.jobs.find((job) => job.runId === 'r-two').trackedPids, [501]);
+  assert.equal(jobSnapshot({ dir, settings, list: () => processes.slice(0, 1) }).countsByAgent.get('muse'), 1);
+  assert.equal(jobSnapshot({ dir, settings, list: () => { throw new Error('unavailable'); } }).countsByAgent.get('muse'), 2);
+});
+
+test('AH-0164: MCP uses a verified run identity before project fallback', async () => {
+  const { resolveJobGitHubMode } = await import('../src/mcp.js');
+  const { runnerEnv } = await import('../src/delegate.js');
+  const jobs = [
+    { agent: 'codex', project: 'site', runId: 'r-normal', githubMode: null, hasKnownMode: true, runner: { pid: 52, procStart: 'first' } },
+    { agent: 'codex', project: 'site', runId: 'r-off', githubMode: 'off', hasKnownMode: true, runner: { pid: 61, procStart: 'second' } },
+    { agent: 'codex', project: 'site', runId: 'r-defer', githubMode: 'defer', hasKnownMode: true },
+  ];
+  const ctx = { agent: 'codex', project: 'site' };
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, runId: 'r-normal' }), { mode: null, confirmed: true });
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, runId: 'r-invalid' }), { mode: 'off', confirmed: false });
+  const ancestor = (start) => () => [{ pid: 55, ppid: 52 }, { pid: 52, ppid: 1, start }];
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, ppid: 55, processes: ancestor('first') }), { mode: null, confirmed: true });
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, ppid: 55, processes: ancestor('reused') }), { mode: 'off', confirmed: false });
+  assert.deepEqual(resolveJobGitHubMode([jobs[2]], ctx), { mode: 'defer', confirmed: true });
+  assert.equal(runnerEnv('codex', { HUB_RUN_ID: 'old' }, 'r-normal').HUB_RUN_ID, 'r-normal');
+  assert.equal(Object.hasOwn(runnerEnv('codex', { HUB_RUN_ID: 'old' }), 'HUB_RUN_ID'), false);
 });

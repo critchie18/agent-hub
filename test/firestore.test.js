@@ -1087,7 +1087,9 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
     await h.setPhase({ taskId: t.id, phase: 'review', agent: 'claude' });
     cur = await h.getTask(t.id);
     assert.deepEqual([cur.run, cur.runFailures], [null, null]);
-    // ...and dispatch starts the code review, by an AI that didn't write it.
+    // The work process still holds its task's slot until it exits.
+    assert.deepEqual((await dispatch(h, opts)).started, []);
+    alivePids.clear();
     const rv = await dispatch(h, opts);
     assert.deepEqual(rv.started.map((j) => `${j.agent}:${j.kind}`), ['codex:review']);
     assert.match(spawned.at(-1), /Read your instructions in this file/);
@@ -1428,7 +1430,7 @@ for (const mode of ['off', 'defer', undefined]) {
 test('knowledge base: an entry for each AI tool, with plans and account; re-running updates in place', { skip }, async () => {
   const h = hub();
   const out = [];
-  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now };
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, runnerOptions: { has: () => false } };
   const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
   let text = await cli('kb', 'agents');
   assert.equal((text.match(/: added/g) || []).length, 5);
@@ -1456,6 +1458,9 @@ test('knowledge base: an entry for each AI tool, with plans and account; re-runn
   assert.match(text, /^claude {6} hasn't used the hub yet {2}\[Pro\]$/m);
   assert.match(text, /^codex .*\[ChatGPT Plus\]$/m);
   assert.match(text, /^muse {8} hasn't used the hub yet$/m);
+  assert.match(text, /Configured per-AI parallel run caps[\s\S]*muse \| maxParallel 1 \(default\)/);
+  const withCaps = JSON.parse(await cli('agents', '--json')).filter((row) => row.maxParallel !== undefined);
+  assert.deepEqual(withCaps.map((row) => [row.name, row.maxParallel]), ['claude', 'codex', 'antigravity', 'grok', 'muse'].map((name) => [name, 1]));
 });
 
 test('online hub: OAuth sign-in with the passcode, then MCP over HTTP as the chosen AI', { skip }, async () => {
@@ -1685,7 +1690,7 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { site: dir } }));
     const out = [];
-    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: dir, now, dispatch: true };
+    const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: dir, now, dispatch: true, runnerOptions: { env: { ...process.env } } };
     const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
 
     let text = await cli('ask', 'muse', 'Create a web page', '--details', 'One page, Beer CSS', '--agent', 'claude');
@@ -1821,8 +1826,9 @@ test('signed-out assignments explain the wait and a configured reviewer falls ba
   await h.setReviewers('shop', { dev: 'grok' });
   const work = await h.addTask({ title: 'Review this change', project: 'shop', phase: 'dev', priority: 1 });
   await h.setPhase({ taskId: work.id, phase: 'review', agent: 'claude' });
+  let reviewAlive = true;
   const next = await dispatch(h, {
-    ...runnerOptions, computer: os.hostname(), alive: () => true,
+    ...runnerOptions, computer: os.hostname(), alive: () => reviewAlive,
     spawnFn: () => ({ pid: process.pid, on() {}, unref() {} }),
   });
   assert.deepEqual(next.started.map(({ task, agent, kind }) => [task, agent, kind]), [[work.id, 'codex', 'review']], next.notes.join('\n'));
@@ -1830,11 +1836,12 @@ test('signed-out assignments explain the wait and a configured reviewer falls ba
   assert.ok(next.notes.some((line) => line.includes(`${asked.id} refused to start: grok: not signed in`)));
   assert.equal((await h.claim({ agent: 'codex', taskId: work.id })).claimedRole, 'reviewer');
   await h.review({ taskId: work.id, agent: 'codex', verdict: 'pass', then: 'done' });
+  reviewAlive = false;
 
   const unassigned = await h.addTask({ title: 'Preferred worker is signed out', project: 'shop', phase: 'dev' });
   const workDispatch = await dispatch(h, {
-    ...runnerOptions, computer: os.hostname(), alive: () => true,
-    spawnFn: () => ({ pid: process.pid, on() {}, unref() {} }),
+    ...runnerOptions, computer: os.hostname(), alive: (pid) => pid === process.pid + 1,
+    spawnFn: () => ({ pid: process.pid + 1, on() {}, unref() {} }),
   });
   const started = workDispatch.started.find((job) => job.task === unassigned.id);
   assert.equal(started?.agent, 'codex', workDispatch.notes.join('\n'));
@@ -2360,4 +2367,200 @@ test('hub run <id> with the loop off: link a PR, then exactly one cross-vendor r
   assert.deepEqual(t.run.packet.prs.map((p) => [p.repo, p.number, p.sha]), [['me/repo', 7, 'c'.repeat(40)]], 'the review got the PR copy');
   assert.ok(!(await h.getTask(other.id)).run, 'nothing else started');
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('AH-0164: a queued ask starts after the supervisor releases a moved-on job, with the loop off', {
+  skip: skip || (process.platform === 'win32' && 'uses a shell script stand-in'),
+}, async () => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { detectCiOrCloud } = await import('../src/signin-guard.js');
+  const { liveJobs } = await import('../src/jobs.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-slots-'));
+  const bin = path.join(home, 'bin');
+  const app = path.join(home, 'app');
+  const site = path.join(home, 'site');
+  for (const dir of [bin, app, site]) fs.mkdirSync(dir);
+  const releases = [app, site].map((dir) => path.join(dir, 'release'));
+  fs.writeFileSync(path.join(bin, 'muse'), [
+    '#!/bin/sh',
+    'if [ "$1" = usage ]; then echo "Allowance: 75% left"; exit 0; fi',
+    'printf "%s\\n" "$HUB_RUN_ID" >> started',
+    'i=0; while [ ! -f release ] && [ "$i" -lt 300 ]; do i=$((i+1)); sleep 0.05; done',
+  ].join('\n') + '\n', { mode: 0o755 });
+  const settings = { countProcesses: false, countUnregistered: false };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { app, site }, maxJobs: 3, jobs: settings }));
+  const env = { ...process.env, HUB_HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HUB_RUN_ID: 'r-stale-parent', HUB_GITHUB: 'off' };
+  delete env.HUB_NO_DISPATCH;
+  for (const name of detectCiOrCloud(env)) delete env[name];
+  const cli = async (project, ...args) => {
+    const { stdout } = await promisify(execFile)(process.execPath, [path.resolve('bin/hub.js'), '--project', project, ...args], {
+      env, cwd: project === 'app' ? app : site, timeout: 20000,
+    });
+    return stdout;
+  };
+  const until = async (condition) => {
+    for (let index = 0; index < 200; index++) {
+      if (await condition()) return;
+      await delay(50);
+    }
+    assert.fail('timed out waiting for the supervisor');
+  };
+  const dir = path.join(home, 'runs', 'jobs');
+  try {
+    const first = JSON.parse(await cli('app', 'ask', 'muse', 'First runner', '--json'));
+    assert.equal(first.launch.status, 'started');
+    await until(() => fs.existsSync(path.join(app, 'started')));
+    const firstRun = (await h.getTask(first.id)).run;
+    assert.equal(fs.readFileSync(path.join(app, 'started'), 'utf8').trim(), firstRun.id);
+    assert.notEqual(firstRun.id, env.HUB_RUN_ID);
+    assert.equal((await h.getTask(first.id)).askRun, undefined);
+
+    await h.done({ taskId: first.id, agent: 'muse', summary: 'Moved the task on while the process still runs' });
+    const second = JSON.parse(await cli('site', 'ask', 'muse', 'Second runner', '--json'));
+    assert.deepEqual(second.launch, { status: 'queued', reason: 'waiting on muse at maxParallel capacity (1/1)', agent: 'muse' });
+    assert.deepEqual((await h.getTask(second.id)).askRun, { phase: 'dev', runId: null });
+    assert.equal(fs.existsSync(path.join(site, 'started')), false);
+    assert.equal(liveJobs({ settings, dir, prune: false }).jobs.some((job) => job.runId === firstRun.id), true);
+    fs.writeFileSync(releases[0], '');
+    await until(async () => Boolean((await h.getTask(second.id)).run?.pid));
+    await until(() => fs.existsSync(path.join(site, 'started')));
+    assert.equal(fs.readFileSync(path.join(site, 'started'), 'utf8').trim(), (await h.getTask(second.id)).run.id);
+    assert.equal((await h.getTask(second.id)).askRun, undefined);
+    assert.equal(Boolean((await h.getProject('site'))?.loop), false);
+  } finally {
+    for (const release of releases) fs.writeFileSync(release, '');
+    if (fs.existsSync(dir)) await until(() => fs.readdirSync(dir).every((name) => !name.startsWith('res-')));
+  }
+});
+
+test('AH-0164: two slots count across projects, a reduction waits, and MCP returns structured queued asks', { skip }, async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-two-slots-'));
+  const savedHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const projectFolders = {};
+    for (const project of ['one', 'two', 'three']) {
+      projectFolders[project] = path.join(home, project);
+      fs.mkdirSync(projectFolders[project]);
+    }
+    const config = { projectFolders, maxJobs: 4, agents: { codex: { maxParallel: 2 } },
+      jobs: { countUnregistered: false, countProcesses: false } };
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+    const pids = new Set();
+    let nextPid = 700;
+    const dispatchOptions = {
+      now: now(), env: {}, config, canRun: (agent) => agent === 'codex', alive: (pid) => pids.has(pid),
+      runSignIn: signedInRunner, spawnFn: (_bin, _args, { env }) => {
+        assert.match(env.HUB_RUN_ID, /^r-/);
+        pids.add(++nextPid);
+        return { pid: nextPid };
+      },
+    };
+    const ctx = { getHub: () => h, dispatch: true, now,
+      dispatchJob: (db, opts) => dispatch(db, { ...dispatchOptions, reasons: opts.reasons }) };
+    const ask = async (project, job) => {
+      const result = await callTool({ name: 'hub_ask', run, ctx, agent: 'muse',
+        args: { project, folder: projectFolders[project], agent: 'codex', job } });
+      assert.ok(!result.isError, result.content[0].text);
+      assert.match(result.content[0].text, new RegExp(result.structuredContent.id));
+      return result.structuredContent;
+    };
+    const first = await ask('one', 'First');
+    const second = await ask('two', 'Second');
+    const third = await ask('three', 'Third');
+    assert.equal(first.launch.status, 'started');
+    assert.equal(second.launch.status, 'started');
+    assert.equal(third.launch.reason, 'waiting on codex at maxParallel capacity (2/2)');
+    await h.done({ taskId: first.id, agent: 'codex', summary: 'First complete' });
+    await h.done({ taskId: second.id, agent: 'codex', summary: 'Second complete' });
+    config.agents.codex.maxParallel = 1;
+    pids.delete(701);
+    assert.equal((await dispatch(h, dispatchOptions)).started.length, 0);
+    pids.delete(702);
+    assert.deepEqual((await dispatch(h, dispatchOptions)).started.map(({ task }) => task), [third.id]);
+    assert.equal((await h.getTask(third.id)).askRun, undefined);
+  } finally {
+    if (savedHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = savedHome;
+  }
+});
+
+test('AH-0164: a failed start resets only its grant and a stale callback cannot update a replacement lease', { skip }, async () => {
+  const h = hub();
+  const task = await h.addTask({ title: 'Queued grant', project: 'ask-grant', phase: 'dev', assignee: 'codex', askRun: true });
+  const first = await h.takeRun(task.id, { id: 'r-first', agent: 'codex', kind: 'work', computer: os.hostname() });
+  assert.deepEqual(first.askRun, { phase: 'dev', runId: 'r-first' });
+  assert.equal(await h.runFailed(task.id, first.run, 'spawn failed', undefined, undefined, { preSpawn: true }), true);
+  assert.deepEqual((await h.getTask(task.id)).askRun, { phase: 'dev', runId: null });
+
+  const second = await h.takeRun(task.id, { id: 'r-second', agent: 'muse', kind: 'work', computer: os.hostname() });
+  assert.equal(await h.runStarted(task.id, { pid: 9999 }, first.run), false);
+  assert.equal(await h.runFailed(task.id, first.run, 'late failure', undefined, undefined, { preSpawn: true }), false);
+  assert.deepEqual((await h.getTask(task.id)).askRun, { phase: 'dev', runId: 'r-second' });
+  assert.equal((await h.getTask(task.id)).run.pid, null);
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'muse' });
+  assert.equal(await h.runStarted(task.id, { pid: 8888 }, second.run), false);
+  assert.equal((await h.getTask(task.id)).askRun, undefined);
+  assert.equal((await h.getTask(task.id)).run, null);
+});
+
+test('AH-0164: a supervisor waits for startup lock contention and fences an expired launcher', {
+  skip: skip || (process.platform === 'win32' && 'uses a shell script stand-in'),
+}, async () => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { writeReservation, readReservation, launchFile } = await import('../src/jobs.js');
+  const { launchSupervisor } = await import('../src/supervisor-launch.js');
+  const { pidAlive, START_GRACE_MS } = await import('../src/runs.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-supervisor-'));
+  const savedHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  fs.writeFileSync(path.join(home, 'muse'), '#!/bin/sh\nmkdir "$HUB_RUN_ID-started"\nsleep 0.1\n', { mode: 0o755 });
+  const config = { projectFolders: { startup: home }, jobs: { countUnregistered: false, countProcesses: false } };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  const env = { ...process.env, PATH: `${home}${path.delimiter}${process.env.PATH}` };
+  const computer = os.hostname();
+  const setup = async (runId, reservedAt) => {
+    const task = await h.addTask({ title: runId, project: 'startup', phase: 'dev', assignee: 'muse' });
+    const reservation = writeReservation({ runId, task: task.id, agent: 'muse', computer, project: 'startup', folder: home, reservedAt });
+    await h.takeRun(task.id, { id: runId, agent: 'muse', kind: 'work', computer });
+    return reservation;
+  };
+  const waitFor = async (condition) => {
+    for (let index = 0; index < 160; index++) {
+      if (condition()) return;
+      await delay(50);
+    }
+    assert.fail('timed out waiting for startup reconciliation');
+  };
+  let unlock;
+  try {
+    unlock = await h.takeDispatchLock(computer, pidAlive);
+    assert.equal(typeof unlock, 'function');
+    const fresh = await setup('r-contended', new Date());
+    const start = launchSupervisor(fresh, { env, config, packet: null });
+    await waitFor(() => !fs.existsSync(launchFile('muse', fresh.runId)));
+    assert.equal(fs.existsSync(path.join(home, 'r-contended-started')), false);
+    assert.equal(readReservation('muse', fresh.runId).state, 'reserved');
+    await unlock();
+    unlock = null;
+    assert.equal((await start).status, 'started');
+    await waitFor(() => fs.existsSync(path.join(home, 'r-contended-started')));
+    await waitFor(() => !readReservation('muse', fresh.runId));
+
+    const expired = await setup('r-expired', new Date(Date.now() - START_GRACE_MS - 1000));
+    assert.notEqual((await launchSupervisor(expired, { env, config, packet: null })).status, 'started');
+    await waitFor(() => !fs.existsSync(launchFile('muse', expired.runId)) && !readReservation('muse', expired.runId));
+    assert.equal(fs.existsSync(path.join(home, 'r-expired-started')), false);
+  } finally {
+    if (unlock) await unlock();
+    if (savedHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = savedHome;
+  }
 });
