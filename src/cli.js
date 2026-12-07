@@ -20,7 +20,7 @@ import { runDoctor, formatDoctor } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
-import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines } from './jobs.js';
+import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
@@ -92,7 +92,7 @@ The automated loop (opt-in per project; when on, after each change the hub start
   hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
   hub config [list|get <key>|set <key> <value>|unset <key>]
           Read or change settings such as agents.<ai>.maxParallel (default 1, maximum 2).
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore, jobs.countProcesses (true), jobs.countUnregistered (true), run.agentsMayStartOne (false). Off for one command: HUB_NO_DISPATCH=1
+  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended, reviewTools, agents.antigravity.reviewReadPaths, agents.antigravity.buildPermissions, reviewPacket, tasks.localPaths (warn), tasks.localPathsIgnore, jobs.countProcesses (true), jobs.countUnregistered (true), run.agentsMayStartOne (false), person.checkProcesses (true). Off for one command: HUB_NO_DISPATCH=1
 
 Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
   hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
@@ -565,6 +565,28 @@ const DISPATCH_AFTER = {
 };
 
 /**
+ * AH-0232: a person-only command also checks that hub isn't running inside an AI's hub job, which an
+ * AI could otherwise hide by unsetting HUB_AGENT. Refuses with HUB_RUN_ID set, inside a sandbox (where
+ * other processes are hidden), under a job's process or supervisor, or when it can't tell (fail closed).
+ * ctx.personProbe (or setPersonProbeForTests) replaces the process checks in tests.
+ */
+let defaultPersonProbe = null;
+export function setPersonProbeForTests(probe) {
+  defaultPersonProbe = probe;
+}
+function refuseInsideJob(what, ctx) {
+  if (process.env.HUB_RUN_ID) throw new HubError(`${what} is for a person; this runs inside a hub job (HUB_RUN_ID is set).`);
+  if (!personSettings(readConfig()).checkProcesses) return;
+  const probe = ctx.personProbe || defaultPersonProbe || { sandbox: () => inSandbox(), job: () => insideHubJob() };
+  const off = 'If that is wrong on this computer (for example hub runs in a container on purpose), set person.checkProcesses to false in ~/.agent-hub/config.json.';
+  const sb = probe.sandbox();
+  if (sb.sandbox) throw new HubError(`${what} is for a person; hub is running inside a sandbox (${sb.why}), so it can't tell whether this is an AI's job. ${off}`);
+  const j = probe.job();
+  if (j.job) throw new HubError(`${what} is for a person; this runs inside a hub job (${j.job.agent} process ${j.job.pid}).`);
+  if (j.problem) throw new HubError(`${what} is for a person, and hub can't check that this isn't an AI's job: ${j.problem}. ${off}`);
+}
+
+/**
  * Runs one hub command; then, for a person's or an AI's real command (ctx.dispatch), notes which
  * folder this project is in and starts the next AI jobs if the command changed a task.
  * @param {string[]} argv
@@ -715,7 +737,7 @@ async function runCommand(argv, ctx, state = {}) {
           ...data.warnings.map((warning) => `Warning: ${warning}`),
         ].join('\n'));
       }
-      const writeOptions = { ctx, values, now };
+      const writeOptions = { ctx: { ...ctx, personCheck: (what) => refuseInsideJob(what, ctx) }, values, now };
       let setting;
       if (action === 'get' && args.length === 2) setting = getConfigSetting(key, readConfig());
       else if (action === 'set' && args.length === 3) setting = setConfigSetting(key, value, writeOptions);
@@ -741,6 +763,15 @@ async function runCommand(argv, ctx, state = {}) {
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
         detail: formatHeartbeat(heartbeat) });
+      // AH-0232: person-only commands check that they aren't inside an AI's hub job.
+      try {
+        const person = personSettings(readConfig());
+        checks.push(person.checkProcesses
+          ? { group: 'Jobs', status: 'ok', label: 'Person-only commands', detail: 'also refused inside an AI\'s hub job or a sandbox (person.checkProcesses)' }
+          : { group: 'Jobs', status: 'fix', label: 'person.checkProcesses', detail: 'off, so an AI that unsets HUB_AGENT can use person-only commands (hub run <id>, task approve, review-reset, raising maxParallel)', fix: 'set person.checkProcesses to true in ~/.agent-hub/config.json, unless hub runs in a container on purpose' });
+      } catch (e) {
+        checks.push({ group: 'Jobs', status: 'fix', label: 'person.checkProcesses', detail: e.message, fix: 'set it to true or false' });
+      }
       // AH-0219: live jobs per AI on this computer.
       try {
         const config = readConfig();
@@ -1146,6 +1177,7 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'review-reset': {
       requireInteractivePerson(ctx, values, 'hub review-reset <ai>');
+      refuseInsideJob('hub review-reset', ctx);
       const agent = needArg(args[0], 'hub review-reset <ai>').toLowerCase();
       if (!Object.hasOwn(RUNNERS, agent)) throw new HubError(`Unknown AI "${agent}".`);
       await hub().resetReviewBreaker(agent);
@@ -1161,6 +1193,7 @@ async function runCommand(argv, ctx, state = {}) {
         if ((ctx.viaMcp || values.agent || process.env.HUB_AGENT) && !settings.agentsMayStartOne) {
           throw new HubError(`Only a person can start one task with hub run <id> (the loop switch is theirs). Ask them to run  hub run ${id}  (or set run.agentsMayStartOne to true in ~/.agent-hub/config.json).`);
         }
+        if (!settings.agentsMayStartOne) refuseInsideJob('hub run <id>', ctx);
         const task = await hub().getTask(id);
         if (['done', 'cancelled'].includes(phaseOf(task))) throw new HubError(`${task.id} is closed (${phaseOf(task)}), so there's nothing to start.`);
         const r = ctx.dispatch === false
@@ -1300,6 +1333,7 @@ async function runCommand(argv, ctx, state = {}) {
         if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
           throw new HubError('Only a person can approve a task. Run  hub task approve <id>  yourself (without --agent or HUB_AGENT).');
         }
+        refuseInsideJob('hub task approve', ctx);
         const id = needArg(rest[0], 'hub task approve AH-0042 [deploy]');
         const isDeploy = (rest[1] || '').toLowerCase() === 'deploy';
         const note = values.note ?? rest.slice(isDeploy ? 2 : 1).join(' ');

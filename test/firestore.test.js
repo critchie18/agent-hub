@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { Hub, needsApproval } from '../src/store.js';
-import { run } from '../src/cli.js';
+import { run, setPersonProbeForTests } from '../src/cli.js';
 import { fakePrGitHub } from './helpers/fake-github.js';
 
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
@@ -17,6 +17,8 @@ const HOST = process.env.FIRESTORE_EMULATOR_HOST;
 process.env.HUB_NO_DISPATCH = '1';
 // Inside a hub job HUB_AGENT names the AI; the tests run as a person unless a test sets it (AH-0206).
 delete process.env.HUB_AGENT;
+delete process.env.HUB_RUN_ID; // AH-0232
+setPersonProbeForTests({ sandbox: () => ({ sandbox: false, why: null }), job: () => ({ job: null, problem: null }) });
 const PROJECT_ID = process.env.HUB_PROJECT_ID || 'demo-agent-hub';
 const skip = HOST ? false : 'Firestore emulator not running (use npm run test:emulator)';
 

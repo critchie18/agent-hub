@@ -9,7 +9,7 @@ import { tokenize, normalizeName, compareTasks, Hub, newId } from '../src/store.
 import { writeInstructionFile, setupProject, protocolText, PROCESS_RULE } from '../src/protocol.js';
 import { resolveProject } from '../src/project.js';
 import { readKey } from '../src/db.js';
-import { run } from '../src/cli.js';
+import { run, setPersonProbeForTests } from '../src/cli.js';
 import { HubError } from '../src/errors.js';
 import { fakePrGitHub } from './helpers/fake-github.js';
 
@@ -18,6 +18,9 @@ const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
 process.env.HUB_NO_DISPATCH = '1';
 // Inside a hub job HUB_AGENT names the AI; the tests run as a person unless a test sets it (AH-0206).
 delete process.env.HUB_AGENT;
+// Likewise for the process checks of person-only commands (AH-0232): tests run as a person unless a test says otherwise.
+delete process.env.HUB_RUN_ID;
+setPersonProbeForTests({ sandbox: () => ({ sandbox: false, why: null }), job: () => ({ job: null, problem: null }) });
 
 test('the catalog and both installer guards use the unified Grok scripts', () => {
   const read = name => fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
@@ -3873,6 +3876,90 @@ test('jobs: an unregistered job shows how long it has run (AH-0226)', async (t) 
   const blind = liveJobs({ dir, platform: 'linux', now, clock: () => null, list: () => [proc(781524, ['codex', 'exec', 'x'], { start: '7920000' })], state: () => 'dead', startOf: () => null });
   assert.equal(blind.jobs[0].startedAt, null);
   assert.match(jobDoctorChecks(blind, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail, /running unknown time/);
+});
+
+test('person-only commands: refused inside a hub job or a sandbox, whatever HUB_AGENT says (AH-0232)', async (t) => {
+  const { inSandbox, insideHubJob, isSupervisor, personSettings, jobMatchers: matchers } = await import('../src/jobs.js');
+  // inSandbox reads /proc/self/uid_map and the NSpid line of /proc/self/status (Linux only).
+  const fake = (uidMap, nspid) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ns-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(dir, 'self'));
+    if (uidMap !== null) fs.writeFileSync(path.join(dir, 'self', 'uid_map'), uidMap);
+    if (nspid !== null) fs.writeFileSync(path.join(dir, 'self', 'status'), `Name:\tnode\nNSpid:\t${nspid}\nNSpgid:\t1\n`);
+    return dir;
+  };
+  const host = '         0          0 4294967295\n';
+  assert.deepEqual(inSandbox({ proc: fake(host, '896839'), platform: 'linux' }), { sandbox: false, why: null }, 'the gateway operator shell');
+  // Measured by Grok on pvm-ai inside bwrap with Codex's flags (fresh /proc): uid_map "1000 0 1", one NSpid value.
+  assert.match(inSandbox({ proc: fake('      1000          0          1\n', '3'), platform: 'linux' }).why, /user namespace \(uid_map "1000 0 1"\)/);
+  assert.match(inSandbox({ proc: fake(host, '896851\t4'), platform: 'linux' }).why, /nested PID namespace \(NSpid "896851 4"\)/, 'bwrap --unshare-pid without a fresh /proc');
+  assert.match(inSandbox({ proc: fake(null, '3'), platform: 'linux' }).why, /uid_map can't be read \(ENOENT\)/);
+  assert.match(inSandbox({ proc: fake(host, null), platform: 'linux' }).why, /status can't be read/);
+  assert.deepEqual(inSandbox({ proc: '/nowhere', platform: 'darwin' }), { sandbox: false, why: null });
+  assert.deepEqual(inSandbox({ proc: '/nowhere', platform: 'win32' }), { sandbox: false, why: null });
+
+  // insideHubJob walks this user's processes up from the hub process.
+  const sup = path.join(os.tmpdir(), 'hub-pkg', 'src', 'supervisor.js');
+  const p = (pid, ppid, argv, extra = {}) => ({ pid, ppid, pgid: pid, sid: pid, start: 's', argv, ...extra });
+  const check = (procs, pid = 100) => insideHubJob({ pid, list: () => procs, matchers, supervisor: sup });
+  const hubCmd = ['node', '/usr/lib/node_modules/agent-hub/bin/hub.js', 'run', 'AH-1'];
+  assert.deepEqual(check([p(50, 1, ['codex', 'exec', 'x']), p(100, 50, hubCmd, { pgid: 50, sid: 50 })]).job, { agent: 'codex', pid: 50 }, 'a direct child');
+  assert.deepEqual(check([p(50, 1, ['claude', '-p', 'x']), p(60, 50, ['bash', '-c', 'hub run AH-1'], { pgid: 60, sid: 50 }), p(100, 60, hubCmd, { pgid: 60, sid: 50 })]).job, { agent: 'claude', pid: 50 }, 'through a shell');
+  assert.deepEqual(check([p(40, 1, ['node', sup]), p(50, 40, ['muse', 'exec', 'x'], { pgid: 40, sid: 40 }), p(100, 50, hubCmd, { pgid: 40, sid: 40 })]).job.agent, 'muse');
+  assert.deepEqual(check([p(40, 1, ['/usr/bin/node', '--no-warnings', sup]), p(100, 40, hubCmd, { pgid: 40, sid: 40 })]).job, { agent: 'hub supervisor', pid: 40 });
+  assert.deepEqual(check([p(50, 1, ['agy', '-p', 'x']), p(100, 1, hubCmd, { pgid: 50, sid: 50 })]).job, { agent: 'antigravity', pid: 50 }, 'parent ended, still in the job session');
+  assert.deepEqual(check([p(100, 900, hubCmd)]), { job: null, problem: null }, "the gateway: its parent belongs to root, so it isn't listed and the walk stops");
+  assert.deepEqual(check([p(70, 1, ['claude']), p(100, 70, hubCmd, { pgid: 100, sid: 70 })]), { job: null, problem: null }, 'an interactive claude is a person');
+  assert.deepEqual(check([p(70, 1, ['node', '/elsewhere/src/supervisor.js']), p(100, 70, hubCmd)]).job, null, "another package's supervisor.js isn't hub's");
+  assert.match(check([p(5, 1, ['bash'])]).problem, /this hub process \(100\) isn't in the process list/);
+  assert.match(insideHubJob({ list: () => { throw new Error('EACCES'); } }).problem, /couldn't list this computer's processes \(EACCES\)/);
+  assert.equal(isSupervisor(['bun', sup], sup), false);
+
+  assert.deepEqual(personSettings(null), { checkProcesses: true });
+  assert.deepEqual(personSettings({ person: { checkProcesses: false } }), { checkProcesses: false });
+  assert.throws(() => personSettings({ person: { checkProcesses: 'no' } }), /person\.checkProcesses .* true or false \(default true\)/);
+  assert.throws(() => personSettings({ person: 1 }), /"person" setting/);
+
+  // The four person-only commands, with HUB_AGENT unset (the bypass AH-0232 closes).
+  const home = tmp('hub-person-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = (c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
+  const inJob = { sandbox: () => ({ sandbox: false, why: null }), job: () => ({ job: { agent: 'codex', pid: 888650 }, problem: null }) };
+  const sandboxed = { sandbox: () => ({ sandbox: true, why: 'a user namespace (uid_map "1000 0 1")' }), job: () => assert.fail('not reached') };
+  const blind = { sandbox: () => ({ sandbox: false, why: null }), job: () => ({ job: null, problem: "couldn't list this computer's processes (EACCES)" }) };
+  const calls = [];
+  const hub = {
+    getTask: async (id) => ({ id, project: 'p', title: 'x', status: 'todo', phase: 'review' }),
+    approveTask: (a) => { calls.push(['approve', a.taskId]); return { id: a.taskId, title: 'x' }; },
+    resetReviewBreaker: async (a) => { calls.push(['reset', a]); },
+  };
+  const tty = () => Object.assign(new PassThrough(), { isTTY: true });
+  const ctx = (probe) => ({ getHub: () => hub, print: () => {}, personProbe: probe, stdin: tty(), stderr: tty(),
+    dispatchJob: async (h, o) => { calls.push(['run', o.only]); return { started: [{ agent: 'claude', task: o.only, kind: 'review', reason: 'r', log: 'l' }], notes: [] }; } });
+  const commands = [['run', 'AH-7'], ['task', 'approve', 'AH-7'], ['review-reset', 'codex'], ['config', 'set', 'agents.codex.maxParallel', '2']];
+  await withEnvAsync({ HUB_HOME: home, HUB_AGENT: undefined, HUB_RUN_ID: undefined }, async () => {
+    config({});
+    for (const argv of commands) {
+      await assert.rejects(run(argv, ctx(inJob)), /is for a person; this runs inside a hub job \(codex process 888650\)/, argv.join(' '));
+      await assert.rejects(run(argv, ctx(sandboxed)), /is for a person; hub is running inside a sandbox \(a user namespace[\s\S]*person\.checkProcesses to false/, argv.join(' '));
+      await assert.rejects(run(argv, ctx(blind)), /can't check that this isn't an AI's job: couldn't list[\s\S]*person\.checkProcesses/, argv.join(' '));
+      await withEnvAsync({ HUB_RUN_ID: 'r-1' }, () => assert.rejects(run(argv, ctx(null)), /HUB_RUN_ID is set/));
+    }
+    assert.deepEqual(calls, [], 'nothing ran');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).agents, undefined, 'maxParallel not raised');
+
+    // The setting off: only the old checks (the person path works); run.agentsMayStartOne skips it for hub run.
+    config({ person: { checkProcesses: false } });
+    await run(['run', 'AH-7'], ctx(inJob));
+    await run(['review-reset', 'codex'], ctx(inJob));
+    assert.deepEqual(calls, [['run', 'AH-7'], ['reset', 'codex']]);
+    config({ run: { agentsMayStartOne: true } });
+    await run(['run', 'AH-7'], ctx(inJob));
+    assert.equal(calls.length, 3);
+    config({ person: { checkProcesses: 'no' } });
+    await assert.rejects(run(['run', 'AH-7'], ctx(null)), /person\.checkProcesses/);
+  });
 });
 
 test('jobs: listProcesses reads ps on macOS and CIM on Windows', () => {

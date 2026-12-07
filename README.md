@@ -339,6 +339,24 @@ hub run AH-0042
 
 The loop switch is yours, so by default only a person can use `hub run <id>`. It is refused inside an AI's job (`HUB_AGENT` or `--agent` set) and through MCP. To let AIs use it too, set `{ "run": { "agentsMayStartOne": true } }` in `~/.agent-hub/config.json` (default `false`).
 
+**Commands only a person can use.** These are:
+- `hub run <id>`;
+- `hub task approve`;
+- `hub review-reset`;
+- raising `agents.<ai>.maxParallel` with `hub config set`.
+
+They are refused when `--agent` or `HUB_AGENT` is set, or through MCP. An AI could unset `HUB_AGENT`, so hub also checks its processes (AH-0232) and refuses when:
+- `HUB_RUN_ID` is set (every hub job has it);
+- an AI's job process or hub's job supervisor started this command (through any number of shells), or leads its session or process group;
+- on Linux, hub runs inside a sandbox: a user namespace or a nested PID namespace, such as Codex's command sandbox. Other processes are hidden there, so hub can't tell;
+- hub can't read the process list (it fails closed).
+
+Commands you run in your own terminal, or through a remote shell such as `runuser` or `ssh`, aren't affected. Setting: `{ "person": { "checkProcesses": true } }` (default `true`). Set it to `false` only on a computer where hub runs in a container on purpose (rootless containers and Flatpak terminals use a user namespace); `hub doctor` shows it as something to fix.
+
+Limits:
+- A job that deliberately leaves both its process tree and its session isn't caught. Only giving each AI its own account would close that (AH-0241).
+- On macOS, it isn't verified yet whether Codex's sandbox hides the processes above it.
+
 **Per-AI parallel limits.** Agent Hub defaults to one run per AI on each computer. The cap applies across projects and alongside `maxJobs` and the one-writer-per-folder limit. A reservation holds capacity before spawn and until the runner and its remaining job processes exit, including after the task moves on.
 
 ```bash
