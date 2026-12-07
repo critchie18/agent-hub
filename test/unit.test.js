@@ -785,6 +785,65 @@ test('GitHub client: talks to gh with JSON in and out, refuses unreadable answer
   assert.equal(await gh.repoExists('a/bad'), false);
 });
 
+test('AH-0227: neutralize GitHub users and teams in prose, preserving code, emails, and URLs', async () => {
+  const { githubHandles, neutralizeGitHubMentions } = await import('../src/github-mentions.js');
+  const text = [
+    'Ask @OWNER or (@Grocky), then @owner/qa-team and @claude.',
+    'Email name@example.com or see https://example.com/@profile and `@example`.',
+    '````sh', 'echo @code', '```', 'echo @still-code', '`````',
+    '~'.repeat(3), '@more-code', '~'.repeat(3),
+  ].join('\n');
+  const expected = text.replace('(@Grocky), then @owner/qa-team and @claude.', '(`@Grocky`), then `@owner/qa-team` and `@claude`.');
+  assert.equal(neutralizeGitHubMentions(text, 'Owner'), expected);
+  assert.equal(neutralizeGitHubMentions(expected, 'Owner'), expected);
+  assert.deepEqual(githubHandles(text), ['OWNER', 'Grocky', 'owner/qa-team', 'claude']);
+  assert.equal(neutralizeGitHubMentions('@owner @Grocky @owner/qa-team', 'owner', [' @grocky ', 'OWNER/QA-team']), '`@owner` @Grocky @owner/qa-team');
+  assert.equal(neutralizeGitHubMentions('@owner', 'owner', []), '`@owner`');
+  assert.equal(neutralizeGitHubMentions('@owner @grocky', 'owner', 'grocky'), '@owner `@grocky`');
+  assert.equal(neutralizeGitHubMentions('A lone ` before @grocky and @claude', 'owner'), 'A lone ` before ``@grocky`` and ``@claude``');
+  assert.equal(neutralizeGitHubMentions('Escaped \\@grocky and [docs](https://example.com) @claude', 'owner'), 'Escaped `@grocky` and [docs](https://example.com) `@claude`');
+});
+
+test('AH-0227: GitHub issue, comment, and PR body writes use the destination owner and local allowlist', async () => {
+  const { GitHub } = await import('../src/github.js');
+  const home = tmp('hub-mentions-');
+  const sent = [];
+  const gh = new GitHub(async (args, input) => {
+    sent.push(JSON.parse(input));
+    return '{"number":7,"html_url":"https://github.com/owner/app/issues/7"}';
+  });
+  await withEnvAsync({ HUB_HOME: home }, async () => {
+    const details = { title: 'Mirrored task', body: 'Ask @Owner and @grocky\n<!-- agent-hub:task=AH-1 -->', labels: ['P1'] };
+    await gh.createIssue('owner/app', details);
+    assert.deepEqual(sent.at(-1), { ...details, body: 'Ask @Owner and `@grocky`\n<!-- agent-hub:task=AH-1 -->' });
+    assert.match(details.body, /and @grocky/);
+    await gh.comment('another/app', 7, '- **grok** noted: ask @Owner\n- **grok** handed it off: next: @another\n<!-- agent-hub:event -->');
+    assert.equal(sent.at(-1).body, '- **grok** noted: ask `@Owner`\n- **grok** handed it off: next: @another\n<!-- agent-hub:event -->');
+
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ github: { mentionAllowlist: ['@claude'] } }));
+    for (const [method, endpoint] of [['POST', 'pulls'], ['PATCH', 'pulls/1'], ['PATCH', 'issues/7'], ['PATCH', 'issues/comments/13']]) {
+      await gh.api(method, `repos/owner/app/${endpoint}`, { body: 'Ask @Claude or @owner' });
+      assert.equal(sent.at(-1).body, 'Ask @Claude or `@owner`');
+    }
+    await gh.api('POST', 'repos/owner/app/releases', { body: 'Release by @owner' });
+    assert.equal(sent.at(-1).body, 'Release by @owner');
+  });
+});
+
+test('AH-0227: doctor warns about handles in open task notes and handoffs', async () => {
+  const { taskMentionCheck } = await import('../src/doctor.js');
+  const tasks = [
+    { id: 'AH-1', details: 'Ask @Owner', lastHandoff: { next: 'Contact @reviewer' } },
+    { id: 'AH-2', details: 'Example `@user`; email user@example.com.' },
+  ];
+  const checks = await taskMentionCheck(tasks, async (id) => id === 'AH-1'
+    ? [{ action: 'note', note: 'Ask @grocky' }, { action: 'handoff', note: 'Ask @OWNER or @reviewer' }] : []);
+  assert.deepEqual(checks.items, [{ task: 'AH-1', handles: ['@owner', '@reviewer', '@grocky'] }]);
+  assert.equal(checks.status, 'warn');
+  assert.match(formatDoctor([checks]), /\[warn\] GitHub @-mentions.*AH-1/);
+  assert.equal(await taskMentionCheck([tasks[1]], async () => []), null);
+});
+
 test('Claude Code hooks: added once, kept alongside your own, invalid settings left alone', async () => {
   const { installClaudeHooks } = await import('../src/agents.js');
   const mine = JSON.stringify({ model: 'x', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'say done' }] }] } }, null, 2);

@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
+import { readConfig } from './config.js';
 import { HubError } from './errors.js';
 import { which } from './doctor.js';
+import { neutralizeGitHubMentions } from './github-mentions.js';
 
 /**
  * Talks to GitHub through the `gh` command, so it uses each computer's own GitHub
@@ -29,6 +31,9 @@ export const TASK_MARKER_RE = /<!-- agent-hub:task=([A-Z][A-Z0-9]*-\d+) -->/;
 
 /** People whose issues the hub trusts to link to a task (GitHub's own word for who they are). */
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+// Issue and PR conversation comments both use the issues endpoint.
+const MARKDOWN_WRITE = /^\/?repos\/([^/]+)\/[^/]+\/(?:issues(?:\/\d+(?:\/comments)?|\/comments\/\d+)?|pulls(?:\/\d+)?)\/?(?:\?.*)?$/i;
 
 /** Runs `gh` and returns its output. Rejects with the reason gh gave. */
 export function ghRunner() {
@@ -71,6 +76,13 @@ export class GitHub {
 
   async api(method, path, body) {
     const args = ['api', '-X', method, path, '-H', 'Accept: application/vnd.github+json'];
+    if ((method === 'POST' || method === 'PATCH') && typeof body?.body === 'string') {
+      const destination = MARKDOWN_WRITE.exec(path);
+      if (destination) {
+        const allowlist = readConfig()?.github?.mentionAllowlist;
+        body = { ...body, body: neutralizeGitHubMentions(body.body, destination[1], allowlist) };
+      }
+    }
     if (body !== undefined) args.push('--input', '-');
     const out = await this.run(args, body !== undefined ? JSON.stringify(body) : undefined);
     if (!out.trim()) return null;

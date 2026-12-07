@@ -16,7 +16,7 @@ import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig, readConfig, reviewLimits } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents, registerMcp } from './agents.js';
-import { runDoctor, formatDoctor } from './doctor.js';
+import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
@@ -741,27 +741,32 @@ async function runCommand(argv, ctx, state = {}) {
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
         detail: formatHeartbeat(heartbeat) });
+      const connected = checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail));
+      const openTasks = connected ? withTimeout(hub().openTasks(), 25000) : Promise.resolve([]);
       // AH-0219: live jobs per AI on this computer.
       try {
         const config = readConfig();
         const settings = jobSettings(config);
-        const connected = checks.some((check) => check.group === 'Hub' && check.label === 'Database' && check.status === 'ok');
-        const tasks = connected ? await withTimeout(hub().openTasks(), 25000) : [];
-        const scan = localJobSnapshot(ctx, config, tasks, now);
+        const scan = localJobSnapshot(ctx, config, await openTasks, now);
         checks.push(...jobDoctorChecks(scan, settings, { caps: parallelCapSettings(config).caps }));
       } catch (e) {
         checks.push({ group: 'Jobs', status: 'fix', label: 'Check', detail: `couldn't check live jobs: ${e.message}`, fix: 'fix the setting named above; until then hub starts no job' });
       }
-      // AH-0203: open tasks that name files on one computer (only when the hub answered).
-      if (checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail))) {
-        try {
-          const settings = localPathSettings(readConfig());
-          const h = hub();
-          const report = await withTimeout(localPathReport(await h.openTasks(), (id) => h.taskEvents(id), settings), 60000);
-          checks.push(...localPathChecks(report));
-        } catch (e) {
-          checks.push({ group: 'Task files', status: 'fix', label: 'Check', detail: `couldn't check tasks for files on one computer: ${e.message}`, fix: 'fix the setting named above, or run hub doctor again' });
-        }
+      if (connected) {
+        // Read each task's history once for both checks.
+        const history = new Map();
+        const events = (id) => {
+          if (!history.has(id)) history.set(id, hub().taskEvents(id));
+          return history.get(id);
+        };
+        const [paths, mentions] = await Promise.allSettled([
+          openTasks.then((tasks) => withTimeout(localPathReport(tasks, events, localPathSettings(readConfig())), 60000)),
+          openTasks.then((tasks) => withTimeout(taskMentionCheck(tasks, events), 60000)),
+        ]);
+        if (paths.status === 'fulfilled') checks.push(...localPathChecks(paths.value));
+        else checks.push({ group: 'Task files', status: 'fix', label: 'Check', detail: `couldn't check tasks for files on one computer: ${paths.reason.message}`, fix: 'fix the setting named above, or run hub doctor again' });
+        if (mentions.status === 'rejected') checks.push({ group: 'Task notes', status: 'warn', label: 'GitHub @-mentions', detail: `couldn't check task notes: ${mentions.reason.message}` });
+        else if (mentions.value) checks.push(mentions.value);
       }
       return emit(checks, formatDoctor(checks));
     }
