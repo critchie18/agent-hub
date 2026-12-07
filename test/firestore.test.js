@@ -1779,7 +1779,7 @@ test('concurrent dispatches share the per-computer job limit', { skip }, async (
       dispatch(h, { ...opts, project: 'site', maintenance: true }),
     ]);
     assert.equal(results.flatMap((result) => result.started).length, 1);
-    assert.equal((await h.openTasks()).filter((task) => task.run).length, 1);
+    assert.equal((await h.openTasks()).filter((task) => task.run).length, 1, JSON.stringify(results));
     assert.equal((await dispatch(h, opts)).started.length, 0, 'job limit applies after the lock is released');
   } finally {
     if (previousHome === undefined) delete process.env.HUB_HOME;
@@ -1789,6 +1789,7 @@ test('concurrent dispatches share the per-computer job limit', { skip }, async (
 
 test('signed-out assignments explain the wait and a configured reviewer falls back through a run lease', { skip }, async (t) => {
   const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
   const { createSignInCheck } = await import('../src/signin-guard.js');
   const h = hub();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-signin-routing-'));
@@ -1805,7 +1806,7 @@ test('signed-out assignments explain the wait and a configured reviewer falls ba
     ? { code: 1, out: 'Error: Please sign in to view available models' }
     : signedInRunner(program);
   const runnerOptions = {
-    env, config, canRun, runSignIn, check: createSignInCheck(runSignIn, { env }),
+    jobs: NO_JOBS, env, config, canRun, runSignIn, check: createSignInCheck(runSignIn, { env }),
     has: (cmd) => cmd === 'grok' || cmd === 'codex',
   };
   const output = [];

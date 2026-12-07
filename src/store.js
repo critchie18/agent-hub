@@ -295,6 +295,7 @@ export class Hub {
       const snap = await tx.get(ref);
       if (!snap.exists) return null;
       const task = fromDoc(snap);
+      if (id && task.run?.id === id) return task;
       if (this.liveRun(task.run, now, liveOpts)) return null;
       if (expect && (task.status !== expect.status || phaseOf(task) !== expect.phase || Boolean(task.review) !== expect.review)) return null;
       if (approvalReason(task) || needsDeployApproval(task) || task.waitingOn?.length || taskStopReason(task, limits)) return null;
@@ -350,30 +351,31 @@ export class Hub {
         }
         return false;
       }
+      const failedRun = task.run;
       // A review that couldn't start because its pull request couldn't be read (AH-0190) is not the
       // reviewer's failure, so it doesn't count toward that AI's review breaker.
-      if (task.run.kind === 'review' && breaker) {
-        const agentRef = this.col('agents').doc(run.agent);
+      if (failedRun.kind === 'review' && breaker) {
+        const agentRef = this.col('agents').doc(failedRun.agent);
         const prior = (await tx.get(agentRef)).data()?.reviewBreaker;
         if (!prior?.open) {
           const tasks = [...new Set([...(prior?.tasks || []), taskId])];
           const reviewBreaker = { tasks, open: tasks.length >= limits.breaker, lastTask: taskId, why: String(why || '') };
-          tx.set(agentRef, { name: run.agent, reviewBreaker }, { merge: true });
+          tx.set(agentRef, { name: failedRun.agent, reviewBreaker }, { merge: true });
         }
       }
       const update = {
         run: null,
-        runFailures: { count: (task.runFailures?.count || 0) + 1, lastAgent: run.agent, at: now, why: String(why || '') },
+        runFailures: { count: (task.runFailures?.count || 0) + 1, lastAgent: failedRun.agent, at: now, why: String(why || '') },
         ...(resetAsk ? { askRun: { ...task.askRun, runId: null } } : {}),
         updatedAt: now,
       };
-      if (task.status === 'claimed' && task.claimedBy === run.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
+      if (task.status === 'claimed' && task.claimedBy === failedRun.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       const stopped = taskStopReason(update, limits);
       if (stopped && task.github?.issue) update.githubDirty = true;
       tx.update(ref, update);
       const note = stopped
         ? `Automatic dispatch stopped: ${stopped}.`
-        : `${run.agent}'s ${run.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}`;
+        : `${failedRun.agent}'s ${failedRun.kind || 'work'} job ended without moving the task on${why ? ` (${why})` : ''}`;
       this.logEvent(ref, { agent: 'hub', role: null, action: 'note', note }, tx);
       return true;
     });

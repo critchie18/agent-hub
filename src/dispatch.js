@@ -362,14 +362,21 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       try {
         leased = await hub.takeRun(task.id, { id: runId, agent, kind, computer, githubMode, limits,
           expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
-      } finally {
-        if (!leased) removeReservation(agent, runId);
+      } catch (error) {
+        // The database may have committed despite a lost response. Retain the
+        // reservation until a later dispatch can reconcile an unresolved lease.
+        const current = await hub.getTask?.(task.id);
+        if (current?.run?.id !== runId) throw error;
+        leased = current;
       }
-      await unlock();
-      unlock = null;
+      if (!leased) removeReservation(agent, runId);
+      if (!leased || !spawnFn) {
+        await unlock();
+        unlock = null;
+      }
       if (!leased) continue;
       const failBeforeSpawn = async (why, breaker = true) => {
-        unlock = await dispatchLock(hub, computer, Date.now() + 1500);
+        unlock ||= await dispatchLock(hub, computer, Date.now() + 1500);
         if (!unlock) return;
         await hub.runFailed(task.id, leased.run, why, undefined, limits, { breaker, preSpawn: true });
         removeReservation(agent, runId);
@@ -401,11 +408,6 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         const args = { agent, task: leased, dir: folder, kind, now, env, config: settings, packet: jobPacket, runId };
         let launch;
         if (spawnFn) {
-          unlock = await dispatchLock(hub, computer, Date.now() + 1500);
-          if (!unlock) {
-            reasons.set(task.id, 'another dispatch is in progress on this computer');
-            break;
-          }
           const r = startJob({ ...args, spawnFn });
           if (!r.pid) throw new Error('no process id');
           updateReservation(agent, runId, { state: 'running', runner: { pid: r.pid }, log: r.log });
