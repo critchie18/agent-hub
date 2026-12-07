@@ -6,6 +6,7 @@ import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
 import { readConfig, grokModelFor } from './config.js';
+import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
 import { parallelCapSettings } from './settings.js';
@@ -518,13 +519,31 @@ export async function runDoctor({
   return checks;
 }
 
+/** Report handles in open task notes and handoffs without printing the note text. */
+export async function taskMentionCheck(tasks, events) {
+  const items = [];
+  for (const task of tasks) {
+    const notes = [task.details, task.lastHandoff?.summary, task.lastHandoff?.next];
+    for (const event of await events(task.id)) notes.push(event.note);
+    const handles = [...new Set(notes.flatMap(githubHandles).map((handle) => `@${handle.toLowerCase()}`))];
+    if (handles.length) items.push({ task: task.id, handles });
+  }
+  if (!items.length) return null;
+  const shown = items.slice(0, 20).map(({ task, handles }) => `${task} (${handles.join(', ')})`);
+  if (items.length > shown.length) shown.push(`and ${items.length - shown.length} more (hub doctor --json lists all)`);
+  return {
+    group: 'Task notes', status: 'warn', label: 'GitHub @-mentions', items,
+    detail: `@handles in ${shown.join(', ')}. Mirrored notes can notify only handles allowed by github.mentionAllowlist.`,
+  };
+}
+
 /** Plain-text report. */
 export function formatDoctor(checks) {
   const out = ['Agent Hub doctor', '================'];
   let group = null;
   for (const c of checks) {
     if (c.group !== group) { group = c.group; out.push('', c.group); }
-    const tag = c.status === 'ok' ? '[ok] ' : c.status === 'fix' ? '[fix]' : '[--] ';
+    const tag = c.status === 'ok' ? '[ok] ' : c.status === 'fix' ? '[fix]' : c.status === 'warn' ? '[warn]' : '[--] ';
     out.push(`  ${tag} ${c.label}${c.detail ? `: ${c.detail}` : ''}`);
     if (c.fix) out.push(`         -> ${c.fix}`);
   }
