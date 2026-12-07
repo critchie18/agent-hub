@@ -1,3 +1,4 @@
+import os from 'node:os';
 import crypto from 'node:crypto';
 import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { HubError } from './errors.js';
