@@ -14,6 +14,8 @@ import { run } from '../src/cli.js';
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
 // Tests never start real AI jobs.
 process.env.HUB_NO_DISPATCH = '1';
+// Inside a hub job HUB_AGENT names the AI; the tests run as a person unless a test sets it (AH-0206).
+delete process.env.HUB_AGENT;
 const PROJECT_ID = process.env.HUB_PROJECT_ID || 'demo-agent-hub';
 const skip = HOST ? false : 'Firestore emulator not running (use npm run test:emulator)';
 

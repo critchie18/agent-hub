@@ -113,7 +113,7 @@ const AGY_SECRET_PATHS = '[^A-Za-z0-9]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]
 
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
-    `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get|pull --ff-only)|hub (claim|start|handoff|done|deployed|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|hostname|env -u HUB_AGENT npm (test|ci))${AGY_ARGS})`,
+    `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get|pull --ff-only)|hub (claim|start|handoff|done|deployed|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|hostname)${AGY_ARGS})`,
     'command(regex:git push (-u |--set-upstream )?origin (AH|ah)-[A-Za-z0-9._/-]+)',
     `command(regex:gh pr (create|edit|view|list|checks|diff|status)${AGY_ARGS})`,
     `command(regex:gh issue (view|list)${AGY_ARGS})`,
@@ -335,7 +335,7 @@ const ANTIGRAVITY_BUILD_RULE = [
   'Your shell is limited. Run only these commands, one per call; any other command ends your job:',
   'git log, show, diff, status, grep, ls-files, blame, rev-parse, branch, fetch, worktree, switch, checkout, add <paths>, commit, restore, stash, config --get, pull --ff-only;',
   'git push -u origin <your AH- task branch>; gh pr create, edit, view, list, checks, diff, status; gh issue view, list;',
-  'env -u HUB_AGENT npm test (plain npm test can fail while HUB_AGENT is set), npm ci; hub claim, start, handoff, done, note, search, status, task show, note, phase, link; rg, ls, cat, head, tail, wc, grep, mkdir, cp, mv, touch, diff, hostname.',
+  'npm test, npm ci; hub claim, start, handoff, done, note, search, status, task show, note, phase, link; rg, ls, cat, head, tail, wc, grep, mkdir, cp, mv, touch, diff, hostname.',
   'Use your own file tools to read and edit files. Commands are refused if they contain ; & | < > ` $ ( ) { }, a tab or a line break, or name ~, ../, a home or settings folder, or an absolute path outside the temp folder: use paths relative to the project folder, and never cd.',
   `Put a commit message or PR body in a file in ${os.tmpdir()} and use git commit -F <file> or gh pr create --body-file <file>. Use the Agent Hub MCP tools for notes and handoffs with longer text.`,
 ].join(' ');

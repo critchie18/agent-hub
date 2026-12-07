@@ -771,7 +771,7 @@ Search everyone's research notes.
 
 ## For developers
 
-- `npm test` runs the logic tests.
+- `npm test` runs the logic tests. They clear `HUB_AGENT` first, so they give the same result inside a hub job (AH-0206).
 - `npm run test:emulator` runs the full suite against a local Firestore emulator. It needs `firebase-tools` and Java.
 - GitHub runs the tests on Windows, Linux and Mac (Node 20, 24 and 26) for every change, and runs both installers on real Windows and fresh Ubuntu, Debian and Fedora on every installer change and weekly; see the Actions tab.
 - Code lives in `src/`: `store.js` (database logic), `cli.js` (commands) and `protocol.js` (the agents' rules).
