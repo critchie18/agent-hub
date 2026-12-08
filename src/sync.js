@@ -431,7 +431,7 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
       if (CLOSED.includes(phaseOf(t)) || !prLinks(t).length) continue;
       try {
         const res = await syncTaskGithubPrReview(hub, gh, t, cfg);
-        if (res?.accepted || res?.movedTo) touched.add(t.id);
+        if (res?.accepted || res?.movedTo || res?.cleared) touched.add(t.id);
       } catch (e) {
         summary.warnings.push(`${t.id} PR review: ${e.message}`);
       }

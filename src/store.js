@@ -699,7 +699,12 @@ export class Hub {
       }
       const closed = CLOSED_PHASES.includes(phase);
       const clearAsk = Boolean(task.askRun && (from !== phase || closed));
-      const update = { phase, workedBy, ...builderPatch, updatedAt: now, review: null, ...END_RUN, ...(clearAsk ? { askRun: FieldValue.delete() } : {}) };
+      const clearGithubReview = Boolean(task.githubReview && from !== phase && phase === 'dev');
+      const update = {
+        phase, workedBy, ...builderPatch, updatedAt: now, review: null, ...END_RUN,
+        ...(clearAsk ? { askRun: FieldValue.delete() } : {}),
+        ...(clearGithubReview ? { githubReview: FieldValue.delete() } : {}),
+      };
       const metrics = recordTaskMetrics({ ...task, ...builderPatch }, { phase, ...builderPatch }, { config: cfg, now });
       if (metrics) update.metrics = metrics;
       // Coming back to a phase means its work changes, so it needs a fresh review (and a fresh deploy OK).
@@ -712,11 +717,12 @@ export class Hub {
       else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: role || (byReviewer ? 'reviewer' : PHASE_ROLES[from]) || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
-      const { [`reviews.${phase}`]: _r, askRun: _a, ...plain } = update;
+      const { [`reviews.${phase}`]: _r, askRun: _a, githubReview: _g, ...plain } = update;
       const reviews = { ...(task.reviews || {}) };
       if (`reviews.${phase}` in update) delete reviews[phase];
       const baseTask = { ...task };
       if (clearAsk) delete baseTask.askRun;
+      if (clearGithubReview) delete baseTask.githubReview;
       return { ...baseTask, ...plain, reviews, from, warnings };
     });
   }
@@ -779,7 +785,11 @@ export class Hub {
       if (breaker && !breaker.open) tx.update(agentRef, { reviewBreaker: null });
       const entry = { verdict, by: agent, at: now, note, author };
       const lastReview = { ...entry, phase: work };
-      const update = { [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null, ...END_RUN, ...(task.askRun ? { askRun: FieldValue.delete() } : {}) };
+      const update = {
+        [`reviews.${work}`]: entry, lastReview, updatedAt: now, review: null, ...END_RUN,
+        ...(task.askRun ? { askRun: FieldValue.delete() } : {}),
+        ...(work === 'dev' && verdict !== 'pass' && task.githubReview ? { githubReview: FieldValue.delete() } : {}),
+      };
       const metrics = recordTaskMetrics(task, {
         addReviewRounds: 1,
         reviewer: agent,
@@ -821,13 +831,15 @@ export class Hub {
   }
 
   /**
-   * Evaluates and records a GitHub PR review (AH-0252) for a task's linked PR, and updates pilot
-   * metrics when pilot.metrics is enabled. Counts for the review gate only when
-   * review.acceptGithubReview is true, the reviewer's vendor differs from the builder's, and the PR
-   * is merged or approved.
+   * Evaluates and records a GitHub PR review (AH-0252, AH-0262) for a task's linked PR, and updates
+   * pilot metrics when pilot.metrics is enabled. Counts for the review gate only when
+   * review.acceptGithubReview is true, the reviewer's vendor differs from the builder's, the review
+   * matches the PR head commit, and the PR is merged or approved. Clears any previously saved
+   * task.githubReview when re-evaluation no longer qualifies.
    */
   async recordGithubPrReview({ taskId, pr, reviews = [], checkRuns = [], statuses = [], config = undefined }) {
     const cfg = this.effectiveConfig(config);
+    const reviewCfg = safeReviewSettings(cfg);
     const now = this.now();
     const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
     const outcome = await this.db.runTransaction(async (tx) => {
@@ -836,8 +848,11 @@ export class Hub {
       const task = fromDoc(snap);
       const evaluation = evaluateGithubPrReview({ task, pr, reviews, config: cfg });
       const update = {};
+      const clearedReview = !evaluation.accepted && Boolean(task.githubReview) && reviewCfg.acceptGithubReview;
       if (evaluation.accepted) {
         update.githubReview = evaluation.review;
+      } else if (clearedReview) {
+        update.githubReview = FieldValue.delete();
       }
       const ciFailures = countCiFailures(checkRuns, statuses);
       const metrics = recordTaskMetrics(task, {
@@ -864,8 +879,15 @@ export class Hub {
           verdict: 'pass',
           note: `GitHub PR review (${evaluation.review.vendor}, ${statusText})`,
         }, tx);
+      } else if (clearedReview) {
+        this.logEvent(ref, {
+          agent: 'github',
+          role: 'reviewer',
+          action: 'note',
+          note: `cleared saved GitHub PR review (${evaluation.reason})`,
+        }, tx);
       }
-      return { task, evaluation, changedReview };
+      return { task, evaluation, changedReview, clearedReview };
     });
     let movedTo = null;
     if (outcome.evaluation.accepted && !CLOSED_PHASES.includes(phaseOf(outcome.task))) {
@@ -886,7 +908,7 @@ export class Hub {
         movedTo = moved.phase;
       }
     }
-    return { ...outcome.evaluation, task: await this.getTask(outcome.task.id), movedTo };
+    return { ...outcome.evaluation, task: await this.getTask(outcome.task.id), movedTo, cleared: outcome.clearedReview };
   }
 
   /** Turns a project's review gates on or off. */
