@@ -3594,10 +3594,31 @@ test('localPathSettings: defaults, modes, and refused ignore entries', () => {
   assert.throws(() => localPathSettings({ tasks: 'warn' }), /"tasks" setting/);
   assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: '~/x' } }), /localPathsIgnore .* list/);
   assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: [''] } }), /localPathsIgnore .* list/);
-  for (const entry of ['~/', '~', '/', '~/.agent-hub/', '~/.agent-hub/runs/', '/home/box/', '/home/box/.agent-hub/', 'C:\\Users\\c\\', '$HOME/']) {
-    assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: [entry] } }), /covers ~\/\.agent-hub\/runs/, entry);
+  for (const entry of ['~/', '~', '/', '~/.agent-hub/', '~/.agent-hub/runs', '~/.agent-hub/runs/', '/home/box/', '/home/box/.agent-hub/', '/home/box/.agent-hub/runs/', 'C:\\Users\\c\\', 'C:\\Users\\c\\.agent-hub\\runs\\', '$HOME/', '$HOME/.agent-hub/runs/', '%USERPROFILE%\\.agent-hub\\runs\\']) {
+    assert.throws(
+      () => localPathSettings({ tasks: { localPathsIgnore: [entry] } }),
+      (err) => err.message.includes('tasks.localPathsIgnore') && err.message.includes(`"${entry}"`) && /covers ~\/\.agent-hub\/runs/.test(err.message),
+      entry,
+    );
   }
-  assert.doesNotThrow(() => localPathSettings({ tasks: { localPathsIgnore: ['~/.agent-hub/runs/specs/ok.md', '/tmp/'] } }));
+  for (const entry of [
+    '~/.agent-hub/runs/specs/',
+    '/home/box/.agent-hub/runs/specs/',
+    '~/.agent-hub/runs/specs/terms-review-2026-12.md',
+    '$HOME/.agent-hub/runs/specs/',
+    '${HOME}/.agent-hub/runs/specs/terms-review-2026-12.md',
+    '%USERPROFILE%\\.agent-hub\\runs\\specs\\',
+    '%USERPROFILE%\\.agent-hub\\runs\\specs\\terms-review-2026-12.md',
+    'C:\\Users\\box\\.agent-hub\\runs\\specs\\terms-review-2026-12.md',
+    '~/.agent-hub//runs/./specs/',
+  ]) {
+    assert.throws(
+      () => localPathSettings({ tasks: { localPathsIgnore: [entry] } }),
+      (err) => err.message.includes('tasks.localPathsIgnore') && err.message.includes(`"${entry}"`) && /inside ~\/\.agent-hub\/runs/.test(err.message),
+      entry,
+    );
+  }
+  assert.doesNotThrow(() => localPathSettings({ tasks: { localPathsIgnore: ['~/.agent-hub/config.json', '~/.agent-hub/reviews/', '~/.agent-hub/runs-archive/ok.md', '~/notes/ok.md', '/tmp/'] } }));
 });
 
 test('checkLocalPaths: warn, refuse (unless mayRefuse is false) and off', () => {
