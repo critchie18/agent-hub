@@ -2,14 +2,16 @@
 // (~/..., /home/..., C:\Users\..., file://...). Specs and plans a job needs must live in the
 // repo or the knowledge base, where every runner can read them.
 import os from 'node:os';
+import path from 'node:path';
 import { HubError } from './errors.js';
 
 export const LOCAL_PATH_MODES = ['warn', 'refuse', 'off'];
 export const DEFAULT_LOCAL_PATHS = Object.freeze({ mode: 'warn', ignore: Object.freeze(['~/.agent-hub/config.json']) });
 
-// Where hub's own run files live. An ignore entry may never cover this: those are the files
-// that caused AH-0203 (a spec in one computer's ~/.agent-hub/runs).
-const RUNS_PROBE = '~/.agent-hub/runs/x';
+// Where hub's own run files live. An ignore entry may never cover or sit inside this: those are
+// the files that caused AH-0203 (a spec in one computer's ~/.agent-hub/runs).
+const RUNS_DIR = '~/.agent-hub/runs';
+const RUNS_PROBE = `${RUNS_DIR}/x`;
 
 const BEFORE = String.raw`(?<![\w.~$%/\\-])`;
 const STARTS = [
@@ -90,9 +92,14 @@ export function localPathSettings(config) {
     throw new HubError('tasks.localPathsIgnore in ~/.agent-hub/config.json must be a list of paths, e.g. ["~/.agent-hub/config.json"].');
   }
   for (const entry of ignore) {
-    const e = normalizePath(entry);
-    if (e === '~' || e === '/' || (e.endsWith('/') && RUNS_PROBE.startsWith(e))) {
-      throw new HubError(`tasks.localPathsIgnore can't include "${entry}": it covers ~/.agent-hub/runs, where hub's own run files live, which is the case this check exists for. Name the exact files instead.`);
+    const raw = normalizePath(entry);
+    const e = raw.startsWith('~') || raw.startsWith('/') ? path.posix.normalize(raw) : raw;
+    const lower = e.toLowerCase();
+    if (lower === '~' || lower === '/' || lower === RUNS_DIR || (lower.endsWith('/') && RUNS_PROBE.startsWith(lower))) {
+      throw new HubError(`tasks.localPathsIgnore can't include "${entry}": it covers ~/.agent-hub/runs, where hub's own run files live, which is the case this check exists for. Name specific files outside ~/.agent-hub/runs instead.`);
+    }
+    if (lower.startsWith(`${RUNS_DIR}/`)) {
+      throw new HubError(`tasks.localPathsIgnore can't include "${entry}": it is inside ~/.agent-hub/runs, where hub's own run files live, which is the case this check exists for. Put shared files in the repo or knowledge base instead.`);
     }
   }
   return { mode, ignore: [...ignore] };
