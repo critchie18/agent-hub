@@ -4268,14 +4268,14 @@ test('AH-0252: defaults keep existing behavior unchanged across all new settings
     id: 'AH-2', project: 'p', phase: 'review', status: 'todo',
     builder: 'claude-cloud', builderVendor: 'anthropic',
     links: { pr: 'https://github.com/org/repo/pull/10' },
-    githubReview: { pr: 'https://github.com/org/repo/pull/10', by: 'codex[bot]', vendor: 'openai', state: 'APPROVED', approved: true, merged: true },
+    githubReview: { pr: 'https://github.com/org/repo/pull/10', by: 'codex[bot]', vendor: 'openai', state: 'APPROVED', approved: true, merged: true, commit: 'a'.repeat(40) },
   };
   assert.equal(githubReviewSatisfiesGate(ghReviewed, {}), false);
   assert.equal(gateFor(ghReviewed, 'done', {}), 'dev');
   assert.equal(evaluateGithubPrReview({
     task: ghReviewed,
-    pr: { html_url: 'https://github.com/org/repo/pull/10', merged: true },
-    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T10:00:00Z' }],
+    pr: { html_url: 'https://github.com/org/repo/pull/10', merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T10:00:00Z' }],
     config: {},
   }).accepted, false);
 
@@ -4439,7 +4439,7 @@ test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendo
   const sameVendorRes = evaluateGithubPrReview({
     task,
     pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
-    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T11:30:00Z' }],
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T11:30:00Z' }],
     config: onCfg,
   });
   assert.equal(sameVendorRes.accepted, false);
@@ -4449,7 +4449,7 @@ test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendo
   const unapprovedRes = evaluateGithubPrReview({
     task,
     pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
-    reviews: [{ user: { login: 'codex[bot]' }, state: 'COMMENTED', body: 'Looks close', submitted_at: '2026-12-08T11:30:00Z' }],
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: 'a'.repeat(40), body: 'Looks close', submitted_at: '2026-12-08T11:30:00Z' }],
     config: onCfg,
   });
   assert.equal(unapprovedRes.accepted, false);
@@ -4459,7 +4459,7 @@ test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendo
   const rejectedRes = evaluateGithubPrReview({
     task,
     pr: { html_url: prUrl, merged: true, head: { sha: 'a'.repeat(40) } },
-    reviews: [{ user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', body: 'Missing test', submitted_at: '2026-12-08T11:30:00Z' }],
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), body: 'Missing test', submitted_at: '2026-12-08T11:30:00Z' }],
     config: onCfg,
   });
   assert.equal(rejectedRes.accepted, false);
@@ -4468,8 +4468,8 @@ test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendo
   // Unknown vendor reviewer -> NOT counted; untrusted commenter tagging Agent: codex -> NOT counted
   const untrustedRes = evaluateGithubPrReview({
     task,
-    pr: { html_url: prUrl, merged: true },
-    reviews: [{ user: { login: 'random-user' }, author_association: 'NONE', state: 'APPROVED', body: 'Agent: codex', submitted_at: '2026-12-08T11:30:00Z' }],
+    pr: { html_url: prUrl, merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'random-user' }, author_association: 'NONE', state: 'APPROVED', commit_id: 'a'.repeat(40), body: 'Agent: codex', submitted_at: '2026-12-08T11:30:00Z' }],
     config: onCfg,
   });
   assert.equal(untrustedRes.accepted, false);
@@ -4479,13 +4479,14 @@ test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendo
     task,
     pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
     reviews: [
-      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', body: 'Fix edge case', submitted_at: '2026-12-08T11:00:00Z' },
-      { user: { login: 'codex[bot]' }, state: 'APPROVED', body: 'LGTM', submitted_at: '2026-12-08T11:45:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: '0'.repeat(40), body: 'Fix edge case', submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), body: 'LGTM', submitted_at: '2026-12-08T11:45:00Z' },
     ],
     config: onCfg,
   });
   assert.equal(approvedRes.accepted, true);
   assert.equal(approvedRes.review.vendor, 'openai');
+  assert.equal(approvedRes.review.commit, 'a'.repeat(40));
   assert.equal(approvedRes.stats.reviewRounds, 2);
   assert.equal(approvedRes.stats.rejectionReasons.length, 1);
   const taskWithReview = { ...task, githubReview: approvedRes.review };
@@ -4498,12 +4499,13 @@ test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendo
   const mergedRes = evaluateGithubPrReview({
     task,
     pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
-    reviews: [{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', body: 'Reviewed', submitted_at: '2026-12-08T11:50:00Z' }],
+    reviews: [{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', commit_id: 'a'.repeat(40), body: 'Reviewed', submitted_at: '2026-12-08T11:50:00Z' }],
     config: onCfg,
   });
   assert.equal(mergedRes.accepted, true);
   assert.equal(mergedRes.review.vendor, 'google');
   assert.equal(mergedRes.review.merged, true);
+  assert.equal(mergedRes.review.commit, 'a'.repeat(40));
 
   // Custom reviewer vendor mapping + syncTaskGithubPrReview integration with fake gh
   const customCfg = { review: { acceptGithubReview: true, githubReviewerVendors: { 'my-openai-reviewer': 'openai' } }, pilot: { metrics: true } };
@@ -4513,7 +4515,7 @@ test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendo
   };
   const fakeGh = {
     pullRequest: async () => ({ html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'b'.repeat(40) } }),
-    pullRequestReviews: async () => [{ user: { login: 'my-openai-reviewer' }, state: 'APPROVED', submitted_at: '2026-12-08T11:55:00Z' }],
+    pullRequestReviews: async () => [{ user: { login: 'my-openai-reviewer' }, state: 'APPROVED', commit_id: 'b'.repeat(40), submitted_at: '2026-12-08T11:55:00Z' }],
     commitCheckRuns: async () => ({ check_runs: [{ conclusion: 'failure' }, { conclusion: 'success' }] }),
     commitStatus: async () => ({ statuses: [{ state: 'success' }] }),
   };
@@ -4725,7 +4727,7 @@ test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub 
   const sameRes = await h.recordGithubPrReview({
     taskId: task.id,
     pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T10:30:00Z', head: { sha: 'a'.repeat(40) } },
-    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T10:20:00Z' }],
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T10:20:00Z' }],
   });
   assert.equal(sameRes.accepted, false);
   const blocked = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'trying early' });
@@ -4738,8 +4740,8 @@ test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub 
     taskId: task.id,
     pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:00:00Z', head: { sha: 'b'.repeat(40) } },
     reviews: [
-      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', body: 'Add docs', submitted_at: '2026-12-08T10:30:00Z' },
-      { user: { login: 'codex[bot]' }, state: 'APPROVED', body: 'Looks good', submitted_at: '2026-12-08T10:50:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), body: 'Add docs', submitted_at: '2026-12-08T10:30:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'b'.repeat(40), body: 'Looks good', submitted_at: '2026-12-08T10:50:00Z' },
     ],
     checkRuns: [{ conclusion: 'failure' }, { conclusion: 'success' }],
   });
@@ -4747,6 +4749,7 @@ test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub 
   assert.equal(okRes.movedTo, 'done');
   assert.equal(okRes.task.phase, 'done');
   assert.equal(okRes.task.status, 'done');
+  assert.equal(okRes.task.githubReview.commit, 'b'.repeat(40));
   assert.equal(okRes.task.metrics.startToMergeMs, 60 * 60 * 1000);
   assert.equal(okRes.task.metrics.reviewRounds, 2);
   assert.equal(okRes.task.metrics.rejectionReasons.length, 1);
@@ -4766,3 +4769,319 @@ test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub 
   assert.equal(plainTask.phase, 'planning');
   assert.equal(plainTask.metrics, undefined);
 });
+
+test('AH-0262: evaluateGithubPrReview requires commit_id matching PR head and rejects dismissed or superseded approvals', async () => {
+  const { DEFAULT_REVIEW, evaluateGithubPrReview, githubReviewSatisfiesGate, reviewSettings } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+
+  // Setting stays off by default.
+  assert.equal(DEFAULT_REVIEW.acceptGithubReview, false);
+  assert.equal(reviewSettings({}).acceptGithubReview, false);
+
+  const prUrl = 'https://github.com/org/repo/pull/262';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const task = {
+    id: 'AH-262', project: 'p', title: 'Bind and revoke PR reviews', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: prUrl },
+  };
+  const onCfg = { review: { crossVendor: true, acceptGithubReview: true } };
+
+  // 1. Approval of an old commit after new commits -> rejected (open and merged), never records head B as reviewed.
+  const staleOpen = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(staleOpen.accepted, false);
+  assert.equal(staleOpen.review, null);
+  assert.match(staleOpen.reason, /commit does not match/);
+
+  const staleMerged = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:30:00Z', head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(staleMerged.accepted, false);
+  assert.equal(staleMerged.review, null);
+
+  // Missing commit_id or missing PR head fails closed.
+  const missingCommitId = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(missingCommitId.accepted, false);
+  assert.equal(missingCommitId.review, null);
+
+  const missingHead = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(missingHead.accepted, false);
+  assert.equal(missingHead.review, null);
+
+  // 2. Dismissed approval -> rejected.
+  const dismissed = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(dismissed.accepted, false);
+  assert.equal(dismissed.review, null);
+  assert.match(dismissed.reason, /dismissed/i);
+
+  // 3. Changes requested after an approval -> rejected (same reviewer, even with later COMMENTED, and different cross-vendor reviewer).
+  const changesAfterApprove = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Wait, found a bug', submitted_at: '2026-12-08T11:10:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(changesAfterApprove.accepted, false);
+  assert.equal(changesAfterApprove.review, null);
+
+  const commentAfterChanges = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:30:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Fix race', submitted_at: '2026-12-08T11:10:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Clarifying note', submitted_at: '2026-12-08T11:15:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(commentAfterChanges.accepted, false);
+
+  const secondReviewerBlocked = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'gemini-code-assist[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Needs fix', submitted_at: '2026-12-08T11:12:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(secondReviewerBlocked.accepted, false);
+
+  // 4. Valid approval of the current head -> accepted, records rev.commit_id (never pr.head.sha), satisfies gate when on, blocked when off.
+  const valid = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB.toUpperCase() } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:20:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(valid.accepted, true);
+  assert.equal(valid.review.commit, shaB);
+  const reviewedTask = { ...task, githubReview: valid.review };
+  assert.equal(githubReviewSatisfiesGate(reviewedTask, onCfg), true);
+  assert.equal(gateFor(reviewedTask, 'done', onCfg), null);
+  assert.equal(githubReviewSatisfiesGate(reviewedTask, {}), false);
+  assert.equal(gateFor(reviewedTask, 'done', {}), 'dev');
+
+  // Saved githubReview without a recorded commit cannot satisfy the gate.
+  const unpinnedTask = { ...task, githubReview: { ...valid.review, commit: null } };
+  assert.equal(githubReviewSatisfiesGate(unpinnedTask, onCfg), false);
+});
+
+test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and when returning to dev', async () => {
+  const { Hub, gateFor } = await import('../src/store.js');
+  const { githubReviewSatisfiesGate } = await import('../src/workflow.js');
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const DELETE_SENTINEL = JSON.stringify(FieldValue.delete());
+  const docs = new Map();
+  const applyUpdate = (target, patch) => {
+    const next = structuredClone(target);
+    for (const [k, v] of Object.entries(patch)) {
+      const del = v && typeof v === 'object' && JSON.stringify(v) === DELETE_SENTINEL;
+      const parts = k.split('.');
+      let cur = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      const leaf = parts[parts.length - 1];
+      if (del) delete cur[leaf];
+      else cur[leaf] = structuredClone(v);
+    }
+    return next;
+  };
+  const makeRef = (pathKey) => ({
+    id: pathKey.split('/').pop(),
+    path: pathKey,
+    collection: (sub) => ({ doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${pathKey}/${sub}/${id}`) }),
+    async get() {
+      const data = docs.get(pathKey);
+      return { id: this.id, exists: data !== undefined, data: () => structuredClone(data) };
+    },
+    async create(data) { docs.set(pathKey, structuredClone(data)); },
+    async set(data, opts) {
+      const prev = opts?.merge && docs.has(pathKey) ? docs.get(pathKey) : {};
+      docs.set(pathKey, { ...structuredClone(prev), ...structuredClone(data) });
+    },
+    async update(patch) {
+      if (!docs.has(pathKey)) throw new Error(`missing ${pathKey}`);
+      docs.set(pathKey, applyUpdate(docs.get(pathKey), patch));
+    },
+  });
+  const fakeDb = {
+    collection: (name) => ({
+      doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${name}/${id}`),
+      where: () => ({ async get() { return { docs: [] }; } }),
+      async get() { return { docs: [] }; },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch),
+      };
+      return fn(tx);
+    },
+  };
+
+  let clock = new Date('2026-12-08T10:00:00Z');
+  const cfg = {
+    review: { crossVendor: true, acceptGithubReview: true },
+  };
+  const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  await h.setGates('app', true);
+
+  const prUrl = 'https://github.com/org/app/pull/262';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const shaC = 'c'.repeat(40);
+
+  const task = await h.addTask({
+    title: 'Revoke stale PR approvals',
+    project: 'app',
+    phase: 'dev',
+    builder: 'claude-cloud',
+    builderVendor: 'anthropic',
+  });
+  await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+
+  // 1. Valid approval of current head shaA is saved and satisfies the dev gate.
+  const approvedA = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:10:00Z' }],
+  });
+  assert.equal(approvedA.accepted, true);
+  assert.equal(approvedA.cleared, false);
+  assert.equal(approvedA.task.githubReview.commit, shaA);
+  assert.equal(githubReviewSatisfiesGate(approvedA.task, cfg), true);
+  assert.equal(gateFor(approvedA.task, 'done', cfg), null);
+
+  // 2. Dismissed approval on a later sync clears task.githubReview and re-engages the gate.
+  clock = new Date('2026-12-08T10:15:00Z');
+  const dismissedSync = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaA, submitted_at: '2026-12-08T10:10:00Z' }],
+  });
+  assert.equal(dismissedSync.accepted, false);
+  assert.equal(dismissedSync.cleared, true);
+  assert.equal(dismissedSync.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(dismissedSync.task, cfg), false);
+  assert.equal(gateFor(dismissedSync.task, 'done', cfg), 'dev');
+  const heldAfterDismiss = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'after dismiss' });
+  assert.equal(heldAfterDismiss.waitingReview, true);
+
+  // Reset pending review wait by moving back to dev for next revocation check.
+  await h.setPhase({ taskId: task.id, phase: 'dev', agent: 'claude-cloud', note: 'back to dev' });
+
+  // 3. Re-approve shaA, then receive CHANGES_REQUESTED after the approval -> clears task.githubReview.
+  clock = new Date('2026-12-08T10:20:00Z');
+  const reapprovedA = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:20:00Z' }],
+  });
+  assert.equal(reapprovedA.accepted, true);
+  assert.equal(githubReviewSatisfiesGate(reapprovedA.task, cfg), true);
+
+  clock = new Date('2026-12-08T10:25:00Z');
+  const changesSync = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:20:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaA, body: 'Fix edge case', submitted_at: '2026-12-08T10:25:00Z' },
+    ],
+  });
+  assert.equal(changesSync.accepted, false);
+  assert.equal(changesSync.cleared, true);
+  assert.equal(changesSync.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(changesSync.task, cfg), false);
+  assert.equal(gateFor(changesSync.task, 'done', cfg), 'dev');
+
+  // 4. Approve shaA, then push new commit shaB -> sync sees old approval for shaA against head shaB and clears task.githubReview.
+  clock = new Date('2026-12-08T10:30:00Z');
+  const approvedBeforePush = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:30:00Z' }],
+  });
+  assert.equal(approvedBeforePush.accepted, true);
+  assert.equal(approvedBeforePush.task.githubReview.commit, shaA);
+
+  clock = new Date('2026-12-08T10:35:00Z');
+  const staleAfterPush = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:30:00Z' }],
+  });
+  assert.equal(staleAfterPush.accepted, false);
+  assert.equal(staleAfterPush.cleared, true);
+  assert.equal(staleAfterPush.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(staleAfterPush.task, cfg), false);
+
+  // 5. Move to review, approve current head shaB (advances review -> runbook), then send task back to dev -> clears task.githubReview.
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'ready for review' });
+  clock = new Date('2026-12-08T10:40:00Z');
+  const approvedB = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T10:40:00Z' }],
+  });
+  assert.equal(approvedB.accepted, true);
+  assert.equal(approvedB.movedTo, 'runbook');
+  assert.equal(approvedB.task.githubReview.commit, shaB);
+
+  const returnedToDev = await h.setPhase({ taskId: task.id, phase: 'dev', agent: 'claude-cloud', note: 'rework needed' });
+  assert.equal(returnedToDev.phase, 'dev');
+  assert.equal(returnedToDev.githubReview, undefined);
+  const storedAfterDev = await h.getTask(task.id);
+  assert.equal(storedAfterDev.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(storedAfterDev, cfg), false);
+
+  // Moving back to review and trying to finish without a fresh review of the new head is blocked by the gate.
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'pushed shaC' });
+  const blockedAgain = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'trying with old approval' });
+  assert.equal(blockedAgain.waitingReview, true);
+
+  // 6. Valid approval of current head shaC satisfies the gate and finishes the task.
+  clock = new Date('2026-12-08T10:50:00Z');
+  const approvedC = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaC } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaC, submitted_at: '2026-12-08T10:50:00Z' }],
+  });
+  assert.equal(approvedC.accepted, true);
+  assert.equal(approvedC.movedTo, 'done');
+  assert.equal(approvedC.task.phase, 'done');
+  assert.equal(approvedC.task.githubReview.commit, shaC);
+});
+

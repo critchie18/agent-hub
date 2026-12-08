@@ -476,7 +476,9 @@ function summarizePrReviewStats(reviews = [], reviewCfg = DEFAULT_REVIEW) {
  *   - the PR matches a linked GitHub PR on the task,
  *   - the builder's vendor is recorded/known on the task,
  *   - a reviewer's vendor is known and differs from the builder's vendor,
- *   - that reviewer's latest review is not CHANGES_REQUESTED or DISMISSED, and
+ *   - that reviewer's latest review is not CHANGES_REQUESTED or DISMISSED,
+ *   - no cross-vendor reviewer currently has an unresolved CHANGES_REQUESTED review,
+ *   - the review's commit_id matches the PR head commit being gated, and
  *   - the PR is merged or approved (by that cross-vendor reviewer).
  */
 export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }) {
@@ -505,33 +507,56 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
   }
 
   const merged = Boolean(pr?.merged || pr?.merged_at);
+  const headSha = typeof pr?.head?.sha === 'string' ? pr.head.sha.trim() : '';
   const ordered = [...reviews].filter((r) => r && typeof r === 'object').sort((a, b) => {
     const ta = Date.parse(a.submitted_at || a.at || '') || 0;
     const tb = Date.parse(b.submitted_at || b.at || '') || 0;
     return ta - tb;
   });
 
-  // Track each reviewer's latest state and latest qualifying review.
-  const latestByReviewer = new Map();
+  // Track each reviewer's latest decisive review (APPROVED / CHANGES_REQUESTED / DISMISSED)
+  // and latest COMMENTED review; ignore unsubmitted PENDING reviews.
+  const byReviewer = new Map();
   for (const rev of ordered) {
     const login = String(rev.user?.login || rev.by || rev.author || '').trim().toLowerCase();
     if (!login) continue;
     const state = String(rev.state || '').trim().toUpperCase();
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(state)) continue;
     const vendor = githubReviewerVendor(rev, reviewCfg);
-    latestByReviewer.set(login, { rev, login, state, vendor });
+    const entry = byReviewer.get(login) || { login, vendor: null, decisive: null, commented: null };
+    if (vendor) entry.vendor = vendor;
+    if (state === 'COMMENTED') {
+      entry.commented = { rev, state, vendor };
+    } else {
+      entry.decisive = { rev, state, vendor };
+    }
+    byReviewer.set(login, entry);
   }
 
   let sawSameVendor = false;
   let sawUnapproved = false;
   let sawRejected = false;
-  for (const entry of latestByReviewer.values()) {
-    const { rev, login, state, vendor } = entry;
+  let sawChangesRequested = false;
+  let sawOutdatedCommit = false;
+  let sawMissingHead = false;
+  let qualifyingReview = null;
+
+  for (const entry of byReviewer.values()) {
+    const chosen = entry.decisive || entry.commented;
+    if (!chosen) continue;
+    const { rev, state } = chosen;
+    const vendor = chosen.vendor || entry.vendor;
     if (!vendor) continue;
     if (vendor === bVendor) {
       sawSameVendor = true;
       continue;
     }
-    if (state === 'CHANGES_REQUESTED' || state === 'DISMISSED') {
+    if (state === 'CHANGES_REQUESTED') {
+      sawChangesRequested = true;
+      sawRejected = true;
+      continue;
+    }
+    if (state === 'DISMISSED') {
       sawRejected = true;
       continue;
     }
@@ -541,37 +566,57 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
       continue;
     }
     if (approved || (merged && state === 'COMMENTED')) {
-      return {
-        accepted: true,
-        reason: null,
-        review: {
+      if (!headSha) {
+        sawMissingHead = true;
+        continue;
+      }
+      const reviewCommit = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : '';
+      if (!reviewCommit || reviewCommit.toLowerCase() !== headSha.toLowerCase()) {
+        sawOutdatedCommit = true;
+        continue;
+      }
+      if (!qualifyingReview) {
+        qualifyingReview = {
           pr: matchingLink.url,
-          by: rev.user?.login || rev.by || login,
+          by: rev.user?.login || rev.by || entry.login,
           vendor,
           state,
           approved,
           merged,
-          commit: pr?.head?.sha || rev.commit_id || null,
+          commit: reviewCommit,
           at: rev.submitted_at || pr?.merged_at || null,
-        },
-        stats,
-      };
+        };
+      }
     }
+  }
+
+  if (qualifyingReview && !sawChangesRequested) {
+    return {
+      accepted: true,
+      reason: null,
+      review: qualifyingReview,
+      stats,
+    };
   }
 
   const reason = sawRejected
     ? 'cross-vendor GitHub PR review requested changes or was dismissed'
-    : sawUnapproved
-      ? 'cross-vendor GitHub PR review found, but PR is neither merged nor approved'
-      : sawSameVendor
-        ? `GitHub PR review is from the same vendor (${bVendor}) as the builder`
-        : 'no qualifying cross-vendor GitHub PR review found';
+    : sawOutdatedCommit
+      ? 'cross-vendor GitHub PR review commit does not match the current PR head'
+      : sawMissingHead
+        ? 'GitHub PR head commit is missing'
+        : sawUnapproved
+          ? 'cross-vendor GitHub PR review found, but PR is neither merged nor approved'
+          : sawSameVendor
+            ? `GitHub PR review is from the same vendor (${bVendor}) as the builder`
+            : 'no qualifying cross-vendor GitHub PR review found';
   return { accepted: false, reason, review: null, stats };
 }
 
 /**
  * Pure check used by gateFor(): true when review.acceptGithubReview is enabled and the task holds
- * a recorded cross-vendor GitHub PR review for its linked PR (approved or merged, different vendor).
+ * a recorded cross-vendor GitHub PR review for its linked PR (approved or merged, different vendor,
+ * bound to a reviewed commit).
  */
 export function githubReviewSatisfiesGate(task, config = null) {
   const reviewCfg = safeReviewSettings(config);
@@ -580,6 +625,7 @@ export function githubReviewSatisfiesGate(task, config = null) {
   if (!linked.length) return false;
   const ghRev = task?.githubReview;
   if (!isPlainObject(ghRev)) return false;
+  if (typeof ghRev.commit !== 'string' || !ghRev.commit.trim()) return false;
   if (ghRev.pr) {
     const parsed = parsePrUrl(ghRev.pr);
     const matches = parsed
