@@ -4125,7 +4125,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 7); // five maxParallel caps and the two AH-0115 guard settings
+    assert.equal((await cli()).settings.length, 14); // 5 maxParallel caps, 2 AH-0115 guard settings, and 7 AH-0252 workflow settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -4212,4 +4212,557 @@ test('AH-0164: MCP uses a verified run identity before project fallback', async 
   assert.deepEqual(resolveJobGitHubMode([jobs[2]], ctx), { mode: 'defer', confirmed: true });
   assert.equal(runnerEnv('codex', { HUB_RUN_ID: 'old' }, 'r-normal').HUB_RUN_ID, 'r-normal');
   assert.equal(Object.hasOwn(runnerEnv('codex', { HUB_RUN_ID: 'old' }), 'HUB_RUN_ID'), false);
+});
+
+test('AH-0252: defaults keep existing behavior unchanged across all new settings', async () => {
+  const {
+    DEFAULT_CLOUD_BUILD_VENDORS,
+    emptyTaskMetrics,
+    evaluateGithubPrReview,
+    githubReviewSatisfiesGate,
+    isCloudBuildTask,
+    nextPhaseForTask,
+    phaseSettings,
+    phasesForTask,
+    pilotSettings,
+    recordTaskMetrics,
+    reviewSettings,
+    routeSettings,
+    startingPhaseForTask,
+  } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+  const { nextJob } = await import('../src/dispatch.js');
+
+  assert.deepEqual(phaseSettings({}), { bySize: {} });
+  assert.deepEqual(routeSettings({}), {
+    cloudBuild: false,
+    cloudBuildVendors: [...DEFAULT_CLOUD_BUILD_VENDORS],
+    cloudBuildLabels: ['cloud-build'],
+  });
+  assert.deepEqual(reviewSettings({}), {
+    crossVendor: true,
+    acceptGithubReview: false,
+    githubReviewerVendors: {},
+  });
+  assert.deepEqual(pilotSettings({}), { metrics: false });
+
+  // 1. phases.bySize default: no size overrides -> standard starting and next phases.
+  assert.equal(phasesForTask({ size: 'small' }, {}), null);
+  assert.equal(startingPhaseForTask({ size: 'small' }, {}), 'planning');
+  assert.equal(nextPhaseForTask({ size: 'small' }, 'review', {}), 'runbook');
+  assert.equal(nextPhaseForTask({ size: 'small' }, 'review', {}, { skipRunbook: true }), 'deploy');
+
+  // 2. route.cloudBuild default: off -> even labeled tasks dispatch locally as before.
+  const labeled = { id: 'AH-1', project: 'p', title: 'Build feature', phase: 'dev', status: 'todo', cloudBuild: true, labels: ['cloud-build'] };
+  assert.equal(isCloudBuildTask(labeled, {}), false);
+  const job = nextJob([labeled], {
+    out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    route: routeSettings({}), review: reviewSettings({}),
+  });
+  assert.equal(job?.agent, 'codex');
+
+  // 4. review.acceptGithubReview default: off -> GitHub PR review does not satisfy gateFor.
+  const ghReviewed = {
+    id: 'AH-2', project: 'p', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: 'https://github.com/org/repo/pull/10' },
+    githubReview: { pr: 'https://github.com/org/repo/pull/10', by: 'codex[bot]', vendor: 'openai', state: 'APPROVED', approved: true, merged: true },
+  };
+  assert.equal(githubReviewSatisfiesGate(ghReviewed, {}), false);
+  assert.equal(gateFor(ghReviewed, 'done', {}), 'dev');
+  assert.equal(evaluateGithubPrReview({
+    task: ghReviewed,
+    pr: { html_url: 'https://github.com/org/repo/pull/10', merged: true },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T10:00:00Z' }],
+    config: {},
+  }).accepted, false);
+
+  // 5. pilot.metrics default: off -> returns null, records nothing.
+  assert.equal(emptyTaskMetrics(labeled, { config: {} }), null);
+  assert.equal(recordTaskMetrics(labeled, { phase: 'dev', addReviewRounds: 1 }, { config: {} }), null);
+});
+
+test('AH-0252: phases.bySize selects phases by task field or label and validates config', async () => {
+  const {
+    nextPhaseForTask,
+    phaseSettings,
+    phasesForTask,
+    safePhaseSettings,
+    startingPhaseForTask,
+    taskSize,
+  } = await import('../src/workflow.js');
+
+  const cfg = {
+    phases: {
+      bySize: {
+        small: ['dev', 'review'],
+        large: ['planning', 'dev', 'review'],
+      },
+    },
+  };
+  assert.deepEqual(phaseSettings(cfg), { bySize: { small: ['dev', 'review'], large: ['planning', 'dev', 'review'] } });
+
+  // Small task via task.size field
+  const smallTask = { id: 'AH-10', size: 'small' };
+  assert.equal(taskSize(smallTask), 'small');
+  assert.deepEqual(phasesForTask(smallTask, cfg), ['dev', 'review']);
+  assert.equal(startingPhaseForTask(smallTask, cfg), 'dev');
+  assert.equal(nextPhaseForTask(smallTask, 'dev', cfg), 'review');
+  assert.equal(nextPhaseForTask(smallTask, 'review', cfg), 'done');
+
+  // Small/large task via labels (string or GitHub label object)
+  assert.equal(startingPhaseForTask({ labels: ['P1', 'size:small'] }, cfg), 'dev');
+  assert.equal(startingPhaseForTask({ labels: [{ name: 'size: large' }] }, cfg), 'planning');
+  assert.equal(nextPhaseForTask({ labels: ['size:large'] }, 'planning', cfg), 'dev');
+  assert.equal(nextPhaseForTask({ labels: ['size:large'] }, 'review', cfg), 'done');
+
+  // Explicit phase still overrides starting phase
+  assert.equal(startingPhaseForTask({ size: 'small', phase: 'spec' }, cfg), 'spec');
+
+  // No size set or unconfigured size uses today's default phases
+  assert.equal(phasesForTask({ id: 'AH-11' }, cfg), null);
+  assert.equal(startingPhaseForTask({ id: 'AH-11' }, cfg), 'planning');
+  assert.equal(nextPhaseForTask({ id: 'AH-11' }, 'review', cfg), 'runbook');
+  assert.equal(startingPhaseForTask({ size: 'medium' }, cfg), 'planning');
+
+  // Invalid config throws on strict validation and falls back safely in safePhaseSettings
+  assert.throws(() => phaseSettings({ phases: { bySize: { small: [] } } }), /non-empty list/);
+  assert.throws(() => phaseSettings({ phases: { bySize: { small: ['bogus'] } } }), /unknown phase/);
+  const fallback = safePhaseSettings({ phases: { bySize: 'nope' } });
+  assert.deepEqual(fallback.bySize, {});
+  assert.match(fallback.diagnostic.message, /phases\.bySize/);
+});
+
+test('AH-0252: route.cloudBuild skips local dispatch for cloud-build tasks while allowing normal tasks', async () => {
+  const { cloudBuildInfo, isCloudBuildTask, routeSettings, DEFAULT_CLOUD_BUILD_VENDORS } = await import('../src/workflow.js');
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const { Hub } = await import('../src/store.js');
+
+  assert.deepEqual(DEFAULT_CLOUD_BUILD_VENDORS, ['claude-cloud', 'codex-cloud', 'grok-cloud', 'antigravity-remote']);
+
+  const flatCfg = { route: { cloudBuild: true } };
+  const nestedCfg = { route: { cloudBuild: { enabled: true, allowedVendors: ['claude-cloud', 'codex-cloud'], labels: ['cloud-build', 'remote-agent'] } } };
+  const route = routeSettings(flatCfg);
+  const nestedRoute = routeSettings(nestedCfg);
+  assert.equal(route.cloudBuild, true);
+  assert.deepEqual(nestedRoute.cloudBuildVendors, ['claude-cloud', 'codex-cloud']);
+
+  const byField = { id: 'AH-20', project: 'p', title: 'Cloud PR', phase: 'dev', status: 'todo', cloudBuild: 'claude-cloud' };
+  const byLabel = { id: 'AH-21', project: 'p', title: 'Labeled cloud PR', phase: 'review', status: 'todo', labels: ['cloud-build:codex-cloud'] };
+  const byCustomLabel = { id: 'AH-22', project: 'p', title: 'Custom label', phase: 'dev', status: 'todo', labels: ['remote-agent'] };
+  const disallowed = { id: 'AH-23', project: 'p', title: 'Disallowed vendor', phase: 'dev', status: 'todo', cloudBuild: 'other-cloud' };
+  const localTask = { id: 'AH-24', project: 'p', title: 'Local task', phase: 'dev', status: 'todo' };
+
+  assert.equal(isCloudBuildTask(byField, route), true);
+  assert.equal(cloudBuildInfo(byField, route).vendor, 'anthropic');
+  assert.equal(cloudBuildInfo(byLabel, route).builder, 'codex-cloud');
+  assert.equal(cloudBuildInfo(byLabel, route).vendor, 'openai');
+  assert.equal(isCloudBuildTask(byCustomLabel, nestedRoute), true);
+  assert.equal(cloudBuildInfo(disallowed, route).allowed, false);
+  assert.equal(isCloudBuildTask(localTask, route), false);
+
+  const reasons = new Map();
+  const baseCtx = {
+    out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    route, reasons,
+  };
+  assert.equal(nextJob([byField, byLabel, disallowed], baseCtx), null);
+  assert.match(reasons.get('AH-20'), /no local dispatch/);
+  assert.match(reasons.get('AH-21'), /no local dispatch/);
+  assert.match(reasons.get('AH-23'), /disallowed builder "other-cloud"/);
+  assert.equal(skipReason(localTask, baseCtx), null);
+  assert.equal(nextJob([byField, localTask], baseCtx)?.task.id, 'AH-24');
+
+  // Local agent pickNext also skips cloud-build tasks when enabled
+  const fakeHub = new Hub(null, { now: () => NOW });
+  assert.equal(fakeHub.pickNext([byField], 'codex', 'p', NOW, new Set(), {}, null, { route }), null);
+  assert.equal(fakeHub.pickNext([byField, localTask], 'codex', 'p', NOW, new Set(), {}, null, { route })?.id, 'AH-24');
+});
+
+test('AH-0252: review.crossVendor enforces different vendor using recorded builder vendor', async () => {
+  const { builderVendorOf, differentVendor, reviewSettings, vendorOf } = await import('../src/workflow.js');
+  const { Hub } = await import('../src/store.js');
+  const { nextJob } = await import('../src/dispatch.js');
+
+  assert.equal(vendorOf('claude-cloud'), 'anthropic');
+  assert.equal(vendorOf('codex-cloud'), 'openai');
+  assert.equal(vendorOf('grok-cloud'), 'xai');
+  assert.equal(vendorOf('antigravity-remote'), 'google');
+  assert.equal(differentVendor('claude', 'claude-cloud'), false);
+  assert.equal(differentVendor('codex', 'claude-cloud'), true);
+  assert.equal(differentVendor('grok', 'antigravity-remote'), true);
+
+  const task = {
+    id: 'AH-30', project: 'p', title: 'Built by Claude Cloud', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    review: { phase: 'dev', next: 'done', author: 'claude-cloud', authorVendor: 'anthropic' },
+  };
+  assert.equal(builderVendorOf(task), 'anthropic');
+
+  const fakeHub = new Hub(null, { now: () => NOW });
+  // Same-vendor reviewer (claude) is rejected by reviewRestriction under default crossVendor=true
+  const sameRestriction = fakeHub.reviewRestriction(task, 'claude', {}, new Set(), NOW, reviewSettings({}));
+  assert.match(sameRestriction, /shares the anthropic vendor.*different vendor is required/);
+  // Cross-vendor reviewer (codex) is allowed
+  assert.equal(fakeHub.reviewRestriction(task, 'codex', {}, new Set(), NOW, reviewSettings({})), null);
+
+  // Dispatch skips claude (same vendor as claude-cloud) and picks codex
+  const ctx = {
+    out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
+    loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    review: reviewSettings({}),
+  };
+  const job = nextJob([task], ctx);
+  assert.equal(job?.agent, 'codex');
+  assert.equal(job?.kind, 'review');
+});
+
+test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendor differs and PR is merged or approved', async () => {
+  const { evaluateGithubPrReview, githubReviewSatisfiesGate } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+  const { syncTaskGithubPrReview } = await import('../src/sync.js');
+
+  const prUrl = 'https://github.com/org/repo/pull/77';
+  const task = {
+    id: 'AH-40', project: 'p', title: 'Cloud built PR', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: prUrl },
+  };
+  const onCfg = { review: { crossVendor: true, acceptGithubReview: true } };
+
+  // Same vendor (anthropic) approved + merged -> NOT counted
+  const sameVendorRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(sameVendorRes.accepted, false);
+  assert.match(sameVendorRes.reason, /same vendor \(anthropic\)/);
+
+  // Cross-vendor commented only, PR neither merged nor approved -> NOT counted
+  const unapprovedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'COMMENTED', body: 'Looks close', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(unapprovedRes.accepted, false);
+  assert.match(unapprovedRes.reason, /neither merged nor approved/);
+
+  // Cross-vendor CHANGES_REQUESTED even if merged -> NOT counted
+  const rejectedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', body: 'Missing test', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(rejectedRes.accepted, false);
+  assert.equal(rejectedRes.stats.rejectionReasons.length, 1);
+
+  // Unknown vendor reviewer -> NOT counted; untrusted commenter tagging Agent: codex -> NOT counted
+  const untrustedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true },
+    reviews: [{ user: { login: 'random-user' }, author_association: 'NONE', state: 'APPROVED', body: 'Agent: codex', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(untrustedRes.accepted, false);
+
+  // Cross-vendor APPROVED (PR open) -> COUNTED, and gateFor allows moving to done!
+  const approvedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', body: 'Fix edge case', submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', body: 'LGTM', submitted_at: '2026-12-08T11:45:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(approvedRes.accepted, true);
+  assert.equal(approvedRes.review.vendor, 'openai');
+  assert.equal(approvedRes.stats.reviewRounds, 2);
+  assert.equal(approvedRes.stats.rejectionReasons.length, 1);
+  const taskWithReview = { ...task, githubReview: approvedRes.review };
+  assert.equal(githubReviewSatisfiesGate(taskWithReview, onCfg), true);
+  assert.equal(gateFor(taskWithReview, 'done', onCfg), null);
+  // Still blocked if setting is off!
+  assert.equal(gateFor(taskWithReview, 'done', { review: { acceptGithubReview: false } }), 'dev');
+
+  // Cross-vendor COMMENTED + PR merged -> COUNTED
+  const mergedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', body: 'Reviewed', submitted_at: '2026-12-08T11:50:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(mergedRes.accepted, true);
+  assert.equal(mergedRes.review.vendor, 'google');
+  assert.equal(mergedRes.review.merged, true);
+
+  // Custom reviewer vendor mapping + syncTaskGithubPrReview integration with fake gh
+  const customCfg = { review: { acceptGithubReview: true, githubReviewerVendors: { 'my-openai-reviewer': 'openai' } }, pilot: { metrics: true } };
+  let recorded = null;
+  const fakeHub = {
+    recordGithubPrReview: async (payload) => { recorded = payload; return { accepted: true }; },
+  };
+  const fakeGh = {
+    pullRequest: async () => ({ html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'b'.repeat(40) } }),
+    pullRequestReviews: async () => [{ user: { login: 'my-openai-reviewer' }, state: 'APPROVED', submitted_at: '2026-12-08T11:55:00Z' }],
+    commitCheckRuns: async () => ({ check_runs: [{ conclusion: 'failure' }, { conclusion: 'success' }] }),
+    commitStatus: async () => ({ statuses: [{ state: 'success' }] }),
+  };
+  await syncTaskGithubPrReview(fakeHub, fakeGh, task, customCfg);
+  assert.equal(recorded.taskId, 'AH-40');
+  assert.equal(recorded.checkRuns.length, 2);
+  assert.equal(evaluateGithubPrReview({ task, pr: recorded.pr, reviews: recorded.reviews, config: customCfg }).accepted, true);
+});
+
+test('AH-0252: pilot.metrics records all required per-task metrics when on and nothing when off', async () => {
+  const { countCiFailures, emptyTaskMetrics, recordTaskMetrics } = await import('../src/workflow.js');
+  const started = new Date('2026-12-08T10:00:00Z');
+  const merged = new Date('2026-12-08T11:30:00Z');
+  const task = {
+    id: 'AH-50', project: 'p', title: 'Pilot task', phase: 'dev', status: 'todo',
+    createdAt: started, builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: 'https://github.com/org/repo/pull/99' },
+  };
+
+  // Off by default -> null
+  assert.equal(emptyTaskMetrics(task, { now: started, config: {} }), null);
+  assert.equal(recordTaskMetrics(task, { phase: 'review', addReviewRounds: 1 }, { now: started, config: { pilot: { metrics: false } } }), null);
+
+  // On -> records every required field
+  const onCfg = { pilot: { metrics: true } };
+  let m = emptyTaskMetrics(task, { now: started, config: onCfg });
+  assert.equal(m.startedAt, started.toISOString());
+  assert.equal(m.builder, 'claude-cloud');
+  assert.equal(m.builderVendor, 'anthropic');
+  assert.deepEqual(m.phasesUsed, ['dev']);
+  assert.equal(m.prLink, 'https://github.com/org/repo/pull/99');
+
+  // Review round 1: rejected
+  m = recordTaskMetrics({ ...task, metrics: m }, {
+    phase: 'review',
+    addReviewRounds: 1,
+    reviewer: 'codex',
+    rejectionReason: { phase: 'dev', by: 'codex', verdict: 'fail', reason: 'Missing unit test', at: '2026-12-08T10:45:00Z' },
+  }, { now: started, config: onCfg });
+  assert.equal(m.reviewRounds, 1);
+  assert.equal(m.rejectionReasons.length, 1);
+  assert.equal(m.rejectionReasons[0].reason, 'Missing unit test');
+
+  // Review round 2: passed + merged + CI failures + follow-up task filed
+  const ciFailures = countCiFailures(
+    [{ conclusion: 'failure' }, { conclusion: 'timed_out' }, { conclusion: 'success' }],
+    [{ state: 'error' }, { state: 'success' }],
+  );
+  assert.equal(ciFailures, 3);
+  m = recordTaskMetrics({ ...task, metrics: m }, {
+    phase: 'done',
+    addReviewRounds: 1,
+    reviewer: 'codex',
+    mergedAt: merged,
+    ciFailures,
+    followUpTask: 'AH-51',
+  }, { now: merged, config: onCfg });
+  assert.equal(m.reviewRounds, 2);
+  assert.equal(m.reviewer, 'codex');
+  assert.equal(m.reviewerVendor, 'openai');
+  assert.equal(m.mergedAt, merged.toISOString());
+  assert.equal(m.startToMergeMs, 90 * 60 * 1000);
+  assert.deepEqual(m.phasesUsed, ['dev', 'review', 'done']);
+  assert.equal(m.prLink, 'https://github.com/org/repo/pull/99');
+  assert.equal(m.ciFailures, 3);
+  assert.deepEqual(m.followUpTasks, ['AH-51']);
+});
+
+test('AH-0252: hub config CLI manages all new settings and protects review.crossVendor from non-interactive turn-off', async () => {
+  const home = tmp('ah0252-config-');
+  const prev = process.env.HUB_HOME;
+  const oldAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  const output = [];
+  const ctx = { print: (line) => output.push(line), getHub: () => assert.fail('config is local'), stdin: { isTTY: true } };
+  const cli = async (...args) => {
+    output.length = 0;
+    await run(['config', ...args, '--json'], ctx);
+    return JSON.parse(output[0]);
+  };
+  try {
+    assert.deepEqual((await cli('get', 'phases.bySize')).value, {});
+    assert.equal((await cli('get', 'route.cloudBuild')).value, false);
+    assert.deepEqual((await cli('get', 'route.cloudBuildVendors')).value, ['claude-cloud', 'codex-cloud', 'grok-cloud', 'antigravity-remote']);
+    assert.equal((await cli('get', 'review.crossVendor')).value, true);
+    assert.equal((await cli('get', 'review.acceptGithubReview')).value, false);
+    assert.equal((await cli('get', 'pilot.metrics')).value, false);
+
+    assert.deepEqual((await cli('set', 'phases.bySize', '{"small":["dev","review"],"large":["planning","dev","review"]}')).value, {
+      small: ['dev', 'review'], large: ['planning', 'dev', 'review'],
+    });
+    assert.equal((await cli('set', 'route.cloudBuild', 'true')).value, true);
+    assert.deepEqual((await cli('set', 'route.cloudBuildVendors', 'claude-cloud,codex-cloud')).value, ['claude-cloud', 'codex-cloud']);
+    assert.equal((await cli('set', 'review.acceptGithubReview', 'true')).value, true);
+    assert.equal((await cli('set', 'pilot.metrics', 'true')).value, true);
+
+    // Turning review.crossVendor off requires a person in an interactive terminal
+    await assert.rejects(cli('set', 'review.crossVendor', 'false', '--agent', 'codex'), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'review.crossVendor', 'false'], { ...ctx, viaMcp: true }), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'review.crossVendor', 'false'], { ...ctx, stdin: { isTTY: false } }), /interactive terminal/);
+    assert.equal((await cli('set', 'review.crossVendor', 'false')).value, false);
+
+    // Unset restores defaults
+    assert.equal((await cli('unset', 'review.crossVendor')).value, true);
+    assert.equal((await cli('unset', 'route.cloudBuild')).value, false);
+    assert.equal((await cli('unset', 'pilot.metrics')).value, false);
+    assert.deepEqual((await cli('unset', 'phases.bySize')).value, {});
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prev;
+    if (oldAgent !== undefined) process.env.HUB_AGENT = oldAgent;
+  }
+});
+
+test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub PR gate to done, and pilot metrics', async () => {
+  const { Hub } = await import('../src/store.js');
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const DELETE_SENTINEL = JSON.stringify(FieldValue.delete());
+  const docs = new Map();
+  const applyUpdate = (target, patch) => {
+    const next = structuredClone(target);
+    for (const [k, v] of Object.entries(patch)) {
+      const del = v && typeof v === 'object' && JSON.stringify(v) === DELETE_SENTINEL;
+      const parts = k.split('.');
+      let cur = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      const leaf = parts[parts.length - 1];
+      if (del) delete cur[leaf];
+      else cur[leaf] = structuredClone(v);
+    }
+    return next;
+  };
+  const makeRef = (pathKey) => ({
+    id: pathKey.split('/').pop(),
+    path: pathKey,
+    collection: (sub) => ({ doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${pathKey}/${sub}/${id}`) }),
+    async get() {
+      const data = docs.get(pathKey);
+      return { id: this.id, exists: data !== undefined, data: () => structuredClone(data) };
+    },
+    async create(data) { docs.set(pathKey, structuredClone(data)); },
+    async set(data, opts) {
+      const prev = opts?.merge && docs.has(pathKey) ? docs.get(pathKey) : {};
+      docs.set(pathKey, { ...structuredClone(prev), ...structuredClone(data) });
+    },
+    async update(patch) {
+      if (!docs.has(pathKey)) throw new Error(`missing ${pathKey}`);
+      docs.set(pathKey, applyUpdate(docs.get(pathKey), patch));
+    },
+  });
+  const fakeDb = {
+    collection: (name) => ({
+      doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${name}/${id}`),
+      where: () => ({ async get() { return { docs: [] }; } }),
+      async get() { return { docs: [] }; },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch),
+      };
+      return fn(tx);
+    },
+  };
+
+  let clock = new Date('2026-12-08T10:00:00Z');
+  const cfg = {
+    phases: { bySize: { small: ['dev', 'review'] } },
+    route: { cloudBuild: true },
+    review: { crossVendor: true, acceptGithubReview: true },
+    pilot: { metrics: true },
+  };
+  const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  await h.setGates('app', true);
+
+  // 1. Small cloud-build task starts in dev, records builder & builderVendor, and initializes pilot metrics.
+  const task = await h.addTask({
+    title: 'Small cloud build',
+    project: 'app',
+    size: 'small',
+    labels: ['cloud-build:claude-cloud'],
+  });
+  assert.equal(task.phase, 'dev');
+  assert.equal(task.builder, 'claude-cloud');
+  assert.equal(task.builderVendor, 'anthropic');
+  assert.equal(task.metrics.builder, 'claude-cloud');
+  assert.equal(task.metrics.builderVendor, 'anthropic');
+  assert.deepEqual(task.metrics.phasesUsed, ['dev']);
+
+  // Disallowed cloud builder is refused
+  await assert.rejects(
+    h.addTask({ title: 'Bad cloud', project: 'app', cloudBuild: 'unknown-cloud' }),
+    /disallowed builder "unknown-cloud"/,
+  );
+
+  // 2. Link PR and move to review
+  const prUrl = 'https://github.com/org/app/pull/12';
+  const linked = await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+  assert.equal(linked.metrics.prLink, prUrl);
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'PR ready' });
+
+  // 3. Same-vendor GitHub PR review does NOT let the task reach done under gates=true
+  const sameRes = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T10:30:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T10:20:00Z' }],
+  });
+  assert.equal(sameRes.accepted, false);
+  const blocked = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'trying early' });
+  assert.equal(blocked.waitingReview, true);
+  assert.equal(blocked.status, 'todo');
+
+  // 4. Cross-vendor GitHub PR review (approved + merged) satisfies the gate and advances small task to done!
+  clock = new Date('2026-12-08T11:00:00Z');
+  const okRes = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:00:00Z', head: { sha: 'b'.repeat(40) } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', body: 'Add docs', submitted_at: '2026-12-08T10:30:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', body: 'Looks good', submitted_at: '2026-12-08T10:50:00Z' },
+    ],
+    checkRuns: [{ conclusion: 'failure' }, { conclusion: 'success' }],
+  });
+  assert.equal(okRes.accepted, true);
+  assert.equal(okRes.movedTo, 'done');
+  assert.equal(okRes.task.phase, 'done');
+  assert.equal(okRes.task.status, 'done');
+  assert.equal(okRes.task.metrics.startToMergeMs, 60 * 60 * 1000);
+  assert.equal(okRes.task.metrics.reviewRounds, 2);
+  assert.equal(okRes.task.metrics.rejectionReasons.length, 1);
+  assert.equal(okRes.task.metrics.ciFailures, 1);
+  assert.equal(okRes.task.metrics.reviewer, 'codex[bot]');
+  assert.equal(okRes.task.metrics.reviewerVendor, 'openai');
+  assert.deepEqual(okRes.task.metrics.phasesUsed, ['dev', 'review', 'done']);
+
+  // 5. Filing a follow-up task records its ID in the parent task's pilot metrics
+  const followUp = await h.addTask({ title: 'Follow-up cleanup', project: 'app', followUpOf: task.id });
+  const parentAfter = await h.getTask(task.id);
+  assert.deepEqual(parentAfter.metrics.followUpTasks, [followUp.id]);
+
+  // 6. With pilot.metrics off, no metrics object is created
+  const offHub = new Hub(fakeDb, { now: () => clock, config: { pilot: { metrics: false } }, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  const plainTask = await offHub.addTask({ title: 'No metrics', project: 'app' });
+  assert.equal(plainTask.phase, 'planning');
+  assert.equal(plainTask.metrics, undefined);
 });

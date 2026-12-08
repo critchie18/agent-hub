@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseRepo } from './github.js';
+import { prLinks } from './workflow.js';
+
+export { prLinks };
 
 /**
  * Review packets (AH-0190): before a review job starts, hub copies the task's GitHub pull request
@@ -45,16 +48,6 @@ export function reviewPacketSettings(config) {
     out[key] = key === 'allowedRepos' && v ? v.map((r) => parseRepo(r).toLowerCase()) : v;
   }
   return out;
-}
-
-const PR_URL = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\/?(?:[#?].*)?$/i;
-
-/** The task's links that are GitHub pull requests: [{ kind, url, repo, number }]. */
-export function prLinks(task) {
-  return Object.entries(task.links || {}).flatMap(([kind, url]) => {
-    const m = PR_URL.exec(String(url || '').trim());
-    return m ? [{ kind, url: String(url).trim(), repo: m[1].toLowerCase(), number: Number(m[2]) }] : [];
-  });
 }
 
 /** Links that look like a file path but don't exist on this computer (for example on another computer). */

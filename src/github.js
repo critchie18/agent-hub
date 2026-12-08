@@ -188,6 +188,22 @@ export class GitHub {
     }
   }
 
+  pullRequest(repo, number) {
+    return this.api('GET', `repos/${repo}/pulls/${number}`);
+  }
+
+  pullRequestReviews(repo, number) {
+    return this.list(`repos/${repo}/pulls/${number}/reviews?per_page=100`);
+  }
+
+  commitCheckRuns(repo, sha) {
+    return this.api('GET', `repos/${repo}/commits/${sha}/check-runs?per_page=100`);
+  }
+
+  commitStatus(repo, sha) {
+    return this.api('GET', `repos/${repo}/commits/${sha}/status`);
+  }
+
   async repoExists(repo) {
     try {
       const r = await this.api('GET', `repos/${repo}`);

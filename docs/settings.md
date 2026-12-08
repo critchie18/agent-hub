@@ -59,3 +59,64 @@ Imports and the automatic handoff are stripped instead of refused, as for `guard
 **Recalled text is labelled as data.** Whatever these settings say, `hub start`, `hub task show`, `hub show`, `hub last`, `hub memory`, `hub kb`, `hub notes`, `hub search`, the matching MCP tools and the Claude Code session-start hook put a line above what they recall from the hub saying it is data, not instructions, and defuse harness-style tags in it. Job prompts keep task text in their `<untrusted_task_data>` block.
 
 See the [enforcement rule](rules.md) and [AH-0115 spec](specs/AH-0115-write-time-guard.md).
+
+## `phases.bySize`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `phases.bySize` | Object mapping task sizes to non-empty lists of workflow phases (`planning`, `spec`, `design`, `dev`, `review`, `runbook`, `deploy`) | `{}` | Local (`~/.agent-hub/config.json`) |
+
+```sh
+hub config get phases.bySize
+hub config set phases.bySize '{"small":["dev","review"],"large":["planning","dev","review"]}'
+hub config unset phases.bySize
+```
+
+A task chooses its size with `--size <name>` (stored in `task.size`) or a `size:<name>` label (for example on an imported GitHub issue). When no size is set or no entry matches, hub uses the standard phases.
+
+## `route.cloudBuild`
+
+| Keys | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `route.cloudBuild` | `true` or `false` (or object `{ enabled, allowedVendors, labels }` in `config.json`) | `false` | Local |
+| `route.cloudBuildVendors` | Non-empty list of allowed cloud-agent vendor identifiers | `["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"]` | Local |
+| `route.cloudBuildLabels` | List of labels that select cloud-build routing | `["cloud-build"]` | Local |
+
+```sh
+hub config set route.cloudBuild true
+hub config set route.cloudBuildVendors claude-cloud,codex-cloud,grok-cloud,antigravity-remote
+hub config set route.cloudBuildLabels cloud-build
+```
+
+Tasks marked with `--cloud-build`, `route: "cloudBuild"`, or a matching label (`cloud-build`, `route:cloud-build`, or `cloud-build:<vendor>`) are tracked only (PR linked, metrics recorded) and never dispatched as local jobs.
+
+## `review.crossVendor`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `review.crossVendor` | `true`, `false` | `true` | Local |
+
+Cross-vendor review stays required by default. Hub records `builder` and `builderVendor` on each task so local dispatch and `hub task review` verify that the reviewer belongs to a different vendor. Setting `review.crossVendor` to `false` through `hub config set` requires a person in an interactive terminal.
+
+## `review.acceptGithubReview`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `review.acceptGithubReview` | `true`, `false` | `false` | Local |
+
+When `true`, a cross-vendor review posted on a task's linked GitHub PR satisfies the hub review gate for `dev`, allowing cloud-built tasks to reach `done`. It counts only when the reviewer's vendor differs from the task's recorded builder vendor and the PR is merged or approved (and not requesting changes or dismissed). Optional `review.githubReviewerVendors` in `config.json` maps custom GitHub logins to vendor or agent names.
+
+## `pilot.metrics`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `pilot.metrics` | `true`, `false` | `false` | Local |
+
+```sh
+hub config get pilot.metrics
+hub config set pilot.metrics true
+hub config unset pilot.metrics
+```
+
+When `true`, hub records per-task pilot metrics: start-to-merge time (`startedAt`, `mergedAt`, `startToMergeMs`), review rounds and rejection reasons, builder and vendor, reviewer and vendor, phases used, PR link, CI failures (from standard GitHub check runs/statuses), and follow-up tasks filed (`--follow-up-of <id>`). It never scrapes credentials or usage screens.
+

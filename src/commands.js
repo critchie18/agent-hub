@@ -28,7 +28,7 @@ export const COMMAND_GROUPS = [
     ['status', '', 'Show project work, live jobs, usage pauses, and deploys.'],
   ]],
   ['Tasks and reviews', [
-    ['task new', '"title" [--details "..."] [--priority 0|1|2|3] [--phase <phase>] [--kind triage] [--role <role>]', 'Create a task, starting in planning by default.', { aliases: ['add', 'task add'] }],
+    ['task new', '"title" [--details "..."] [--priority 0|1|2|3] [--phase <phase>] [--kind triage] [--size <size>] [--labels a,b] [--cloud-build] [--builder <ai>] [--follow-up-of <id>] [--role <role>]', 'Create a task, starting in planning by default (or the first phase for its size when phases.bySize is set).', { aliases: ['add', 'task add'] }],
     ['ask', '<ai> "job" [--details "..."] [--kind triage] [--priority 0|1|2|3] [--phase <phase>] [--no-run]', 'Assign a job to another AI and request a local start unless --no-run is set.'],
     ['task board', '[--all]', 'List tasks by phase.', { aliases: ['task', 'task list'] }],
     ['task show', '<id>', "Show a task's details, links, and history."],
@@ -37,7 +37,7 @@ export const COMMAND_GROUPS = [
     ['task priority', '<id> 0|1|2|3 [--agent <name>] [--role <role>] [--note "..."]', 'Change the priority of a task.'],
     ['task phase', '<id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep] [--force]', 'Move a task to a phase, subject to review gates.', { aliases: ['task move'] }],
     ['task note', '<id> "what happened" --agent <name> [--role <role>]', "Add a note to a task's history."],
-    ['task link', '<id> <kind> <url-or-path>', 'Attach a related link, such as a PR, spec, runbook, or deploy.'],
+    ['task link', '<id> <kind> <url-or-path> [--builder <ai>]', 'Attach a related link, such as a PR, spec, runbook, or deploy.'],
     ['tasks', '[--done] [--all] [--limit <n>]', 'List open tasks, or finished tasks with --done.'],
     ['claim', '[<id>] --agent <name> [--role <role>] [--force]', 'Claim a specific task or the next available task.'],
     ['release', '<id> --agent <name>', 'Release a claimed task back to the queue.'],

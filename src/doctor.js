@@ -9,7 +9,7 @@ import { readConfig, grokModelFor } from './config.js';
 import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
-import { parallelCapSettings } from './settings.js';
+import { listConfigSettings, parallelCapSettings } from './settings.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
@@ -170,8 +170,8 @@ export async function runDoctor({
   const checkSignIn = createSignInCheck((cmd, args) => run(cmd, args, { env }), { env });
   const getSignIn = (app) => checkSignIn(app.key);
   const jobs = [];
-  for (const { path, message, fix } of parallelCapSettings(resolvedConfig).diagnostics) {
-    jobs.push({ group: 'Jobs', status: 'fix', label: path, detail: message, fix });
+  for (const { path: diagPath, message, fix: diagFix } of listConfigSettings(resolvedConfig).diagnostics) {
+    jobs.push({ group: 'Jobs', status: 'fix', label: diagPath, detail: message, fix: diagFix });
   }
 
   // ---- Hub ----

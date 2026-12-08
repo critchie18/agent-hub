@@ -16,6 +16,7 @@ import { jobSettings, jobSnapshot, newRunId, canonicalFolder, writeReservation, 
 import { DEFAULT_MAX_PARALLEL, parallelCapSettings } from './settings.js';
 import { launchSupervisor, dispatchLock } from './supervisor-launch.js';
 import { HubError } from './errors.js';
+import { builderOf, cloudBuildSkipReason, crossVendorCheck, safeReviewSettings, safeRouteSettings } from './workflow.js';
 
 /**
  * The automated dev loop (AH-0013): after a task changes, the hub starts the right AI on the next
@@ -44,6 +45,8 @@ export function runSettings(config) {
 export function skipReason(t, c) {
   const ph = phaseOf(t);
   if (['done', 'cancelled'].includes(ph)) return 'closed';
+  const cloud = cloudBuildSkipReason(t, c.route);
+  if (cloud) return cloud;
   if (c.live(t.run)) return `${t.run.agent} is already on it`;
   const askAuthorized = hasAskRunGrant(t) && (!t.askRun.runId || c.reaping?.has(t.id));
   if (!c.loops?.has(t.project) && t.id !== c.allowTask && !askAuthorized) {
@@ -138,7 +141,14 @@ export function nextJob(tasks, c) {
     const ph = phaseOf(t);
     if (t.review || ph === 'review') {
       const info = reviewWork(t);
-      const excluded = (agent) => c.reviewBreakers?.has(agent);
+      const crossVendor = c.review?.crossVendor !== false;
+      const sameVendor = (a) => Boolean(crossVendor && a && crossVendorCheck({
+        builder: info.author || (info.work === 'dev' ? builderOf(t) : null),
+        builderVendor: info.authorVendor,
+        reviewer: a,
+        customMap: c.review?.githubReviewerVendors,
+      }).sameVendor);
+      const excluded = (agent) => c.reviewBreakers?.has(agent) || sameVendor(agent);
       const ok = (a) => !excluded(a) && usable(a, t) && a !== info.author;
       const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       const chosen = excluded(configured) ? null : configured;
@@ -151,7 +161,7 @@ export function nextJob(tasks, c) {
       let otherVendors = [];
       if (c.routing?.otherVendorReviewer === true) {
         otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
-          .filter(({ agent }) => differentVendor(agent, info.author));
+          .filter(({ agent }) => differentVendor(agent, info.authorVendor || info.author));
         const index = otherVendors.findIndex(({ agent }) => ok(agent));
         if (index >= 0) {
           const { agent, reason } = otherVendors[index];
@@ -334,7 +344,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const done = new Set([...started.map((j) => j.task), ...tried]);
       const candidates = (only ? tasks.filter((t) => t.id === only) : project ? tasks.filter((t) => t.project === project) : tasks).filter((t) => !done.has(t.id));
       const reviewBreakers = await hub.reviewBreakers?.();
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, limits, reviewBreakers, packetWait };
+      const route = safeRouteSettings(settings);
+      const review = safeReviewSettings(settings);
+      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait };
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
@@ -526,7 +538,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
     maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
-    routing: config.routing, limits: reviewLimits(config), reviewBreakers,
+    routing: config.routing, route: safeRouteSettings(config), review: safeReviewSettings(config), limits: reviewLimits(config), reviewBreakers,
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
   const local = !detectCiOrCloud(env).length;
