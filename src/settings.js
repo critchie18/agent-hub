@@ -5,6 +5,20 @@ import { hubDir } from './config.js';
 import { HubError } from './errors.js';
 import { RUNNER_ORDER } from './signin-guard.js';
 import { DEFAULT_GUARD, GUARD_HIDDEN_MODES, GUARD_SECRET_MODES } from './guard.js';
+import {
+  DEFAULT_CLOUD_BUILD_LABELS,
+  DEFAULT_CLOUD_BUILD_VENDORS,
+  DEFAULT_PHASES_BY_SIZE,
+  DEFAULT_PILOT,
+  DEFAULT_REVIEW,
+  DEFAULT_ROUTE,
+  WORKFLOW_PHASES,
+  phaseSettings,
+  pilotSettings,
+  reviewSettings,
+  routeSettings,
+  validatePhasesBySize,
+} from './workflow.js';
 
 /**
  * Canonical per-AI concurrency settings (AH-0164, AH-0222) and compatible settings registry hooks
@@ -49,7 +63,60 @@ const GUARD_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local', authorization: 'person-to-turn-off' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...GUARD_SCHEMA]);
+// AH-0252: size-based phases, cloud-build routing, cross-vendor and GitHub PR review gate, and pilot metrics.
+const WORKFLOW_SCHEMA = [
+  {
+    key: 'phases.bySize', path: ['phases', 'bySize'], type: 'object', default: DEFAULT_PHASES_BY_SIZE,
+    range: Object.freeze({ phases: WORKFLOW_PHASES }),
+    authorization: 'any',
+    description: 'Phase lists per task size (e.g. {"small":["dev","review"],"large":["planning","dev","review"]}). Empty by default (uses standard phases).',
+    docAnchor: 'phasesbysize',
+  },
+  {
+    key: 'route.cloudBuild', path: ['route', 'cloudBuild'], type: 'boolean', default: DEFAULT_ROUTE.cloudBuild,
+    range: Object.freeze({ values: Object.freeze([false, true]) }),
+    authorization: 'any',
+    description: 'Track-only cloud-build route for tasks marked cloud-build: links PR and records metrics without local dispatch (default false).',
+    docAnchor: 'routecloudbuild',
+  },
+  {
+    key: 'route.cloudBuildVendors', path: ['route', 'cloudBuildVendors'], type: 'list', default: DEFAULT_CLOUD_BUILD_VENDORS,
+    range: Object.freeze({ nonEmpty: true }),
+    authorization: 'any',
+    description: 'Allowed cloud-agent builder identifiers for cloud-build tasks (default: claude-cloud, codex-cloud, grok-cloud, antigravity-remote).',
+    docAnchor: 'routecloudbuild',
+  },
+  {
+    key: 'route.cloudBuildLabels', path: ['route', 'cloudBuildLabels'], type: 'list', default: DEFAULT_CLOUD_BUILD_LABELS,
+    range: Object.freeze({ nonEmpty: false }),
+    authorization: 'any',
+    description: 'Task or issue labels that select the cloud-build route when route.cloudBuild is enabled (default: ["cloud-build"]).',
+    docAnchor: 'routecloudbuild',
+  },
+  {
+    key: 'review.crossVendor', path: ['review', 'crossVendor'], type: 'boolean', default: DEFAULT_REVIEW.crossVendor,
+    range: Object.freeze({ values: Object.freeze([true, false]) }),
+    authorization: 'person-to-turn-off',
+    description: 'Require a reviewer from a different vendor than the task builder (default true; stays required).',
+    docAnchor: 'reviewcrossvendor',
+  },
+  {
+    key: 'review.acceptGithubReview', path: ['review', 'acceptGithubReview'], type: 'boolean', default: DEFAULT_REVIEW.acceptGithubReview,
+    range: Object.freeze({ values: Object.freeze([false, true]) }),
+    authorization: 'any',
+    description: 'Allow a cross-vendor review on the linked GitHub PR to satisfy the review gate when merged or approved (default false).',
+    docAnchor: 'reviewacceptgithubreview',
+  },
+  {
+    key: 'pilot.metrics', path: ['pilot', 'metrics'], type: 'boolean', default: DEFAULT_PILOT.metrics,
+    range: Object.freeze({ values: Object.freeze([false, true]) }),
+    authorization: 'any',
+    description: 'Record per-task pilot metrics (start-to-merge time, review rounds/rejections, builder, reviewer, phases, PR link, CI failures, follow-ups; default false).',
+    docAnchor: 'pilotmetrics',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local' }));
+
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -71,6 +138,15 @@ export const RULES_REGISTER = Object.freeze([
     cli: 'hub config get|set|unset guard.secrets|guard.hiddenText',
     enforcedIn: ['src/guard.js', 'src/store.js', 'src/sync.js', 'src/github.js', 'src/cli.js', 'src/settings.js'],
     testRef: 'test/guard.test.js, test/firestore.test.js (AH-0115)',
+  }),
+  Object.freeze({
+    id: 'cross-vendor-review',
+    rule: 'Reviews require a different vendor than the task builder (review.crossVendor, default true); linked GitHub PR reviews count only when review.acceptGithubReview is true, the vendor differs, and the PR is merged or approved',
+    why: 'Keeps independent cross-vendor verification across both local and cloud-built tasks.',
+    settingKey: 'review.crossVendor, review.acceptGithubReview',
+    cli: 'hub config get|set|unset review.crossVendor|review.acceptGithubReview',
+    enforcedIn: ['src/workflow.js', 'src/store.js', 'src/dispatch.js', 'src/sync.js', 'src/settings.js'],
+    testRef: 'test/unit.test.js (AH-0252)',
   }),
 ]);
 
@@ -185,37 +261,107 @@ function resolveSchemaEntry(key) {
   return entry;
 }
 
-/** The value of one guard setting, its source, and a diagnostic when it's invalid (the default is used). */
-function guardValue(schema, config) {
+/** The value of one path-based setting, its source, and a diagnostic when invalid (the default is used). */
+function pathSettingValue(schema, config) {
   const [group, name] = schema.path;
   const section = isPlainObject(config) ? config[group] : undefined;
   if (section !== undefined && section !== null && !isPlainObject(section)) {
-    return { value: schema.default, source: 'default', diagnostic: { path: group, key: schema.key, agent: null, message: `${group} in ~/.agent-hub/config.json must be an object; using the default ${schema.key} (${schema.default})`, fix: `edit "${group}" in ~/.agent-hub/config.json to be an object` } };
+    return {
+      value: schema.default,
+      source: 'default',
+      diagnostic: {
+        path: group, key: schema.key, agent: null,
+        message: `${group} in ~/.agent-hub/config.json must be an object; using the default ${schema.key} (${JSON.stringify(schema.default)})`,
+        fix: `edit "${group}" in ~/.agent-hub/config.json to be an object`,
+      },
+    };
   }
-  const raw = section?.[name];
-  if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
-  if (schema.range.values.includes(raw)) return { value: raw, source: 'custom' };
-  return { value: schema.default, source: 'default', diagnostic: { path: schema.key, key: schema.key, agent: null, message: `${schema.key} in ~/.agent-hub/config.json must be ${schema.range.values.map((v) => `"${v}"`).join(', ')} (got ${JSON.stringify(raw)}); using the default "${schema.default}"`, fix: `hub config unset ${schema.key}` } };
+  if (schema.type === 'enum') {
+    const raw = section?.[name];
+    if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
+    if (schema.range.values.includes(raw)) return { value: raw, source: 'custom' };
+    return {
+      value: schema.default,
+      source: 'default',
+      diagnostic: {
+        path: schema.key, key: schema.key, agent: null,
+        message: `${schema.key} in ~/.agent-hub/config.json must be ${schema.range.values.map((v) => `"${v}"`).join(', ')} (got ${JSON.stringify(raw)}); using the default "${schema.default}"`,
+        fix: `hub config unset ${schema.key}`,
+      },
+    };
+  }
+  if (schema.key === 'phases.bySize') {
+    const raw = section?.bySize;
+    if (raw === undefined || raw === null) return { value: {}, source: 'default' };
+    try {
+      return { value: phaseSettings({ phases: { bySize: raw } }).bySize, source: 'custom' };
+    } catch (e) {
+      return { value: {}, source: 'default', diagnostic: { path: schema.key, key: schema.key, agent: null, message: `${e.message} Using default phases.`, fix: `hub config unset ${schema.key}` } };
+    }
+  }
+  if (group === 'route') {
+    const nested = isPlainObject(section?.cloudBuild) ? section.cloudBuild : null;
+    const raw = name === 'cloudBuild'
+      ? (nested ? nested.enabled : section?.cloudBuild)
+      : name === 'cloudBuildVendors'
+        ? (nested && nested.allowedVendors !== undefined ? nested.allowedVendors : section?.cloudBuildVendors)
+        : (nested && nested.labels !== undefined ? nested.labels : section?.cloudBuildLabels);
+    if (raw === undefined || raw === null) {
+      return { value: Array.isArray(schema.default) ? [...schema.default] : schema.default, source: 'default' };
+    }
+    try {
+      const parsed = routeSettings({ route: section });
+      return { value: parsed[name], source: 'custom' };
+    } catch (e) {
+      return {
+        value: Array.isArray(schema.default) ? [...schema.default] : schema.default,
+        source: 'default',
+        diagnostic: { path: schema.key, key: schema.key, agent: null, message: `${e.message} Using the default.`, fix: `hub config unset ${schema.key}` },
+      };
+    }
+  }
+  if (group === 'review') {
+    const raw = section?.[name];
+    if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
+    try {
+      const parsed = reviewSettings({ review: { [name]: raw } });
+      return { value: parsed[name], source: 'custom' };
+    } catch (e) {
+      return { value: schema.default, source: 'default', diagnostic: { path: schema.key, key: schema.key, agent: null, message: `${e.message} Using the default (${schema.default}).`, fix: `hub config unset ${schema.key}` } };
+    }
+  }
+  if (group === 'pilot') {
+    const raw = section?.[name];
+    if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
+    try {
+      const parsed = pilotSettings({ pilot: { [name]: raw } });
+      return { value: parsed[name], source: 'custom' };
+    } catch (e) {
+      return { value: schema.default, source: 'default', diagnostic: { path: schema.key, key: schema.key, agent: null, message: `${e.message} Using the default (${schema.default}).`, fix: `hub config unset ${schema.key}` } };
+    }
+  }
+  return { value: schema.default, source: 'default' };
 }
 
 export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const guards = new Map(GUARD_SCHEMA.map((schema) => [schema.key, guardValue(schema, config)]));
-  for (const g of guards.values()) if (g.diagnostic) diagnostics.push(g.diagnostic);
+  const pathSchemas = [...GUARD_SCHEMA, ...WORKFLOW_SCHEMA];
+  const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
+  for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
   const settings = SETTINGS_SCHEMA.map((schema) => {
     const diag = byKey.get(schema.key);
-    const guard = guards.get(schema.key);
+    const resolved = pathValues.get(schema.key);
     return {
       key: schema.key,
       agent: schema.agent,
       type: schema.type,
-      value: guard ? guard.value : caps[schema.agent],
+      value: resolved ? resolved.value : caps[schema.agent],
       default: schema.default,
       range: schema.range,
-      source: guard ? guard.source : sources[schema.agent],
+      source: resolved ? resolved.source : sources[schema.agent],
       scope: schema.scope,
       authorization: schema.authorization,
       description: schema.description,
@@ -262,6 +408,54 @@ function parseParallelCapInput(key, rawValue) {
   throw new HubError(`${key} must be the integer 1 or 2 (default 1), not ${JSON.stringify(rawValue)}.`);
 }
 
+function parseBooleanInput(key, defaultVal, rawValue) {
+  if (typeof rawValue === 'boolean') return rawValue;
+  if (typeof rawValue === 'string') {
+    const s = rawValue.trim().toLowerCase();
+    if (s === 'true' || s === 'on') return true;
+    if (s === 'false' || s === 'off') return false;
+  }
+  throw new HubError(`${key} must be true or false (default ${defaultVal}), not ${JSON.stringify(rawValue)}.`);
+}
+
+function parseListInput(key, rawValue, { nonEmpty = false } = {}) {
+  let arr;
+  if (Array.isArray(rawValue)) {
+    arr = rawValue;
+  } else if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        arr = JSON.parse(trimmed);
+      } catch (e) {
+        throw new HubError(`${key} must be a JSON array or comma-separated list (${e.message}).`);
+      }
+    } else {
+      arr = trimmed ? trimmed.split(',').map((s) => s.trim()) : [];
+    }
+  } else {
+    throw new HubError(`${key} must be a list of names, not ${JSON.stringify(rawValue)}.`);
+  }
+  if (!Array.isArray(arr) || arr.some((item) => typeof item !== 'string' || !item.trim())) {
+    throw new HubError(`${key} must be a list of non-empty names.`);
+  }
+  const list = [...new Set(arr.map((item) => item.trim().toLowerCase()))];
+  if (nonEmpty && !list.length) throw new HubError(`${key} must contain at least one entry.`);
+  return list;
+}
+
+function parseObjectInput(key, rawValue) {
+  let obj = rawValue;
+  if (typeof rawValue === 'string') {
+    try {
+      obj = JSON.parse(rawValue);
+    } catch (e) {
+      throw new HubError(`${key} must be a valid JSON object (${e.message}).`);
+    }
+  }
+  return validatePhasesBySize(obj, key);
+}
+
 function writeBackupAndConfig({ dir, file, existed, raw, nextData, auditEntry }) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const backupsDir = path.join(dir, 'backups');
@@ -285,7 +479,7 @@ function writeBackupAndConfig({ dir, file, existed, raw, nextData, auditEntry })
   return { backupPath, auditPath };
 }
 
-function writeGuardSetting(schema, nextValue, action, { ctx, values, env, now, dir }) {
+function writePathSetting(schema, nextValue, action, { ctx, values, env, now, dir }) {
   const file = path.join(dir, 'config.json');
   const { existed, raw, data } = readConfigForWrite(file);
   const [group, name] = schema.path;
@@ -294,8 +488,25 @@ function writeGuardSetting(schema, nextValue, action, { ctx, values, env, now, d
   }
   const section = data[group] ? { ...data[group] } : {};
   const previous = Object.hasOwn(section, name) ? section[name] : undefined;
-  if (nextValue === undefined) delete section[name];
-  else section[name] = nextValue;
+  if (nextValue === undefined) {
+    delete section[name];
+    if (group === 'route' && isPlainObject(section.cloudBuild)) {
+      const cb = { ...section.cloudBuild };
+      if (name === 'cloudBuildVendors') delete cb.allowedVendors;
+      if (name === 'cloudBuildLabels') delete cb.labels;
+      section.cloudBuild = cb;
+    }
+  } else if (schema.key === 'route.cloudBuild' && isPlainObject(section.cloudBuild)) {
+    section.cloudBuild = { ...section.cloudBuild, enabled: nextValue };
+  } else {
+    section[name] = nextValue;
+    if (group === 'route' && isPlainObject(section.cloudBuild)) {
+      const cb = { ...section.cloudBuild };
+      if (name === 'cloudBuildVendors') delete cb.allowedVendors;
+      if (name === 'cloudBuildLabels') delete cb.labels;
+      section.cloudBuild = cb;
+    }
+  }
   const nextData = { ...data };
   if (Object.keys(section).length) nextData[group] = section;
   else delete nextData[group];
@@ -313,19 +524,34 @@ function writeGuardSetting(schema, nextValue, action, { ctx, values, env, now, d
   };
 }
 
-function setGuardSetting(schema, rawValue, options) {
-  const value = typeof rawValue === 'string' ? rawValue.trim() : rawValue;
-  if (!schema.range.values.includes(value)) {
-    throw new HubError(`${schema.key} must be ${schema.range.values.map((v) => `"${v}"`).join(', ')} (default "${schema.default}"), not ${JSON.stringify(rawValue)}.`);
+function setPathSetting(schema, rawValue, options) {
+  let value;
+  if (schema.type === 'enum') {
+    value = typeof rawValue === 'string' ? rawValue.trim() : rawValue;
+    if (!schema.range.values.includes(value)) {
+      throw new HubError(`${schema.key} must be ${schema.range.values.map((v) => `"${v}"`).join(', ')} (default "${schema.default}"), not ${JSON.stringify(rawValue)}.`);
+    }
+    if (schema.authorization === 'person-to-turn-off' && value === 'off') {
+      requireInteractivePerson(options.ctx, options.values, `hub config set ${schema.key} off`, options.env);
+    }
+  } else if (schema.type === 'boolean') {
+    value = parseBooleanInput(schema.key, schema.default, rawValue);
+    if (schema.authorization === 'person-to-turn-off' && value === false) {
+      requireInteractivePerson(options.ctx, options.values, `hub config set ${schema.key} false`, options.env);
+    }
+  } else if (schema.type === 'list') {
+    value = parseListInput(schema.key, rawValue, schema.range);
+  } else if (schema.type === 'object') {
+    value = parseObjectInput(schema.key, rawValue);
+  } else {
+    throw new HubError(`Unsupported setting type "${schema.type}" for ${schema.key}.`);
   }
-  // Turning the guard off is a person's decision: an AI can't switch off the check on its own writes.
-  if (value === 'off') requireInteractivePerson(options.ctx, options.values, `hub config set ${schema.key} off`, options.env);
-  return writeGuardSetting(schema, value, 'set', options);
+  return writePathSetting(schema, value, 'set', options);
 }
 
 export function setConfigSetting(key, rawValue, { ctx = {}, values = {}, env = process.env, now = new Date(), dir = hubDir() } = {}) {
   const schema = resolveSchemaEntry(key);
-  if (schema.path) return setGuardSetting(schema, rawValue, { ctx, values, env, now, dir });
+  if (schema.path) return setPathSetting(schema, rawValue, { ctx, values, env, now, dir });
   const parsed = parseParallelCapInput(schema.key, rawValue);
   if (parsed > DEFAULT_MAX_PARALLEL) {
     requireInteractivePerson(ctx, values, `hub config set ${schema.key} ${parsed}`, env);
@@ -383,7 +609,7 @@ export function setConfigSetting(key, rawValue, { ctx = {}, values = {}, env = p
 
 export function unsetConfigSetting(key, { ctx = {}, values = {}, env = process.env, now = new Date(), dir = hubDir() } = {}) {
   const schema = resolveSchemaEntry(key);
-  if (schema.path) return writeGuardSetting(schema, undefined, 'unset', { ctx, values, env, now, dir });
+  if (schema.path) return writePathSetting(schema, undefined, 'unset', { ctx, values, env, now, dir });
   const file = path.join(dir, 'config.json');
   const { existed, raw, data } = readConfigForWrite(file);
   if (data.agents !== undefined && !isPlainObject(data.agents)) {

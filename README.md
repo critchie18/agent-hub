@@ -496,6 +496,41 @@ Defaults:
   "maxChecksBytes": 200000, "retryMinutes": 30 } }
 ```
 
+### Settings (phases, cloud-build route, cross-vendor review, pilot metrics)
+
+All of these settings live in `~/.agent-hub/config.json` (manageable with `hub config list|get|set|unset`) and default to keeping existing behavior unchanged. See [settings](docs/settings.md) for the full schema.
+
+- **`phases.bySize`** (default `{}`): phase lists per task size, such as `{ "small": ["dev", "review"], "large": ["planning", "dev", "review"] }`. A task picks its size from the `size` field (`hub task new "..." --size small`) or a `size:<name>` label (including on imported GitHub issues). When a task's size matches an entry, new tasks start in the first configured phase and a passed review advances to the next configured phase (or `done` after the final phase). With no size set (or no matching entry), hub uses the standard phases.
+- **`route.cloudBuild`** (default `false`), **`route.cloudBuildVendors`** (default `["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"]`), and **`route.cloudBuildLabels`** (default `["cloud-build"]`): marks tasks built by a vendor cloud agent via a task field (`--cloud-build` / `route: "cloudBuild"`) or a matching label (`cloud-build`, `route:cloud-build`, or `cloud-build:<vendor>`). When enabled, hub only tracks those tasks (linking the PR and recording metrics) and never dispatches a local job for them. `route.cloudBuild` also accepts an object form `{ "enabled": true, "allowedVendors": [...], "labels": [...] }`.
+- **`review.crossVendor`** (default `true`, required): requires reviews to come from a different vendor than the task builder. Hub records the builder and `builderVendor` on the task (when created with `--builder`, claimed/moved in `dev`, or when linking a PR) so local dispatch and `hub task review` can check that the reviewer's vendor differs. Turning `review.crossVendor` off through `hub config set` requires a person in an interactive terminal.
+- **`review.acceptGithubReview`** (default `false`): when enabled, a cross-vendor review posted on the task's linked GitHub PR satisfies the hub review gate for `dev`, allowing a cloud-built task to reach `done`. It counts only when the reviewer's vendor differs from the task's recorded builder vendor and the PR is merged or approved (and not requesting changes or dismissed). Optional `review.githubReviewerVendors` maps custom GitHub logins to vendor or agent names.
+- **`pilot.metrics`** (default `false`): when enabled, records per-task pilot metrics on the task: start-to-merge time, review rounds and rejection reasons, builder and vendor, reviewer and vendor, phases used, PR link, CI failures (from GitHub check runs/statuses), and follow-up tasks filed (`--follow-up-of <id>`). It never scrapes credentials or usage screens.
+
+Example:
+
+```json
+{
+  "phases": {
+    "bySize": {
+      "small": ["dev", "review"],
+      "large": ["planning", "dev", "review"]
+    }
+  },
+  "route": {
+    "cloudBuild": true,
+    "cloudBuildVendors": ["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"],
+    "cloudBuildLabels": ["cloud-build"]
+  },
+  "review": {
+    "crossVendor": true,
+    "acceptGithubReview": true
+  },
+  "pilot": {
+    "metrics": true
+  }
+}
+```
+
 ### Background maintenance
 
 `hub tick` makes one pass. It syncs GitHub for linked projects known on this computer and for the current project, reaps dead or expired run leases, dispatches available work, and records a local heartbeat. `hub tick --no-github` skips GitHub sync. The heartbeat appears in `hub status` and `hub doctor`, with a warning after three tick intervals.

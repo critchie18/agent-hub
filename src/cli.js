@@ -98,6 +98,11 @@ const OPTIONS = {
   region: { type: 'string' },
   'no-run': { type: 'boolean' },
   interval: { type: 'string' },
+  size: { type: 'string' },
+  labels: { type: 'string' },
+  'cloud-build': { type: 'boolean' },
+  builder: { type: 'string' },
+  'follow-up-of': { type: 'string' },
 };
 
 const list = (s) =>
@@ -152,6 +157,13 @@ async function showTask(h, id, now) {
     .map(([agent, breaker]) => reviewBreakerReason(agent, breaker)) : [];
   const stopped = ['done', 'cancelled'].includes(phaseOf(t)) ? null : taskStopReason(t, reviewLimits(readConfig()));
   const lines = [fmtTask({ ...t, stale: h.isStale(t, now) }, now), `Project: ${t.project}   Phase: ${phaseOf(t)}   Status: ${t.status}`];
+  const metaBits = [
+    t.size && `Size: ${t.size}`,
+    t.builder && `Builder: ${t.builder}${t.builderVendor ? ` (${t.builderVendor})` : ''}`,
+    (t.cloudBuild || t.route) && `Route: ${t.route || (typeof t.cloudBuild === 'string' ? `cloud-build (${t.cloudBuild})` : 'cloud-build')}`,
+    t.labels?.length && `Labels: ${t.labels.join(', ')}`,
+  ].filter(Boolean);
+  if (metaBits.length) lines.push(metaBits.join('   '));
   const need = approvalReason(t);
   if (need && !['done', 'cancelled'].includes(phaseOf(t))) lines.push(`Approval: waiting for the user (${need}; run: hub task approve ${t.id})`);
   else if (t.approvedBy) lines.push(`Approved by: ${t.approvedBy}${t.approvedAt ? ` (${relTime(t.approvedAt, now)})` : ''}`);
@@ -163,7 +175,25 @@ async function showTask(h, id, now) {
   const links = Object.entries(t.links || {});
   if (links.length) lines.push('', 'Links:', ...links.map(([k, v]) => `  ${k}: ${v}`));
   const reviews = Object.entries(t.reviews || {});
-  if (reviews.length) lines.push('', 'Reviews:', ...reviews.map(([ph, r]) => `  ${ph}: ${String(r.verdict).toUpperCase()} by ${r.by}${r.note ? ` - ${r.note}` : ''}`));
+  if (reviews.length || t.githubReview) {
+    lines.push('', 'Reviews:', ...reviews.map(([ph, r]) => `  ${ph}: ${String(r.verdict).toUpperCase()} by ${r.by}${r.note ? ` - ${r.note}` : ''}`));
+    if (t.githubReview) {
+      const gr = t.githubReview;
+      lines.push(`  github-pr: ${gr.state || 'REVIEWED'} by ${gr.by}${gr.vendor ? ` (${gr.vendor})` : ''}${gr.merged ? ', merged' : gr.approved ? ', approved' : ''}`);
+    }
+  }
+  if (t.metrics) {
+    const m = t.metrics;
+    lines.push(
+      '',
+      'Pilot metrics:',
+      `  builder: ${m.builder || 'unknown'}${m.builderVendor ? ` (${m.builderVendor})` : ''}   reviewer: ${m.reviewer || 'none'}${m.reviewerVendor ? ` (${m.reviewerVendor})` : ''}`,
+      `  phases: ${(m.phasesUsed || []).join(' -> ') || 'none'}   review rounds: ${m.reviewRounds ?? 0}   CI failures: ${m.ciFailures ?? 0}`,
+      ...(m.startToMergeMs != null ? [`  start-to-merge: ${Math.round(m.startToMergeMs / 1000)}s`] : []),
+      ...(m.prLink ? [`  PR: ${m.prLink}`] : []),
+      ...(m.followUpTasks?.length ? [`  follow-ups: ${m.followUpTasks.join(', ')}`] : []),
+    );
+  }
   if (t.lastHandoff) lines.push('', 'Last handoff:', indent(fmtHandoff(t.lastHandoff, now), '  '));
   if (t.summary) lines.push('', `Done summary: ${t.summary}`);
   if (events.length) lines.push('', 'History (when, who, role, what):', ...events.map((e) => fmtEvent(e, now)));
@@ -572,10 +602,11 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'config': {
       const [action = 'list', key, value] = args;
+      const fmtVal = (v) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v));
       if (action === 'list' && args.length <= 1) {
         const data = listConfigSettings(readConfig());
         return emit(data, [
-          ...data.settings.map((setting) => `${setting.key} = ${setting.value} (${setting.source})`),
+          ...data.settings.map((setting) => `${setting.key} = ${fmtVal(setting.value)} (${setting.source})`),
           ...data.warnings.map((warning) => `Warning: ${warning}`),
         ].join('\n'));
       }
@@ -586,7 +617,7 @@ async function runCommand(argv, ctx, state = {}) {
       else if (action === 'unset' && args.length === 2) setting = unsetConfigSetting(key, writeOptions);
       else throw new HubError('Use hub config list, get <key>, set <key> <value>, or unset <key>.');
       return emit(setting, [
-        `${setting.key} = ${setting.value} (${setting.source})`,
+        `${setting.key} = ${fmtVal(setting.value)} (${setting.source})`,
         ...(setting.warning ? [`Warning: ${setting.warning}`] : []),
         ...(setting.backup ? [`Backup: ${setting.backup}`] : []),
       ].join('\n'));
@@ -1146,7 +1177,12 @@ async function runCommand(argv, ctx, state = {}) {
         priority: values.priority ?? 2, kind: values.kind,
         agent: values.agent || process.env.HUB_AGENT || 'user',
         role: values.role,
-        phase: values.phase || 'planning',
+        phase: values.phase,
+        size: values.size,
+        labels: list(values.labels),
+        cloudBuild: values['cloud-build'] || undefined,
+        builder: values.builder,
+        followUpOf: values['follow-up-of'],
       });
       return emitTask(t, `Added ${t.id} to ${t.project} (phase: ${t.phase}): ${t.title}`, t.id);
     }
@@ -1224,7 +1260,7 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub === 'link') {
         const id = needArg(rest[0], 'hub task link AH-0042 pr https://github.com/...');
-        const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user' });
+        const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user', builder: values.builder });
         return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`, t.id);
       }
       if (sub === 'review') {

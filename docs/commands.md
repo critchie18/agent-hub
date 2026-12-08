@@ -39,7 +39,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 
 | Command | Description |
 | --- | --- |
-| `hub task new "title" [--details "..."] [--priority 0\|1\|2\|3] [--phase <phase>] [--kind triage] [--role <role>]` | Create a task, starting in planning by default. Also available as `hub add`, `hub task add`. |
+| `hub task new "title" [--details "..."] [--priority 0\|1\|2\|3] [--phase <phase>] [--kind triage] [--size <size>] [--labels a,b] [--cloud-build] [--builder <ai>] [--follow-up-of <id>] [--role <role>]` | Create a task, starting in planning by default (or the first phase for its size when phases.bySize is set). Also available as `hub add`, `hub task add`. |
 | `hub ask <ai> "job" [--details "..."] [--kind triage] [--priority 0\|1\|2\|3] [--phase <phase>] [--no-run]` | Assign a job to another AI and request a local start unless --no-run is set. |
 | `hub task board [--all]` | List tasks by phase. Also available as `hub task`, `hub task list`. |
 | `hub task show <id>` | Show a task's details, links, and history. |
@@ -48,7 +48,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub task priority <id> 0\|1\|2\|3 [--agent <name>] [--role <role>] [--note "..."]` | Change the priority of a task. |
 | `hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep] [--force]` | Move a task to a phase, subject to review gates. Also available as `hub task move`. |
 | `hub task note <id> "what happened" --agent <name> [--role <role>]` | Add a note to a task's history. |
-| `hub task link <id> <kind> <url-or-path>` | Attach a related link, such as a PR, spec, runbook, or deploy. |
+| `hub task link <id> <kind> <url-or-path> [--builder <ai>]` | Attach a related link, such as a PR, spec, runbook, or deploy. |
 | `hub tasks [--done] [--all] [--limit <n>]` | List open tasks, or finished tasks with --done. |
 | `hub claim [<id>] --agent <name> [--role <role>] [--force]` | Claim a specific task or the next available task. |
 | `hub release <id> --agent <name>` | Release a claimed task back to the queue. |
