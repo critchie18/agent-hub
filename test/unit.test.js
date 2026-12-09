@@ -5297,3 +5297,183 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
   assert.equal(approvedC.task.githubReview.commit, shaC);
 });
 
+
+test('AH-0241 broker: only job commands, always marked as a job, closed folder, end to end', { skip: process.platform === 'win32' }, async () => {
+  const { requestProblem, jobEnv, socketFolderProblem, startBroker, brokerClient, JOB_COMMANDS } = await import('../src/broker.js');
+  const { OPTIONS } = await import('../src/cli.js');
+  const { brokerSocketSetting } = await import('../src/jobs.js');
+  const ok = (argv) => requestProblem({ argv, cwd: '/tmp', env: {} }, OPTIONS);
+  // Job commands pass, including with options in front; person and setup commands don't.
+  assert.equal(ok(['start', '--agent', 'claude']), null);
+  assert.equal(ok(['--agent', 'claude', 'task', 'note', 'AH-1', 'x']), null);
+  assert.equal(ok([]), null);
+  for (const cmd of ['config', 'loop', 'review-reset', 'init', 'broker', 'serve', 'daemon', 'online', 'github', 'export', 'setup-agents', 'deployed', 'update']) {
+    assert.match(ok([cmd]), /isn't available inside an AI job/, cmd);
+    assert.ok(!JOB_COMMANDS.includes(cmd), cmd);
+  }
+  assert.match(ok(['start', '--no-such-option']), /Unknown option/);
+  assert.match(requestProblem({ argv: ['start'], cwd: 'relative' }, OPTIONS), /absolute/);
+  assert.match(requestProblem({ argv: 'start', cwd: '/tmp' }, OPTIONS), /list of strings/);
+  // The command always runs as a job, with only the allowed values passed through.
+  const env = jobEnv({ PATH: '/bin', HUB_RUN_ID: 'x', HUB_CREDENTIALS: '/k.json', HUB_BROKER: '/s' }, { HUB_AGENT: 'codex', HUB_CREDENTIALS: '/evil.json', PATH: '/evil', HUB_RUN_ID: '' });
+  assert.equal(env.HUB_RUN_ID, 'brokered');
+  assert.equal(env.HUB_AGENT, 'codex');
+  assert.equal(env.HUB_CREDENTIALS, '/k.json');
+  assert.equal(env.PATH, '/bin');
+  assert.equal(env.HUB_BROKERED, '1');
+  assert.equal(env.HUB_BROKER, undefined);
+  assert.equal(jobEnv({}, { HUB_RUN_ID: 'r1' }).HUB_RUN_ID, 'r1');
+  // GitHub sync: a job can make it stricter, never looser.
+  assert.equal(jobEnv({}, { HUB_GITHUB: 'off' }).HUB_GITHUB, 'off');
+  assert.equal(jobEnv({ HUB_GITHUB: 'off' }, { HUB_GITHUB: 'on' }).HUB_GITHUB, 'off');
+  assert.equal(jobEnv({ HUB_GITHUB: 'defer' }, { HUB_GITHUB: 'off' }).HUB_GITHUB, 'off');
+  assert.equal(jobEnv({}, { HUB_GITHUB: 'on' }).HUB_GITHUB, undefined);
+  // Setting.
+  assert.equal(brokerSocketSetting({}), '');
+  assert.equal(brokerSocketSetting({ jobs: { brokerSocket: '/run/agent-hub/broker.sock' } }), '/run/agent-hub/broker.sock');
+  assert.throws(() => brokerSocketSetting({ jobs: { brokerSocket: 'broker.sock' } }), /absolute/);
+  // The socket's folder must be closed to other users.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-broker-'));
+  fs.chmodSync(dir, 0o755);
+  assert.match(socketFolderProblem(dir), /every user/);
+  assert.match(socketFolderProblem(path.join(dir, 'nope')), /doesn't exist/);
+  const sock = path.join(dir, 'b.sock');
+  await assert.rejects(startBroker({ socketPath: sock, log: () => {} }), /every user/);
+  fs.chmodSync(dir, 0o750);
+  assert.equal(socketFolderProblem(dir), null);
+  // End to end with a stand-in for hub that reports what it was given.
+  const fake = path.join(dir, 'fake-hub.mjs');
+  fs.writeFileSync(fake, `let input = '';
+process.stdin.on('data', (d) => (input += d));
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), run: process.env.HUB_RUN_ID, agent: process.env.HUB_AGENT, project: process.env.HUB_DEFAULT_PROJECT, cred: process.env.HUB_CREDENTIALS ?? null, input }));
+  console.error('to stderr');
+  process.exit(process.argv.includes('fail') ? 3 : 0);
+});`);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-broker-work-'));
+  const server = await startBroker({ socketPath: sock, hubCommand: [process.execPath, fake], env: { PATH: process.env.PATH }, log: () => {}, workDir: work });
+  try {
+    assert.equal(fs.statSync(sock).mode & 0o777, 0o660);
+    const call = async (argv, env, stdin) => {
+      let out = '';
+      let err = '';
+      const code = await brokerClient(sock, argv, { cwd: dir, env, stdin, stdout: { write: (d) => (out += d) }, stderr: { write: (d) => (err += d) } });
+      return { code, out, err };
+    };
+    const r = await call(['task', 'show', 'AH-1'], { HUB_AGENT: 'grok', HUB_CREDENTIALS: '/evil.json' });
+    assert.equal(r.code, 0);
+    const seen = JSON.parse(r.out);
+    assert.deepEqual(seen.argv, ['task', 'show', 'AH-1']);
+    // It runs in the broker's own folder, never the job's (an AI could plant git config there);
+    // the project is worked out on the job's side and passed along.
+    assert.equal(seen.cwd, fs.realpathSync(work));
+    assert.ok(seen.project);
+    assert.equal(seen.run, 'brokered');
+    assert.equal(seen.agent, 'grok');
+    assert.equal(seen.cred, null);
+    assert.match(r.err, /to stderr/);
+    assert.equal((await call(['task', 'fail'], {})).code, 3);
+    const refused = await call(['config', 'set', 'x'], {});
+    assert.equal(refused.code, 2);
+    assert.match(refused.err, /isn't available inside an AI job/);
+    // hub mcp passes its input through.
+    const input = new PassThrough();
+    const pending = call(['mcp', '--agent', 'codex'], {}, input);
+    input.end('{"jsonrpc":"2.0"}\n');
+    const m = await pending;
+    assert.equal(JSON.parse(m.out).input, '{"jsonrpc":"2.0"}\n');
+    // So do the Claude hooks, also with options in front.
+    const hookIn = new PassThrough();
+    const hookPending = call(['--agent', 'claude', 'hook', 'stop'], { HUB_GITHUB: 'defer' }, hookIn);
+    hookIn.end('{"stop_hook_active":true}');
+    assert.equal(JSON.parse((await hookPending).out).input, '{"stop_hook_active":true}');
+    // A frame that isn't an object ends that request, not the broker.
+    const net = await import('node:net');
+    const bad = await new Promise((resolve) => {
+      const c = net.createConnection(sock);
+      let got = '';
+      c.on('connect', () => c.write(`${JSON.stringify({ argv: ['mcp'], cwd: dir, env: {} })}\nnull\n`));
+      c.on('data', (d) => (got += d));
+      c.on('close', () => resolve(got));
+    });
+    assert.match(bad, /"code":2/);
+    // Nor does an environment value that isn't a string.
+    const odd = await new Promise((resolve) => {
+      const c = net.createConnection(sock);
+      let got = '';
+      c.on('connect', () => c.write(`${JSON.stringify({ argv: ['task', 'show'], cwd: dir, env: { HUB_AGENT: { toString: null } } })}\n${JSON.stringify({ t: 'end' })}\n`));
+      c.on('data', (d) => (got += d));
+      c.on('close', () => resolve(got));
+    });
+    assert.match(odd, /"code":0/);
+    // A character split across two reads arrives whole.
+    const split = await new Promise((resolve) => {
+      const c = net.createConnection(sock);
+      let got = '';
+      const bytes = Buffer.from(`${JSON.stringify({ argv: ['note', 'café'], cwd: dir, env: {} })}\n${JSON.stringify({ t: 'end' })}\n`);
+      const at = bytes.indexOf(Buffer.from('é')) + 1;
+      c.on('connect', () => {
+        c.write(bytes.subarray(0, at));
+        setTimeout(() => c.write(bytes.subarray(at)), 20);
+      });
+      c.setEncoding('utf8');
+      c.on('data', (d) => (got += d));
+      c.on('close', () => resolve(got));
+    });
+    const outFrame = split.split('\n').map((l) => l && JSON.parse(l)).find((f) => f && f.t === 'o');
+    assert.deepEqual(JSON.parse(Buffer.from(outFrame.d, 'base64').toString()).argv, ['note', 'café']);
+    // Claude's status line passes its input through too.
+    const slIn = new PassThrough();
+    const slPending = call(['statusline'], {}, slIn);
+    slIn.end('{"rate_limits":{}}');
+    assert.equal(JSON.parse((await slPending).out).input, '{"rate_limits":{}}');
+    assert.equal((await call(['task', 'show', 'AH-1'], {})).code, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+  // As the operator (brokered), hub never runs git in a folder.
+  const { gitTop, resolveProject } = await import('../src/project.js');
+  const before = process.env.HUB_BROKERED;
+  process.env.HUB_BROKERED = '1';
+  try {
+    assert.equal(gitTop(process.cwd()), null);
+    assert.equal(resolveProject(undefined, '/x/Some-Repo'), 'some-repo');
+    // The job's project is the default; a folder named by an MCP call still wins.
+    process.env.HUB_DEFAULT_PROJECT = 'job-proj';
+    assert.equal(resolveProject(undefined, process.cwd()), 'job-proj');
+    assert.equal(resolveProject(undefined, '/x/other-repo'), 'other-repo');
+    delete process.env.HUB_DEFAULT_PROJECT;
+  } finally {
+    if (before === undefined) delete process.env.HUB_BROKERED;
+    else process.env.HUB_BROKERED = before;
+  }
+  // A brokered command never changes the operator's config (e.g. hub agents unattended).
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-brokered-cfg-'));
+    const env0 = { HUB_HOME: process.env.HUB_HOME, HUB_BROKERED: process.env.HUB_BROKERED };
+    process.env.HUB_HOME = home;
+    process.env.HUB_BROKERED = '1';
+    try {
+      const { writeConfig } = await import('../src/config.js');
+      assert.throws(() => writeConfig({ unattended: { claude: true } }), /can't change this computer's hub settings/);
+      await assert.rejects(run(['agents', 'unattended', 'claude', 'on'], { getHub: () => ({}), print: () => {} }), /can't change this computer's hub settings/);
+      // The allowlist also holds for commands an MCP tool runs (hub_deployed, hub_github_sync).
+      await assert.rejects(run(['deployed', 'AH-1', 'x'], { getHub: () => ({}), print: () => {} }), /isn't available inside an AI job/);
+      await assert.rejects(run(['github', 'sync'], { getHub: () => ({}), print: () => {} }), /isn't available inside an AI job/);
+      const { callTool } = await import('../src/mcp.js');
+      const viaTool = await callTool({ name: 'hub_deployed', args: { id: 'AH-1', what: 'x', project: 'p' }, run, ctx: { getHub: () => ({}) }, agent: 'codex' });
+      assert.equal(viaTool.isError, true);
+      assert.match(viaTool.content[0].text, /isn't available inside an AI job/);
+      assert.ok(!fs.existsSync(path.join(home, 'config.json')));
+    } finally {
+      for (const [k, v] of Object.entries(env0)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+  // No broker: a clear message, not a hang.
+  let err = '';
+  assert.equal(await brokerClient(path.join(os.tmpdir(), 'no-such-hub-broker.sock'), ['start'], { stdout: { write() {} }, stderr: { write: (d) => (err += d) } }), 1);
+  assert.match(err, /can't reach the hub job broker/);
+});

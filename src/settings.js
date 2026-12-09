@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { hubDir } from './config.js';
+import { hubDir, refuseBrokeredConfigWrite } from './config.js';
 import { HubError } from './errors.js';
 import { RUNNER_ORDER } from './signin-guard.js';
 import { DEFAULT_GUARD, GUARD_HIDDEN_MODES, GUARD_SECRET_MODES } from './guard.js';
@@ -457,6 +457,7 @@ function parseObjectInput(key, rawValue) {
 }
 
 function writeBackupAndConfig({ dir, file, existed, raw, nextData, auditEntry }) {
+  refuseBrokeredConfigWrite();
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const backupsDir = path.join(dir, 'backups');
   fs.mkdirSync(backupsDir, { recursive: true, mode: 0o700 });

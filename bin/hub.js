@@ -12,6 +12,17 @@ process.on('warning', (w) => {
   console.error(`${w.name}: ${w.message}`);
 });
 
+// AH-0241: inside an AI job that runs as its own user, every command goes through the hub job broker,
+// which runs it as the operator. That user has no database key of its own.
+if (process.env.HUB_BROKER && process.env.HUB_BROKERED !== '1') {
+  const { brokerClient } = await import('../src/broker.js');
+  process.exitCode = await brokerClient(process.env.HUB_BROKER, process.argv.slice(2));
+  setTimeout(() => process.exit(process.exitCode), 3000).unref();
+} else {
+  await main();
+}
+
+async function main() {
 let hub;
 let failed = false;
 const getHub = () => (hub ??= new Hub(getDb(), { staleHours: Number(process.env.HUB_STALE_HOURS) || undefined }));
@@ -46,3 +57,4 @@ try {
 // Safety net in case something keeps the process alive; unref() means it
 // never delays a normal exit.
 setTimeout(() => process.exit(code), 3000).unref();
+}

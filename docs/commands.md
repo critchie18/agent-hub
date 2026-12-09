@@ -116,6 +116,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub online signout` | Sign all apps out of the online Hub. |
 | `hub online off` | Remove the online service and keep the Hub data. |
 | `hub serve` | Start the online Hub server used by the Cloud Run container. |
+| `hub broker` | Start the job broker (jobs.brokerSocket) that runs hub commands for AI jobs running as their own user (AH-0241). |
 | `hub mcp [--agent <name>] [--desktop]` | Serve Hub tools over MCP on standard input and output. |
 | `hub statusline` | Show usage in the Claude Code status line and save a local usage snapshot. |
 | `hub hook session-start` | Provide project memory when a Claude Code session starts. |

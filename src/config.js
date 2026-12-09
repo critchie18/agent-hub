@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { HubError } from './errors.js';
 
 /** Folder on this computer where the hub keeps its settings (and a key, if one is used). */
 export function hubDir() {
@@ -25,7 +26,15 @@ export function readConfig() {
   }
 }
 
+/** AH-0241: a command the job broker runs for an AI job only reads the operator's config, never changes it. */
+export function refuseBrokeredConfigWrite() {
+  if (process.env.HUB_BROKERED === '1') {
+    throw new HubError("An AI job can't change this computer's hub settings (~/.agent-hub/config.json). Ask the person to run the command.");
+  }
+}
+
 export function writeConfig(config) {
+  refuseBrokeredConfigWrite();
   fs.mkdirSync(hubDir(), { recursive: true, mode: 0o700 });
   fs.writeFileSync(configPath(), JSON.stringify(config, null, 2) + '\n');
 }

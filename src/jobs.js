@@ -1078,6 +1078,15 @@ export function runAsSetting(config) {
   return v;
 }
 
+/** AH-0241: where the hub job broker listens (jobs.brokerSocket), or "" when there is none. */
+export function brokerSocketSetting(config) {
+  const v = config?.jobs?.brokerSocket ?? '';
+  if (typeof v !== 'string' || (v && (!v.startsWith('/') || v.includes('\0') || v.length > 100))) {
+    throw new HubError(`jobs.brokerSocket in ~/.agent-hub/config.json must be an absolute path of up to 100 characters such as "/run/agent-hub/broker.sock", or "", not ${JSON.stringify(v)}.`);
+  }
+  return v;
+}
+
 /** Why jobs can't start because of jobs.runAs, or null. Fails closed until running as another user is built. */
 export function runAsBlock(config) {
   let user;
