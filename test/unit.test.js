@@ -5651,6 +5651,17 @@ test('AH-0266 gitread: top folder, origin and status without letting a repositor
     assert.equal(origin(repo, { userFiles: [gcfg] }), 'https://github.com/me/proj.git');
     assert.equal(rewriteUrl('gh:acme/x.git', [{ section: 'url', subsection: 'https://github.com/', key: 'insteadof', value: 'gh:' }, { section: 'url', subsection: 'https://github.com/acme/', key: 'insteadof', value: 'gh:acme/' }]), 'https://github.com/acme/x.git', 'longest prefix wins');
     assert.equal(origin(repo, { userFiles: [] }), 'gh:me/proj.git');
+    // origin defined in an include.path file is found, as git remote get-url finds it (Codex P2 on #332).
+    g('remote', 'remove', 'origin');
+    fs.writeFileSync(path.join(repo, '.git', 'remotes.inc'), '[remote "origin"]\n\turl = https://github.com/me/included.git\n');
+    g('config', 'include.path', 'remotes.inc');
+    assert.equal(origin(repo, { userFiles: [] }), 'https://github.com/me/included.git');
+    const { readConfigWithIncludes } = await import('../src/gitread.js');
+    const loop = path.join(root, 'loop.inc');
+    fs.writeFileSync(loop, '[include]\n\tpath = loop.inc\n[a]\n\tb = c\n');
+    assert.equal(readConfigWithIncludes(loop).length, 11, 'an include loop stops after 10 levels like git');
+    g('config', '--unset', 'include.path');
+    g('remote', 'add', 'origin', 'https://github.com/me/proj.git');
   }
   g('config', 'core.fsmonitor', prog);
   safeGitStatus(repo);

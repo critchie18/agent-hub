@@ -122,22 +122,44 @@ export function rewriteUrl(url, entries) {
 }
 
 /**
- * The URL of the repository's "origin" remote, read from its config file, or null. Never runs git.
- * Like git remote get-url, url.<base>.insteadOf rewrites from any config level are applied.
+ * Reads one config file and the files its include.path entries name, in git's order (an included
+ * file's entries sit where the include line is). Only reads files; never runs anything. includeIf
+ * is not followed: its conditions need git's own evaluation, so entries behind one stay unread.
+ * git stops at 10 levels of includes; so does this.
+ */
+export function readConfigWithIncludes(file, { read = (f) => fs.readFileSync(f, 'utf8'), home = process.env.HOME || process.env.USERPROFILE || '', depth = 0 } = {}) {
+  let text;
+  try {
+    text = read(file);
+  } catch {
+    return []; // missing file: nothing from it (git also skips a missing include)
+  }
+  const out = [];
+  for (const e of parseGitConfig(text)) {
+    if (e.section === 'include' && e.subsection === null && e.key === 'path' && e.value) {
+      if (depth >= 10) continue;
+      let inc = e.value.replace(/^~(?=$|[\\/])/, home);
+      inc = path.resolve(path.dirname(file), inc);
+      out.push(...readConfigWithIncludes(inc, { read, home, depth: depth + 1 }));
+      continue;
+    }
+    out.push(e);
+  }
+  return out;
+}
+
+/**
+ * The URL of the repository's "origin" remote, read from its config files, or null. Never runs git.
+ * Like git remote get-url, include.path files are read and url.<base>.insteadOf rewrites from any
+ * config level are applied.
  */
 export function readOriginUrl(dir = process.cwd(), { userFiles = userGitConfigFiles() } = {}) {
-  const entries = repoConfigEntries(findTop(dir));
-  const url = entries?.filter((e) => e.section === 'remote' && e.subsection === 'origin' && e.key === 'url').pop();
-  if (!url) return null;
-  const all = [...entries];
-  for (const f of userFiles) {
-    try {
-      all.unshift(...parseGitConfig(fs.readFileSync(f, 'utf8')));
-    } catch {
-      // missing file: nothing from it
-    }
-  }
-  return rewriteUrl(url.value, all);
+  const dirs = gitDirs(findTop(dir));
+  if (!dirs) return null;
+  const repoFiles = [...new Set([path.join(dirs.common, 'config'), path.join(dirs.gitDir, 'config.worktree')])];
+  const all = [...userFiles, ...repoFiles].flatMap((f) => readConfigWithIncludes(f));
+  const url = all.filter((e) => e.section === 'remote' && e.subsection === 'origin' && e.key === 'url').pop();
+  return url ? rewriteUrl(url.value, all) : null;
 }
 
 // Config that can make git run a program, or pull in more config from elsewhere.
