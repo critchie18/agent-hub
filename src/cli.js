@@ -9,7 +9,7 @@ import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
 import { JOB_COMMANDS } from './broker.js';
-import { readOriginUrl, safeGitStatus } from './gitread.js';
+import { hasLinkedWorktrees, readOriginUrl, safeGitStatus } from './gitread.js';
 import { DEFAULT_MAX_JOBS, dispatch, explainQueue, runSettings } from './dispatch.js';
 import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
@@ -530,6 +530,7 @@ export function moveProjectFolder(name, dest, { read = readConfig, write = write
   if (path.basename(to) !== path.basename(from)) throw new HubError(`Keep the folder's name: the hub names a project after its folder. Use .../${path.basename(from)}.`);
   if (fs.existsSync(to)) throw new HubError(`${to} already exists. Choose a new folder.`);
   if (!fs.existsSync(path.dirname(to))) throw new HubError(`${path.dirname(to)} doesn't exist. Create it first (the installer's --server step makes /srv/agent-hub/projects).`);
+  if (hasLinkedWorktrees(from)) throw new HubError(`${from} is a git worktree or has linked worktrees (git worktree list); moving it would break them. Remove them first (git worktree remove), then move it.`);
   const busy = reservations().filter((r) => r?.project === project);
   if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
   try {

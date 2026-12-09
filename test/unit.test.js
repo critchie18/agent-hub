@@ -5621,6 +5621,20 @@ test('AH-0266 gitread: top folder, origin and status without letting a repositor
   g('config', 'core.fsmonitor', prog);
   safeGitStatus(repo);
   assert.ok(!fs.existsSync(marker), 'the planted program never ran');
+  g('config', '--unset', 'core.fsmonitor');
+  // Submodules: their own config could define filters, so status is never run and never recurses.
+  const { hasSubmodules, hasLinkedWorktrees, SAFE_GIT_ARGS } = await import('../src/gitread.js');
+  assert.ok(hasLinkedWorktrees(repo) && hasLinkedWorktrees(wt), 'main repo with a worktree, and the worktree itself');
+  assert.equal(hasSubmodules(repo), false);
+  fs.mkdirSync(path.join(repo, '.git', 'modules', 'sub'), { recursive: true });
+  assert.equal(hasSubmodules(repo), true);
+  let ran = false;
+  assert.equal(safeGitStatus(repo, { run: () => { ran = true; return ''; } }), null);
+  assert.equal(ran, false);
+  fs.rmSync(path.join(repo, '.git', 'modules'), { recursive: true });
+  let args = null;
+  safeGitStatus(repo, { run: (a) => { args = a; return ''; } });
+  assert.ok(args.includes('--ignore-submodules=all') && SAFE_GIT_ARGS.includes('submodule.recurse=false'));
 });
 
 test('AH-0266 hub project move: moves the folder, keeps its name, updates projectFolders, refuses while a job runs', async () => {
@@ -5636,6 +5650,9 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
   assert.throws(() => moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
   assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);
+  fs.mkdirSync(path.join(from, '.git', 'worktrees', 'w1'), { recursive: true });
+  assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io), /linked worktrees/);
+  fs.rmSync(path.join(from, '.git', 'worktrees'), { recursive: true });
   const r = moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io);
   assert.equal(r.to, path.join(root, 'srv', 'shop'));
   assert.equal(fs.readFileSync(path.join(r.to, 'work.txt'), 'utf8'), 'uncommitted', 'uncommitted work moves with it');

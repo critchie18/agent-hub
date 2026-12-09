@@ -115,7 +115,30 @@ export function riskyGitConfig(dir) {
 }
 
 /** Settings given to every git command hub still runs in a project folder: no fsmonitor, no hooks. */
-export const SAFE_GIT_ARGS = Object.freeze(['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.untrackedCache=false']);
+export const SAFE_GIT_ARGS = Object.freeze(['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false']);
+
+/** Does the repository have submodules (a .gitmodules file, or submodule repositories in its git folder)? */
+export function hasSubmodules(top) {
+  const dirs = gitDirs(top);
+  if (fs.existsSync(path.join(top, '.gitmodules'))) return true;
+  try {
+    return Boolean(dirs) && fs.readdirSync(path.join(dirs.common, 'modules')).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Is the repository a linked worktree, or does it have linked worktrees? Moving either breaks the links. */
+export function hasLinkedWorktrees(top) {
+  const dirs = gitDirs(top);
+  if (!dirs) return false;
+  if (dirs.gitDir !== path.join(top, '.git')) return true;
+  try {
+    return fs.readdirSync(path.join(dirs.common, 'worktrees')).length > 0;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Changed files in the repository at `dir` (git status --porcelain), or null when unknown: not a
@@ -123,9 +146,10 @@ export const SAFE_GIT_ARGS = Object.freeze(['-c', 'core.fsmonitor=false', '-c', 
  */
 export function safeGitStatus(dir, { run = (args, opts) => execFileSync('git', args, opts).toString() } = {}) {
   const top = findTop(dir);
-  if (!top || riskyGitConfig(top)) return null;
+  if (!top || riskyGitConfig(top) || hasSubmodules(top)) return null;
   try {
-    const out = run([...SAFE_GIT_ARGS, '-C', top, 'status', '--porcelain'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+    // Never look inside submodules: their own config could define filters too.
+    const out = run([...SAFE_GIT_ARGS, '-C', top, 'status', '--porcelain', '--ignore-submodules=all'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
     return out.split('\n').filter((l) => l.trim()).map((l) => l.slice(3));
   } catch {
     return null;
