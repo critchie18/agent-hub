@@ -477,7 +477,7 @@ export function promptFor({ agent, task, dir, kind = 'work', config, packet = nu
   return phasePrompt({ agent, task, dir, kind });
 }
 
-const RUNNER_ENV = new Set([
+export const RUNNER_ENV = new Set([
   'PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
   'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TMP', 'TEMP', 'TMPDIR',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',

@@ -1125,7 +1125,9 @@ done 9< <(jq -c '.[]' <<<"$TOOLS")
 # (file and folder locations, project names; never secrets, since unit files are readable by anyone).
 # Each one that is set when the installer runs is passed to both services, so they use the same
 # database sign-in and config as your own hub commands.
-SERVER_ENV_VARS="HUB_CREDENTIALS HUB_PROJECT_ID HUB_DEFAULT_PROJECT GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT CLOUDSDK_CONFIG XDG_CONFIG_HOME GIT_CONFIG_GLOBAL CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME ANTIGRAVITY_HOME GROK_HOME"
+# Kept in step with RUNNER_ENV in src/delegate.js by a unit test. Left out on purpose: proxy URLs
+# (they can hold a password), SSH_AUTH_SOCK and XDG_RUNTIME_DIR (they belong to one login session).
+SERVER_ENV_VARS="HUB_CREDENTIALS HUB_PROJECT_ID HUB_DEFAULT_PROJECT GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT CLOUDSDK_CONFIG GH_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME TMPDIR GIT_CONFIG_GLOBAL CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME ANTIGRAVITY_HOME GROK_HOME"
 server_env() {
   local n v out=""
   for n in $SERVER_ENV_VARS; do

@@ -5767,3 +5767,14 @@ test('AH-0266 server settings: set, validate, person-only, clearing needs a term
   assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: job, env, dir }), /inside an AI job/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('AH-0266 install.sh --server: the services get every location setting AI jobs may be given', async () => {
+  const { RUNNER_ENV } = await import('../src/delegate.js');
+  const text = fs.readFileSync(new URL('../install.sh', import.meta.url), 'utf8');
+  const listed = new Set(/^SERVER_ENV_VARS="([^"]*)"/m.exec(text)[1].split(/\s+/));
+  // Set by systemd from the unit itself, Windows-only, or left out on purpose (see install.sh).
+  const notNeeded = new Set(['PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TMP', 'TEMP',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR']);
+  const missing = [...RUNNER_ENV].filter((v) => !listed.has(v) && !notNeeded.has(v));
+  assert.deepEqual(missing, [], 'add these to SERVER_ENV_VARS in install.sh, or say why not');
+});
