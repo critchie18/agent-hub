@@ -1093,7 +1093,7 @@ export function brokerSocketSetting(config) {
  */
 export function shareDirSetting(config) {
   const v = config?.jobs?.shareDir ?? '';
-  if (typeof v !== 'string' || (v && (!path.isAbsolute(v) || v.includes('\0') || path.resolve(v) === '/'))) {
+  if (typeof v !== 'string' || (v && (!path.posix.isAbsolute(v) || v.includes('\0') || path.posix.resolve(v) === '/'))) {
     throw new HubError(`jobs.shareDir in ~/.agent-hub/config.json must be an absolute folder path such as "/srv/agent-hub/share", or "", not ${JSON.stringify(v)}.`);
   }
   return v;
