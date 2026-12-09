@@ -1128,9 +1128,14 @@ done 9< <(jq -c '.[]' <<<"$TOOLS")
 # Kept in step with RUNNER_ENV in src/delegate.js by a unit test. Left out on purpose: proxy URLs
 # (they can hold a password), SSH_AUTH_SOCK and XDG_RUNTIME_DIR (they belong to one login session).
 SERVER_ENV_VARS="HUB_CREDENTIALS HUB_PROJECT_ID HUB_DEFAULT_PROJECT GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT CLOUDSDK_CONFIG GH_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME TMPDIR GIT_CONFIG_GLOBAL CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME ANTIGRAVITY_HOME GROK_HOME"
+# Also every HUB_* setting you have set (for example HUB_GITHUB=off), so the services behave like
+# a daemon you start by hand, which inherits them. Not the ones that only mean something inside an
+# AI job or are set by the unit itself.
+SERVER_ENV_SKIP=" HUB_HOME HUB_AGENT HUB_RUN_ID HUB_BROKER HUB_BROKERED HUB_CLOUD "
 server_env() {
   local n v out=""
-  for n in $SERVER_ENV_VARS; do
+  for n in $SERVER_ENV_VARS FIRESTORE_EMULATOR_HOST $(compgen -e | grep '^HUB_' | sort); do
+    case "$SERVER_ENV_SKIP" in *" $n "*) continue ;; esac
     v="${!n:-}"
     [ -n "$v" ] || continue
     case "$v" in *$'\n'*) warn "$n has a line break, so it can't go in a service file; the services won't see it."; continue ;; esac
