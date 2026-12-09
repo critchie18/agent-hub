@@ -50,11 +50,12 @@ export function gitDirs(top) {
 }
 
 /** Parses git config text into [{ section, subsection, key, value }] (enough for remotes and a risk scan). */
-export function parseGitConfig(text) {
+export function parseGitConfig(text, { unparsed = null } = {}) {
   const out = [];
   let section = '';
   let subsection = null;
-  for (const raw of String(text).split(/\r?\n/)) {
+  // A lone carriage return also ends a line here: git accepts it, so the scan must too (AH-0266).
+  for (const raw of String(text).split(/\r\n|\r|\n/)) {
     const line = raw.replace(/^\s+/, '');
     if (!line || line[0] === '#' || line[0] === ';') continue;
     const head = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]\s*(.*)$/.exec(line);
@@ -69,7 +70,11 @@ export function parseGitConfig(text) {
       continue;
     }
     const kv = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=\s*(.*))?$/.exec(line);
-    if (!kv) continue;
+    if (!kv) {
+      unparsed?.push(line);
+      continue;
+    }
+    if (/\\\s*$/.test(kv[2] ?? '')) unparsed?.push(line); // a value continued on the next line
     let value = kv[2] ?? 'true';
     value = value.replace(/\s+[#;].*$/, '').trim().replace(/^"(.*)"$/, '$1');
     out.push({ section, subsection, key: kv[1].toLowerCase(), value });
@@ -77,19 +82,23 @@ export function parseGitConfig(text) {
   return out;
 }
 
-function repoConfigEntries(top) {
+function repoConfigFiles(top) {
   const dirs = gitDirs(top);
   if (!dirs) return null;
-  const files = [path.join(dirs.common, 'config'), path.join(dirs.gitDir, 'config.worktree')];
-  const entries = [];
-  for (const f of [...new Set(files)]) {
+  const out = [];
+  for (const f of new Set([path.join(dirs.common, 'config'), path.join(dirs.gitDir, 'config.worktree')])) {
     try {
-      entries.push(...parseGitConfig(fs.readFileSync(f, 'utf8')));
+      out.push(fs.readFileSync(f, 'utf8'));
     } catch {
       // missing file: nothing from it
     }
   }
-  return entries;
+  return out;
+}
+
+function repoConfigEntries(top, options) {
+  const texts = repoConfigFiles(top);
+  return texts && texts.flatMap((t) => parseGitConfig(t, options));
 }
 
 /** The URL of the repository's "origin" remote, read from its config file, or null. Never runs git. */
@@ -106,12 +115,22 @@ const RISKY = [
   (e) => e.section === 'pager' || e.section === 'remote' && ['uploadpack', 'receivepack', 'proxy', 'vcs'].includes(e.key),
 ];
 
+// Words that only appear in config that can run a program or pull in more config. Checked on the raw
+// text too, so syntax the parser reads differently from git still fails closed.
+const RISKY_WORDS = /fsmonitor|hookspath|sshcommand|askpass|gitproxy|uploadpack|receivepack|textconv|\[\s*(filter|diff|merge|include|includeif|credential|alias|pager|sequence|gpg|protocol)\b/i;
+
 /** What in the repository's own config could make git run a program, or null when nothing does. */
 export function riskyGitConfig(dir) {
-  const entries = repoConfigEntries(findTop(dir));
-  if (!entries) return null;
+  const top = findTop(dir);
+  const texts = repoConfigFiles(top);
+  if (!texts) return null;
+  const unparsed = [];
+  const entries = repoConfigEntries(top, { unparsed });
+  if (unparsed.length) return `a config line hub can't read safely (${JSON.stringify(unparsed[0].slice(0, 60))})`;
+  const word = texts.map((t) => RISKY_WORDS.exec(t)).find(Boolean);
   const hit = entries.find((e) => RISKY.some((r) => r(e)));
-  return hit ? `${hit.section}${hit.subsection !== null ? `.${hit.subsection}` : ''}.${hit.key}` : null;
+  if (hit) return `${hit.section}${hit.subsection !== null ? `.${hit.subsection}` : ''}.${hit.key}`;
+  return word ? `config text "${word[0]}"` : null;
 }
 
 /** Settings given to every git command hub still runs in a project folder: no fsmonitor, no hooks. */
