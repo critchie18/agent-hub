@@ -51,6 +51,7 @@ Everything the installer does now, as the operator: system tools, gh, gcloud, No
 ### 4. Hub for both users, and the services (needs sudo)
 
 - **Root-owned Node and hub for the AI account:** the official Node LTS tarball from nodejs.org, checked against its `SHASUMS256.txt`, unpacked to `/opt/node-<version>`, linked as `/usr/local/bin/node` and `npm`. `/opt/agent-hub` is the same commit as the operator's `~/agent-hub`, installed with `npm ci --omit=dev --ignore-scripts`, owned by root. `/usr/local/bin/hub` runs it. Updated on every rerun.
+- **Broker settings first:** `hub config set jobs.brokerSocket /run/agent-hub/broker.sock` and `jobs.shareDir /srv/agent-hub/share` are set here, before the broker starts (`hub broker` refuses to start without the socket setting).
 - **Broker:** system service `agent-hub-broker.service`, `User=` operator, running the operator's hub (`~/agent-hub`) with the operator's Node path written in at install time (rewritten each run, so a Node update doesn't break it).
 - **Background loop:** system service `agent-hub.service` (`hub daemon run`) the same way, instead of the README's user unit + `loginctl enable-linger` (#179 item 7). The installer never turns the loop on; it only makes sure the service runs. `hub loop on` stays the person's step.
 - Both are `enable --now` and checked with `systemctl is-active`. A broker that won't start is `FAILED` with its last log lines.
@@ -99,7 +100,7 @@ Sign-ins follow vendor terms: each AI is signed in by Casey, as the AI account, 
 
 ### 7. Switch jobs to the AI account
 
-Set in the operator's config, through `hub config set` (no hand edits): `jobs.brokerSocket=/run/agent-hub/broker.sock`, `jobs.shareDir=/srv/agent-hub/share`, `person.operatorUid=<operator's uid>`. `jobs.runAs=hub-ai` is set only when stages 2 to 6 all passed, the installed hub has the git hardening from stage 3 (operator-side git in shared folders runs with repository-run programs off), and `hub doctor` reports the AI account ready (wrapper, broker, share folder, both-way folder access, and at least one AI signed in). Hub itself refuses to start jobs as `jobs.runAs` when that hardening is missing, so an older hub can't be switched over by hand either. Otherwise the summary says what's missing and jobs keep running as before. Rollback: `hub config set jobs.runAs ""`.
+Set in the operator's config, through `hub config set` (no hand edits): `person.operatorUid=<operator's uid>` (the broker settings were set in stage 4). `jobs.runAs=hub-ai` is set only when stages 2 to 6 all passed, the installed hub has the git hardening from stage 3 (operator-side git in shared folders runs with repository-run programs off), and `hub doctor` reports the AI account ready (wrapper, broker, share folder, both-way folder access, and at least one AI signed in). Hub itself refuses to start jobs as `jobs.runAs` when that hardening is missing, so an older hub can't be switched over by hand either. Otherwise the summary says what's missing and jobs keep running as before. Rollback: `hub config set jobs.runAs ""`.
 
 ### 8. Final check
 
