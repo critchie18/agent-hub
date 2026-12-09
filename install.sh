@@ -943,12 +943,20 @@ s_system_node() {
   "/usr/local/bin/node" --version
 }
 
-# Older Node.js versions in /opt: removed only after the services restarted, since a running service
-# (and every process it starts) still uses the Node.js it started with.
+# Older Node.js versions in /opt: removed only after the services restarted, and only when no running
+# process uses one: AI jobs (and their supervisors, which start the next job) keep running through a
+# restart on the Node.js they started with. One still in use is removed by a later run.
 old_node_cleanup() {
   local d
   [ -n "${NODE_DIR:-}" ] || return 0
-  for d in /opt/node-v*; do [ "$d" = "$NODE_DIR" ] || [ ! -d "$d" ] || $SUDO rm -rf "$d"; done
+  for d in /opt/node-v*; do
+    [ "$d" = "$NODE_DIR" ] || [ ! -d "$d" ] || [ -L "$d" ] && continue
+    if $SUDO find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$d/*" 2>/dev/null | grep -q .; then
+      note "Keeping $d for now: a running process still uses it. A later run of this installer removes it."
+    else
+      $SUDO rm -rf "$d"
+    fi
+  done
 }
 
 # Stage 4b: hub for the AI account (root-owned, same version as yours), the job wrapper and the sudo rule
