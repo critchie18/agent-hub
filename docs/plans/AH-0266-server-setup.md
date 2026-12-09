@@ -70,13 +70,13 @@ Every sign-in a runner needs, by account. The installer asks for each one that i
 | Sign-in | Operator (srvadmin) | AI account (hub-ai) | Why |
 | --- | --- | --- | --- |
 | Google, for the hub database (`gcloud auth application-default login`, quota project, `hub init`) | yes | **never** | Only the operator and the broker hold the database key. |
-| Google Cloud CLI (`gcloud auth login --no-launch-browser`) | yes | see "Deploy sign-ins" | Cloud Run and other GCP commands. Separate from the database sign-in above (pvm-ai today has only the database one). |
-| Firebase CLI (`firebase login --no-localhost`; `firebase-tools` added to the tool list) | yes | see "Deploy sign-ins" | Firestore rules, emulator tests, Firebase deploys. |
-| Cloudflare (`cf auth login --no-browser`, checked with `cf whoami`) | yes | see "Deploy sign-ins" | Cloudflare projects and deploys. |
+| Google Cloud CLI (`gcloud auth login --no-launch-browser`) | yes | **no** | Cloud Run and other GCP commands. Separate from the database sign-in above (pvm-ai today has only the database one). |
+| Firebase CLI (`firebase login --no-localhost`; `firebase-tools` added to the tool list) | yes | **no** | Firestore rules, emulator tests, Firebase deploys. |
+| Cloudflare (`cf auth login --no-browser`, checked with `cf whoami`) | yes | **no** | Cloudflare projects and deploys. |
 | GitHub (`gh`) | yes (Casey's account, as today) | yes: fine-grained token (below) | The AIs push branches and open PRs as hub-ai. |
 | Claude Code, Codex, Grok, Antigravity, Muse | optional (`--with-<name>`) | yes | AI jobs run as hub-ai. |
 
-**Deploy sign-ins:** whether hub-ai also gets the Google Cloud, Firebase and Cloudflare sign-ins is Casey's decision (recorded on AH-0266). With them, an AI can carry out a deploy after `hub task approve <id> deploy`; without them, deploys stay with the operator account. Either way the installer asks for exactly the set that's chosen, on the account that's chosen.
+**Deploy sign-ins** (Casey, 2026-12-09): Google Cloud, Firebase and Cloudflare sign-ins live only on the operator account. hub-ai never gets them, so AI jobs can't deploy; an approved deploy (`hub task approve <id> deploy`) is run from the operator account. The installer refuses to sign hub-ai in to these and doctor flags it if one is found.
 
 The AI account's sign-ins:
 
