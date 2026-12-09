@@ -855,7 +855,7 @@ s_system_hub() {
 }
 
 # Stage 4c: broker settings, then the broker and the background service, as system services
-server_unit() { # $1 = description, $2 = hub arguments, $3 = extra [Unit] lines
+server_unit() { # $1 = description, $2 = hub arguments, $3 = extra [Unit] lines, $4 = extra [Service] lines
   cat <<UNIT
 # Written by the Agent Hub installer (install.sh --server); it rewrites this file on every run.
 [Unit]
@@ -874,7 +874,7 @@ UMask=0077
 ExecStart=$OP_NODE $INSTALL_DIR/bin/hub.js $2
 Restart=on-failure
 RestartSec=10
-
+$4
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -894,7 +894,8 @@ s_services() {
     < <(server_unit "Agent Hub job broker: runs AI jobs' hub commands as $OP_USER (AH-0241)" broker "") || return 1
   put_root_file /etc/systemd/system/agent-hub.service 644 \
     < <(server_unit "Agent Hub background service (hub daemon run); the loop itself stays off until you run hub loop on" "daemon run" \
-      $'After=agent-hub-broker.service\nWants=agent-hub-broker.service') || return 1
+      $'After=agent-hub-broker.service\nWants=agent-hub-broker.service' \
+      $'# A restart (an update) stops only the daemon: AI jobs it started keep running and the new\n# daemon picks them up, as with hub daemon stop/start. Without this, systemd stops the whole group.\nKillMode=process') || return 1
   if [ ! -d /run/systemd/system ]; then
     note "systemd isn't running here, so the services were written but not started."
     return 0
