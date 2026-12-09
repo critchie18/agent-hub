@@ -706,7 +706,14 @@ install_generic() { # uses TOOL_JSON
 # As the AI account, from a folder it can enter. Root starts it, so it never depends on your own sudo
 # rules for that account. Every check made with it first checks that it works (ai_works): a check
 # that only "fails" because the command never ran must not read as "the AI account can't do that".
-as_ai() { (cd / && $SUDO sudo -n -u "$AI_USER" -H -- "$@"); }
+# It gets a clean environment of its own, as hub-job gives AI jobs: nothing of yours (such as
+# XDG_CONFIG_HOME) leaks in even where sudo keeps the caller's environment.
+as_ai() {
+  local aihome
+  aihome="$(getent passwd "$AI_USER" | cut -d: -f6)"
+  (cd / && $SUDO sudo -n -u "$AI_USER" -H -- env -i HOME="$aihome" USER="$AI_USER" LOGNAME="$AI_USER" \
+    PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 "$@")
+}
 ai_works() {
   [ "$(as_ai id -un 2>/dev/null)" = "$AI_USER" ] && return 0
   warn "Couldn't run a command as the AI account '$AI_USER' (sudo -u $AI_USER), so its access can't be checked."
@@ -838,9 +845,10 @@ s_folders() {
     note "Project folders already in it still let '$PREV_AI_USER' in; each folder's owner can remove that (setfacl -R -x g:$PREV_AI_USER <folder>)."
   fi
   $SUDO setfacl -m "$acl" "$PROJECTS_DIR" && $SUDO setfacl -d -m "$acl" "$PROJECTS_DIR" || return 1
-  # Review copies: you write them, the AI account only reads them. Entries, not just the folder's group,
-  # because you aren't in the AI account's group, so your hub can't keep setgid on the folders it makes.
-  $SUDO setfacl -m "u:$OP_USER:rwX,g:$AI_USER:rX" "$SHARE_DIR" && $SUDO setfacl -d -m "u:$OP_USER:rwX,g:$AI_USER:rX" "$SHARE_DIR" || return 1
+  # Review copies: you write them (you own everything in it), the AI account only reads them. An
+  # entry, not just the folder's group, because you aren't in the AI account's group, so your hub
+  # can't keep setgid on the folders it makes.
+  $SUDO setfacl -m "g:$AI_USER:rX" "$SHARE_DIR" && $SUDO setfacl -d -m "g:$AI_USER:rX" "$SHARE_DIR" || return 1
   # Checked both ways by really doing it, not assumed and not asked (test -w can answer from the
   # mode bits alone and miss these entries). Each side uses a strict umask, as the AI tools may.
   # The check folder is made with plain mkdir (never changed afterwards, so nothing can be swapped in
