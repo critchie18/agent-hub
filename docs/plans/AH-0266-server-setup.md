@@ -39,12 +39,13 @@ Everything the installer does now, as the operator: system tools, gh, gcloud, No
 | --- | --- | --- | --- |
 | `/run/agent-hub` (via `/etc/tmpfiles.d/agent-hub.conf`, so it's back after a reboot) | operator:hub-ai | 2750 | broker socket |
 | `/srv/agent-hub/share` | operator:hub-ai | 2750 | review copies (`jobs.shareDir`) |
-| `/srv/agent-hub/projects` | operator:hub-ai | 2770 + default ACL group rwX | project working folders both can write |
+| `/srv/agent-hub/projects` | operator:hub-ai | 2770, plus inherited (default) ACLs `u:<operator>:rwX` and `g:hub-ai:rwX` (`setfacl -R -m` and `-d -m`; `acl` package) | project working folders both can write: files either user creates stay readable and writable by the other |
 | `/opt/agent-hub` | root:root | 755, no group/other write | hub code the AI account runs but can't change |
 | `/usr/local/libexec/hub-job` | root:root | 755 | job wrapper (`scripts/hub-job`) |
 | `/etc/sudoers.d/agent-hub` | root:root | 440, checked with `visudo -c` first | `operator ALL=(hub-ai) NOPASSWD: /usr/local/libexec/hub-job` |
 
 - **Project folders:** new projects are cloned under `/srv/agent-hub/projects/<name>`. An existing project folder in the operator's home is not moved automatically; the summary lists it with the one command that moves it (`hub project move <name> /srv/agent-hub/projects/<name>`, a new small command that moves the folder and updates `projectFolders`). The installer never touches uncommitted work.
+- **Access both ways is checked**, not assumed: the installer creates a file and a folder as hub-ai and checks the operator can change and remove them, and the other way round. The operator is not added to the hub-ai group; the named ACL is what gives it access.
 - **Git safety for both users:** `safe.directory` for `/srv/agent-hub/projects/*` in each user's git config (folders owned by the operator, written by both). For the operator, any git command hub runs in those folders runs with repository-run programs off (`core.fsmonitor=`, `core.hooksPath=/dev/null`, no filters), so a job can't get code run as the operator through a repository's git config (AH-0241 step 5). This is a code change in hub (one helper every operator-side git call uses), plus a test.
 
 ### 4. Hub for both users, and the services (needs sudo)
@@ -98,7 +99,7 @@ Sign-ins follow vendor terms: each AI is signed in by Casey, as the AI account, 
 
 ### 7. Switch jobs to the AI account
 
-Set in the operator's config, through `hub config set` (no hand edits): `jobs.brokerSocket=/run/agent-hub/broker.sock`, `jobs.shareDir=/srv/agent-hub/share`, `person.operatorUid=<operator's uid>`. `jobs.runAs=hub-ai` is set only when stages 2 to 6 all passed and `hub doctor` reports the AI account ready (wrapper, broker, share folder, and at least one AI signed in). Otherwise the summary says what's missing and jobs keep running as before. Rollback: `hub config set jobs.runAs ""`.
+Set in the operator's config, through `hub config set` (no hand edits): `jobs.brokerSocket=/run/agent-hub/broker.sock`, `jobs.shareDir=/srv/agent-hub/share`, `person.operatorUid=<operator's uid>`. `jobs.runAs=hub-ai` is set only when stages 2 to 6 all passed, the installed hub has the git hardening from stage 3 (operator-side git in shared folders runs with repository-run programs off), and `hub doctor` reports the AI account ready (wrapper, broker, share folder, both-way folder access, and at least one AI signed in). Hub itself refuses to start jobs as `jobs.runAs` when that hardening is missing, so an older hub can't be switched over by hand either. Otherwise the summary says what's missing and jobs keep running as before. Rollback: `hub config set jobs.runAs ""`.
 
 ### 8. Final check
 
@@ -123,7 +124,7 @@ The hand-made setup from Dec 9 used these same paths, so the first `--server` ru
 ## Order of work (each a PR, each reviewed by a different AI)
 
 1. This plan.
-2. Stages 2–4 and 7 (account, folders, wrapper, sudo, services, config) with the CI job.
-3. Stages 5–6 (AI account's tools and sign-ins) and doctor's Server section.
-4. Git hardening helper and `hub project move`.
+2. Git hardening helper (every operator-side git call, e.g. `gitChanges()` in `src/cli.js`, goes through it) and `hub project move`. First, because switching jobs to hub-ai depends on it.
+3. Stages 2–4 (account, folders with both-way access, wrapper, sudo, services) with the CI job.
+4. Stages 5–7 (AI account's tools and sign-ins, switching jobs over) and doctor's Server section.
 5. README: replace the server section's manual steps with `--server`.
