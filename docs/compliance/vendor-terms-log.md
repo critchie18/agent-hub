@@ -50,7 +50,7 @@ Last checked 2026-12-09 unless noted. "Clear" means the vendor's own pages allow
 
 ## Open questions
 
-- Ask Anthropic, OpenAI, xAI and Meta, in writing, whether the use described above is allowed on their consumer plans. Drafts to be prepared; Casey sends them.
+- Ask Anthropic, OpenAI, xAI, Meta and Google, in writing, whether the use described above is allowed on their consumer plans. Drafts: [vendor-questions.md](vendor-questions.md); Casey sends them and the answers go in the log.
 - Should the repository be private? (Casey: acceptable if needed.)
 
 ## Log
