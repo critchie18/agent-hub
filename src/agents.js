@@ -17,7 +17,7 @@ import { setupClaudeDesktop, writeSkillZip } from './desktop.js';
 export function globalProtocolText() {
   return `## Shared hub (Agent Hub): applies in every folder
 
-You are one of several AI tools that share notes and hand work to each other through the \`hub\` command, so the user can switch tools when one runs out of usage. Your agent name is the tool you are: \`claude\` (Claude Code), \`codex\` (OpenAI Codex), \`antigravity\` (Google Antigravity), \`grok\` (Grok Build) or \`muse\` (Meta Muse Code). Put \`--agent <your-name>\` on hub commands that need it.
+You are one of several AI tools that share notes and hand work to each other through the \`hub\` command, so the user can switch tools when one runs out of usage. Your agent name is the tool you are: \`claude\` (Claude Code), \`codex\` (OpenAI Codex), \`antigravity\` (Google Antigravity), \`grok\` (Grok Build, or Grok in Cursor) or \`muse\` (Meta Muse Code). Put \`--agent <your-name>\` on hub commands that need it.
 
 ${PROCESS_RULE}
 

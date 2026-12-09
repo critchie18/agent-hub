@@ -9,12 +9,13 @@ These rules are Casey's, for this repository, and apply to every AI that works h
 - **Merges:** only Casey merges pull requests. No AI merges, approves on GitHub, or turns on auto-merge.
 - **Deploys:** Casey approves every deploy (`hub task approve <id> deploy`). No AI deploys without it.
 - **Muse Code:** issue triage and research only. Muse doesn't write code, review it or deploy. If Muse is given other work, it hands it off (`hub handoff --agent muse`) and says why.
+- **Vendor terms:** stay strictly within every vendor's terms; no grey areas or loopholes. Before changing how any AI is run, signed in or billed, read `docs/compliance/vendor-terms-log.md`, and add a dated entry to its log afterwards. Unclear is never treated as permission.
 - **Cursor:** Cursor reads this file. Keep Cursor on its included plan usage; don't turn on usage-based or on-demand pricing in Cursor's settings.
 
 <!-- agent-hub:start -->
 ## Shared hub (Agent Hub)
 
-Several AI tools take turns on this work, because each one has usage limits. They share one database through the `hub` command, so any of them can pick up where another stopped. Your agent name is the tool you are: `claude` (Claude Code), `antigravity` (Google Antigravity CLI), `codex` (OpenAI Codex CLI), `grok` (Grok Build) or `muse` (Meta Muse Code). Any other tool: its own short lowercase name. Put `--agent <your-name>` on every hub command.
+Several AI tools take turns on this work, because each one has usage limits. They share one database through the `hub` command, so any of them can pick up where another stopped. Your agent name is the tool you are: `claude` (Claude Code), `antigravity` (Google Antigravity CLI), `codex` (OpenAI Codex CLI), `grok` (Grok Build, or Grok in Cursor) or `muse` (Meta Muse Code). Any other tool: its own short lowercase name. Put `--agent <your-name>` on every hub command.
 
 Goal: get as much work done as possible without waiting on the user, while every AI stays within its own monthly subscription.
 
