@@ -863,8 +863,12 @@ s_folders() {
     ok=0; warn "You can't create files in $SHARE_DIR."
   elif ! as_ai test -r "$t/b"; then
     ok=0; warn "The AI account can't read what you put in $SHARE_DIR."
-  elif as_ai test -w "$t" || as_ai test -w "$t/b" || as_ai test -w "$SHARE_DIR"; then
-    ok=0; warn "The AI account can change $SHARE_DIR; it should only read it."
+  else
+    for d in "$SHARE_DIR" "$t" "$t/b"; do
+      as_ai test -w "$d" || continue
+      ok=0; warn "The AI account can change $d; it should only read what's in $SHARE_DIR. Its permissions:"
+      $SUDO getfacl -p "$d" 2>/dev/null | sed 's/^/    /'; ls -ld "$d" | sed 's/^/    /'
+    done
   fi
   rm -rf "$t" || warn "Couldn't remove the test folder $t; remove it yourself."
   [ "$ok" = 1 ] || return 1
