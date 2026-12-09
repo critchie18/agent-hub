@@ -12,7 +12,7 @@ import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from
 import { toDate } from './time.js';
 import path from 'node:path';
 import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
-import { jobSettings, jobSnapshot, newRunId, canonicalFolder, writeReservation, updateReservation, removeReservation } from './jobs.js';
+import { jobSettings, jobSnapshot, packetRunsDir, runAsSetting, newRunId, canonicalFolder, writeReservation, updateReservation, removeReservation } from './jobs.js';
 import { DEFAULT_MAX_PARALLEL, parallelCapSettings } from './settings.js';
 import { launchSupervisor, dispatchLock } from './supervisor-launch.js';
 import { HubError } from './errors.js';
@@ -405,7 +405,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         } else {
           try {
             const built = await buildReviewPacket({
-              task: leased, agent, stamp: runId, runsDir: path.join(hubDir(), 'runs'),
+              task: leased, agent, stamp: runId, runsDir: packetRunsDir(settings), shared: Boolean(runAsSetting(settings)),
               gh: github || (github = new GitHub()), settings: packet, allowedRepos: projectRepos(repos[task.project], folders[task.project]),
             });
             jobPacket = { dir: built.dir, prs: built.prs };

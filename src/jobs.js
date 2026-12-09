@@ -1087,6 +1087,39 @@ export function brokerSocketSetting(config) {
   return v;
 }
 
+/**
+ * AH-0241: jobs.shareDir, the folder where hub puts files an AI job running as jobs.runAs must read
+ * (review packets), or "". It belongs to the operator, with group jobs.runAs (setgid) and no access for others.
+ */
+export function shareDirSetting(config) {
+  const v = config?.jobs?.shareDir ?? '';
+  if (typeof v !== 'string' || (v && (!path.isAbsolute(v) || v.includes('\0') || path.resolve(v) === '/'))) {
+    throw new HubError(`jobs.shareDir in ~/.agent-hub/config.json must be an absolute folder path such as "/srv/agent-hub/share", or "", not ${JSON.stringify(v)}.`);
+  }
+  return v;
+}
+
+/** Why jobs.shareDir can't be used, or null: it must be an existing folder its group can read and others can't reach. */
+export function shareDirProblem(dir, { stat = fs.statSync } = {}) {
+  let st;
+  try {
+    st = stat(dir);
+  } catch {
+    return `jobs.shareDir ${dir} doesn't exist.`;
+  }
+  if (!st.isDirectory()) return `jobs.shareDir ${dir} isn't a folder.`;
+  const mode = st.mode & 0o7777;
+  if (mode & 0o007) return `jobs.shareDir ${dir} is open to every user (mode ${mode.toString(8)}); set it to 2750.`;
+  if ((mode & 0o050) !== 0o050) return `jobs.shareDir ${dir} can't be read by its group (mode ${mode.toString(8)}); set it to 2750 with group jobs.runAs.`;
+  return null;
+}
+
+/** Where hub writes review packets: jobs.shareDir when jobs run as another user, else hub's own runs folder. */
+export function packetRunsDir(config) {
+  if (!runAsSetting(config)) return path.join(hubDir(), 'runs');
+  return shareDirSetting(config) || path.join(hubDir(), 'runs');
+}
+
 /** AH-0241 step 4: where the root-owned wrapper (scripts/hub-job) that starts jobs as jobs.runAs is installed. */
 export const JOB_WRAPPER = '/usr/local/libexec/hub-job';
 
@@ -1108,16 +1141,21 @@ export function wrapperProblem({ file = JOB_WRAPPER, stat = fs.statSync } = {}) 
  * Why jobs can't start because of jobs.runAs, or null (also null when it isn't set). With it set,
  * everything needed to run jobs as that user must be in place, or no job starts (fails closed).
  */
-export function runAsBlock(config, { platform = process.platform, checkWrapper = wrapperProblem } = {}) {
+export function runAsBlock(config, { platform = process.platform, checkWrapper = wrapperProblem, checkShare = shareDirProblem } = {}) {
   let user;
+  let share;
   try {
     user = runAsSetting(config);
     if (!user) return null;
     if (platform !== 'linux') return `jobs.runAs is "${user}", but running AI jobs as another user works on Linux only, so no job starts.`;
     if (!brokerSocketSetting(config)) return `jobs.runAs is "${user}", but jobs.brokerSocket isn't set, so its jobs couldn't reach the hub and none starts. Set it (for example "/run/agent-hub/broker.sock") and run hub broker.`;
+    share = shareDirSetting(config);
+    if (!share) return `jobs.runAs is "${user}", but jobs.shareDir isn't set, so its reviews couldn't read their pull request copies and no job starts. Set it (for example "/srv/agent-hub/share", group ${user}, mode 2750).`;
   } catch (e) {
     return e.message;
   }
+  const shareWhy = checkShare(share);
+  if (shareWhy) return `jobs.runAs is "${user}", but ${shareWhy} No job starts until it is.`;
   const why = checkWrapper();
   return why ? `jobs.runAs is "${user}", but ${why} No job starts until it is.` : null;
 }

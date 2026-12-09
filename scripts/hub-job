@@ -72,5 +72,8 @@ set +e
 wait "$job"; rc=$?
 # wait returns early when a trapped signal arrives: wait for the job itself to end.
 while kill -0 "$job" 2>/dev/null; do wait "$job"; rc=$?; done
+# Hub counts this job as running while this script runs, so stay until everything the job started
+# in its process group has ended too (a stop signal still ends all of it).
+while kill -0 -- -"$job" 2>/dev/null; do sleep 2 & wait $!; done
 rm -f "$copy"
 exit "$rc"

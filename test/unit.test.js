@@ -3817,6 +3817,23 @@ test('review packet: copies the PR, fenced as untrusted, with only GET requests 
   assert.equal(DEFAULT_REVIEW_PACKET.enabled, true);
 });
 
+test('review packet: in jobs.shareDir the copy is readable by the folder group, never by others (AH-0241)', { skip: process.platform === 'win32' }, async () => {
+  const { buildReviewPacket, reviewPacketSettings } = await import('../src/review-packet.js');
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshare-'));
+  const task = { id: 'AH-3', links: { pr: 'https://github.com/me/repo/pull/7' } };
+  const old = process.umask(0o077);
+  let p;
+  try {
+    p = await buildReviewPacket({ task, agent: 'codex', stamp: 's', runsDir, gh: fakePrGitHub(), settings: reviewPacketSettings({}), allowedRepos: ['me/repo'], shared: true });
+  } finally {
+    process.umask(old);
+  }
+  assert.equal(fs.statSync(p.dir).mode & 0o777, 0o750);
+  assert.equal(fs.statSync(path.join(p.dir, 'files', 'src')).mode & 0o777, 0o750, 'folders inside the copy too');
+  assert.equal(fs.statSync(path.join(p.dir, 'pr.md')).mode & 0o777, 0o640);
+  assert.equal(fs.statSync(path.join(p.dir, 'files', 'src', 'a.js')).mode & 0o777, 0o640);
+});
+
 test('review packet: fails closed when the head moves, no repository is allowed, or GitHub refuses; tokens never leak (AH-0190)', async () => {
   const { buildReviewPacket, reviewPacketSettings, PACKET_FAILURE } = await import('../src/review-packet.js');
   const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hubpkt-'));
@@ -4281,16 +4298,28 @@ test('AH-0241 settings: person.operatorUid and jobs.runAs, safe defaults, valida
   assert.equal(runAsSetting({ jobs: { runAs: 'hub-ai' } }), 'hub-ai');
   for (const bad of ['Hub AI', 'root;id', 7, '../x']) assert.throws(() => runAsSetting({ jobs: { runAs: bad } }), /jobs\.runAs .* must be a Linux user name/);
   // With it set, every job stops before launch until the whole setup is in place (fails closed).
-  const ready = { jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock' } };
+  const ready = { jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock', shareDir: '/srv/agent-hub/share' } };
+  const { shareDirSetting, shareDirProblem, packetRunsDir } = await import('../src/jobs.js');
+  const folder = (mode) => () => ({ isDirectory: () => true, mode });
+  assert.equal(shareDirSetting({}), '');
+  for (const bad of ['share', '/', 7]) assert.throws(() => shareDirSetting({ jobs: { shareDir: bad } }), /jobs\.shareDir .* must be an absolute folder path/);
+  assert.match(shareDirProblem('/s', { stat: () => { throw new Error('ENOENT'); } }), /doesn't exist/);
+  assert.match(shareDirProblem('/s', { stat: folder(0o2755) }), /open to every user/);
+  assert.match(shareDirProblem('/s', { stat: folder(0o2700) }), /can't be read by its group/);
+  assert.equal(shareDirProblem('/s', { stat: folder(0o2750) }), null);
+  assert.equal(packetRunsDir(ready), '/srv/agent-hub/share');
+  assert.match(packetRunsDir({}), /runs$/);
+  assert.match(runAsBlock({ jobs: { ...ready.jobs, shareDir: '' } }, { platform: 'linux', checkWrapper: () => null, checkShare: () => null }), /jobs\.shareDir isn't set/);
+  assert.match(runAsBlock(ready, { platform: 'linux', checkWrapper: () => null, checkShare: (d) => shareDirProblem(d, { stat: folder(0o2777) }) }), /open to every user.*No job starts/);
   const rootFile = () => ({ isFile: () => true, uid: 0, mode: 0o100755 });
   const { wrapperProblem } = await import('../src/jobs.js');
   assert.match(runAsBlock({ jobs: { runAs: 'hub-ai' } }, { platform: 'linux', checkWrapper: () => null }), /jobs\.brokerSocket isn't set/);
   assert.match(runAsBlock(ready, { platform: 'darwin', checkWrapper: () => null }), /Linux only/);
-  assert.match(runAsBlock(ready, { platform: 'linux', checkWrapper: () => wrapperProblem({ stat: () => { throw new Error('ENOENT'); } }) }), /isn't installed.*No job starts/);
+  assert.match(runAsBlock(ready, { platform: 'linux', checkShare: () => null, checkWrapper: () => wrapperProblem({ stat: () => { throw new Error('ENOENT'); } }) }), /isn't installed.*No job starts/);
   assert.match(wrapperProblem({ stat: () => ({ ...rootFile(), uid: 1000 }) }), /owned by root/);
   assert.match(wrapperProblem({ stat: () => ({ ...rootFile(), mode: 0o100775 }) }), /set it to 755/);
   assert.equal(wrapperProblem({ stat: rootFile }), null);
-  assert.equal(runAsBlock(ready, { platform: 'linux', checkWrapper: () => null }), null);
+  assert.equal(runAsBlock(ready, { platform: 'linux', checkWrapper: () => null, checkShare: () => null }), null);
   assert.match(localRunnerBlock('codex', { env: {}, config: { jobs: { runAs: 'hub-ai' } }, has: () => true }), /jobs\.runAs is "hub-ai"/);
   assert.match(localRunnerBlock('codex', { env: {}, config: { jobs: { runAs: 'Bad Name' } }, has: () => true }), /must be a Linux user name/);
   // jobSettings ignores the string setting.
