@@ -724,7 +724,7 @@ ensure_dir() { # $1 = folder, $2 = mode, $3 = owner:group
   $SUDO mkdir -p "$1" && $SUDO chown "$3" "$1" && $SUDO chmod "$2" "$1"
 }
 version_at_least() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; } # $1 >= $2
-hub_op() { "$OP_NODE" "$INSTALL_DIR/bin/hub.js" "$@"; } # the operator's own hub
+hub_op() { HUB_HOME="$OP_HUB_DIR" "$OP_NODE" "$INSTALL_DIR/bin/hub.js" "$@"; } # the operator's own hub
 
 # Stage 2: the AI account
 s_ai_account() {
@@ -867,6 +867,7 @@ $3
 User=$OP_USER
 Group=$OP_GROUP
 Environment=HOME=$HOME
+Environment="HUB_HOME=$OP_HUB_DIR"
 Environment=PATH=$OP_PATH
 WorkingDirectory=$HOME
 UMask=0077
@@ -945,6 +946,9 @@ server_unmoved_projects() {
 
 # ======================= the tool list and your choices =======================
 
+# The folder hub itself reads its settings from (HUB_HOME, as src/config.js reads it). Kept before
+# the line below replaces HUB_HOME, so the operator's hub and the server services use the same one.
+OP_HUB_DIR="${HUB_HOME:-$HOME/.agent-hub}"
 HUB_HOME="${AGENT_HUB_HOME:-$HOME/.agent-hub}"
 USER_FILE="$HUB_HOME/tools.json"
 SERVER_FILE="$HUB_HOME/server.json" # --server and --ai-user, remembered

@@ -527,6 +527,8 @@ jobs:
           # Settings written through hub config
           bash -ic 'hub config get jobs.brokerSocket; hub config get jobs.shareDir' | tee /dev/stderr | grep -c custom | grep -qx 2 || fail "broker settings"
           systemctl is-active agent-hub-broker.service agent-hub.service
+          # Both services read the operator's hub settings folder (HUB_HOME), not a default of their own
+          for u in agent-hub-broker agent-hub; do systemctl show -p Environment $u.service | grep -q "HUB_HOME=$HOME/.agent-hub" || fail "$u.service has no HUB_HOME"; done
           # The AI account's hub reaches the broker; the broker refuses what jobs may not do
           sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub help | head -3
           out="$(sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub config set jobs.runAs '' 2>&1)" && fail "broker ran hub config: $out"
