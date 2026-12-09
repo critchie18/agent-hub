@@ -120,3 +120,13 @@ hub config unset pilot.metrics
 
 When `true`, hub records per-task pilot metrics: start-to-merge time (`startedAt`, `mergedAt`, `startToMergeMs`), review rounds and rejection reasons, builder and vendor, reviewer and vendor, phases used, PR link, CI failures (from standard GitHub check runs/statuses), and follow-up tasks filed (`--follow-up-of <id>`). It never scrapes credentials or usage screens.
 
+
+## `person.checkProcesses`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `person.checkProcesses` | `true`, `false` | `true` | This computer: every person-only command run here |
+
+Person-only commands (`hub run <id>`, `hub task approve`, `hub review-reset`, and raising `agents.<ai>.maxParallel`) also refuse when they run inside an AI's hub job or a sandbox, found by walking the process tree and checking Linux user and PID namespaces (AH-0232). Without it, an AI that unsets `HUB_AGENT` could pass as a person.
+
+Set it to `false` only on a computer where hub runs in a container on purpose; `hub doctor` then shows it as something to fix. Edit `~/.agent-hub/config.json`: `{ "person": { "checkProcesses": true } }`. This check is a tripwire, not a boundary: an AI job running as the same user can still edit the config file. AH-0241 (a separate user for AI jobs) closes that.

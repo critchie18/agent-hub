@@ -1046,3 +1046,91 @@ export function jobDoctorChecks(scan, settings, { caps = null } = {}) {
   }
   return out;
 }
+
+// ---- AH-0232: is this hub process an AI's job? (for person-only commands) ----
+
+export const DEFAULT_PERSON = Object.freeze({ checkProcesses: true });
+
+/** The "person" settings in config.json, checked. */
+export function personSettings(config) {
+  const person = config?.person;
+  if (person !== undefined && person !== null && (typeof person !== 'object' || Array.isArray(person))) {
+    throw new HubError('The "person" setting in ~/.agent-hub/config.json must be an object, e.g. { "checkProcesses": true }.');
+  }
+  const v = person?.checkProcesses ?? DEFAULT_PERSON.checkProcesses;
+  if (typeof v !== 'boolean') throw new HubError(`person.checkProcesses in ~/.agent-hub/config.json must be true or false (default true), not ${JSON.stringify(v)}.`);
+  return { checkProcesses: v };
+}
+
+/**
+ * Linux: is this process inside a user or nested PID namespace (a sandbox such as Codex's bwrap)?
+ * There, other processes are hidden, so the ancestry check can't see the job. Unreadable: true (fail closed).
+ */
+export function inSandbox({ proc = '/proc', platform = process.platform } = {}) {
+  if (platform !== 'linux') return { sandbox: false, why: null };
+  let file = path.join(proc, 'self', 'uid_map');
+  try {
+    const map = fs.readFileSync(file, 'utf8').trim().split(/\s+/).join(' ');
+    if (map !== '0 0 4294967295') return { sandbox: true, why: `a user namespace (uid_map "${map}")` };
+    file = path.join(proc, 'self', 'status');
+    const ns = /^NSpid:\s*(.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1]?.trim();
+    if (ns && ns.split(/\s+/).length > 1) return { sandbox: true, why: `a nested PID namespace (NSpid "${ns.split(/\s+/).join(' ')}")` };
+    return { sandbox: false, why: null };
+  } catch (e) {
+    return { sandbox: true, why: `${file} can't be read (${e.code || e.message})` };
+  }
+}
+
+const SUPERVISOR = (() => {
+  try {
+    return fs.realpathSync(new URL('./supervisor.js', import.meta.url));
+  } catch {
+    return null;
+  }
+})();
+const realOr = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+
+/** hub's job supervisor (AH-0164): node running this package's src/supervisor.js. */
+export function isSupervisor(argv, supervisor = SUPERVISOR) {
+  if (!supervisor || !Array.isArray(argv)) return false;
+  const words = argv.map(String);
+  if (!['node', 'nodejs', 'node.exe'].includes(path.basename(words[0] || '').toLowerCase())) return false;
+  const script = words.slice(1).find((w) => !w.startsWith('-'));
+  return Boolean(script) && realOr(script) === supervisor;
+}
+
+/**
+ * Whether a hub process runs inside an AI's hub job: an ancestor (in this user's processes), or the
+ * leader of its own session or process group, is a runner's headless job command or hub's job
+ * supervisor. Returns { job: { agent, pid } | null, problem: string | null }.
+ */
+export function insideHubJob({ pid = process.pid, list = listProcesses, matchers = jobMatchers, supervisor = SUPERVISOR } = {}) {
+  let procs;
+  try {
+    procs = list();
+  } catch (e) {
+    return { job: null, problem: `couldn't list this computer's processes (${e.message})` };
+  }
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const self = byPid.get(pid);
+  if (!self) return { job: null, problem: `this hub process (${pid}) isn't in the process list` };
+  const jobOf = (p) => (isSupervisor(p.argv, supervisor) ? 'hub supervisor' : matchJob(p, matchers));
+  const seen = new Set([pid]);
+  for (let q = byPid.get(self.ppid); q && !seen.has(q.pid); q = byPid.get(q.ppid)) {
+    seen.add(q.pid);
+    const agent = jobOf(q);
+    if (agent) return { job: { agent, pid: q.pid }, problem: null };
+  }
+  for (const id of [self.sid, self.pgid]) {
+    const leader = id && id !== pid ? byPid.get(id) : null;
+    const agent = leader && jobOf(leader);
+    if (agent) return { job: { agent, pid: leader.pid }, problem: null };
+  }
+  return { job: null, problem: null };
+}

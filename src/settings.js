@@ -555,6 +555,7 @@ export function setConfigSetting(key, rawValue, { ctx = {}, values = {}, env = p
   const parsed = parseParallelCapInput(schema.key, rawValue);
   if (parsed > DEFAULT_MAX_PARALLEL) {
     requireInteractivePerson(ctx, values, `hub config set ${schema.key} ${parsed}`, env);
+    ctx?.personCheck?.(`hub config set ${schema.key} ${parsed}`); // AH-0232: not inside an AI's hub job
   }
   const file = path.join(dir, 'config.json');
   const { existed, raw, data } = readConfigForWrite(file);
