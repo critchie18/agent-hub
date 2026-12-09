@@ -5307,6 +5307,20 @@ process.stdin.on('end', () => {
       c.on('close', () => resolve(got));
     });
     assert.match(bad, /"code":2/);
+    // Nor does an environment value that isn't a string.
+    const odd = await new Promise((resolve) => {
+      const c = net.createConnection(sock);
+      let got = '';
+      c.on('connect', () => c.write(`${JSON.stringify({ argv: ['task', 'show'], cwd: dir, env: { HUB_AGENT: { toString: null } } })}\n${JSON.stringify({ t: 'end' })}\n`));
+      c.on('data', (d) => (got += d));
+      c.on('close', () => resolve(got));
+    });
+    assert.match(odd, /"code":0/);
+    // Claude's status line passes its input through too.
+    const slIn = new PassThrough();
+    const slPending = call(['statusline'], {}, slIn);
+    slIn.end('{"rate_limits":{}}');
+    assert.equal(JSON.parse((await slPending).out).input, '{"rate_limits":{}}');
     assert.equal((await call(['task', 'show', 'AH-1'], {})).code, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));

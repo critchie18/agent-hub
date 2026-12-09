@@ -26,7 +26,7 @@ import { strictestGitHubMode } from './github-mode.js';
 export const JOB_COMMANDS = Object.freeze([
   'protocol', 'start', 'status', 'ask', 'add', 'task', 'tasks', 'show', 'claim', 'done', 'release',
   'handoff', 'last', 'note', 'notes', 'kb', 'memory', 'search', 'out', 'back', 'usage', 'agents',
-  'run', 'mcp', 'hook', 'help',
+  'run', 'mcp', 'hook', 'statusline', 'help',
 ]);
 
 /** Environment a job may pass through. Everything else comes from the broker's own environment. */
@@ -38,7 +38,7 @@ const CLIENT_ENV = Object.freeze([...JOB_ENV, 'HUB_GITHUB']);
 const MAX_HEADER = 256 * 1024;
 
 /** The commands that read their input, which the client passes through. */
-export const READS_INPUT = Object.freeze(['mcp', 'hook']);
+export const READS_INPUT = Object.freeze(['mcp', 'hook', 'statusline']);
 
 /** The hub command word in argv, parsed the way the CLI parses it. strict: throw on unknown options. */
 export function commandOf(argv, options, { strict = false } = {}) {
@@ -167,8 +167,9 @@ function handle(sock, { file, pre, env, log, options }) {
         send({ t: 'e', d: Buffer.from(`${why}\n`).toString('base64') });
         return finish(2);
       }
+      const childEnv = jobEnv(env, msg.env || {});
       try {
-        child = spawn(file, [...pre, ...msg.argv], { cwd: msg.cwd, env: jobEnv(env, msg.env || {}), stdio: ['pipe', 'pipe', 'pipe'] });
+        child = spawn(file, [...pre, ...msg.argv], { cwd: msg.cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
       } catch (e) {
         send({ t: 'e', d: Buffer.from(`hub broker: ${e.message}\n`).toString('base64') });
         return finish(1);
@@ -181,7 +182,7 @@ function handle(sock, { file, pre, env, log, options }) {
       child.stderr.on('data', (d) => send({ t: 'e', d: d.toString('base64') }));
       child.stdin.on('error', () => {});
       child.on('close', (code) => finish(code ?? 1));
-      log(`hub job broker: ${msg.env?.HUB_AGENT || '?'} ran hub ${msg.argv.slice(0, 2).join(' ')}`);
+      log(`hub job broker: ${childEnv.HUB_AGENT || '?'} ran hub ${msg.argv.slice(0, 2).join(' ')}`);
       return;
     }
     if (msg.t === 'i' && typeof msg.d === 'string') child.stdin.write(Buffer.from(msg.d, 'base64'));
@@ -197,7 +198,16 @@ function handle(sock, { file, pre, env, log, options }) {
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
-      if (line.trim()) onLine(line);
+      // Whatever a caller sends ends at most its own request, never the broker.
+      if (line.trim()) {
+        try {
+          onLine(line);
+        } catch {
+          send({ t: 'e', d: Buffer.from('hub broker: bad request\n').toString('base64') });
+          if (child && child.exitCode === null) child.kill('SIGTERM');
+          finish(2);
+        }
+      }
       if (done) return;
     }
   });
@@ -226,7 +236,7 @@ function brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, opti
     for (const k of CLIENT_ENV) if (typeof env[k] === 'string') given[k] = env[k];
     sock.on('connect', () => {
       sock.write(frame({ argv, cwd, env: given }));
-      // hub mcp and the Claude hooks (hub hook ...) read their input; other commands get none.
+      // hub mcp, the Claude hooks and Claude's status line read their input; other commands get none.
       if (stdin && !stdin.isTTY && READS_INPUT.includes(commandOf(argv, options))) {
         stdin.on('data', (d) => sock.write(frame({ t: 'i', d: Buffer.from(d).toString('base64') })));
         stdin.on('end', () => sock.write(frame({ t: 'end' })));
