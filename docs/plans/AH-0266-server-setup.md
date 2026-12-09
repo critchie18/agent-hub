@@ -76,7 +76,7 @@ Every sign-in a runner needs, by account. The installer asks for each one that i
 | GitHub (`gh`) | yes (Casey's account, as today) | yes: fine-grained token (below) | The AIs push branches and open PRs as hub-ai. |
 | Claude Code, Codex, Grok, Antigravity, Muse | optional (`--with-<name>`) | yes | AI jobs run as hub-ai. |
 
-**Deploy sign-ins** (Casey, 2026-12-09): Google Cloud, Firebase and Cloudflare sign-ins live only on the operator account. hub-ai never gets them, so AI jobs can't deploy; an approved deploy (`hub task approve <id> deploy`) is run from the operator account. The installer refuses to sign hub-ai in to these and doctor flags it if one is found.
+**Deploy sign-ins** (Casey, 2026-12-09): Google Cloud, Firebase and Cloudflare sign-ins live only on the operator account. hub-ai never gets them, so AI jobs can't deploy; an approved deploy (`hub task approve <id> deploy`) is run from the operator account (build step 6 automates that). The installer refuses to sign hub-ai in to these and doctor flags it if one is found.
 
 The AI account's sign-ins:
 
@@ -128,3 +128,4 @@ The hand-made setup from Dec 9 used these same paths, so the first `--server` ru
 3. Stages 2–4 (account, folders with both-way access, wrapper, sudo, services) with the CI job.
 4. Stages 5–7 (AI account's tools and sign-ins, switching jobs over) and doctor's Server section.
 5. README: replace the server section's manual steps with `--server`.
+6. Deploys without AI cloud sign-ins (its own hub task): in the runbook phase an AI writes the exact deploy commands and a different AI reviews them; after `hub task approve <id> deploy`, the hub service (operator account) runs those reviewed commands with the operator's sign-ins; an AI job (as hub-ai, no cloud sign-ins) then checks the result and records `hub deployed`. Until this exists, an approved deploy is run by hand from the operator account.
