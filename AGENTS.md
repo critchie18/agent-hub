@@ -15,7 +15,7 @@ These rules are Casey's, for this repository, and apply to every AI that works h
 <!-- agent-hub:start -->
 ## Shared hub (Agent Hub)
 
-Several AI tools take turns on this work, because each one has usage limits. They share one database through the `hub` command, so any of them can pick up where another stopped. Your agent name is the tool you are: `claude` (Claude Code), `antigravity` (Google Antigravity CLI), `codex` (OpenAI Codex CLI), `grok` (Grok Build) or `muse` (Meta Muse Code). Any other tool: its own short lowercase name. Put `--agent <your-name>` on every hub command.
+Several AI tools take turns on this work, because each one has usage limits. They share one database through the `hub` command, so any of them can pick up where another stopped. Your agent name is the tool you are: `claude` (Claude Code), `antigravity` (Google Antigravity CLI), `codex` (OpenAI Codex CLI), `grok` (Grok Build, or Grok in Cursor) or `muse` (Meta Muse Code). Any other tool: its own short lowercase name. Put `--agent <your-name>` on every hub command.
 
 Goal: get as much work done as possible without waiting on the user, while every AI stays within its own monthly subscription.
 

@@ -21,7 +21,7 @@ export function protocolText(agent = null) {
   const who = agent
     ? `Your agent name is \`${agent}\`. Put \`--agent ${agent}\` on every hub command.`
     : 'Your agent name is the tool you are: `claude` (Claude Code), `antigravity` (Google Antigravity CLI), ' +
-      '`codex` (OpenAI Codex CLI), `grok` (Grok Build) or `muse` (Meta Muse Code). Any other tool: its own short lowercase name. ' +
+      '`codex` (OpenAI Codex CLI), `grok` (Grok Build, or Grok in Cursor) or `muse` (Meta Muse Code). Any other tool: its own short lowercase name. ' +
       'Put `--agent <your-name>` on every hub command.';
   return `## Shared hub (Agent Hub)
 
