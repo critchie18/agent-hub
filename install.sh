@@ -772,7 +772,14 @@ ai_account_ok() {
     { warn "Another account shares the home folder $home. Choose a new name with --ai-user."; return 1; }
 }
 s_ai_account() {
-  local g bad="" aihome
+  local g bad="" aihome runas
+  # hub starts jobs as jobs.runAs. Changing the AI account here (--ai-user) while hub still names
+  # another would move the folders and the sudo rule away from the account hub uses: refuse first.
+  runas="$(hub_op config get jobs.runAs --json 2>/dev/null | jq -r '.value // empty')"
+  if [ -n "$runas" ] && [ "$runas" != "$AI_USER" ]; then
+    warn "hub runs AI jobs as '$runas' (jobs.runAs), not '$AI_USER'. Run this with --ai-user $runas, or first clear it yourself (hub config unset jobs.runAs) to switch to '$AI_USER'."
+    return 1
+  fi
   if ! id "$AI_USER" >/dev/null 2>&1; then
     note "Creating the AI account '$AI_USER' (its own group, no password login)."
     $SUDO useradd --create-home --user-group --shell /bin/bash "$AI_USER" || return 1
