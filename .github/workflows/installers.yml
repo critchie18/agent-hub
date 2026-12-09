@@ -475,3 +475,73 @@ jobs:
           grep -q "== Summary ==" "$log" && grep -q "Agent Hub installer log:" "$log" || { echo "install log incomplete: $log"; exit 1; }
           if grep -q $'\x1b\[' "$log"; then echo "colour codes leaked into the log"; exit 1; fi
           echo "log      $log ($(wc -c <"$log") bytes)"
+
+  linux-server:
+    # AH-0266: install.sh --server sets up a computer that runs AI jobs as a separate AI account.
+    # GitHub's Ubuntu runner has sudo and systemd, so the services run for real here.
+    name: install.sh --server on Ubuntu (AI account, folders, wrapper, sudo rule, services)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AGENT_HUB_SKIP: build-tools,ripgrep,fd,gh,gcloud,uv,cf,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup,signin,github-signin
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Close the home folder, as on a real server
+        run: chmod 750 "$HOME"
+      - name: First run
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+        run: bash install.sh --server
+      - name: The AI account, folders, wrapper, sudo rule and services are right
+        shell: bash
+        run: |
+          set -euo pipefail
+          me="$(id -un)"
+          fail() { echo "FAIL: $*"; exit 1; }
+          id hub-ai
+          for g in $(id -nG hub-ai); do case "$g" in sudo|wheel|adm|admin|docker|lxd|libvirt) fail "hub-ai is in $g";; esac; done
+          check() { local got; got="$(sudo stat -c '%U:%G %a' "$1")"; [ "$got" = "$2" ] || fail "$1 is $got, expected $2"; echo "ok   $1 $got"; }
+          check /home/hub-ai "hub-ai:hub-ai 700"
+          check /run/agent-hub "$me:hub-ai 2750"
+          check /srv/agent-hub "root:root 755"
+          check /srv/agent-hub/share "$me:hub-ai 2750"
+          check /srv/agent-hub/projects "$me:hub-ai 2770"
+          check /opt/agent-hub "root:root 755"
+          check /usr/local/bin/hub "root:root 755"
+          check /usr/local/libexec/hub-job "root:root 755"
+          check /etc/sudoers.d/agent-hub "root:root 440"
+          check /etc/tmpfiles.d/agent-hub.conf "root:root 644"
+          grep -qx "d /run/agent-hub 2750 $me hub-ai -" /etc/tmpfiles.d/agent-hub.conf || fail "tmpfiles entry"
+          sudo grep -qx "$me ALL=(hub-ai) NOPASSWD: /usr/local/libexec/hub-job" /etc/sudoers.d/agent-hub || fail "sudo rule"
+          sudo visudo -c
+          getfacl -p /srv/agent-hub/projects | tee /dev/stderr | grep -qx "default:group:hub-ai:rwx" || fail "default ACL"
+          [ "$(sudo cat /opt/agent-hub/.hub-commit)" = "$(git rev-parse HEAD)" ] || fail "/opt/agent-hub is not this commit"
+          readlink /usr/local/bin/node | grep -q '^/opt/node-v' || fail "/usr/local/bin/node is not the checked Node.js"
+          # What the AI account must not be able to do
+          cd /
+          ! sudo -u hub-ai test -r "$HOME" || fail "hub-ai can read $HOME"
+          ! sudo -u hub-ai touch /srv/agent-hub/share/x 2>/dev/null || fail "hub-ai can write the share folder"
+          ! sudo -u hub-ai touch /opt/agent-hub/bin/hub.js 2>/dev/null || fail "hub-ai can change hub's code"
+          ! sudo -n -u hub-ai sudo -n true 2>/dev/null || fail "hub-ai has sudo"
+          # Settings written through hub config
+          bash -ic 'hub config get jobs.brokerSocket; hub config get jobs.shareDir' | tee /dev/stderr | grep -c custom | grep -qx 2 || fail "broker settings"
+          systemctl is-active agent-hub-broker.service agent-hub.service
+          # The AI account's hub reaches the broker; the broker refuses what jobs may not do
+          sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub help | head -3
+          out="$(sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub config set jobs.runAs '' 2>&1)" && fail "broker ran hub config: $out"
+          echo "$out" | grep -q "isn't available inside an AI job" || fail "unexpected: $out"
+          out="$(sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub loop on 2>&1)" && fail "broker ran hub loop: $out"
+          echo "$out" | grep -q "isn't available inside an AI job" || fail "unexpected: $out"
+          echo "All server checks passed."
+      - name: Second run changes nothing (safe to repeat)
+        shell: bash
+        env:
+          AGENT_HUB_DIR: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          files="/etc/sudoers.d/agent-hub /usr/local/libexec/hub-job /usr/local/bin/hub /etc/tmpfiles.d/agent-hub.conf /etc/systemd/system/agent-hub-broker.service /etc/systemd/system/agent-hub.service /opt/agent-hub/.hub-commit"
+          before="$(sudo stat -c '%n %Y %a %U:%G' $files; systemctl show -p ActiveEnterTimestamp agent-hub-broker.service agent-hub.service)"
+          bash install.sh # --server is remembered
+          after="$(sudo stat -c '%n %Y %a %U:%G' $files; systemctl show -p ActiveEnterTimestamp agent-hub-broker.service agent-hub.service)"
+          diff <(echo "$before") <(echo "$after") || { echo "The second run changed something (above)"; exit 1; }
+          echo "Second run changed nothing."

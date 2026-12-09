@@ -4379,7 +4379,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 14); // 5 maxParallel caps, 2 AH-0115 guard settings, and 7 AH-0252 workflow settings
+    assert.equal((await cli()).settings.length, 18); // 5 maxParallel caps, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -5661,4 +5661,36 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   fs.mkdirSync(path.join(root, 'home', 'shop'));
   config.projectFolders.shop = path.join(root, 'home', 'shop');
   assert.throws(() => moveProjectFolder('shop', r.to, io), /already exists/);
+});
+
+// AH-0266: install.sh --server writes the AH-0241 server settings through hub config set.
+import { setConfigSetting as setSetting266, unsetConfigSetting as unsetSetting266, getConfigSetting as getSetting266 } from '../src/settings.js';
+
+test('AH-0266 server settings: set, validate, person-only, clearing needs a terminal', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah0266-'));
+  const checks = [];
+  const tty = { stdin: { isTTY: true }, personCheck: (what) => checks.push(what) };
+  const noTty = { stdin: { isTTY: false }, personCheck: (what) => checks.push(what) };
+  const env = {};
+  setSetting266('jobs.runAs', 'hub-ai', { ctx: noTty, env, dir });
+  setSetting266('jobs.brokerSocket', '/run/agent-hub/broker.sock', { ctx: noTty, env, dir });
+  setSetting266('jobs.shareDir', '/srv/agent-hub/share', { ctx: noTty, env, dir });
+  setSetting266('person.operatorUid', '1000', { ctx: noTty, env, dir });
+  const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+  assert.deepEqual(cfg.jobs, { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock', shareDir: '/srv/agent-hub/share' });
+  assert.equal(cfg.person.operatorUid, 1000);
+  assert.equal(checks.length, 4);
+  assert.equal(getSetting266('person.operatorUid', cfg).value, 1000);
+  assert.throws(() => setSetting266('jobs.runAs', 'Bad User', { ctx: tty, env, dir }), /Linux user name/);
+  assert.throws(() => setSetting266('person.operatorUid', '-1', { ctx: tty, env, dir }), /user ID/);
+  assert.throws(() => setSetting266('jobs.shareDir', '/', { ctx: tty, env, dir }), /absolute folder/);
+  // Clearing a protection needs a person at a terminal.
+  assert.throws(() => setSetting266('jobs.runAs', '', { ctx: noTty, env, dir }), /interactive terminal/);
+  assert.throws(() => unsetSetting266('person.operatorUid', { ctx: noTty, env, dir }), /interactive terminal/);
+  assert.throws(() => unsetSetting266('jobs.runAs', { ctx: tty, env: { HUB_AGENT: 'claude' }, dir }), /interactive terminal/);
+  unsetSetting266('jobs.runAs', { ctx: tty, env, dir });
+  // Inside an AI job, every write is refused by the person check.
+  const job = { stdin: { isTTY: true }, personCheck: () => { throw new HubError('inside an AI job'); } };
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: job, env, dir }), /inside an AI job/);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

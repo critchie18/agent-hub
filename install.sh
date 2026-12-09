@@ -9,6 +9,8 @@
 #                         (remembered for later runs, so updates leave it out too)
 #   --with-<name>         include a tool again after an earlier --no-<name>
 #   --list-skipped        show which tools you've chosen to leave out, then stop
+#   --server              also set up this computer to run AI jobs as a separate AI account (AH-0266)
+#   --ai-user=<name>      the AI account's name with --server (default hub-ai)
 #   names: system build-tools ripgrep fd gh gcloud docker glab psql node uv cf claude codex grok
 #          antigravity muse claude-plugins muse-plugin agy-plugins hub agent-setup signin github-signin
 #   off by default (add with --with-<name>): docker glab psql (PostgreSQL client) muse-plugin (community Claude Code plugin for Muse)
@@ -36,6 +38,10 @@ Options:
                     (remembered, so later update runs leave it out too)
   --with-<name>     include a tool again after an earlier --no-<name>
   --list-skipped    show which tools you've chosen to leave out, then stop
+  --server          also set this computer up to run AI jobs in the background: a separate AI
+                    account, shared folders and permissions, the job wrapper and sudo rule, and
+                    the hub services (remembered; --no-server stops doing these steps)
+  --ai-user=<name>  the AI account's name with --server (default hub-ai, remembered)
   --help            this help
 
 Names: every tool in the tool list. See them, with what's on and off, using  hub tools
@@ -48,9 +54,12 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-NO=() WITH=() LIST_ONLY=0
+NO=() WITH=() LIST_ONLY=0 SERVER_ARG="" AI_USER_ARG=""
 for arg in "$@"; do
   case "$arg" in
+    --server) SERVER_ARG=1 ;;
+    --no-server) SERVER_ARG=0 ;;
+    --ai-user=*) AI_USER_ARG="${arg#--ai-user=}" ;;
     --no-*) NO+=("${arg#--no-}") ;;
     --with-*) WITH+=("${arg#--with-}") ;;
     --skip=*) IFS=',' read -ra parts <<<"${arg#--skip=}"; NO+=("${parts[@]}") ;;
@@ -689,10 +698,237 @@ install_generic() { # uses TOOL_JSON
   [ -z "$cmd" ] || find_cmd "$cmd"
 }
 
+# ======================= server setup (--server, AH-0266) =======================
+# A computer that runs AI jobs in the background (e.g. pvm-ai). The person running this is the
+# operator; AI jobs run as a separate AI account (AH-0241) that holds no database key and can't
+# read the operator's files. Each step checks first and only does what's missing.
+
+as_ai() { (cd / && sudo -n -u "$AI_USER" -H -- "$@"); } # as the AI account, from a folder it can enter
+
+# Writes standard input to a root-owned file when it differs. $1 = file, $2 = mode (e.g. 644)
+put_root_file() {
+  local dest="$1" mode="$2" tmp rc=0
+  tmp="$(mktemp)" || return 1
+  cat >"$tmp"
+  if $SUDO test -f "$dest" && $SUDO cmp -s "$tmp" "$dest" &&
+      [ "$($SUDO stat -c '%a %U:%G' "$dest")" = "$mode root:root" ]; then
+    rm -f "$tmp"; return 0
+  fi
+  $SUDO mkdir -p "$(dirname "$dest")" && $SUDO install -m "$mode" -o root -g root "$tmp" "$dest" || rc=1
+  rm -f "$tmp"
+  [ "$rc" = 0 ] && SRV_CHANGED="$SRV_CHANGED $dest"
+  return "$rc"
+}
+# A folder with this owner:group and mode (e.g. 2750), created if missing.
+ensure_dir() { # $1 = folder, $2 = mode, $3 = owner:group
+  $SUDO mkdir -p "$1" && $SUDO chown "$3" "$1" && $SUDO chmod "$2" "$1"
+}
+version_at_least() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; } # $1 >= $2
+hub_op() { "$OP_NODE" "$INSTALL_DIR/bin/hub.js" "$@"; } # the operator's own hub
+
+# Stage 2: the AI account
+s_ai_account() {
+  local g bad="" aihome
+  if ! id "$AI_USER" >/dev/null 2>&1; then
+    note "Creating the AI account '$AI_USER' (its own group, no password login)."
+    $SUDO useradd --create-home --user-group --shell /bin/bash "$AI_USER" || return 1
+  fi
+  $SUDO usermod -L "$AI_USER" >/dev/null 2>&1 || true # no password login; sudo -u still works
+  aihome="$(getent passwd "$AI_USER" | cut -d: -f6)"
+  [ -n "$aihome" ] && $SUDO test -d "$aihome" || { warn "The AI account '$AI_USER' has no home folder."; return 1; }
+  $SUDO chown "$AI_USER:$AI_USER" "$aihome" && $SUDO chmod 700 "$aihome" || return 1
+  for g in $(id -nG "$AI_USER"); do
+    case "$g" in sudo | wheel | adm | admin | root | docker | lxd | libvirt) bad="$bad $g" ;; esac
+  done
+  if [ -n "$bad" ]; then
+    warn "The AI account is in admin group(s):$bad. Remove it from each (sudo gpasswd -d $AI_USER <group>); the installer never changes that for you."
+    return 1
+  fi
+  if as_ai test -x "$HOME" 2>/dev/null || as_ai test -r "$HOME" 2>/dev/null; then
+    warn "The AI account can get into your home folder ($HOME). Close it with:  chmod 700 \"$HOME\""
+    return 1
+  fi
+  note "AI account '$AI_USER': home $aihome (only it can open it), no admin groups, can't open $HOME."
+}
+
+# Stage 3: folders, permissions and git safety
+s_folders() {
+  local t ok=1 d gitv
+  have setfacl || { pm_update_once && pm_install acl; } || { warn "Needs the 'acl' package (setfacl)."; return 1; }
+  printf 'd /run/agent-hub 2750 %s %s -\n' "$OP_USER" "$AI_USER" | put_root_file /etc/tmpfiles.d/agent-hub.conf 644 || return 1
+  if have systemd-tmpfiles; then $SUDO systemd-tmpfiles --create /etc/tmpfiles.d/agent-hub.conf || return 1; fi
+  ensure_dir /run/agent-hub 2750 "$OP_USER:$AI_USER" || return 1
+  ensure_dir "$SRV_ROOT" 755 root:root || return 1
+  ensure_dir "$SHARE_DIR" 2750 "$OP_USER:$AI_USER" || return 1
+  ensure_dir "$PROJECTS_DIR" 2770 "$OP_USER:$AI_USER" || return 1
+  # Both accounts can change everything in the project folders, including what the other creates.
+  $SUDO setfacl -R -m "u:$OP_USER:rwX,g:$AI_USER:rwX" "$PROJECTS_DIR" || return 1
+  $SUDO find "$PROJECTS_DIR" -type d -exec setfacl -d -m "u:$OP_USER:rwX,g:$AI_USER:rwX" {} + || return 1
+  # Checked both ways, not assumed (each side with a strict umask, as the AI tools may use).
+  t="$PROJECTS_DIR/.install-check-$$"
+  as_ai sh -c 'umask 077; mkdir "$1" && echo ai >"$1/a"' _ "$t" || ok=0
+  if [ "$ok" = 1 ]; then
+    (umask 077; echo op >>"$t/a" && mkdir "$t/op" && echo op >"$t/op/b") || { ok=0; warn "You can't change files the AI account creates in $PROJECTS_DIR."; }
+    [ "$ok" = 0 ] || as_ai sh -c 'echo ai >>"$1/op/b" && rm -rf "$1/op"' _ "$t" || { ok=0; warn "The AI account can't change files you create in $PROJECTS_DIR."; }
+  else
+    warn "The AI account can't create folders in $PROJECTS_DIR."
+  fi
+  rm -rf "$t" 2>/dev/null || $SUDO rm -rf "$t"
+  [ "$ok" = 1 ] || return 1
+  # Git refuses folders another account owns unless they're listed as safe, for each account.
+  gitv="$(git version | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
+  safe_dirs=()
+  version_at_least "$gitv" 2.46 && safe_dirs+=("$PROJECTS_DIR/*") # git 2.46+ understands a /* prefix
+  for d in "$PROJECTS_DIR"/*/; do [ -d "$d" ] && safe_dirs+=("${d%/}"); done
+  for d in ${safe_dirs[@]+"${safe_dirs[@]}"}; do
+    git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$d" || git config --global --add safe.directory "$d" || return 1
+    as_ai git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$d" || as_ai git config --global --add safe.directory "$d" || return 1
+  done
+  note "$SHARE_DIR (review copies) and $PROJECTS_DIR (project folders, both accounts can change them) are ready."
+}
+
+# Stage 4a: Node.js for the AI account, from nodejs.org, checked against its published checksums
+s_system_node() {
+  local arch ver dir file tmp c d
+  case "$(uname -m)" in x86_64) arch=x64 ;; aarch64 | arm64) arch=arm64 ;; *) warn "No Node.js download for $(uname -m)."; return 1 ;; esac
+  ver="$(curl -fsSL https://nodejs.org/dist/index.json | jq -r '[.[] | select(.lts != false)][0].version // empty')"
+  [ -n "$ver" ] || { warn "Couldn't read the current Node.js LTS version from nodejs.org."; return 1; }
+  dir="/opt/node-$ver"
+  if ! $SUDO test -x "$dir/bin/node"; then
+    note "Installing Node.js $ver (LTS) in $dir, owned by root."
+    tmp="$(mktemp -d)"; file="node-$ver-linux-$arch.tar.gz"
+    if ! curl -fsSL -o "$tmp/$file" "https://nodejs.org/dist/$ver/$file" ||
+        ! curl -fsSL -o "$tmp/SHASUMS256.txt" "https://nodejs.org/dist/$ver/SHASUMS256.txt"; then
+      rm -rf "$tmp"; warn "Couldn't download Node.js $ver."; return 1
+    fi
+    if ! (cd "$tmp" && grep -E "^[0-9a-f]{64}  $file\$" SHASUMS256.txt | sha256sum -c --status -); then
+      rm -rf "$tmp"; warn "The Node.js download doesn't match nodejs.org's checksum; not installing it."; return 1
+    fi
+    $SUDO rm -rf "$dir.part" && $SUDO mkdir -p "$dir.part" &&
+      $SUDO tar -xzf "$tmp/$file" -C "$dir.part" --strip-components=1 --no-same-owner &&
+      $SUDO chown -R root:root "$dir.part" && $SUDO chmod -R go-w "$dir.part" &&
+      $SUDO mv "$dir.part" "$dir" || { rm -rf "$tmp"; $SUDO rm -rf "$dir.part"; return 1; }
+    rm -rf "$tmp"
+  fi
+  for c in node npm npx; do
+    [ "$($SUDO readlink "/usr/local/bin/$c" 2>/dev/null)" = "$dir/bin/$c" ] || $SUDO ln -sfn "$dir/bin/$c" "/usr/local/bin/$c" || return 1
+  done
+  for d in /opt/node-v*; do [ "$d" = "$dir" ] || [ ! -d "$d" ] || $SUDO rm -rf "$d"; done # older versions
+  "/usr/local/bin/node" --version
+}
+
+# Stage 4b: hub for the AI account (root-owned, same version as yours), the job wrapper and the sudo rule
+s_system_hub() {
+  local commit cur new=/opt/agent-hub.new tmp
+  commit="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null)" || { warn "Needs the Agent Hub folder ($INSTALL_DIR) from the hub step."; return 1; }
+  cur="$($SUDO cat /opt/agent-hub/.hub-commit 2>/dev/null || true)"
+  if [ "$cur" != "$commit" ] || ! $SUDO test -d /opt/agent-hub/node_modules; then
+    note "Installing hub ${commit:0:7} in /opt/agent-hub, owned by root, for the AI account."
+    $SUDO rm -rf "$new" && $SUDO mkdir -p "$new" || return 1
+    if ! git -C "$INSTALL_DIR" archive --format=tar "$commit" | $SUDO tar -x -C "$new" --no-same-owner ||
+        ! (cd / && $SUDO env HOME=/root PATH=/usr/local/bin:/usr/bin:/bin npm --prefix "$new" ci --omit=dev --ignore-scripts --no-audit --no-fund --no-update-notifier --loglevel=error) ||
+        ! printf '%s\n' "$commit" | $SUDO tee "$new/.hub-commit" >/dev/null ||
+        ! $SUDO chown -R root:root "$new" || ! $SUDO chmod -R go-w "$new"; then
+      $SUDO rm -rf "$new"; return 1
+    fi
+    $SUDO rm -rf /opt/agent-hub.old
+    if $SUDO test -e /opt/agent-hub; then $SUDO mv /opt/agent-hub /opt/agent-hub.old || return 1; fi
+    $SUDO mv "$new" /opt/agent-hub && $SUDO rm -rf /opt/agent-hub.old || return 1
+  fi
+  printf '#!/bin/sh\nexec /usr/local/bin/node /opt/agent-hub/bin/hub.js "$@"\n' | put_root_file /usr/local/bin/hub 755 || return 1
+  git -C "$INSTALL_DIR" show "$commit:scripts/hub-job" | put_root_file /usr/local/libexec/hub-job 755 || return 1
+  tmp="$(mktemp)"
+  printf '%s ALL=(%s) NOPASSWD: /usr/local/libexec/hub-job\n' "$OP_USER" "$AI_USER" >"$tmp"
+  if ! $SUDO visudo -cqf "$tmp"; then rm -f "$tmp"; warn "The sudo rule didn't pass visudo's check."; return 1; fi
+  put_root_file /etc/sudoers.d/agent-hub 440 <"$tmp" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  sudo -n -l -u "$AI_USER" /usr/local/libexec/hub-job >/dev/null 2>&1 ||
+    { warn "sudo doesn't use /etc/sudoers.d/agent-hub (check that /etc/sudoers includes /etc/sudoers.d)."; return 1; }
+  note "/opt/agent-hub is hub ${commit:0:7}; you may start /usr/local/libexec/hub-job as $AI_USER, and nothing else."
+}
+
+# Stage 4c: broker settings, then the broker and the background service, as system services
+server_unit() { # $1 = description, $2 = hub arguments, $3 = extra [Unit] lines
+  cat <<UNIT
+# Written by the Agent Hub installer (install.sh --server); it rewrites this file on every run.
+[Unit]
+Description=$1
+After=network-online.target
+Wants=network-online.target
+$3
+[Service]
+User=$OP_USER
+Group=$OP_GROUP
+Environment=HOME=$HOME
+Environment=PATH=$OP_PATH
+WorkingDirectory=$HOME
+UMask=0077
+ExecStart=$OP_NODE $INSTALL_DIR/bin/hub.js $2
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+set_op_setting() { # $1 = key, $2 = value; only writes when it differs
+  local cur
+  cur="$(hub_op config get "$1" --json 2>/dev/null | jq -r '.value // empty')"
+  [ "$cur" = "$2" ] || hub_op config set "$1" "$2" >/dev/null || { warn "Couldn't set $1 (hub config set $1 $2)."; return 1; }
+}
+s_services() {
+  local svc restart commit state="$HUB_HOME/server-services-commit" user_unit="$HOME/.config/systemd/user/agent-hub.service"
+  set_op_setting jobs.brokerSocket /run/agent-hub/broker.sock || return 1
+  set_op_setting jobs.shareDir "$SHARE_DIR" || return 1
+  SRV_CHANGED=""
+  server_unit "Agent Hub job broker: runs AI jobs' hub commands as $OP_USER (AH-0241)" broker "" |
+    put_root_file /etc/systemd/system/agent-hub-broker.service 644 || return 1
+  server_unit "Agent Hub background service (hub daemon run); the loop itself stays off until you run hub loop on" "daemon run" \
+    $'After=agent-hub-broker.service\nWants=agent-hub-broker.service' |
+    put_root_file /etc/systemd/system/agent-hub.service 644 || return 1
+  if [ ! -d /run/systemd/system ]; then
+    note "systemd isn't running here, so the services were written but not started."
+    return 0
+  fi
+  if [ -f "$user_unit" ]; then # the README's older per-user service: replaced by the system one
+    note "Replacing your own background service ($user_unit) with the system service."
+    systemctl --user disable --now agent-hub.service >/dev/null 2>&1 || true
+    mv "$user_unit" "$user_unit.replaced-by-install-server" || return 1
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  commit="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null)"
+  restart=0
+  [ -n "$SRV_CHANGED" ] && restart=1
+  [ "$(cat "$state" 2>/dev/null)" = "$commit" ] || restart=1
+  $SUDO systemctl daemon-reload || return 1
+  if ! $SUDO systemctl is-active --quiet agent-hub.service; then hub_op daemon stop >/dev/null 2>&1 || true; fi # one started by hand
+  for svc in agent-hub-broker agent-hub; do
+    $SUDO systemctl enable --quiet "$svc.service" || return 1
+    if [ "$restart" = 1 ]; then $SUDO systemctl restart "$svc.service"; else $SUDO systemctl start "$svc.service"; fi
+  done
+  sleep 3
+  for svc in agent-hub-broker agent-hub; do
+    if ! $SUDO systemctl is-active --quiet "$svc.service"; then
+      warn "$svc.service isn't running. Its last messages:"
+      $SUDO journalctl -u "$svc.service" -n 15 --no-pager 2>/dev/null | sed 's/^/    /'
+      return 1
+    fi
+  done
+  printf '%s\n' "$commit" >"$state"
+  note "agent-hub-broker and agent-hub are running (start at boot). The loop is unchanged: hub loop on is yours."
+}
+
+# Project folders still outside $PROJECTS_DIR: listed with the command that moves each one.
+server_unmoved_projects() {
+  hub_op project --json 2>/dev/null | jq -r --arg p "$PROJECTS_DIR/" \
+    '(.projectFolders // {}) | to_entries[] | select(.value | startswith($p) | not) | "\(.key)\t\(.value)"' 2>/dev/null
+}
+
 # ======================= the tool list and your choices =======================
 
 HUB_HOME="${AGENT_HUB_HOME:-$HOME/.agent-hub}"
 USER_FILE="$HUB_HOME/tools.json"
+SERVER_FILE="$HUB_HOME/server.json" # --server and --ai-user, remembered
 CATALOG_URL="https://raw.githubusercontent.com/critchie18/agent-hub/main/tools.json"
 json_list() { if [ "$#" -gt 0 ]; then printf '%s\n' "$@" | jq -R . | jq -cs .; else echo '[]'; fi; }
 # keep order, drop repeats
@@ -762,6 +998,29 @@ TOOLS="$(jq -c --argjson u "$USER_JSON" '
              why: (if $isOff then "left out" elif ($t.default == false and ($isOn | not)) then "off by default (add --with-\($t.name))" else "" end)})
 ' <<<"$CATALOG")"
 
+# --server and --ai-user: remembered in server.json
+SERVER=0 AI_USER=hub-ai
+if [ -f "$SERVER_FILE" ]; then
+  SERVER="$(jq -r 'if .server == true then 1 else 0 end' "$SERVER_FILE" 2>/dev/null || echo 0)"
+  AI_USER="$(jq -r '.aiUser // "hub-ai"' "$SERVER_FILE" 2>/dev/null || echo hub-ai)"
+fi
+[ -z "$SERVER_ARG" ] || SERVER="$SERVER_ARG"
+[ -z "$AI_USER_ARG" ] || AI_USER="$AI_USER_ARG"
+if [ "$SERVER" = 1 ] || [ -n "$SERVER_ARG$AI_USER_ARG" ]; then
+  if ! [[ "$AI_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || [ "$AI_USER" = "$(id -un)" ] || [ "$AI_USER" = root ]; then
+    echo "--ai-user must be a new Linux user name such as hub-ai (not yours, not root), not '$AI_USER'." >&2; exit 2
+  fi
+  if [ "$SERVER" = 1 ] && [ "$(uname -s)" != Linux ]; then echo "--server is for Linux computers." >&2; exit 2; fi
+  if [ "$SERVER" = 1 ] && [ "$(id -u)" -eq 0 ]; then
+    echo "Run --server as the account that runs the hub (the operator), not as root; it asks for your password when it needs it." >&2; exit 1
+  fi
+  if [ "$LIST_ONLY" != 1 ]; then
+    mkdir -p "$HUB_HOME"
+    jq -n --argjson s "$([ "$SERVER" = 1 ] && echo true || echo false)" --arg u "$AI_USER" \
+      '{comment: "Agent Hub installer: --server (this computer runs AI jobs as a separate AI account) and --ai-user. --no-server turns it off.", server: $s, aiUser: $u}' >"$SERVER_FILE"
+  fi
+fi
+
 LEFT_OUT="$(jq -r --argjson u "$USER_JSON" '($u.off // []) | join(" ")' <<<"$TOOLS")"
 ADDED="$(jq -r '[.[] | select(.default == false and .on) | .name] | join(" ")' <<<"$TOOLS")"
 OFF_NOW="$(jq -r '[.[] | select(.default == false and (.on | not) and .why != "left out") | .name] | join(" ")' <<<"$TOOLS")"
@@ -803,7 +1062,8 @@ note "Firebase project: $PROJECT_ID    Agent Hub folder: $INSTALL_DIR"
 [ -z "$LEFT_OUT" ] || note "Leaving out (your choice, remembered): $LEFT_OUT. To include one again: --with-<name>"
 [ -z "$OFF_NOW" ] || note "Off unless you add them: $OFF_NOW (use --with-<name>)"
 note "See and change your tools any time:  hub tools"
-if [ -n "$SUDO" ] && [ "$PM" != none ]; then
+[ "$SERVER" != 1 ] || note "Server setup is on (--server): AI jobs will run as the AI account '$AI_USER'. Turn it off with --no-server."
+if [ -n "$SUDO" ] && { [ "$PM" != none ] || [ "$SERVER" = 1 ]; }; then
   note "Some steps install system packages, so you'll be asked for your password."
   sudo -v || { echo "Can't continue without your password for the system packages." >&2; exit 1; }
 fi
@@ -832,6 +1092,32 @@ while IFS= read -r -u 9 TOOL_JSON; do
   if declare -F "$vfn" >/dev/null; then vcmd="$vfn"; elif [ -n "$cmd" ]; then vcmd="$cmd $vargs"; else vcmd=""; fi
   run_tool "$name" "$fn" "$vcmd"
 done 9< <(jq -c '.[]' <<<"$TOOLS")
+
+# ---------- server setup (--server) ----------
+SRV_DONE=","
+run_server_step() { # $1 = name, $2 = function, $3 = steps it needs (comma-separated)
+  local n before="$FAILED"
+  for n in ${3//,/ }; do
+    case "$SRV_DONE" in *",$n,"*) ;; *) record "$1" skipped "needs $n"; return 0 ;; esac
+  done
+  run_tool "$1" "$2"
+  if [ "$FAILED" = "$before" ] && ! skipped "$1"; then SRV_DONE="$SRV_DONE$1,"; fi
+}
+if [ "$SERVER" = 1 ]; then
+  load_nvm; hash -r
+  OP_USER="$(id -un)" OP_GROUP="$(id -gn)" OP_NODE="$(command -v node || true)"
+  OP_PATH="$(dirname "${OP_NODE:-/usr/local/bin/node}"):$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  SRV_ROOT=/srv/agent-hub SHARE_DIR=/srv/agent-hub/share PROJECTS_DIR=/srv/agent-hub/projects SRV_CHANGED=""
+  if [ -z "$OP_NODE" ] || [ ! -f "$INSTALL_DIR/bin/hub.js" ]; then
+    for n in ai-account server-folders server-node server-hub server-services; do record "$n" skipped "needs node and hub (your own)"; done
+  else
+    run_server_step ai-account s_ai_account ""
+    run_server_step server-folders s_folders ai-account
+    run_server_step server-node s_system_node ""
+    run_server_step server-hub s_system_hub ai-account,server-node
+    run_server_step server-services s_services server-folders,server-hub
+  fi
+fi
 
 # ---------- summary ----------
 section "Summary"

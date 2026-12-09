@@ -5,6 +5,7 @@ import { hubDir, refuseBrokeredConfigWrite } from './config.js';
 import { HubError } from './errors.js';
 import { RUNNER_ORDER } from './signin-guard.js';
 import { DEFAULT_GUARD, GUARD_HIDDEN_MODES, GUARD_SECRET_MODES } from './guard.js';
+import { brokerSocketSetting, personSettings, runAsSetting, shareDirSetting } from './jobs.js';
 import {
   DEFAULT_CLOUD_BUILD_LABELS,
   DEFAULT_CLOUD_BUILD_VENDORS,
@@ -116,7 +117,37 @@ const WORKFLOW_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA]);
+// AH-0266: the server settings `install.sh --server` writes (AH-0241's separate AI account). Every
+// write is person-only (never inside an AI's hub job); turning a protection off (unset runAs or
+// operatorUid, or clearing them) also needs a person at an interactive terminal.
+const SERVER_SCHEMA = [
+  {
+    key: 'jobs.runAs', path: ['jobs', 'runAs'], type: 'string', default: '',
+    parse: (v) => runAsSetting({ jobs: { runAs: v } }), loosensWhenEmpty: true,
+    description: 'The Linux user AI jobs run as (e.g. "hub-ai"); "" runs them as the user running hub (default).',
+    docAnchor: 'jobsrunas',
+  },
+  {
+    key: 'jobs.brokerSocket', path: ['jobs', 'brokerSocket'], type: 'string', default: '',
+    parse: (v) => brokerSocketSetting({ jobs: { brokerSocket: v } }),
+    description: 'Where the hub job broker listens (e.g. "/run/agent-hub/broker.sock"); "" for none (default).',
+    docAnchor: 'jobsbrokersocket',
+  },
+  {
+    key: 'jobs.shareDir', path: ['jobs', 'shareDir'], type: 'string', default: '',
+    parse: (v) => shareDirSetting({ jobs: { shareDir: v } }),
+    description: 'Folder for files an AI job running as jobs.runAs must read, such as review packets (e.g. "/srv/agent-hub/share"); "" for none (default).',
+    docAnchor: 'jobssharedir',
+  },
+  {
+    key: 'person.operatorUid', path: ['person', 'operatorUid'], type: 'uid', default: null,
+    parse: (v) => personSettings({ person: { operatorUid: v } }).operatorUid, loosensWhenEmpty: true,
+    description: 'The operator\'s user ID; person-only commands are refused for any other user (default null, no check).',
+    docAnchor: 'personoperatoruid',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local', authorization: 'person' }));
+
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -276,6 +307,15 @@ function pathSettingValue(schema, config) {
       },
     };
   }
+  if (schema.parse) {
+    const raw = section?.[name];
+    if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
+    try {
+      return { value: schema.parse(raw), source: 'custom' };
+    } catch (e) {
+      return { value: schema.default, source: 'default', diagnostic: { path: schema.key, key: schema.key, agent: null, message: `${e.message} Using the default (${JSON.stringify(schema.default)}).`, fix: `hub config unset ${schema.key}` } };
+    }
+  }
   if (schema.type === 'enum') {
     const raw = section?.[name];
     if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
@@ -347,7 +387,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...GUARD_SCHEMA, ...WORKFLOW_SCHEMA];
+  const pathSchemas = [...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -525,9 +565,31 @@ function writePathSetting(schema, nextValue, action, { ctx, values, env, now, di
   };
 }
 
+/** AH-0266: server settings are person-only; clearing a protection also needs an interactive terminal. */
+function checkServerWrite(schema, value, options) {
+  if (schema.authorization !== 'person') return;
+  const what = `hub config ${value === undefined ? 'unset' : 'set'} ${schema.key}`;
+  if (schema.loosensWhenEmpty && (value === undefined || value === '' || value === null)) {
+    requireInteractivePerson(options.ctx, options.values, what, options.env);
+  }
+  options.ctx?.personCheck?.(what);
+}
+
+function parseServerInput(schema, rawValue) {
+  let v = typeof rawValue === 'string' ? rawValue.trim() : rawValue;
+  if (schema.type === 'uid' && typeof v === 'string') {
+    if (v === '' || v === 'null') v = null;
+    else if (/^\d+$/.test(v)) v = Number(v);
+  }
+  return schema.parse(v);
+}
+
 function setPathSetting(schema, rawValue, options) {
   let value;
-  if (schema.type === 'enum') {
+  if (schema.parse) {
+    value = parseServerInput(schema, rawValue);
+    checkServerWrite(schema, value, options);
+  } else if (schema.type === 'enum') {
     value = typeof rawValue === 'string' ? rawValue.trim() : rawValue;
     if (!schema.range.values.includes(value)) {
       throw new HubError(`${schema.key} must be ${schema.range.values.map((v) => `"${v}"`).join(', ')} (default "${schema.default}"), not ${JSON.stringify(rawValue)}.`);
@@ -611,7 +673,10 @@ export function setConfigSetting(key, rawValue, { ctx = {}, values = {}, env = p
 
 export function unsetConfigSetting(key, { ctx = {}, values = {}, env = process.env, now = new Date(), dir = hubDir() } = {}) {
   const schema = resolveSchemaEntry(key);
-  if (schema.path) return writePathSetting(schema, undefined, 'unset', { ctx, values, env, now, dir });
+  if (schema.path) {
+    checkServerWrite(schema, undefined, { ctx, values, env });
+    return writePathSetting(schema, undefined, 'unset', { ctx, values, env, now, dir });
+  }
   const file = path.join(dir, 'config.json');
   const { existed, raw, data } = readConfigForWrite(file);
   if (data.agents !== undefined && !isPlainObject(data.agents)) {
