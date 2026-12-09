@@ -16,8 +16,8 @@ ${PROCESS_RULE}
    before it moves on when review gates are enabled.
 3. Commit on a task branch with the task ID in the subject and the Agent trailer.
    Push the branch, open a PR, and link it with hub task link <id> pr <url>.
-   Check that CI passes before the user merges.
-4. Follow the runbook for deploy, check that it works, and record it in the hub.`,
+   Check that CI passes. Only the user merges.
+4. After the user approves the deploy, follow the runbook, check that it works, and record it in the hub.`,
   },
   project: {
     summary: 'turn the hub on for a project, and your first handoff between two AIs',
