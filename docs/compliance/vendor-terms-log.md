@@ -1,0 +1,66 @@
+# Vendor terms compliance log
+
+Casey's intent, in his words (2026-12-09): "I am absolutely not trying to get around or bypass any terms or conditions. I'm not trying to take advantage of grey areas or loopholes. My intent is to stay within what the terms and conditions allow from each vendor all in a single hub."
+
+This file is the running record of how Agent Hub uses each AI, what each vendor's terms say about that use, and what has been decided or is still open. Every AI that works on this repository keeps it current: **before changing how any AI is run, signed in, or billed, read this file; after the change, add a dated entry to the log at the bottom.** Where something is unclear, it is listed under "Open questions" until the vendor answers or the use is changed so that it is clearly allowed. Unclear is never treated as permission: no new automation is built on an unclear use, and Casey decides what happens in the meantime.
+
+## How Agent Hub operates
+
+Confirmed by Casey, 2026-12-09.
+
+**Who it's for.** People who don't write code and want to build software with AI, with every change reviewed by a different AI. Each person uses their own subscriptions on their own machine. Nothing is resold, and no one's subscription serves anyone else.
+
+**What the person does**
+- Describes the problem or idea in plain words to any of the AIs; the AI writes the issue.
+- Answers business questions the AIs raise (the AIs record them and carry on with other work).
+- Approves and merges every pull request.
+- Approves every deploy. No AI merges or deploys.
+
+**What the AIs do**
+- Read the issues, plan, write code and open pull requests.
+- Review each other's work. A different vendor's AI always does the review.
+
+**How each AI is used**
+- Only through the vendor's own unmodified product, signed in with the person's own personal subscription:
+  - the vendor's own cloud service where it has one (for example Claude Code on the web, Codex reviewing pull requests on GitHub), signed in through the vendor's own website; or
+  - the vendor's own command-line app (Claude Code, Codex, Antigravity, Grok Build, Muse Code) on the person's own computer or server.
+- No API keys, no pay-as-you-go or overage, no copied or shared sign-ins, and no subscription sign-in put into anyone else's cloud or a build server.
+- At most one or two jobs per AI at a time (`agents.<ai>.maxParallel`, default 1).
+- When an AI reaches its usage limit, the hub stops using it and hands the work to another AI. It never retries around or splits work to get past a limit.
+
+**Not decided yet.** The repository is public. Making it private is acceptable if a vendor's terms call for it.
+
+## Vendor status
+
+Last checked 2026-12-09 unless noted. "Clear" means the vendor's own pages allow this use; "unclear" means they neither clearly allow nor forbid it.
+
+| AI | How the hub uses it | What the vendor says | Status |
+| --- | --- | --- | --- |
+| Claude (Anthropic), Pro | Claude Code; background jobs with `claude -p`; Claude Code on the web | Using the plan in Claude Code, including `claude -p`, counts against the plan's normal limits ([support article](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)). Subscription sign-in is for "ordinary use of Claude Code", and plan limits assume "ordinary, individual usage"; products built for others should use API keys ([Claude Code legal](https://code.claude.com/docs/en/legal-and-compliance)). Anthropic doesn't allow other companies' apps to use Claude subscriptions. | Unclear: whether jobs started automatically by the hub around the clock count as ordinary individual use |
+| ChatGPT (OpenAI), Plus | Codex CLI `codex exec`; Codex cloud reviews on GitHub | Signing in with a ChatGPT account for automation is documented for "trusted private automation", with API keys recommended, and "do not use this workflow for public or open-source repositories" ([Codex CI/CD auth](https://developers.openai.com/codex/auth/ci-cd-auth)). Codex cloud reviews are OpenAI's own product. | Unclear: that page is about CI runners; this repository is public |
+| Google AI Pro | Antigravity CLI `agy -p` | Reported Dec 1, 2026 terms update allows running the unmodified CLI headless and calling it from another tool; credential extraction and account rotation stay forbidden ([report](https://aicoder.com/news/news-20261201-google-antigravity-terms-update-call-agy-harness-from-other-harnesses-violations-only-suspend-agy-not-google-account-varun-mohan)). Not yet read on Google's own page. | Likely clear; confirm on Google's own terms page |
+| Grok (xAI) | Grok Build CLI; Grok in Cursor (included usage only) | Headless use is a documented feature of Grok Build. No terms found that address it on a subscription either way. | Unclear |
+| Muse Code (Meta) | `muse exec`; issue triage and research only | The subscription works only through the Muse Code app while signed in; Meta points automation at a paid API key ([Meta](https://dev.meta.ai/help/subscriptions/what-is-a-muse-code-subscription)). Contributor mode lets Meta train on submitted code. | Unclear |
+| GitHub | All AIs push branches and comment as the person's account | — | Not yet reviewed |
+
+## Known gaps in the hub itself
+
+- **Sign-in check reads credential files.** `src/signin-guard.js` opens each AI's sign-in file and reads its contents to spot copied sign-ins. That breaks the hub's own rule never to read credential files. Tracked as AH-0166.
+- **Other guardrails from the Dec 5 review**, all still open: usage limits as a stop sign for every AI (AH-0163), per-AI parallel cap (AH-0164), Muse contributor mode and step caps (AH-0165), human merge and deploy gates in code (AH-0167). Umbrella: AH-0162.
+
+## Open questions
+
+- Ask Anthropic, OpenAI, xAI and Meta, in writing, whether the use described above is allowed on their consumer plans. Drafts to be prepared; Casey sends them.
+- Should the repository be private? (Casey: acceptable if needed.)
+
+## Log
+
+Newest last. Each entry: date, who, what happened or was decided, and where it is recorded.
+
+- 2026-12-02 — Casey: the hub may run Antigravity headless (`agy -p`) for jobs (hub note n-bhjht).
+- 2026-12-05 — Grok (grok-bot): vendor terms review from official pages; found no current use clearly prohibited, filed P0 guardrails AH-0162 to AH-0167 (hub note n-w9vw4). The full report was not yet imported into the repository (AH-0162).
+- 2026-12-06 — Casey paused the loop on pvm-ai: jobs ran as the operator account, so an AI job could reach the operator's settings. Fix: AH-0241 (separate AI account).
+- 2026-12-09 — Casey: only Casey merges and approves deploys; cloud deploy sign-ins (Google Cloud, Firebase, Cloudflare) stay on the operator account and never on the AI account (hub note n-xqwrb).
+- 2026-12-09 — Casey: no workarounds; anything worked around is documented and filed as an issue (#334, #335).
+- 2026-12-09 — Claude: OpenCode considered and not adopted. It adds no usage, Anthropic forbids Claude subscriptions in third-party apps, and Codex works there only through unofficial add-ons.
+- 2026-12-09 — Claude: re-checked each vendor's terms (table above); found the credential-file reading gap (AH-0166) and the open questions above. Casey confirmed the operating description and his intent.
