@@ -5373,6 +5373,13 @@ process.stdin.on('end', () => {
       const { writeConfig } = await import('../src/config.js');
       assert.throws(() => writeConfig({ unattended: { claude: true } }), /can't change this computer's hub settings/);
       await assert.rejects(run(['agents', 'unattended', 'claude', 'on'], { getHub: () => ({}), print: () => {} }), /can't change this computer's hub settings/);
+      // The allowlist also holds for commands an MCP tool runs (hub_deployed, hub_github_sync).
+      await assert.rejects(run(['deployed', 'AH-1', 'x'], { getHub: () => ({}), print: () => {} }), /isn't available inside an AI job/);
+      await assert.rejects(run(['github', 'sync'], { getHub: () => ({}), print: () => {} }), /isn't available inside an AI job/);
+      const { callTool } = await import('../src/mcp.js');
+      const viaTool = await callTool({ name: 'hub_deployed', args: { id: 'AH-1', what: 'x', project: 'p' }, run, ctx: { getHub: () => ({}) }, agent: 'codex' });
+      assert.equal(viaTool.isError, true);
+      assert.match(viaTool.content[0].text, /isn't available inside an AI job/);
       assert.ok(!fs.existsSync(path.join(home, 'config.json')));
     } finally {
       for (const [k, v] of Object.entries(env0)) if (v === undefined) delete process.env[k]; else process.env[k] = v;

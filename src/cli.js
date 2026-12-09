@@ -8,6 +8,7 @@ import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from 
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
+import { JOB_COMMANDS } from './broker.js';
 import { DEFAULT_MAX_JOBS, dispatch, explainQueue, runSettings } from './dispatch.js';
 import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
@@ -568,6 +569,10 @@ async function runCommand(argv, ctx, state = {}) {
   }
   const { values, positionals } = parsed;
   const [cmd = 'help', ...args] = positionals;
+  // AH-0241: run by the job broker (directly or from a hub mcp tool), only job commands.
+  if (process.env.HUB_BROKERED === '1' && !JOB_COMMANDS.includes(cmd)) {
+    throw new HubError(`hub ${cmd} isn't available inside an AI job (AH-0241). Ask the person to run it.`);
+  }
   if (values['dry-run'] && !(cmd === 'github' && args[0]?.toLowerCase() === 'link')) {
     throw new HubError('--dry-run is supported by hub github link.');
   }
