@@ -61,6 +61,8 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 
 | Command | Description |
 | --- | --- |
+| `hub project` | List this computer's project folders. |
+| `hub project move <project> <new folder>` | Move a project's working folder on this computer and update the hub's record of it. **Person only.** |
 | `hub loop status` | Show whether the project loop is enabled and whether this computer is paused. Also available as `hub loop`. |
 | `hub loop on` | Enable automatic jobs for this project. |
 | `hub loop off` | Disable new automatic jobs for this project. |

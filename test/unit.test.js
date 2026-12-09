@@ -5578,3 +5578,160 @@ test('AH-0241 wrapper: jobs, sign-in and usage checks start as jobs.runAs throug
     assert.match(r.stderr, /--cmd must be one of/);
   }
 });
+
+test('AH-0266 gitread: top folder, origin and status without letting a repository run programs as the operator', { skip: process.platform === 'win32' }, async () => {
+  const { findTop, readOriginUrl, parseGitConfig, riskyGitConfig, safeGitStatus } = await import('../src/gitread.js');
+  const { spawnSync } = await import('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gitread-'));
+  const repo = path.join(root, 'proj');
+  const g = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8' });
+  fs.mkdirSync(path.join(repo, 'src', 'deep'), { recursive: true });
+  assert.equal(spawnSync('git', ['init', '-q', repo]).status, 0);
+  g('remote', 'add', 'origin', 'https://github.com/me/proj.git');
+  assert.equal(findTop(path.join(repo, 'src', 'deep')), repo);
+  assert.equal(findTop(root), null);
+  assert.equal(readOriginUrl(path.join(repo, 'src')), 'https://github.com/me/proj.git');
+  // A linked worktree's .git file points at the shared config.
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a');
+  g('-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.'); g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x');
+  const wt = path.join(root, 'wt');
+  assert.equal(g('worktree', 'add', '-q', wt).status, 0);
+  assert.equal(readOriginUrl(wt), 'https://github.com/me/proj.git');
+  // Config parsing: old [a.b] spelling, quoted values, comments, inline section content.
+  assert.deepEqual(parseGitConfig('[remote "origin"]\n\turl = "x y" ; note\n[core.thing]\n fsmonitor\n'),
+    [{ section: 'remote', subsection: 'origin', key: 'url', value: 'x y' }, { section: 'core', subsection: 'thing', key: 'fsmonitor', value: 'true' }]);
+  // Status works on an ordinary repository...
+  fs.writeFileSync(path.join(repo, 'b.txt'), 'b');
+  assert.deepEqual(safeGitStatus(repo), ['b.txt']);
+  assert.equal(riskyGitConfig(repo), null);
+  // ...and refuses, without running git, when the repository's config could run a program.
+  const marker = path.join(root, 'ran');
+  const prog = path.join(root, 'evil.sh');
+  fs.writeFileSync(prog, `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+  for (const [k, v] of [['core.fsmonitor', prog], ['filter.x.clean', prog], ['include.path', '/tmp/x'], ['diff.x.textconv', prog]]) {
+    const cfg = path.join(repo, '.git', 'config');
+    const before = fs.readFileSync(cfg, 'utf8');
+    g('config', k, v);
+    assert.ok(riskyGitConfig(repo), k);
+    let ran = false;
+    assert.equal(safeGitStatus(repo, { run: () => { ran = true; return ''; } }), null, k);
+    assert.equal(ran, false, `${k}: git isn't run at all`);
+    fs.writeFileSync(cfg, before);
+  }
+  // Syntax git accepts but a line parser may misread fails closed: a lone carriage return, a
+  // header without the space, a value continued on the next line (Codex P1 on #332).
+  for (const extra of [`[filter "evil"]\rclean = ${prog}\r`, `[filter"evil"]\n\tclean = ${prog}\n`, `[user]\n\tname = a \\\n${prog}\n`]) {
+    const cfg = path.join(repo, '.git', 'config');
+    const before = fs.readFileSync(cfg, 'utf8');
+    fs.appendFileSync(cfg, extra);
+    assert.ok(riskyGitConfig(repo), JSON.stringify(extra));
+    fs.writeFileSync(cfg, before);
+  }
+  // A repository another user can change (a shared folder) never gets git run in it: its config
+  // could change between the scan and git reading it (Codex P1 on #332).
+  {
+    const { sharedWithOthers } = await import('../src/gitread.js');
+    let ran = false;
+    assert.equal(safeGitStatus(repo, { shared: () => true, run: () => { ran = true; return ''; } }), null);
+    assert.equal(ran, false);
+    if (process.platform !== 'win32') {
+      assert.equal(sharedWithOthers(repo), false);
+      fs.chmodSync(path.join(repo, '.git'), 0o775);
+      assert.equal(sharedWithOthers(repo), true, 'group-writable git folder');
+      fs.chmodSync(path.join(repo, '.git'), 0o755);
+      assert.equal(sharedWithOthers(repo, { uid: process.getuid() + 1 }), true, 'owned by someone else');
+    }
+  }
+  // origin URL: url.<base>.insteadOf is applied like git remote get-url (Codex P2 on #332).
+  {
+    const { readOriginUrl: origin, rewriteUrl } = await import('../src/gitread.js');
+    const gcfg = path.join(root, 'gitconfig');
+    fs.writeFileSync(gcfg, '[url "https://github.com/"]\n\tinsteadOf = gh:\n[url "https://github.com/acme/"]\n\tinsteadOf = gh:acme/\n');
+    g('remote', 'set-url', 'origin', 'gh:me/proj.git');
+    assert.equal(origin(repo, { userFiles: [gcfg] }), 'https://github.com/me/proj.git');
+    assert.equal(rewriteUrl('gh:acme/x.git', [{ section: 'url', subsection: 'https://github.com/', key: 'insteadof', value: 'gh:' }, { section: 'url', subsection: 'https://github.com/acme/', key: 'insteadof', value: 'gh:acme/' }]), 'https://github.com/acme/x.git', 'longest prefix wins');
+    assert.equal(origin(repo, { userFiles: [] }), 'gh:me/proj.git');
+    // origin defined in an include.path file is found, as git remote get-url finds it (Codex P2 on #332).
+    g('remote', 'remove', 'origin');
+    fs.writeFileSync(path.join(repo, '.git', 'remotes.inc'), '[remote "origin"]\n\turl = https://github.com/me/included.git\n');
+    g('config', 'include.path', 'remotes.inc');
+    assert.equal(origin(repo, { userFiles: [] }), 'https://github.com/me/included.git');
+    const { readConfigWithIncludes } = await import('../src/gitread.js');
+    const loop = path.join(root, 'loop.inc');
+    fs.writeFileSync(loop, '[include]\n\tpath = loop.inc\n[a]\n\tb = c\n');
+    assert.equal(readConfigWithIncludes(loop).length, 11, 'an include loop stops after 10 levels like git');
+    // Several origin URLs: the first one, like git remote get-url (Codex P2 on #332).
+    fs.appendFileSync(path.join(repo, '.git', 'remotes.inc'), '\turl = https://example.com/backup.git\n');
+    assert.equal(origin(repo, { userFiles: [] }), 'https://github.com/me/included.git');
+    g('config', '--unset', 'include.path');
+    g('remote', 'add', 'origin', 'https://github.com/me/proj.git');
+  }
+  g('config', 'core.fsmonitor', prog);
+  safeGitStatus(repo);
+  assert.ok(!fs.existsSync(marker), 'the planted program never ran');
+  g('config', '--unset', 'core.fsmonitor');
+  // Submodules: their own config could define filters, so status is never run and never recurses.
+  const { hasSubmodules, hasLinkedWorktrees, SAFE_GIT_ARGS } = await import('../src/gitread.js');
+  assert.ok(hasLinkedWorktrees(repo) && hasLinkedWorktrees(wt), 'main repo with a worktree, and the worktree itself');
+  assert.equal(hasSubmodules(repo), false);
+  fs.mkdirSync(path.join(repo, '.git', 'modules', 'sub'), { recursive: true });
+  assert.equal(hasSubmodules(repo), true);
+  let ran = false;
+  assert.equal(safeGitStatus(repo, { run: () => { ran = true; return ''; } }), null);
+  assert.equal(ran, false);
+  fs.rmSync(path.join(repo, '.git', 'modules'), { recursive: true });
+  let args = null;
+  safeGitStatus(repo, { run: (a) => { args = a; return ''; } });
+  assert.ok(args.includes('--ignore-submodules=all') && SAFE_GIT_ARGS.includes('submodule.recurse=false'));
+});
+
+test('AH-0266 hub project move: moves the folder, keeps its name, updates projectFolders, refuses while a job runs', async () => {
+  const { moveProjectFolder } = await import('../src/cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-move-'));
+  const from = path.join(root, 'home', 'shop');
+  fs.mkdirSync(path.join(from, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(from, 'work.txt'), 'uncommitted');
+  fs.mkdirSync(path.join(root, 'srv'));
+  let config = { projectFolders: { shop: from, other: '/x/other' } };
+  const held = [];
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  await assert.rejects(moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);
+  fs.mkdirSync(path.join(from, '.git', 'worktrees', 'w1'), { recursive: true });
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io), /linked worktrees/);
+  fs.rmSync(path.join(from, '.git', 'worktrees'), { recursive: true });
+  const r = await moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io);
+  assert.equal(r.to, path.join(root, 'srv', 'shop'));
+  assert.equal(fs.readFileSync(path.join(r.to, 'work.txt'), 'utf8'), 'uncommitted', 'uncommitted work moves with it');
+  assert.ok(!fs.existsSync(from));
+  assert.deepEqual(config.projectFolders, { shop: r.to, other: '/x/other' });
+  fs.mkdirSync(path.join(root, 'home', 'shop'));
+  config.projectFolders.shop = path.join(root, 'home', 'shop');
+  await assert.rejects(moveProjectFolder('shop', r.to, io), /already exists/);
+  // The dispatch lock is held for every attempt and always released.
+  assert.equal(held.filter((h) => h === 'lock').length, held.filter((h) => h === 'unlock').length);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv2', 'shop'), { ...io, lock: async () => null }), /starting jobs on this computer/);
+  // Across disks, each copy gets its original owner back, or the move fails (Codex P2 on #332).
+  {
+    const { keepOwners } = await import('../src/cli.js');
+    const bf = path.join('/b', 'f');
+    const owners = { '/a': [7, 7], [path.join('/a', 'f')]: [7, 8], '/b': [0, 0], [bf]: [0, 0] };
+    const st = (p) => ({ uid: owners[p][0], gid: owners[p][1], isDirectory: () => path.basename(p) !== 'f' });
+    const chowned = [];
+    keepOwners('/a', '/b', { lstat: st, readdir: () => ['f'], lchown: (p, u, g) => chowned.push([p, u, g]) });
+    assert.deepEqual(chowned, [['/b', 7, 7], [bf, 7, 8]]);
+    const eperm = Object.assign(new Error('not permitted'), { code: 'EPERM' });
+    assert.throws(() => keepOwners('/a', '/b', { lstat: st, readdir: () => ['f'], lchown: () => { throw eperm; } }), /\/b: EPERM/);
+  }
+  // Reservations: a file that vanishes mid-scan is skipped; one that can't be read refuses the move.
+  const { readReservations } = await import('../src/cli.js');
+  const jobs = path.join(root, 'jobs');
+  fs.mkdirSync(jobs);
+  fs.writeFileSync(path.join(jobs, 'res-a.json'), JSON.stringify({ project: 'shop', runId: 'r2' }));
+  assert.deepEqual(readReservations(jobs), [{ project: 'shop', runId: 'r2' }]);
+  fs.writeFileSync(path.join(jobs, 'res-b.json'), '{broken');
+  assert.throws(() => readReservations(jobs), /isn't valid JSON/);
+  assert.deepEqual(readReservations(path.join(root, 'none')), []);
+});

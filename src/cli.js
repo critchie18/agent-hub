@@ -9,7 +9,9 @@ import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
 import { JOB_COMMANDS } from './broker.js';
+import { hasLinkedWorktrees, readOriginUrl, safeGitStatus } from './gitread.js';
 import { DEFAULT_MAX_JOBS, dispatch, explainQueue, runSettings } from './dispatch.js';
+import { dispatchLock } from './supervisor-launch.js';
 import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
@@ -21,7 +23,7 @@ import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
-import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting, brokerSocketSetting, runAsBlock, JOB_WRAPPER } from './jobs.js';
+import { jobsDir, jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting, brokerSocketSetting, runAsBlock, JOB_WRAPPER } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { renderHelp } from './commands.js';
 import { hubVersion, ROOT } from './version.js';
@@ -368,12 +370,9 @@ const resetTime = (epoch) => (epoch ? new Date(epoch * 1000) : null);
 function gitChanges(dir) {
   // AH-0241: as the operator (brokered), never run git in an AI's folder; the handoff says "unknown".
   if (process.env.HUB_BROKERED === '1') return null;
-  try {
-    const out = execFileSync('git', ['status', '--porcelain'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).toString();
-    return out.split('\n').filter((l) => l.trim()).map((l) => l.slice(3));
-  } catch {
-    return null;
-  }
+  // AH-0266: elsewhere, only with fsmonitor and hooks off, and not at all when the repository's own
+  // config could make git run a program.
+  return safeGitStatus(dir);
 }
 
 const hookStatePath = () => path.join(hubDir(), 'hook-state.json');
@@ -510,6 +509,91 @@ export function rememberFolder(values, cwd, { env = process.env, read = readConf
   if (config.projectFolders?.[project] === top) return project;
   write({ ...config, projectFolders: { ...(config.projectFolders || {}), [project]: top } });
   return project;
+}
+
+/** Every job reservation on this computer. Throws when one can't be read, so a move never guesses. */
+export function readReservations(dir = jobsDir()) {
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((f) => /^res-.*\.json$/.test(f));
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw new HubError(`Couldn't list job reservations in ${dir}: ${e.message}`);
+  }
+  const out = [];
+  for (const f of names) {
+    let text;
+    try {
+      text = fs.readFileSync(path.join(dir, f), 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT') continue; // the job finished while we looked
+      throw new HubError(`Couldn't read job reservation ${f}: ${e.message}`);
+    }
+    try {
+      out.push(JSON.parse(text));
+    } catch {
+      throw new HubError(`Job reservation ${f} isn't valid JSON, so hub can't tell which project it's for.`);
+    }
+  }
+  return out;
+}
+
+/** Gives every file under `to` the owner and group its twin under `from` has. Throws if one can't be kept. */
+export function keepOwners(from, to, { lstat = fs.lstatSync, lchown = fs.lchownSync, readdir = fs.readdirSync } = {}) {
+  const a = lstat(from);
+  const b = lstat(to);
+  if (a.uid !== b.uid || a.gid !== b.gid) {
+    try {
+      lchown(to, a.uid, a.gid);
+    } catch (e) {
+      throw new Error(`${to}: ${e.code || e.message}`);
+    }
+  }
+  if (a.isDirectory()) for (const f of readdir(from)) keepOwners(path.join(from, f), path.join(to, f), { lstat, lchown, readdir });
+}
+
+/**
+ * AH-0266: moves a project's working folder (for example into the shared projects folder) and
+ * updates projectFolders. Refuses while a job for the project is reserved or running here, when the
+ * destination exists, or when the folder has a different name (the hub names a project after its folder).
+ */
+export async function moveProjectFolder(name, dest, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {} } = {}) {
+  const project = normalizeName(name, 'project');
+  // Hold the dispatch lock for the whole move, so no job can be started for the old folder meanwhile.
+  const unlock = await lock();
+  if (!unlock) throw new HubError('Another hub process is starting jobs on this computer right now. Try again in a moment.');
+  try {
+    const config = read() || {};
+    const from = config.projectFolders?.[project];
+    if (!from) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json).`);
+    const to = path.resolve(dest);
+    if (path.basename(to) !== path.basename(from)) throw new HubError(`Keep the folder's name: the hub names a project after its folder. Use .../${path.basename(from)}.`);
+    if (fs.existsSync(to)) throw new HubError(`${to} already exists. Choose a new folder.`);
+    if (!fs.existsSync(path.dirname(to))) throw new HubError(`${path.dirname(to)} doesn't exist. Create it first (the installer's --server step makes /srv/agent-hub/projects).`);
+    if (hasLinkedWorktrees(from)) throw new HubError(`${from} is a git worktree or has linked worktrees (git worktree list); moving it would break them. Remove them first (git worktree remove), then move it.`);
+    const busy = reservations().filter((r) => r?.project === project);
+    if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
+    try {
+      fs.renameSync(from, to);
+    } catch (e) {
+      if (e.code !== 'EXDEV') throw new HubError(`Couldn't move ${from} to ${to}: ${e.message}`);
+      // Another disk: copy everything (git files included), give every copy its original owner, and
+      // only then remove the old folder. If owners can't be kept (only root may give files away),
+      // the copy is removed and the old folder stays, so no AI account loses access to its files.
+      fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      try {
+        keepOwners(from, to);
+      } catch (err) {
+        fs.rmSync(to, { recursive: true, force: true });
+        throw new HubError(`${from} and ${to} are on different disks, and the copy couldn't keep each file's owner (${err.message}). Nothing was moved. Run the move as a user that can (root), or choose a folder on the same disk.`);
+      }
+      fs.rmSync(from, { recursive: true, force: true });
+    }
+    write({ ...config, projectFolders: { ...(config.projectFolders || {}), [project]: to } });
+    return { project, from, to };
+  } finally {
+    await unlock();
+  }
 }
 
 function githubDispatchEnv(mode, env = process.env) {
@@ -1043,6 +1127,21 @@ async function runCommand(argv, ctx, state = {}) {
       ].join('\n'));
     }
 
+    case 'project': {
+      const sub = (args[0] || '').toLowerCase();
+      if (!sub) {
+        const folders = (readConfig() || {}).projectFolders || {};
+        const names = Object.keys(folders).sort();
+        return emit({ projectFolders: folders }, names.length
+          ? `Project folders on this computer:\n${names.map((n) => `  ${n}  ${folders[n]}`).join('\n')}\nMove one:  hub project move <project> <new folder>`
+          : 'No project folders recorded on this computer yet. Run any hub command inside a project\'s folder to record it.');
+      }
+      if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders) or hub project move <project> <new folder>');
+      refuseInsideJob('hub project move', ctx);
+      const r = await moveProjectFolder(args[1], args[2], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
+      return emit(r, `Moved project "${r.project}" from ${r.from} to ${r.to}. The hub now uses the new folder on this computer.`);
+    }
+
     case 'loop': {
       const p = project();
       const sub = (args[0] || '').toLowerCase();
@@ -1572,7 +1671,7 @@ async function runCommand(argv, ctx, state = {}) {
         if (args[1] && !repo) throw new HubError('Give the repository as owner/name, e.g. hub github link critchie18/agent-hub');
         if (!repo) {
           try {
-            repo = parseRepo(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] }).toString());
+            repo = parseRepo(readOriginUrl(cwd) || ''); // read from the config file, not git (AH-0266)
           } catch {
             // not a git repository, or no "origin"
           }
