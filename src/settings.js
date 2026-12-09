@@ -573,6 +573,17 @@ function checkServerWrite(schema, value, options) {
     requireInteractivePerson(options.ctx, options.values, what, options.env);
   }
   options.ctx?.personCheck?.(what);
+  // Not from an AI, however it runs: not through MCP and not under an AI's name (--agent, HUB_AGENT).
+  // The installer runs these as the person, without a terminal, so a terminal isn't required.
+  const env = options.env || process.env;
+  if (options.ctx?.viaMcp || options.values?.agent || env.HUB_AGENT) {
+    throw new HubError(`${what} is for the person who runs this computer, not an AI. Run it yourself, without --agent.`);
+  }
+  // person.operatorUid names you: setting someone else's uid would lock you out of person-only commands.
+  const me = typeof process.getuid === 'function' ? process.getuid() : null;
+  if (schema.key === 'person.operatorUid' && value !== undefined && value !== null && me !== null && value !== me) {
+    throw new HubError(`person.operatorUid must be your own uid (${me}), not ${value}: it's how hub knows the person at this computer.`);
+  }
 }
 
 function parseServerInput(schema, rawValue) {

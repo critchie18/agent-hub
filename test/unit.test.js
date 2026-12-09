@@ -5694,7 +5694,7 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   fs.mkdirSync(path.join(root, 'srv'));
   let config = { projectFolders: { shop: from, other: '/x/other' } };
   const held = [];
-  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], inherited: () => '', lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
   await assert.rejects(moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
@@ -5736,6 +5736,38 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   assert.deepEqual(readReservations(path.join(root, 'none')), []);
 });
 
+test('AH-0266 hub project move: a project moved into the shared folder gets the entries that folder passes on, before it moves', async () => {
+  const { moveProjectFolder, inheritedAcl, shareTree } = await import('../src/cli.js');
+  // getfacl -c -d output: only named entries count, x becomes X (search on folders only).
+  const facl = 'user::rwx\nuser:srvadmin:rwx\ngroup::r-x\ngroup:hub-ai:rw-\nmask::rwx\nother::---\n';
+  assert.equal(inheritedAcl('/srv/p', { run: () => facl, platform: 'linux' }), 'u:srvadmin:rwX,g:hub-ai:rw-');
+  assert.equal(inheritedAcl('/srv/p', { run: () => 'user::rwx\n', platform: 'linux' }), '');
+  assert.equal(inheritedAcl('/srv/p', { run: () => { throw new Error('no getfacl'); }, platform: 'linux' }), '');
+  assert.equal(inheritedAcl('/srv/p', { run: () => facl, platform: 'win32' }), '');
+  // The whole tree gets the entries; every real folder (never a link) gets them as inherited ones.
+  const tree = { '/p': 'dir', [path.join('/p', 'a')]: 'dir', [path.join('/p', 'f')]: 'file', [path.join('/p', 'l')]: 'link' };
+  const kids = { '/p': ['a', 'f', 'l'], [path.join('/p', 'a')]: [] };
+  const calls = [];
+  shareTree('/p', 'g:hub-ai:rwX', { run: (cmd, args) => calls.push([cmd, ...args]), lstat: (p) => ({ isDirectory: () => tree[p] === 'dir' }), readdir: (p) => kids[p] });
+  assert.deepEqual(calls, [['setfacl', '-R', '-P', '-m', 'g:hub-ai:rwX', '/p'], ['setfacl', '-P', '-d', '-m', 'g:hub-ai:rwX', '/p', path.join('/p', 'a')]]);
+  shareTree('/p', '', { run: () => assert.fail('nothing to give') });
+  // In the move: given to the old folder first; if that fails, nothing moves.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-move-acl-'));
+  const from = path.join(root, 'home', 'shop');
+  fs.mkdirSync(from, { recursive: true });
+  fs.mkdirSync(path.join(root, 'srv'));
+  let config = { projectFolders: { shop: from } };
+  const shared = [];
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], inherited: (d) => (d === path.join(root, 'srv') ? 'g:hub-ai:rwX' : '') };
+  const eperm = Object.assign(new Error('failed'), { stderr: 'setfacl: x: Operation not permitted' });
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, share: () => { throw eperm; } }), /Operation not permitted\. Nothing was moved/);
+  assert.ok(fs.existsSync(from));
+  await moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, share: (p, spec) => shared.push([p, spec, fs.existsSync(p)]) });
+  assert.deepEqual(shared, [[from, 'g:hub-ai:rwX', true]]);
+  assert.equal(config.projectFolders.shop, path.join(root, 'srv', 'shop'));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
 // AH-0266: install.sh --server writes the AH-0241 server settings through hub config set.
 import { setConfigSetting as setSetting266, unsetConfigSetting as unsetSetting266, getConfigSetting as getSetting266 } from '../src/settings.js';
 
@@ -5748,12 +5780,18 @@ test('AH-0266 server settings: set, validate, person-only, clearing needs a term
   setSetting266('jobs.runAs', 'hub-ai', { ctx: noTty, env, dir });
   setSetting266('jobs.brokerSocket', '/run/agent-hub/broker.sock', { ctx: noTty, env, dir });
   setSetting266('jobs.shareDir', '/srv/agent-hub/share', { ctx: noTty, env, dir });
-  setSetting266('person.operatorUid', '1000', { ctx: noTty, env, dir });
+  const myUid = process.getuid?.() ?? 1000;
+  setSetting266('person.operatorUid', String(myUid), { ctx: noTty, env, dir });
   const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
   assert.deepEqual(cfg.jobs, { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock', shareDir: '/srv/agent-hub/share' });
-  assert.equal(cfg.person.operatorUid, 1000);
+  assert.equal(cfg.person.operatorUid, myUid);
   assert.equal(checks.length, 4);
-  assert.equal(getSetting266('person.operatorUid', cfg).value, 1000);
+  assert.equal(getSetting266('person.operatorUid', cfg).value, myUid);
+  // Never from an AI, at a terminal or not (Antigravity review of #333).
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: tty, env, dir, values: { agent: 'claude' } }), /not an AI/);
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: tty, env: { HUB_AGENT: 'codex' }, dir }), /not an AI/);
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: { ...tty, viaMcp: true }, env, dir }), /not an AI/);
+  if (process.getuid) assert.throws(() => setSetting266('person.operatorUid', String(myUid + 1), { ctx: tty, env, dir }), /your own uid/);
   assert.throws(() => setSetting266('jobs.runAs', 'Bad User', { ctx: tty, env, dir }), /Linux user name/);
   assert.throws(() => setSetting266('person.operatorUid', '-1', { ctx: tty, env, dir }), /user ID/);
   assert.throws(() => setSetting266('jobs.shareDir', '/', { ctx: tty, env, dir }), /absolute folder/);

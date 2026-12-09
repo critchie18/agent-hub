@@ -133,7 +133,7 @@ Set it to `false` only on a computer where hub runs in a container on purpose; `
 
 ## Server settings (`jobs.*`, `person.operatorUid`)
 
-`install.sh --server` sets these four with `hub config set` (AH-0266), so nobody edits `config.json` by hand. Every change is person-only: it's refused inside an AI's hub job. Clearing `jobs.runAs` or `person.operatorUid` (setting `""`/`null`, or `hub config unset`) turns a protection off, so it also needs a person at an interactive terminal.
+`install.sh --server` sets these with `hub config set` (AH-0266), so nobody edits `config.json` by hand: `jobs.brokerSocket` and `jobs.shareDir` now, and `jobs.runAs` and `person.operatorUid` in a later step, once the AI account has its tools and sign-ins. Until `jobs.runAs` is set, the installer leaves the background service (`agent-hub.service`) off, because its AI jobs would run as the operator. Every change is person-only: it's refused inside an AI's hub job, from an AI (`--agent`, `HUB_AGENT` or the MCP server), and `person.operatorUid` only takes your own uid. Clearing `jobs.runAs` or `person.operatorUid` (setting `""`/`null`, or `hub config unset`) turns a protection off, so it also needs a person at an interactive terminal.
 
 ## `person.operatorUid`
 
