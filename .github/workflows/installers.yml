@@ -486,8 +486,9 @@ jobs:
       AGENT_HUB_SKIP: build-tools,ripgrep,fd,gh,gcloud,uv,cf,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup,signin,github-signin
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Close the home folder, as on a real server
-        run: chmod 750 "$HOME"
+      - name: Close the home folder, as on a real server; pin the checkout
+        # Detached, so the installer's "git pull" can't pick up a newer push to this branch mid-test.
+        run: chmod 750 "$HOME" && git checkout --detach
       - name: First run
         env:
           AGENT_HUB_DIR: ${{ github.workspace }}

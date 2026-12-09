@@ -840,7 +840,7 @@ s_system_hub() {
   git -C "$INSTALL_DIR" show "$commit:scripts/hub-job" >"$tmp" && [ -s "$tmp" ] && put_root_file /usr/local/libexec/hub-job 755 <"$tmp" ||
     { rm -f "$tmp"; warn "Couldn't install the job wrapper (scripts/hub-job)."; return 1; }
   printf '%s ALL=(%s) NOPASSWD: /usr/local/libexec/hub-job\n' "$OP_USER" "$AI_USER" >"$tmp"
-  if ! $SUDO visudo -cqf "$tmp"; then rm -f "$tmp"; warn "The sudo rule didn't pass visudo's check."; return 1; fi
+  if ! $SUDO visudo -cqf "$tmp" >/dev/null; then rm -f "$tmp"; warn "The sudo rule didn't pass visudo's check."; return 1; fi
   put_root_file /etc/sudoers.d/agent-hub 440 <"$tmp" || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
   sudo -n -l -u "$AI_USER" /usr/local/libexec/hub-job >/dev/null 2>&1 ||
