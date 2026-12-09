@@ -909,7 +909,18 @@ s_services() {
   [ -n "$SRV_CHANGED" ] && restart=1
   [ "$(cat "$state" 2>/dev/null)" = "$commit" ] || restart=1
   $SUDO systemctl daemon-reload || return 1
-  if ! $SUDO systemctl is-active --quiet agent-hub.service; then hub_op daemon stop >/dev/null 2>&1 || true; fi # one started by hand
+  # A daemon started by hand (hub daemon start) must be gone before the service starts its own:
+  # hub daemon stop only asks it to stop after its current pass, so wait for it.
+  if ! $SUDO systemctl is-active --quiet agent-hub.service &&
+      hub_op daemon status --json 2>/dev/null | jq -e '.running == true' >/dev/null 2>&1; then
+    note "Stopping the background process you started by hand (it finishes its current pass first)."
+    hub_op daemon stop >/dev/null 2>&1 || true
+    local waited=0
+    while hub_op daemon status --json 2>/dev/null | jq -e '.running == true' >/dev/null 2>&1; do
+      [ "$waited" -lt 300 ] || { warn "The background process you started by hand is still running after 5 minutes; stop it (hub daemon stop) and run this again."; return 1; }
+      sleep 5; waited=$((waited + 5))
+    done
+  fi
   for svc in agent-hub-broker agent-hub; do
     $SUDO systemctl enable --quiet "$svc.service" || return 1
     if [ "$restart" = 1 ]; then $SUDO systemctl restart "$svc.service"; else $SUDO systemctl start "$svc.service"; fi
