@@ -5363,6 +5363,22 @@ process.stdin.on('end', () => {
     if (before === undefined) delete process.env.HUB_BROKERED;
     else process.env.HUB_BROKERED = before;
   }
+  // A brokered command never changes the operator's config (e.g. hub agents unattended).
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-brokered-cfg-'));
+    const env0 = { HUB_HOME: process.env.HUB_HOME, HUB_BROKERED: process.env.HUB_BROKERED };
+    process.env.HUB_HOME = home;
+    process.env.HUB_BROKERED = '1';
+    try {
+      const { writeConfig } = await import('../src/config.js');
+      assert.throws(() => writeConfig({ unattended: { claude: true } }), /can't change this computer's hub settings/);
+      await assert.rejects(run(['agents', 'unattended', 'claude', 'on'], { getHub: () => ({}), print: () => {} }), /can't change this computer's hub settings/);
+      assert.ok(!fs.existsSync(path.join(home, 'config.json')));
+    } finally {
+      for (const [k, v] of Object.entries(env0)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
   // No broker: a clear message, not a hang.
   let err = '';
   assert.equal(await brokerClient(path.join(os.tmpdir(), 'no-such-hub-broker.sock'), ['start'], { stdout: { write() {} }, stderr: { write: (d) => (err += d) } }), 1);
