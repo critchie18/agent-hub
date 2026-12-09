@@ -5716,11 +5716,12 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   // Across disks, each copy gets its original owner back, or the move fails (Codex P2 on #332).
   {
     const { keepOwners } = await import('../src/cli.js');
-    const owners = { '/a': [7, 7], '/a/f': [7, 8], '/b': [0, 0], '/b/f': [0, 0] };
-    const st = (p) => ({ uid: owners[p][0], gid: owners[p][1], isDirectory: () => !p.endsWith('/f') });
+    const bf = path.join('/b', 'f');
+    const owners = { '/a': [7, 7], [path.join('/a', 'f')]: [7, 8], '/b': [0, 0], [bf]: [0, 0] };
+    const st = (p) => ({ uid: owners[p][0], gid: owners[p][1], isDirectory: () => path.basename(p) !== 'f' });
     const chowned = [];
     keepOwners('/a', '/b', { lstat: st, readdir: () => ['f'], lchown: (p, u, g) => chowned.push([p, u, g]) });
-    assert.deepEqual(chowned, [['/b', 7, 7], ['/b/f', 7, 8]]);
+    assert.deepEqual(chowned, [['/b', 7, 7], [bf, 7, 8]]);
     const eperm = Object.assign(new Error('not permitted'), { code: 'EPERM' });
     assert.throws(() => keepOwners('/a', '/b', { lstat: st, readdir: () => ['f'], lchown: () => { throw eperm; } }), /\/b: EPERM/);
   }
