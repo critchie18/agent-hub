@@ -424,7 +424,7 @@ export function localRunnerBlock(agent, { env = process.env, config = readConfig
   // As jobs.runAs (AH-0241) the AI is installed for that user, not this one: its sign-in check finds out.
   if (!jobUser(config) && !has(RUNNERS[agent].cmd)) return 'not installed';
   if (detectCiOrCloud(env).length) return 'subscription runners are disabled in CI or cloud';
-  return runAsBlock(config) || runnerConfigBlock(agent, { env, config });
+  return runAsBlock(config, { env }) || runnerConfigBlock(agent, { env, config });
 }
 
 export function canRun(agent, options) {
@@ -515,7 +515,7 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind, config, packet })}\n`, { mode: 0o600 });
   const prompt = pointer(file, task);
   // Never fall back to this user when jobs.runAs is set but not ready (AH-0241).
-  const blocked = runAsCheck(config);
+  const blocked = runAsCheck(config, { env });
   if (blocked) throw new Error(blocked);
   const user = jobUser(config);
   const exe = user ? r.cmd : (which(r.cmd, env) || r.cmd);

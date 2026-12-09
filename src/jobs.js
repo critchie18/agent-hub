@@ -1141,11 +1141,14 @@ export function wrapperProblem({ file = JOB_WRAPPER, stat = fs.statSync } = {}) 
  * Why jobs can't start because of jobs.runAs, or null (also null when it isn't set). With it set,
  * everything needed to run jobs as that user must be in place, or no job starts (fails closed).
  */
-export function runAsBlock(config, { platform = process.platform, checkWrapper = wrapperProblem, checkShare = shareDirProblem } = {}) {
+export function runAsBlock(config, { platform = process.platform, checkWrapper = wrapperProblem, checkShare = shareDirProblem, env = process.env } = {}) {
   let user;
   let share;
   try {
     user = runAsSetting(config);
+    // A command the broker runs for an AI job (AH-0241) runs as the operator. Without jobs.runAs a
+    // job it started would run as the operator too, with the operator's files and keys: never.
+    if (!user && env.HUB_BROKERED === '1') return 'jobs.runAs isn\'t set, so a job started through the job broker would run as this computer\'s operator; no job starts from an AI job until jobs.runAs names the AI account.';
     if (!user) return null;
     if (platform !== 'linux') return `jobs.runAs is "${user}", but running AI jobs as another user works on Linux only, so no job starts.`;
     if (!brokerSocketSetting(config)) return `jobs.runAs is "${user}", but jobs.brokerSocket isn't set, so its jobs couldn't reach the hub and none starts. Set it (for example "/run/agent-hub/broker.sock") and run hub broker.`;

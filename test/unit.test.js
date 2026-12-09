@@ -4296,6 +4296,8 @@ test('AH-0241 settings: person.operatorUid and jobs.runAs, safe defaults, valida
   assert.deepEqual(personSettings({}), { checkProcesses: true, operatorUid: null });
   assert.equal(runAsSetting({}), '');
   assert.equal(runAsBlock({}), null);
+  // Inside a command the broker runs for an AI job, no jobs.runAs means no job at all (it would run as the operator).
+  assert.match(runAsBlock({}, { env: { HUB_BROKERED: '1' } }), /jobs\.runAs isn't set.*operator/);
   assert.equal(personSettings({ person: { operatorUid: 1000 } }).operatorUid, 1000);
   for (const bad of [-1, 1.5, '1000', true]) assert.throws(() => personSettings({ person: { operatorUid: bad } }), /person\.operatorUid .* must be a user ID/);
   assert.equal(runAsSetting({ jobs: { runAs: 'hub-ai' } }), 'hub-ai');
@@ -5696,6 +5698,8 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   const held = [];
   const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], inherited: () => '', lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
   await assert.rejects(moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
+  // Agent Hub's own running copy never moves (an AI account could then change the operator's hub).
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, hubRoot: from }), /runs hub on this computer.*clone a separate copy/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);

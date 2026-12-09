@@ -508,7 +508,7 @@ jobs:
           check /run/agent-hub "$me:hub-ai 2750"
           check /srv/agent-hub "root:root 755"
           check /srv/agent-hub/share "$me:hub-ai 2750"
-          check /srv/agent-hub/projects "$me:hub-ai 2770"
+          check /srv/agent-hub/projects "$me:hub-ai 3770"
           check /opt/agent-hub "root:root 755"
           check /usr/local/bin/hub "root:root 755"
           check /usr/local/libexec/hub-job "root:root 755"
@@ -521,6 +521,12 @@ jobs:
           sudo visudo -c
           getfacl -p /srv/agent-hub/projects | tee /dev/stderr | grep -qx "default:group:hub-ai:rwx" || fail "default ACL"
           ! ls -A /srv/agent-hub/projects | grep -q install-check || fail "the installer's test folder was left behind"
+          getfacl -p /srv/agent-hub/share | grep -qx "default:group:hub-ai:r-x" || fail "share folder: hub-ai can't read what goes in it"
+          # A review copy made the way hub makes it (by you, not in hub-ai's group) is readable by hub-ai only.
+          (umask 077; mkdir -p /srv/agent-hub/share/pkt/files && chmod 2750 /srv/agent-hub/share/pkt /srv/agent-hub/share/pkt/files && echo diff >/srv/agent-hub/share/pkt/files/d && chmod 640 /srv/agent-hub/share/pkt/files/d)
+          (cd / && sudo -u hub-ai cat /srv/agent-hub/share/pkt/files/d) >/dev/null || fail "hub-ai can't read a review copy"
+          ! (cd / && sudo -u hub-ai sh -c 'echo x >>/srv/agent-hub/share/pkt/files/d') 2>/dev/null || fail "hub-ai can change a review copy"
+          rm -rf /srv/agent-hub/share/pkt
           [ "$(sudo cat /opt/agent-hub/.hub-commit)" = "$(git rev-parse HEAD)" ] || fail "/opt/agent-hub is not this commit"
           readlink /usr/local/bin/node | grep -q '^/opt/node-v' || fail "/usr/local/bin/node is not the checked Node.js"
           # What the AI account must not be able to do

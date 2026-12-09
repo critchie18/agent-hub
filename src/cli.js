@@ -596,7 +596,7 @@ export function shareTree(top, spec, { run = execFileSync, lstat = fs.lstatSync,
  * updates projectFolders. Refuses while a job for the project is reserved or running here, when the
  * destination exists, or when the folder has a different name (the hub names a project after its folder).
  */
-export async function moveProjectFolder(name, dest, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {}, share = shareTree, inherited = inheritedAcl } = {}) {
+export async function moveProjectFolder(name, dest, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {}, share = shareTree, inherited = inheritedAcl, hubRoot = ROOT } = {}) {
   const project = normalizeName(name, 'project');
   // Hold the dispatch lock for the whole move, so no job can be started for the old folder meanwhile.
   const unlock = await lock();
@@ -606,6 +606,10 @@ export async function moveProjectFolder(name, dest, { read = readConfig, write =
     const from = config.projectFolders?.[project];
     if (!from) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json).`);
     const to = path.resolve(dest);
+    // The hub's own code (this checkout) runs the operator's hub and its services: an AI account must
+    // never be able to change it, so it never moves into a folder the AI account shares.
+    const same = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return path.resolve(a) === path.resolve(b); } };
+    if (same(from, hubRoot)) throw new HubError(`${from} is the copy of Agent Hub that runs hub on this computer, so it stays where it is. For AI work on the agent-hub project, clone a separate copy into ${path.dirname(to)} and use that.`);
     if (path.basename(to) !== path.basename(from)) throw new HubError(`Keep the folder's name: the hub names a project after its folder. Use .../${path.basename(from)}.`);
     if (fs.existsSync(to)) throw new HubError(`${to} already exists. Choose a new folder.`);
     if (!fs.existsSync(path.dirname(to))) throw new HubError(`${path.dirname(to)} doesn't exist. Create it first (the installer's --server step makes /srv/agent-hub/projects).`);
