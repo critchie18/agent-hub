@@ -67,6 +67,7 @@ function linuxProcesses(uid, proc = '/proc') {
       const stat = fs.readFileSync(path.join(dir, 'stat'), 'utf8');
       const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
       // rest[0] is field 3 (state): ppid is field 4, pgrp 5, session 6, starttime 22.
+      // start stays the raw tick count. Pid reuse compares it; display converts it later.
       const argv = fs.readFileSync(path.join(dir, 'cmdline'), 'utf8').split('\0').filter(Boolean);
       if (!argv.length) continue; // a kernel thread
       if (rest[0] === 'Z' || rest[0] === 'X') continue; // finished, waiting to be cleared
@@ -146,12 +147,25 @@ export function processIdentity(pid, { procs = null, startOf = procStartOf, plat
   return { pid, procStart: startOf(pid), pgid, sid };
 }
 
-/** Linux: the boot time (seconds) and clock ticks per second, to turn a /proc start tick into a date; null if unknown. */
+// Usual Linux user-space tick (USER_HZ). Used only when `getconf CLK_TCK` can't be read.
+const LINUX_CLK_TCK = 100;
+
+function clkTck(run) {
+  try {
+    const hz = Number(String(run('getconf', ['CLK_TCK']) ?? '').trim());
+    if (Number.isInteger(hz) && hz > 0) return hz;
+  } catch {
+    // getconf is missing or failed
+  }
+  return LINUX_CLK_TCK;
+}
+
+/** Linux boot time (seconds) and ticks per second, for turning a /proc start tick into a date. Null when the boot time can't be read. */
 export function linuxClock({ proc = '/proc', run = runText } = {}) {
   try {
     const btime = Number(/^btime\s+(\d+)/m.exec(fs.readFileSync(path.join(proc, 'stat'), 'utf8'))?.[1]);
-    const hz = Number(run('getconf', ['CLK_TCK']).trim());
-    return Number.isFinite(btime) && btime > 0 && Number.isInteger(hz) && hz > 0 ? { btime, hz } : null;
+    if (!Number.isFinite(btime) || btime <= 0) return null;
+    return { btime, hz: clkTck(run) };
   } catch {
     return null;
   }
@@ -934,6 +948,13 @@ const ago = (from, now) => {
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
 };
 
+/** A display start time, or '' when the date is unknown. Minute precision matches ago(). */
+const startedLabel = (from) => {
+  const t = from ? new Date(from).getTime() : NaN;
+  if (!Number.isFinite(t)) return '';
+  return `started ${new Date(t).toISOString().slice(0, 16).replace('T', ' ')} UTC, `;
+};
+
 /**
  * Lines for hub status: each live job on this computer, occupied vs configured limits, and AIs
  * another computer is also running (cross-computer counting belongs to AH-0177).
@@ -1006,7 +1027,7 @@ export function jobDoctorChecks(scan, settings, { caps = null } = {}) {
   for (const j of scan.jobs.filter((x) => !x.registered)) {
     out.push({
       group: G, status: 'fix', label: `${j.agent} process ${j.pid}`,
-      detail: `${j.why}; running ${ago(j.startedAt, scan.checkedAt || new Date())}; it holds ${j.agent} until it ends`,
+      detail: `${j.why}; ${startedLabel(j.startedAt)}running ${ago(j.startedAt, scan.checkedAt || new Date())}; it holds ${j.agent} until it ends`,
       fix: `if it's left over from a finished job, stop it (kill ${j.pid}); hub never stops it itself`,
     });
   }

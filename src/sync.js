@@ -1,7 +1,9 @@
 import { HubError } from './errors.js';
+import { readConfig } from './config.js';
 import { toDate } from './time.js';
 import { phaseOf, PHASES, approvalReason } from './store.js';
 import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIATIONS } from './github.js';
+import { prLinks, safePilotSettings, safeReviewSettings } from './workflow.js';
 
 /**
  * Keeps a project's tasks and its GitHub issues in step.
@@ -256,11 +258,55 @@ export async function planLink(hub, gh, project, repo, { importIssues = true } =
 }
 
 /**
+ * Reads a task's linked GitHub PR (reviews, merge state, and CI checks when pilot.metrics is on)
+ * and applies cross-vendor review gate / pilot metrics via hub.recordGithubPrReview.
+ */
+export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) {
+  const cfg = config !== undefined ? config : readConfig();
+  const links = prLinks(task);
+  if (!links.length) return null;
+  const link = links[0];
+  const pr = gh.pullRequest ? await gh.pullRequest(link.repo, link.number) : await gh.api('GET', `repos/${link.repo}/pulls/${link.number}`);
+  const reviews = gh.pullRequestReviews
+    ? await gh.pullRequestReviews(link.repo, link.number)
+    : await gh.list(`repos/${link.repo}/pulls/${link.number}/reviews?per_page=100`);
+  let checkRuns = [];
+  let statuses = [];
+  if (safePilotSettings(cfg).metrics && pr?.head?.sha) {
+    try {
+      const cr = gh.commitCheckRuns
+        ? await gh.commitCheckRuns(link.repo, pr.head.sha)
+        : await gh.api('GET', `repos/${link.repo}/commits/${pr.head.sha}/check-runs?per_page=100`);
+      checkRuns = cr?.check_runs || [];
+    } catch {
+      // CI checks are best-effort for metrics
+    }
+    try {
+      const st = gh.commitStatus
+        ? await gh.commitStatus(link.repo, pr.head.sha)
+        : await gh.api('GET', `repos/${link.repo}/commits/${pr.head.sha}/status`);
+      statuses = st?.statuses || [];
+    } catch {
+      // Commit statuses are best-effort for metrics
+    }
+  }
+  return hub.recordGithubPrReview({
+    taskId: task.id,
+    pr: { ...pr, repo: link.repo, number: link.number, html_url: pr?.html_url || link.url },
+    reviews,
+    checkRuns,
+    statuses,
+    config: cfg,
+  });
+}
+
+/**
  * Applies GitHub's side to the hub: new issues become tasks, closures/reopenings are applied,
  * people's comments are added to task history. Then pushes tasks that need it.
  * Returns a summary.
  */
-export async function syncProject(hub, gh, project, { importIssues = true, autoApprove = AUTO_APPROVE_ASSOCIATIONS } = {}) {
+export async function syncProject(hub, gh, project, { importIssues = true, autoApprove = AUTO_APPROVE_ASSOCIATIONS, config = undefined } = {}) {
+  const cfg = config !== undefined ? config : readConfig();
   const allowed = Array.isArray(autoApprove) ? autoApprove.map(associationOf) : [];
   const trusted = new Set(AUTO_APPROVE_ASSOCIATIONS.filter((association) => allowed.includes(association)));
   const proj = await hub.getProject(project);
@@ -288,13 +334,21 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
       touched.add(task.id);
     }
     if (action === 'import') {
+      const issueLabels = (issue.labels || []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean);
       const created = await hub.addTask({
-        title: issue.title, details: String(issue.body || '').slice(0, 8000), project, priority, agent: 'github', role: 'person', phase: 'planning',
+        title: issue.title, details: String(issue.body || '').slice(0, 8000), project, priority, agent: 'github', role: 'person',
+        ...(issueLabels.length ? { labels: issueLabels } : {}),
+        config: cfg,
         mayRefuse: false, // never refuse an import; hub doctor lists it (AH-0203)
       });
       const ref = hub.col('tasks').doc(created.id);
       await ref.update({ github: { repo, issue: issue.number, url: issue.html_url, postedThrough: null, commentsThrough: 0 } });
       await hub.logEvent(ref, { agent: 'github', role: 'person', action: 'note', note: `from issue #${issue.number}, opened by @${issue.user?.login || 'someone'}` });
+      // AH-0115: what the guard took out of the issue's title or text (kinds only, never the text).
+      if (created.guardNotes?.length) {
+        await hub.logEvent(ref, { agent: 'agent-hub', role: null, action: 'guard', note: `issue #${issue.number}: ${created.guardNotes.join(' ')}` });
+        summary.warnings.push(`${created.id} (#${issue.number}): ${created.guardNotes.join(' ')}`);
+      }
       await gh.comment(repo, issue.number, `Tracked in Agent Hub as **${created.id}**.\n\n${taskMarker(created.id)}\n${EVENT_MARKER}`);
       summary.imported.push(`${created.id} (#${issue.number})`);
       task = { ...created, github: { repo, issue: issue.number, commentsThrough: 0 } };
@@ -333,8 +387,11 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
       const comments = await gh.commentsSince(repo, issue.number, action === 'import' ? null : since);
       const pending = comments.filter((comment) => comment.id > through).sort((a, b) => a.id - b.id);
       for (const comment of pending) {
-        const body = String(comment.body || '');
-        const fromHub = body.includes(EVENT_MARKER);
+        const raw = String(comment.body || '');
+        const fromHub = raw.includes(EVENT_MARKER);
+        // AH-0115: an imported comment is redacted and stripped (it already exists on GitHub, so it isn't refused).
+        const guarded = fromHub ? null : hub.guardText([{ key: 'body', where: 'The comment', text: raw.slice(0, 2000) }], { mayRefuse: false });
+        const body = fromHub ? raw : `${guarded.values.body}${guarded.notes.length ? ` (Agent Hub: ${guarded.notes.join(' ')})` : ''}`;
         const added = await hub.db.runTransaction(async (tx) => {
           const current = (await tx.get(ref)).data();
           if (comment.id <= (current.github?.commentsThrough || 0)) return false;
@@ -344,7 +401,7 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
               Object.assign(update, { githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null });
             }
             hub.logEvent(ref, {
-              agent: 'github', role: 'person', action: 'note', note: `@${comment.user?.login || 'someone'} on GitHub: ${body.slice(0, 2000)}`,
+              agent: 'github', role: 'person', action: 'note', note: `@${comment.user?.login || 'someone'} on GitHub: ${body}`,
             }, tx);
           }
           tx.update(ref, update);
@@ -364,6 +421,20 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
           note: `auto-approved: @${issue.user?.login || 'someone'} (${associationOf(issue.author_association)})`,
         }, tx);
       });
+    }
+  }
+
+  // AH-0252: check linked GitHub PR reviews and pilot metrics when either setting is enabled.
+  const checkPrReviews = safeReviewSettings(cfg).acceptGithubReview || safePilotSettings(cfg).metrics;
+  if (checkPrReviews) {
+    for (const t of await projectTasks(hub, project)) {
+      if (CLOSED.includes(phaseOf(t)) || !prLinks(t).length) continue;
+      try {
+        const res = await syncTaskGithubPrReview(hub, gh, t, cfg);
+        if (res?.accepted || res?.movedTo || res?.cleared) touched.add(t.id);
+      } catch (e) {
+        summary.warnings.push(`${t.id} PR review: ${e.message}`);
+      }
     }
   }
 

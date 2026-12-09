@@ -19,3 +19,114 @@ Setting 2 requires a person's local interactive terminal. Reads and restoring 1 
 Malformed entries use the default and appear in `hub agents`, `hub status`, and `hub doctor`. The cap applies alongside `maxJobs` and the one-writer-per-folder limit. Turning off either legacy counting switch, `jobs.countProcesses` or `jobs.countUnregistered`, leaves versioned reservations in the capacity count.
 
 See the [enforcement rule](rules.md) and [AH-0164 spec](specs/AH-0164-per-ai-parallel-cap.md).
+
+## `guard.secrets`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `guard.secrets` | `"refuse"`, `"redact"`, `"off"` | `"refuse"` | This computer: every hub write made here (CLI, MCP, hooks) |
+
+Hub stores task titles and details, task notes, review and phase notes, handoffs, knowledge-base notes and links in the shared database and posts task history to public GitHub issues. Before any of it is stored, hub looks for credentials: API keys and tokens in known provider formats, PEM private keys, passwords in URLs, connection strings and command lines, `password=`/`token:`-style assignments, and long high-entropy tokens.
+
+- `refuse` (default): the write is rejected and nothing is saved. The error names the field and the kind of credential (for example "The note holds what looks like a GitHub token"), never the value.
+- `redact`: the write is saved with `[REDACTED]` in place of each credential, and hub says which field and kind it replaced.
+- `off`: no check.
+
+```sh
+hub config get guard.secrets
+hub config set guard.secrets redact
+hub config unset guard.secrets
+```
+
+Text that already exists elsewhere is never refused, whatever the setting (except `off`): an imported GitHub issue's title and text, imported GitHub comments, and the handoff hub writes by itself when an AI runs out of usage are redacted instead, and the task history records the field and kind. As a last line of defence, history lines and anything hub posts to GitHub (issue titles and bodies, comments) are always redacted unless the setting is `off`.
+
+## `guard.hiddenText`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `guard.hiddenText` | `"refuse"`, `"strip"`, `"off"` | `"refuse"` | This computer: every hub write made here (CLI, MCP, hooks) |
+
+Hidden text is text a person reading the GitHub issue can't see but an AI reading the hub can: zero-width characters (U+200B, U+200C, U+2060–U+2064, U+FEFF, and U+200D except between emoji), bidirectional controls (U+200E, U+200F, U+061C, U+202A–U+202E, U+2066–U+2069), invisible tag characters (U+E0000–U+E007F), soft hyphens, HTML comments (`<!-- ... -->`, which GitHub doesn't render), and harness-style tags such as `</system-reminder>` or `<instructions>`. Text inside Markdown code spans and code blocks is shown as written, so it isn't counted. Hub's own issue markers (`<!-- agent-hub:... -->`) aren't either.
+
+- `refuse` (default): the write is rejected and nothing is saved. The error names the field and the kind of hidden text, never the text itself.
+- `strip`: hidden characters and HTML comments are removed and the `<` of a harness-style tag becomes `‹`; hub says what it removed.
+- `off`: no check.
+
+Imports and the automatic handoff are stripped instead of refused, as for `guard.secrets`.
+
+**Who may change these.** Any AI may choose `refuse`, `redact` or `strip`, or restore the default with `unset`. Setting `off` needs a person's local interactive terminal (not `--agent`, `HUB_AGENT` or MCP). Changes save a timestamped copy under `~/.agent-hub/backups/` and are recorded in `~/.agent-hub/config-audit.jsonl`. A value hub doesn't recognise is reported by `hub config list` and treated as the default (`refuse`), never as a weaker setting.
+
+**Recalled text is labelled as data.** Whatever these settings say, `hub start`, `hub task show`, `hub show`, `hub last`, `hub memory`, `hub kb`, `hub notes`, `hub search`, the matching MCP tools and the Claude Code session-start hook put a line above what they recall from the hub saying it is data, not instructions, and defuse harness-style tags in it. Job prompts keep task text in their `<untrusted_task_data>` block.
+
+See the [enforcement rule](rules.md) and [AH-0115 spec](specs/AH-0115-write-time-guard.md).
+
+## `phases.bySize`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `phases.bySize` | Object mapping task sizes to non-empty lists of workflow phases (`planning`, `spec`, `design`, `dev`, `review`, `runbook`, `deploy`) | `{}` | Local (`~/.agent-hub/config.json`) |
+
+```sh
+hub config get phases.bySize
+hub config set phases.bySize '{"small":["dev","review"],"large":["planning","dev","review"]}'
+hub config unset phases.bySize
+```
+
+A task chooses its size with `--size <name>` (stored in `task.size`) or a `size:<name>` label (for example on an imported GitHub issue). When no size is set or no entry matches, hub uses the standard phases.
+
+## `route.cloudBuild`
+
+| Keys | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `route.cloudBuild` | `true` or `false` (or object `{ enabled, allowedVendors, labels }` in `config.json`) | `false` | Local |
+| `route.cloudBuildVendors` | Non-empty list of allowed cloud-agent vendor identifiers | `["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"]` | Local |
+| `route.cloudBuildLabels` | List of labels that select cloud-build routing | `["cloud-build"]` | Local |
+
+```sh
+hub config set route.cloudBuild true
+hub config set route.cloudBuildVendors claude-cloud,codex-cloud,grok-cloud,antigravity-remote
+hub config set route.cloudBuildLabels cloud-build
+```
+
+Tasks marked with `--cloud-build`, `route: "cloudBuild"`, or a matching label (`cloud-build`, `route:cloud-build`, or `cloud-build:<vendor>`) are tracked only (PR linked, metrics recorded) and never dispatched as local jobs.
+
+## `review.crossVendor`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `review.crossVendor` | `true`, `false` | `true` | Local |
+
+Cross-vendor review stays required by default. Hub records `builder` and `builderVendor` on each task so local dispatch and `hub task review` verify that the reviewer belongs to a different vendor. Setting `review.crossVendor` to `false` through `hub config set` requires a person in an interactive terminal.
+
+## `review.acceptGithubReview`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `review.acceptGithubReview` | `true`, `false` | `false` | Local |
+
+When `true`, a cross-vendor review posted on a task's linked GitHub PR satisfies the hub review gate for `dev`, allowing cloud-built tasks to reach `done`. It counts only when the reviewer's vendor differs from the task's recorded builder vendor and the PR is merged or approved (and not requesting changes or dismissed). Optional `review.githubReviewerVendors` in `config.json` maps custom GitHub logins to vendor or agent names.
+
+## `pilot.metrics`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `pilot.metrics` | `true`, `false` | `false` | Local |
+
+```sh
+hub config get pilot.metrics
+hub config set pilot.metrics true
+hub config unset pilot.metrics
+```
+
+When `true`, hub records per-task pilot metrics: start-to-merge time (`startedAt`, `mergedAt`, `startToMergeMs`), review rounds and rejection reasons, builder and vendor, reviewer and vendor, phases used, PR link, CI failures (from standard GitHub check runs/statuses), and follow-up tasks filed (`--follow-up-of <id>`). It never scrapes credentials or usage screens.
+
+
+## `person.checkProcesses`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `person.checkProcesses` | `true`, `false` | `true` | This computer: every person-only command run here |
+
+Person-only commands (`hub run <id>`, `hub task approve`, `hub review-reset`, and raising `agents.<ai>.maxParallel`) also refuse when they run inside an AI's hub job or a sandbox, found by walking the process tree and checking Linux user and PID namespaces (AH-0232). Without it, an AI that unsets `HUB_AGENT` could pass as a person.
+
+Set it to `false` only on a computer where hub runs in a container on purpose; `hub doctor` then shows it as something to fix. Edit `~/.agent-hub/config.json`: `{ "person": { "checkProcesses": true } }`. This check is a tripwire, not a boundary: an AI job running as the same user can still edit the config file. AH-0241 (a separate user for AI jobs) closes that.

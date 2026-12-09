@@ -10,6 +10,8 @@ import { writeInstructionFile, setupProject, protocolText, PROCESS_RULE } from '
 import { resolveProject } from '../src/project.js';
 import { readKey } from '../src/db.js';
 import { run, setPersonProbeForTests } from '../src/cli.js';
+import { COMMAND_GROUPS, renderCommandReference } from '../src/commands.js';
+import { TOPICS } from '../src/guides.js';
 import { HubError } from '../src/errors.js';
 import { fakePrGitHub } from './helpers/fake-github.js';
 
@@ -53,6 +55,61 @@ test('all agent instructions and help process use the shared process rule', asyn
   for (const [name, text] of Object.entries(texts)) {
     assert.ok(text.includes(PROCESS_RULE), `${name} should include the shared process rule`);
   }
+});
+
+test('CLI routes all have a one-line help description', async () => {
+  const output = [];
+  await run(['help'], {
+    getHub: () => { throw new Error('help should not connect to the hub'); },
+    print: (line) => output.push(line),
+  });
+
+  const helpLines = output.join('\n').split('\n');
+  const documented = new Set();
+  for (const [, commands] of COMMAND_GROUPS) {
+    for (const [name, args, description, { aliases = [] } = {}] of commands) {
+      const syntax = ['hub', name, args].filter(Boolean).join(' ');
+      assert.match(description ?? '', /^\S[^\r\n]*$/, `${syntax} needs a one-line description`);
+      const start = helpLines.findIndex((line) => line === `  ${syntax}` || line.startsWith(`  ${syntax}  `));
+      assert.notEqual(start, -1, `${syntax} is missing from hub help`);
+      const details = helpLines[start] === `  ${syntax}` ? helpLines[start + 1] : helpLines[start].slice(syntax.length + 2);
+      assert.ok(details.trimStart().startsWith(description), `${syntax} description is missing from hub help`);
+      for (const alias of aliases) assert.ok(details.includes(`hub ${alias}`), `hub ${alias} is missing from hub help`);
+      for (const command of [name, ...aliases]) documented.add(command);
+    }
+  }
+
+  // Read the dispatch branches independently of the table so adding a CLI route
+  // without updating the table fails even if help and the reference still agree.
+  const source = fs.readFileSync(new URL('../src/cli.js', import.meta.url), 'utf8');
+  const [early, ...branches] = source.slice(source.indexOf('async function runCommand('))
+    .split(/^    case '([\w-]+)':/gm);
+  const implemented = new Set([
+    ...Array.from(early.matchAll(/\bcmd === '([\w-]+)'/g), ([, name]) => name),
+    ...Object.keys(TOPICS).map((topic) => `help ${topic}`),
+  ]);
+  for (let i = 0; i < branches.length; i += 2) {
+    const [name, body] = branches.slice(i, i + 2);
+    // The hook is a group; only the named events do work on invocation.
+    if (name !== 'hook') implemented.add(name);
+    const subcommands = body.matchAll(/\b(?:sub|action|kind|args\[0\])\s*!?={2,3}\s*'([\w-]+)'/g);
+    for (const [, sub] of subcommands) implemented.add(`${name} ${sub}`);
+  }
+  for (const command of implemented) {
+    assert.ok(documented.has(command), `hub ${command} needs a command table entry`);
+  }
+  for (const command of documented) {
+    // Flag aliases use parseArgs instead of positional command dispatch.
+    if (!command.split(' ').some((word) => word.startsWith('-'))) {
+      assert.ok(implemented.has(command), `hub ${command} has no CLI route`);
+    }
+  }
+});
+
+test('the checked-in command reference matches the help table', () => {
+  const reference = fs.readFileSync(new URL('../docs/commands.md', import.meta.url), 'utf8');
+  assert.equal(reference.replaceAll('\r\n', '\n'), renderCommandReference(),
+    'Regenerate docs/commands.md with node scripts/generate-command-reference.js');
 });
 
 test('parseUntil: relative times', () => {
@@ -543,7 +600,6 @@ test('global rules name every agent and the key routines', () => {
 
 // ---- hub doctor and help guides ----
 import { runDoctor, formatDoctor, which } from '../src/doctor.js';
-import { TOPICS } from '../src/guides.js';
 
 function fakeRun(table) {
   return async (cmd, args) => {
@@ -786,6 +842,65 @@ test('GitHub client: talks to gh with JSON in and out, refuses unreadable answer
   assert.deepEqual(seen.at(-1).args.slice(1, 4), ['-X', 'DELETE', 'repos/a/b/issues/7/labels/phase%3A%20planning']);
   await assert.rejects(gh.api('GET', 'repos/a/bad'), /unreadable/);
   assert.equal(await gh.repoExists('a/bad'), false);
+});
+
+test('AH-0227: neutralize GitHub users and teams in prose, preserving code, emails, and URLs', async () => {
+  const { githubHandles, neutralizeGitHubMentions } = await import('../src/github-mentions.js');
+  const text = [
+    'Ask @OWNER or (@Grocky), then @owner/qa-team and @claude.',
+    'Email name@example.com or see https://example.com/@profile and `@example`.',
+    '````sh', 'echo @code', '```', 'echo @still-code', '`````',
+    '~'.repeat(3), '@more-code', '~'.repeat(3),
+  ].join('\n');
+  const expected = text.replace('(@Grocky), then @owner/qa-team and @claude.', '(`@Grocky`), then `@owner/qa-team` and `@claude`.');
+  assert.equal(neutralizeGitHubMentions(text, 'Owner'), expected);
+  assert.equal(neutralizeGitHubMentions(expected, 'Owner'), expected);
+  assert.deepEqual(githubHandles(text), ['OWNER', 'Grocky', 'owner/qa-team', 'claude']);
+  assert.equal(neutralizeGitHubMentions('@owner @Grocky @owner/qa-team', 'owner', [' @grocky ', 'OWNER/QA-team']), '`@owner` @Grocky @owner/qa-team');
+  assert.equal(neutralizeGitHubMentions('@owner', 'owner', []), '`@owner`');
+  assert.equal(neutralizeGitHubMentions('@owner @grocky', 'owner', 'grocky'), '@owner `@grocky`');
+  assert.equal(neutralizeGitHubMentions('A lone ` before @grocky and @claude', 'owner'), 'A lone ` before ``@grocky`` and ``@claude``');
+  assert.equal(neutralizeGitHubMentions('Escaped \\@grocky and [docs](https://example.com) @claude', 'owner'), 'Escaped `@grocky` and [docs](https://example.com) `@claude`');
+});
+
+test('AH-0227: GitHub issue, comment, and PR body writes use the destination owner and local allowlist', async () => {
+  const { GitHub } = await import('../src/github.js');
+  const home = tmp('hub-mentions-');
+  const sent = [];
+  const gh = new GitHub(async (args, input) => {
+    sent.push(JSON.parse(input));
+    return '{"number":7,"html_url":"https://github.com/owner/app/issues/7"}';
+  });
+  await withEnvAsync({ HUB_HOME: home }, async () => {
+    const details = { title: 'Mirrored task', body: 'Ask @Owner and @grocky\n<!-- agent-hub:task=AH-1 -->', labels: ['P1'] };
+    await gh.createIssue('owner/app', details);
+    assert.deepEqual(sent.at(-1), { ...details, body: 'Ask @Owner and `@grocky`\n<!-- agent-hub:task=AH-1 -->' });
+    assert.match(details.body, /and @grocky/);
+    await gh.comment('another/app', 7, '- **grok** noted: ask @Owner\n- **grok** handed it off: next: @another\n<!-- agent-hub:event -->');
+    assert.equal(sent.at(-1).body, '- **grok** noted: ask `@Owner`\n- **grok** handed it off: next: @another\n<!-- agent-hub:event -->');
+
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ github: { mentionAllowlist: ['@claude'] } }));
+    for (const [method, endpoint] of [['POST', 'pulls'], ['PATCH', 'pulls/1'], ['PATCH', 'issues/7'], ['PATCH', 'issues/comments/13']]) {
+      await gh.api(method, `repos/owner/app/${endpoint}`, { body: 'Ask @Claude or @owner' });
+      assert.equal(sent.at(-1).body, 'Ask @Claude or `@owner`');
+    }
+    await gh.api('POST', 'repos/owner/app/releases', { body: 'Release by @owner' });
+    assert.equal(sent.at(-1).body, 'Release by @owner');
+  });
+});
+
+test('AH-0227: doctor warns about handles in open task notes and handoffs', async () => {
+  const { taskMentionCheck } = await import('../src/doctor.js');
+  const tasks = [
+    { id: 'AH-1', details: 'Ask @Owner', lastHandoff: { next: 'Contact @reviewer' } },
+    { id: 'AH-2', details: 'Example `@user`; email user@example.com.' },
+  ];
+  const checks = await taskMentionCheck(tasks, async (id) => id === 'AH-1'
+    ? [{ action: 'note', note: 'Ask @grocky' }, { action: 'handoff', note: 'Ask @OWNER or @reviewer' }] : []);
+  assert.deepEqual(checks.items, [{ task: 'AH-1', handles: ['@owner', '@reviewer', '@grocky'] }]);
+  assert.equal(checks.status, 'warn');
+  assert.match(formatDoctor([checks]), /\[warn\] GitHub @-mentions.*AH-1/);
+  assert.equal(await taskMentionCheck([tasks[1]], async () => []), null);
 });
 
 test('Claude Code hooks: added once, kept alongside your own, invalid settings left alone', async () => {
@@ -1627,6 +1742,17 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
   const degraded = await dispatch(hub, { ...options, readUsage: async () => { throw new Error('usage unavailable'); } });
   assert.deepEqual(degraded, { started: [], notes: ["Couldn't read usage for routing: usage unavailable"] });
   assert.deepEqual(leased, [['P-0001', 'codex']]);
+});
+
+test('Hub.liveRun without options: a lease on this computer with a start time is checked, not a crash (AH-0244)', async () => {
+  const { procStartOf } = await import('../src/jobs.js');
+  const now = new Date();
+  const hub = new Hub(null, { now: () => now, staleHours: 6 });
+  const here = { agent: 'codex', pid: process.pid, startedAt: now, computer: os.hostname(), procStart: procStartOf(process.pid) };
+  // Store callers (claim, review, the queue) call liveRun(run, now) with no options.
+  assert.equal(hub.liveRun(here, now), true, 'this process, same start time: live');
+  if (here.procStart) assert.equal(hub.liveRun({ ...here, procStart: 'not-its-start' }, now), false, 'pid reused: not live');
+  assert.equal(hub.liveRun({ ...here, computer: 'another-computer' }, now), true, "another computer's lease: live until stale");
 });
 
 test('isLive: a lease is live while its process runs, briefly before it starts, and from another computer until stale', async () => {
@@ -3471,10 +3597,31 @@ test('localPathSettings: defaults, modes, and refused ignore entries', () => {
   assert.throws(() => localPathSettings({ tasks: 'warn' }), /"tasks" setting/);
   assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: '~/x' } }), /localPathsIgnore .* list/);
   assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: [''] } }), /localPathsIgnore .* list/);
-  for (const entry of ['~/', '~', '/', '~/.agent-hub/', '~/.agent-hub/runs/', '/home/box/', '/home/box/.agent-hub/', 'C:\\Users\\c\\', '$HOME/']) {
-    assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: [entry] } }), /covers ~\/\.agent-hub\/runs/, entry);
+  for (const entry of ['~/', '~', '/', '~/.agent-hub/', '~/.agent-hub/runs', '~/.agent-hub/runs/', '/home/box/', '/home/box/.agent-hub/', '/home/box/.agent-hub/runs/', 'C:\\Users\\c\\', 'C:\\Users\\c\\.agent-hub\\runs\\', '$HOME/', '$HOME/.agent-hub/runs/', '%USERPROFILE%\\.agent-hub\\runs\\']) {
+    assert.throws(
+      () => localPathSettings({ tasks: { localPathsIgnore: [entry] } }),
+      (err) => err.message.includes('tasks.localPathsIgnore') && err.message.includes(`"${entry}"`) && /covers ~\/\.agent-hub\/runs/.test(err.message),
+      entry,
+    );
   }
-  assert.doesNotThrow(() => localPathSettings({ tasks: { localPathsIgnore: ['~/.agent-hub/runs/specs/ok.md', '/tmp/'] } }));
+  for (const entry of [
+    '~/.agent-hub/runs/specs/',
+    '/home/box/.agent-hub/runs/specs/',
+    '~/.agent-hub/runs/specs/terms-review-2026-12.md',
+    '$HOME/.agent-hub/runs/specs/',
+    '${HOME}/.agent-hub/runs/specs/terms-review-2026-12.md',
+    '%USERPROFILE%\\.agent-hub\\runs\\specs\\',
+    '%USERPROFILE%\\.agent-hub\\runs\\specs\\terms-review-2026-12.md',
+    'C:\\Users\\box\\.agent-hub\\runs\\specs\\terms-review-2026-12.md',
+    '~/.agent-hub//runs/./specs/',
+  ]) {
+    assert.throws(
+      () => localPathSettings({ tasks: { localPathsIgnore: [entry] } }),
+      (err) => err.message.includes('tasks.localPathsIgnore') && err.message.includes(`"${entry}"`) && /inside ~\/\.agent-hub\/runs/.test(err.message),
+      entry,
+    );
+  }
+  assert.doesNotThrow(() => localPathSettings({ tasks: { localPathsIgnore: ['~/.agent-hub/config.json', '~/.agent-hub/reviews/', '~/.agent-hub/runs-archive/ok.md', '~/notes/ok.md', '/tmp/'] } }));
 });
 
 test('checkLocalPaths: warn, refuse (unless mayRefuse is false) and off', () => {
@@ -3673,7 +3820,7 @@ test('dispatch: a review whose PR could not be read waits reviewPacket.retryMinu
 });
 
 // ---- AH-0219: one job per AI counts live processes ----
-import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, jobDoctorChecks, jobStatusLines, startDate, linuxClock } from '../src/jobs.js';
+import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, procStartOf, jobDoctorChecks, jobStatusLines, startDate, linuxClock } from '../src/jobs.js';
 
 const proc = (pid, argv, extra = {}) => ({ pid, ppid: 1, pgid: pid, sid: pid, start: `s${pid}`, argv, ...extra });
 
@@ -3852,13 +3999,17 @@ test('jobs: an unregistered job shows how long it has run (AH-0226)', async (t) 
   assert.equal(startDate('Sun Dec 6 15:55:04 2026', { platform: 'darwin' }), new Date(2026, 11, 6, 15, 55, 4).toISOString(), 'macOS lstart is local time');
   assert.equal(startDate('not a date', { platform: 'darwin' }), null);
 
-  // linuxClock reads btime from /proc/stat and CLK_TCK from getconf.
+  // linuxClock reads btime from /proc/stat and CLK_TCK from getconf, falling back to 100.
   const procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proc-'));
   t.after(() => fs.rmSync(procDir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  1 2 3\nbtime 1765000000\nprocesses 9\n');
   assert.deepEqual(linuxClock({ proc: procDir, run: (cmd, args) => (cmd === 'getconf' && args[0] === 'CLK_TCK' ? '100\n' : '') }), { btime: 1765000000, hz: 100 });
-  assert.equal(linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } }), null);
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } }), { btime: 1765000000, hz: 100 });
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => 'nope\n' }), { btime: 1765000000, hz: 100 });
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => '250\n' }), { btime: 1765000000, hz: 250 });
   assert.equal(linuxClock({ proc: path.join(procDir, 'missing'), run: () => '100' }), null);
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  1 2 3\n');
+  assert.equal(linuxClock({ proc: procDir, run: () => '100' }), null, 'no boot time');
 
   // The scan converts the start for display; the clock is read once; the raw tick still decides pid reuse.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
@@ -3871,11 +4022,81 @@ test('jobs: an unregistered job shows how long it has run (AH-0226)', async (t) 
   assert.equal(reads, 1);
   assert.match(jobStatusLines(scan, [], { computer: 'pvm-ai', now }).join('\n'), /codex: no task, process 781524, running 1 h 5 min \(unregistered/);
   const check = jobDoctorChecks(scan, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524');
-  assert.match(check.detail, /unregistered codex process 781524: codex exec x; running 1 h 5 min; it holds codex until it ends/);
+  assert.match(check.detail, /unregistered codex process 781524: codex exec x; started 2026-12-06 22:00 UTC, running 1 h 5 min; it holds codex until it ends/);
   // No clock: still listed and busy, the time just unknown.
   const blind = liveJobs({ dir, platform: 'linux', now, clock: () => null, list: () => [proc(781524, ['codex', 'exec', 'x'], { start: '7920000' })], state: () => 'dead', startOf: () => null });
   assert.equal(blind.jobs[0].startedAt, null);
-  assert.match(jobDoctorChecks(blind, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail, /running unknown time/);
+  const blindDetail = jobDoctorChecks(blind, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail;
+  assert.match(blindDetail, /running unknown time/);
+  assert.doesNotMatch(blindDetail, /started /);
+});
+
+test('jobs: Linux /proc text keeps the raw start tick and shows a start time (AH-0226)', async (t) => {
+  const procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proc-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
+  t.after(() => {
+    fs.rmSync(procDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const btime = Date.parse('2026-12-06T00:00:00Z') / 1000;
+  fs.writeFileSync(path.join(procDir, 'stat'), `cpu  1 2 3 4\nbtime ${btime}\nprocesses 3\n`);
+  // Field 22 is starttime and is not the last field, so the newline stays off the tick.
+  // The comm contains parentheses; the cut is the last ')'.
+  const statLine = (pid, state, start) => {
+    const rest = Array.from({ length: 24 }, () => '0');
+    rest[0] = state;
+    rest[1] = '1';
+    rest[2] = String(pid);
+    rest[3] = String(pid);
+    rest[19] = String(start);
+    return `${pid} (codex (exec)) ${rest.join(' ')}\n`;
+  };
+  const writePid = (pid, state, start, argv) => {
+    const d = path.join(procDir, String(pid));
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, 'stat'), statLine(pid, state, start));
+    fs.writeFileSync(path.join(d, 'cmdline'), argv.length ? `${argv.join('\0')}\0` : '');
+  };
+  writePid(781524, 'S', '7920000', ['codex', 'exec', 'x']);
+  writePid(781525, 'Z', '1', ['codex', 'exec', 'zombie']);
+  writePid(2, 'S', '1', []); // kernel thread: empty cmdline
+
+  const list = () => listProcesses({ platform: 'linux', uid: null, proc: procDir });
+  const readStart = (pid) => procStartOf(pid, { platform: 'linux', proc: procDir });
+  const clock = () => linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } });
+  assert.deepEqual(list().map((p) => [p.pid, p.ppid, p.pgid, p.sid, p.start, p.argv]), [
+    [781524, 1, 781524, 781524, '7920000', ['codex', 'exec', 'x']],
+  ]);
+  assert.equal(readStart(781524), '7920000');
+  assert.deepEqual(clock(), { btime, hz: 100 });
+
+  const now = new Date('2026-12-06T23:05:00Z');
+  const opts = { dir, platform: 'linux', now, clock, list, state: () => 'dead', startOf: readStart };
+  let scan = liveJobs(opts);
+  assert.deepEqual(scan.jobs.map((j) => [j.agent, j.pid, j.registered, j.startedAt]), [
+    ['codex', 781524, false, '2026-12-06T22:00:00.000Z'],
+  ]);
+  assert.equal(list()[0].start, '7920000', 'display conversion does not replace the raw tick');
+  assert.match(jobStatusLines(scan, [], { computer: 'pvm-ai', now }).join('\n'), /codex: no task, process 781524, running 1 h 5 min \(unregistered/);
+  assert.match(jobDoctorChecks(scan, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail, /started 2026-12-06 22:00 UTC, running 1 h 5 min/);
+
+  // The same raw tick still belongs to the registered job.
+  fs.writeFileSync(path.join(dir, 'codex-781524.json'), `${JSON.stringify({
+    agent: 'codex', task: 'AH-1', project: 'p', kind: 'work', pid: 781524,
+    startedAt: '2026-12-06T22:00:00.000Z', procStart: '7920000',
+  })}\n`);
+  scan = liveJobs(opts);
+  assert.deepEqual(scan.jobs.map((j) => [j.pid, j.registered, j.startedAt]), [[781524, true, '2026-12-06T22:00:00.000Z']]);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-781524.json')), true);
+
+  // A different tick is a reused pid: the register entry goes, and the new start is display-only.
+  fs.writeFileSync(path.join(procDir, '781524', 'stat'), statLine(781524, 'S', '1'));
+  scan = liveJobs(opts);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-781524.json')), false);
+  assert.equal(list()[0].start, '1');
+  assert.equal(readStart(781524), '1');
+  assert.equal(scan.jobs.find((j) => j.pid === 781524).startedAt, new Date((btime + 1 / 100) * 1000).toISOString());
+  assert.equal(scan.jobs.find((j) => j.pid === 781524).registered, false);
 });
 
 test('person-only commands: refused inside a hub job or a sandbox, whatever HUB_AGENT says (AH-0232)', async (t) => {
@@ -3991,7 +4212,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 5);
+    assert.equal((await cli()).settings.length, 14); // 5 maxParallel caps, 2 AH-0115 guard settings, and 7 AH-0252 workflow settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -4079,3 +4300,875 @@ test('AH-0164: MCP uses a verified run identity before project fallback', async 
   assert.equal(runnerEnv('codex', { HUB_RUN_ID: 'old' }, 'r-normal').HUB_RUN_ID, 'r-normal');
   assert.equal(Object.hasOwn(runnerEnv('codex', { HUB_RUN_ID: 'old' }), 'HUB_RUN_ID'), false);
 });
+
+test('AH-0252: defaults keep existing behavior unchanged across all new settings', async () => {
+  const {
+    DEFAULT_CLOUD_BUILD_VENDORS,
+    emptyTaskMetrics,
+    evaluateGithubPrReview,
+    githubReviewSatisfiesGate,
+    isCloudBuildTask,
+    nextPhaseForTask,
+    phaseSettings,
+    phasesForTask,
+    pilotSettings,
+    recordTaskMetrics,
+    reviewSettings,
+    routeSettings,
+    startingPhaseForTask,
+  } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+  const { nextJob } = await import('../src/dispatch.js');
+
+  assert.deepEqual(phaseSettings({}), { bySize: {} });
+  assert.deepEqual(routeSettings({}), {
+    cloudBuild: false,
+    cloudBuildVendors: [...DEFAULT_CLOUD_BUILD_VENDORS],
+    cloudBuildLabels: ['cloud-build'],
+  });
+  assert.deepEqual(reviewSettings({}), {
+    crossVendor: true,
+    acceptGithubReview: false,
+    githubReviewerVendors: {},
+  });
+  assert.deepEqual(pilotSettings({}), { metrics: false });
+
+  // 1. phases.bySize default: no size overrides -> standard starting and next phases.
+  assert.equal(phasesForTask({ size: 'small' }, {}), null);
+  assert.equal(startingPhaseForTask({ size: 'small' }, {}), 'planning');
+  assert.equal(nextPhaseForTask({ size: 'small' }, 'review', {}), 'runbook');
+  assert.equal(nextPhaseForTask({ size: 'small' }, 'review', {}, { skipRunbook: true }), 'deploy');
+
+  // 2. route.cloudBuild default: off -> even labeled tasks dispatch locally as before.
+  const labeled = { id: 'AH-1', project: 'p', title: 'Build feature', phase: 'dev', status: 'todo', cloudBuild: true, labels: ['cloud-build'] };
+  assert.equal(isCloudBuildTask(labeled, {}), false);
+  const job = nextJob([labeled], {
+    out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    route: routeSettings({}), review: reviewSettings({}),
+  });
+  assert.equal(job?.agent, 'codex');
+
+  // 4. review.acceptGithubReview default: off -> GitHub PR review does not satisfy gateFor.
+  const ghReviewed = {
+    id: 'AH-2', project: 'p', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: 'https://github.com/org/repo/pull/10' },
+    githubReview: { pr: 'https://github.com/org/repo/pull/10', by: 'codex[bot]', vendor: 'openai', state: 'APPROVED', approved: true, merged: true, commit: 'a'.repeat(40) },
+  };
+  assert.equal(githubReviewSatisfiesGate(ghReviewed, {}), false);
+  assert.equal(gateFor(ghReviewed, 'done', {}), 'dev');
+  assert.equal(evaluateGithubPrReview({
+    task: ghReviewed,
+    pr: { html_url: 'https://github.com/org/repo/pull/10', merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T10:00:00Z' }],
+    config: {},
+  }).accepted, false);
+
+  // 5. pilot.metrics default: off -> returns null, records nothing.
+  assert.equal(emptyTaskMetrics(labeled, { config: {} }), null);
+  assert.equal(recordTaskMetrics(labeled, { phase: 'dev', addReviewRounds: 1 }, { config: {} }), null);
+});
+
+test('AH-0252: phases.bySize selects phases by task field or label and validates config', async () => {
+  const {
+    nextPhaseForTask,
+    phaseSettings,
+    phasesForTask,
+    safePhaseSettings,
+    startingPhaseForTask,
+    taskSize,
+  } = await import('../src/workflow.js');
+
+  const cfg = {
+    phases: {
+      bySize: {
+        small: ['dev', 'review'],
+        large: ['planning', 'dev', 'review'],
+      },
+    },
+  };
+  assert.deepEqual(phaseSettings(cfg), { bySize: { small: ['dev', 'review'], large: ['planning', 'dev', 'review'] } });
+
+  // Small task via task.size field
+  const smallTask = { id: 'AH-10', size: 'small' };
+  assert.equal(taskSize(smallTask), 'small');
+  assert.deepEqual(phasesForTask(smallTask, cfg), ['dev', 'review']);
+  assert.equal(startingPhaseForTask(smallTask, cfg), 'dev');
+  assert.equal(nextPhaseForTask(smallTask, 'dev', cfg), 'review');
+  assert.equal(nextPhaseForTask(smallTask, 'review', cfg), 'done');
+
+  // Small/large task via labels (string or GitHub label object)
+  assert.equal(startingPhaseForTask({ labels: ['P1', 'size:small'] }, cfg), 'dev');
+  assert.equal(startingPhaseForTask({ labels: [{ name: 'size: large' }] }, cfg), 'planning');
+  assert.equal(nextPhaseForTask({ labels: ['size:large'] }, 'planning', cfg), 'dev');
+  assert.equal(nextPhaseForTask({ labels: ['size:large'] }, 'review', cfg), 'done');
+
+  // Explicit phase still overrides starting phase
+  assert.equal(startingPhaseForTask({ size: 'small', phase: 'spec' }, cfg), 'spec');
+
+  // No size set or unconfigured size uses today's default phases
+  assert.equal(phasesForTask({ id: 'AH-11' }, cfg), null);
+  assert.equal(startingPhaseForTask({ id: 'AH-11' }, cfg), 'planning');
+  assert.equal(nextPhaseForTask({ id: 'AH-11' }, 'review', cfg), 'runbook');
+  assert.equal(startingPhaseForTask({ size: 'medium' }, cfg), 'planning');
+
+  // Invalid config throws on strict validation and falls back safely in safePhaseSettings
+  assert.throws(() => phaseSettings({ phases: { bySize: { small: [] } } }), /non-empty list/);
+  assert.throws(() => phaseSettings({ phases: { bySize: { small: ['bogus'] } } }), /unknown phase/);
+  const fallback = safePhaseSettings({ phases: { bySize: 'nope' } });
+  assert.deepEqual(fallback.bySize, {});
+  assert.match(fallback.diagnostic.message, /phases\.bySize/);
+});
+
+test('AH-0252: route.cloudBuild skips local dispatch for cloud-build tasks while allowing normal tasks', async () => {
+  const { cloudBuildInfo, isCloudBuildTask, routeSettings, DEFAULT_CLOUD_BUILD_VENDORS } = await import('../src/workflow.js');
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const { Hub } = await import('../src/store.js');
+
+  assert.deepEqual(DEFAULT_CLOUD_BUILD_VENDORS, ['claude-cloud', 'codex-cloud', 'grok-cloud', 'antigravity-remote']);
+
+  const flatCfg = { route: { cloudBuild: true } };
+  const nestedCfg = { route: { cloudBuild: { enabled: true, allowedVendors: ['claude-cloud', 'codex-cloud'], labels: ['cloud-build', 'remote-agent'] } } };
+  const route = routeSettings(flatCfg);
+  const nestedRoute = routeSettings(nestedCfg);
+  assert.equal(route.cloudBuild, true);
+  assert.deepEqual(nestedRoute.cloudBuildVendors, ['claude-cloud', 'codex-cloud']);
+
+  const byField = { id: 'AH-20', project: 'p', title: 'Cloud PR', phase: 'dev', status: 'todo', cloudBuild: 'claude-cloud' };
+  const byLabel = { id: 'AH-21', project: 'p', title: 'Labeled cloud PR', phase: 'review', status: 'todo', labels: ['cloud-build:codex-cloud'] };
+  const byCustomLabel = { id: 'AH-22', project: 'p', title: 'Custom label', phase: 'dev', status: 'todo', labels: ['remote-agent'] };
+  const disallowed = { id: 'AH-23', project: 'p', title: 'Disallowed vendor', phase: 'dev', status: 'todo', cloudBuild: 'other-cloud' };
+  const localTask = { id: 'AH-24', project: 'p', title: 'Local task', phase: 'dev', status: 'todo' };
+
+  assert.equal(isCloudBuildTask(byField, route), true);
+  assert.equal(cloudBuildInfo(byField, route).vendor, 'anthropic');
+  assert.equal(cloudBuildInfo(byLabel, route).builder, 'codex-cloud');
+  assert.equal(cloudBuildInfo(byLabel, route).vendor, 'openai');
+  assert.equal(isCloudBuildTask(byCustomLabel, nestedRoute), true);
+  assert.equal(cloudBuildInfo(disallowed, route).allowed, false);
+  assert.equal(isCloudBuildTask(localTask, route), false);
+
+  const reasons = new Map();
+  const baseCtx = {
+    out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    route, reasons,
+  };
+  assert.equal(nextJob([byField, byLabel, disallowed], baseCtx), null);
+  assert.match(reasons.get('AH-20'), /no local dispatch/);
+  assert.match(reasons.get('AH-21'), /no local dispatch/);
+  assert.match(reasons.get('AH-23'), /disallowed builder "other-cloud"/);
+  assert.equal(skipReason(localTask, baseCtx), null);
+  assert.equal(nextJob([byField, localTask], baseCtx)?.task.id, 'AH-24');
+
+  // Local agent pickNext also skips cloud-build tasks when enabled
+  const fakeHub = new Hub(null, { now: () => NOW });
+  assert.equal(fakeHub.pickNext([byField], 'codex', 'p', NOW, new Set(), {}, null, { route }), null);
+  assert.equal(fakeHub.pickNext([byField, localTask], 'codex', 'p', NOW, new Set(), {}, null, { route })?.id, 'AH-24');
+});
+
+test('AH-0252: review.crossVendor enforces different vendor using recorded builder vendor', async () => {
+  const { builderVendorOf, differentVendor, reviewSettings, vendorOf } = await import('../src/workflow.js');
+  const { Hub } = await import('../src/store.js');
+  const { nextJob } = await import('../src/dispatch.js');
+
+  assert.equal(vendorOf('claude-cloud'), 'anthropic');
+  assert.equal(vendorOf('codex-cloud'), 'openai');
+  assert.equal(vendorOf('grok-cloud'), 'xai');
+  assert.equal(vendorOf('antigravity-remote'), 'google');
+  assert.equal(differentVendor('claude', 'claude-cloud'), false);
+  assert.equal(differentVendor('codex', 'claude-cloud'), true);
+  assert.equal(differentVendor('grok', 'antigravity-remote'), true);
+
+  const task = {
+    id: 'AH-30', project: 'p', title: 'Built by Claude Cloud', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    review: { phase: 'dev', next: 'done', author: 'claude-cloud', authorVendor: 'anthropic' },
+  };
+  assert.equal(builderVendorOf(task), 'anthropic');
+
+  const fakeHub = new Hub(null, { now: () => NOW });
+  // Same-vendor reviewer (claude) is rejected by reviewRestriction under default crossVendor=true
+  const sameRestriction = fakeHub.reviewRestriction(task, 'claude', {}, new Set(), NOW, reviewSettings({}));
+  assert.match(sameRestriction, /shares the anthropic vendor.*different vendor is required/);
+  // Cross-vendor reviewer (codex) is allowed
+  assert.equal(fakeHub.reviewRestriction(task, 'codex', {}, new Set(), NOW, reviewSettings({})), null);
+
+  // Dispatch skips claude (same vendor as claude-cloud) and picks codex
+  const ctx = {
+    out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
+    loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    review: reviewSettings({}),
+  };
+  const job = nextJob([task], ctx);
+  assert.equal(job?.agent, 'codex');
+  assert.equal(job?.kind, 'review');
+});
+
+test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendor differs and PR is merged or approved', async () => {
+  const { evaluateGithubPrReview, githubReviewSatisfiesGate } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+  const { syncTaskGithubPrReview } = await import('../src/sync.js');
+
+  const prUrl = 'https://github.com/org/repo/pull/77';
+  const task = {
+    id: 'AH-40', project: 'p', title: 'Cloud built PR', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: prUrl },
+  };
+  const onCfg = { review: { crossVendor: true, acceptGithubReview: true } };
+
+  // Same vendor (anthropic) approved + merged -> NOT counted
+  const sameVendorRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(sameVendorRes.accepted, false);
+  assert.match(sameVendorRes.reason, /same vendor \(anthropic\)/);
+
+  // Cross-vendor commented only, PR neither merged nor approved -> NOT counted
+  const unapprovedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: 'a'.repeat(40), body: 'Looks close', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(unapprovedRes.accepted, false);
+  assert.match(unapprovedRes.reason, /neither merged nor approved/);
+
+  // Cross-vendor CHANGES_REQUESTED even if merged -> NOT counted
+  const rejectedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), body: 'Missing test', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(rejectedRes.accepted, false);
+  assert.equal(rejectedRes.stats.rejectionReasons.length, 1);
+
+  // Unknown vendor reviewer -> NOT counted; untrusted commenter tagging Agent: codex -> NOT counted
+  const untrustedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'random-user' }, author_association: 'NONE', state: 'APPROVED', commit_id: 'a'.repeat(40), body: 'Agent: codex', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(untrustedRes.accepted, false);
+
+  // Cross-vendor APPROVED (PR open) -> COUNTED, and gateFor allows moving to done!
+  const approvedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: '0'.repeat(40), body: 'Fix edge case', submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), body: 'LGTM', submitted_at: '2026-12-08T11:45:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(approvedRes.accepted, true);
+  assert.equal(approvedRes.review.vendor, 'openai');
+  assert.equal(approvedRes.review.commit, 'a'.repeat(40));
+  assert.equal(approvedRes.stats.reviewRounds, 2);
+  assert.equal(approvedRes.stats.rejectionReasons.length, 1);
+  const taskWithReview = { ...task, githubReview: approvedRes.review };
+  assert.equal(githubReviewSatisfiesGate(taskWithReview, onCfg), true);
+  assert.equal(gateFor(taskWithReview, 'done', onCfg), null);
+  // Still blocked if setting is off!
+  assert.equal(gateFor(taskWithReview, 'done', { review: { acceptGithubReview: false } }), 'dev');
+
+  // Cross-vendor COMMENTED + PR merged -> COUNTED
+  const mergedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', commit_id: 'a'.repeat(40), body: 'Reviewed', submitted_at: '2026-12-08T11:50:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(mergedRes.accepted, true);
+  assert.equal(mergedRes.review.vendor, 'google');
+  assert.equal(mergedRes.review.merged, true);
+  assert.equal(mergedRes.review.commit, 'a'.repeat(40));
+
+  // Custom reviewer vendor mapping + syncTaskGithubPrReview integration with fake gh
+  const customCfg = { review: { acceptGithubReview: true, githubReviewerVendors: { 'my-openai-reviewer': 'openai' } }, pilot: { metrics: true } };
+  let recorded = null;
+  const fakeHub = {
+    recordGithubPrReview: async (payload) => { recorded = payload; return { accepted: true }; },
+  };
+  const fakeGh = {
+    pullRequest: async () => ({ html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'b'.repeat(40) } }),
+    pullRequestReviews: async () => [{ user: { login: 'my-openai-reviewer' }, state: 'APPROVED', commit_id: 'b'.repeat(40), submitted_at: '2026-12-08T11:55:00Z' }],
+    commitCheckRuns: async () => ({ check_runs: [{ conclusion: 'failure' }, { conclusion: 'success' }] }),
+    commitStatus: async () => ({ statuses: [{ state: 'success' }] }),
+  };
+  await syncTaskGithubPrReview(fakeHub, fakeGh, task, customCfg);
+  assert.equal(recorded.taskId, 'AH-40');
+  assert.equal(recorded.checkRuns.length, 2);
+  assert.equal(evaluateGithubPrReview({ task, pr: recorded.pr, reviews: recorded.reviews, config: customCfg }).accepted, true);
+});
+
+test('AH-0252: pilot.metrics records all required per-task metrics when on and nothing when off', async () => {
+  const { countCiFailures, emptyTaskMetrics, recordTaskMetrics } = await import('../src/workflow.js');
+  const started = new Date('2026-12-08T10:00:00Z');
+  const merged = new Date('2026-12-08T11:30:00Z');
+  const task = {
+    id: 'AH-50', project: 'p', title: 'Pilot task', phase: 'dev', status: 'todo',
+    createdAt: started, builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: 'https://github.com/org/repo/pull/99' },
+  };
+
+  // Off by default -> null
+  assert.equal(emptyTaskMetrics(task, { now: started, config: {} }), null);
+  assert.equal(recordTaskMetrics(task, { phase: 'review', addReviewRounds: 1 }, { now: started, config: { pilot: { metrics: false } } }), null);
+
+  // On -> records every required field
+  const onCfg = { pilot: { metrics: true } };
+  let m = emptyTaskMetrics(task, { now: started, config: onCfg });
+  assert.equal(m.startedAt, started.toISOString());
+  assert.equal(m.builder, 'claude-cloud');
+  assert.equal(m.builderVendor, 'anthropic');
+  assert.deepEqual(m.phasesUsed, ['dev']);
+  assert.equal(m.prLink, 'https://github.com/org/repo/pull/99');
+
+  // Review round 1: rejected
+  m = recordTaskMetrics({ ...task, metrics: m }, {
+    phase: 'review',
+    addReviewRounds: 1,
+    reviewer: 'codex',
+    rejectionReason: { phase: 'dev', by: 'codex', verdict: 'fail', reason: 'Missing unit test', at: '2026-12-08T10:45:00Z' },
+  }, { now: started, config: onCfg });
+  assert.equal(m.reviewRounds, 1);
+  assert.equal(m.rejectionReasons.length, 1);
+  assert.equal(m.rejectionReasons[0].reason, 'Missing unit test');
+
+  // Review round 2: passed + merged + CI failures + follow-up task filed
+  const ciFailures = countCiFailures(
+    [{ conclusion: 'failure' }, { conclusion: 'timed_out' }, { conclusion: 'success' }],
+    [{ state: 'error' }, { state: 'success' }],
+  );
+  assert.equal(ciFailures, 3);
+  m = recordTaskMetrics({ ...task, metrics: m }, {
+    phase: 'done',
+    addReviewRounds: 1,
+    reviewer: 'codex',
+    mergedAt: merged,
+    ciFailures,
+    followUpTask: 'AH-51',
+  }, { now: merged, config: onCfg });
+  assert.equal(m.reviewRounds, 2);
+  assert.equal(m.reviewer, 'codex');
+  assert.equal(m.reviewerVendor, 'openai');
+  assert.equal(m.mergedAt, merged.toISOString());
+  assert.equal(m.startToMergeMs, 90 * 60 * 1000);
+  assert.deepEqual(m.phasesUsed, ['dev', 'review', 'done']);
+  assert.equal(m.prLink, 'https://github.com/org/repo/pull/99');
+  assert.equal(m.ciFailures, 3);
+  assert.deepEqual(m.followUpTasks, ['AH-51']);
+});
+
+test('AH-0252: hub config CLI manages all new settings and protects review.crossVendor from non-interactive turn-off', async () => {
+  const home = tmp('ah0252-config-');
+  const prev = process.env.HUB_HOME;
+  const oldAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  const output = [];
+  const ctx = { print: (line) => output.push(line), getHub: () => assert.fail('config is local'), stdin: { isTTY: true } };
+  const cli = async (...args) => {
+    output.length = 0;
+    await run(['config', ...args, '--json'], ctx);
+    return JSON.parse(output[0]);
+  };
+  try {
+    assert.deepEqual((await cli('get', 'phases.bySize')).value, {});
+    assert.equal((await cli('get', 'route.cloudBuild')).value, false);
+    assert.deepEqual((await cli('get', 'route.cloudBuildVendors')).value, ['claude-cloud', 'codex-cloud', 'grok-cloud', 'antigravity-remote']);
+    assert.equal((await cli('get', 'review.crossVendor')).value, true);
+    assert.equal((await cli('get', 'review.acceptGithubReview')).value, false);
+    assert.equal((await cli('get', 'pilot.metrics')).value, false);
+
+    assert.deepEqual((await cli('set', 'phases.bySize', '{"small":["dev","review"],"large":["planning","dev","review"]}')).value, {
+      small: ['dev', 'review'], large: ['planning', 'dev', 'review'],
+    });
+    assert.equal((await cli('set', 'route.cloudBuild', 'true')).value, true);
+    assert.deepEqual((await cli('set', 'route.cloudBuildVendors', 'claude-cloud,codex-cloud')).value, ['claude-cloud', 'codex-cloud']);
+    assert.equal((await cli('set', 'review.acceptGithubReview', 'true')).value, true);
+    assert.equal((await cli('set', 'pilot.metrics', 'true')).value, true);
+
+    // Turning review.crossVendor off requires a person in an interactive terminal
+    await assert.rejects(cli('set', 'review.crossVendor', 'false', '--agent', 'codex'), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'review.crossVendor', 'false'], { ...ctx, viaMcp: true }), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'review.crossVendor', 'false'], { ...ctx, stdin: { isTTY: false } }), /interactive terminal/);
+    assert.equal((await cli('set', 'review.crossVendor', 'false')).value, false);
+
+    // Unset restores defaults
+    assert.equal((await cli('unset', 'review.crossVendor')).value, true);
+    assert.equal((await cli('unset', 'route.cloudBuild')).value, false);
+    assert.equal((await cli('unset', 'pilot.metrics')).value, false);
+    assert.deepEqual((await cli('unset', 'phases.bySize')).value, {});
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prev;
+    if (oldAgent !== undefined) process.env.HUB_AGENT = oldAgent;
+  }
+});
+
+test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub PR gate to done, and pilot metrics', async () => {
+  const { Hub } = await import('../src/store.js');
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const DELETE_SENTINEL = JSON.stringify(FieldValue.delete());
+  const docs = new Map();
+  const applyUpdate = (target, patch) => {
+    const next = structuredClone(target);
+    for (const [k, v] of Object.entries(patch)) {
+      const del = v && typeof v === 'object' && JSON.stringify(v) === DELETE_SENTINEL;
+      const parts = k.split('.');
+      let cur = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      const leaf = parts[parts.length - 1];
+      if (del) delete cur[leaf];
+      else cur[leaf] = structuredClone(v);
+    }
+    return next;
+  };
+  const makeRef = (pathKey) => ({
+    id: pathKey.split('/').pop(),
+    path: pathKey,
+    collection: (sub) => ({ doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${pathKey}/${sub}/${id}`) }),
+    async get() {
+      const data = docs.get(pathKey);
+      return { id: this.id, exists: data !== undefined, data: () => structuredClone(data) };
+    },
+    async create(data) { docs.set(pathKey, structuredClone(data)); },
+    async set(data, opts) {
+      const prev = opts?.merge && docs.has(pathKey) ? docs.get(pathKey) : {};
+      docs.set(pathKey, { ...structuredClone(prev), ...structuredClone(data) });
+    },
+    async update(patch) {
+      if (!docs.has(pathKey)) throw new Error(`missing ${pathKey}`);
+      docs.set(pathKey, applyUpdate(docs.get(pathKey), patch));
+    },
+  });
+  const fakeDb = {
+    collection: (name) => ({
+      doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${name}/${id}`),
+      where: () => ({ async get() { return { docs: [] }; } }),
+      async get() { return { docs: [] }; },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch),
+      };
+      return fn(tx);
+    },
+  };
+
+  let clock = new Date('2026-12-08T10:00:00Z');
+  const cfg = {
+    phases: { bySize: { small: ['dev', 'review'] } },
+    route: { cloudBuild: true },
+    review: { crossVendor: true, acceptGithubReview: true },
+    pilot: { metrics: true },
+  };
+  const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  await h.setGates('app', true);
+
+  // 1. Small cloud-build task starts in dev, records builder & builderVendor, and initializes pilot metrics.
+  const task = await h.addTask({
+    title: 'Small cloud build',
+    project: 'app',
+    size: 'small',
+    labels: ['cloud-build:claude-cloud'],
+  });
+  assert.equal(task.phase, 'dev');
+  assert.equal(task.builder, 'claude-cloud');
+  assert.equal(task.builderVendor, 'anthropic');
+  assert.equal(task.metrics.builder, 'claude-cloud');
+  assert.equal(task.metrics.builderVendor, 'anthropic');
+  assert.deepEqual(task.metrics.phasesUsed, ['dev']);
+
+  // Disallowed cloud builder is refused
+  await assert.rejects(
+    h.addTask({ title: 'Bad cloud', project: 'app', cloudBuild: 'unknown-cloud' }),
+    /disallowed builder "unknown-cloud"/,
+  );
+
+  // 2. Link PR and move to review
+  const prUrl = 'https://github.com/org/app/pull/12';
+  const linked = await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+  assert.equal(linked.metrics.prLink, prUrl);
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'PR ready' });
+
+  // 3. Same-vendor GitHub PR review does NOT let the task reach done under gates=true
+  const sameRes = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T10:30:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T10:20:00Z' }],
+  });
+  assert.equal(sameRes.accepted, false);
+  const blocked = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'trying early' });
+  assert.equal(blocked.waitingReview, true);
+  assert.equal(blocked.status, 'todo');
+
+  // 4. Cross-vendor GitHub PR review (approved + merged) satisfies the gate and advances small task to done!
+  clock = new Date('2026-12-08T11:00:00Z');
+  const okRes = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:00:00Z', head: { sha: 'b'.repeat(40) } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), body: 'Add docs', submitted_at: '2026-12-08T10:30:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'b'.repeat(40), body: 'Looks good', submitted_at: '2026-12-08T10:50:00Z' },
+    ],
+    checkRuns: [{ conclusion: 'failure' }, { conclusion: 'success' }],
+  });
+  assert.equal(okRes.accepted, true);
+  assert.equal(okRes.movedTo, 'done');
+  assert.equal(okRes.task.phase, 'done');
+  assert.equal(okRes.task.status, 'done');
+  assert.equal(okRes.task.githubReview.commit, 'b'.repeat(40));
+  assert.equal(okRes.task.metrics.startToMergeMs, 60 * 60 * 1000);
+  assert.equal(okRes.task.metrics.reviewRounds, 2);
+  assert.equal(okRes.task.metrics.rejectionReasons.length, 1);
+  assert.equal(okRes.task.metrics.ciFailures, 1);
+  assert.equal(okRes.task.metrics.reviewer, 'codex[bot]');
+  assert.equal(okRes.task.metrics.reviewerVendor, 'openai');
+  assert.deepEqual(okRes.task.metrics.phasesUsed, ['dev', 'review', 'done']);
+
+  // 5. Filing a follow-up task records its ID in the parent task's pilot metrics
+  const followUp = await h.addTask({ title: 'Follow-up cleanup', project: 'app', followUpOf: task.id });
+  const parentAfter = await h.getTask(task.id);
+  assert.deepEqual(parentAfter.metrics.followUpTasks, [followUp.id]);
+
+  // 6. With pilot.metrics off, no metrics object is created
+  const offHub = new Hub(fakeDb, { now: () => clock, config: { pilot: { metrics: false } }, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  const plainTask = await offHub.addTask({ title: 'No metrics', project: 'app' });
+  assert.equal(plainTask.phase, 'planning');
+  assert.equal(plainTask.metrics, undefined);
+});
+
+test('AH-0262: evaluateGithubPrReview requires commit_id matching PR head and rejects dismissed or superseded approvals', async () => {
+  const { DEFAULT_REVIEW, evaluateGithubPrReview, githubReviewSatisfiesGate, reviewSettings } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+
+  // Setting stays off by default.
+  assert.equal(DEFAULT_REVIEW.acceptGithubReview, false);
+  assert.equal(reviewSettings({}).acceptGithubReview, false);
+
+  const prUrl = 'https://github.com/org/repo/pull/262';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const task = {
+    id: 'AH-262', project: 'p', title: 'Bind and revoke PR reviews', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: prUrl },
+  };
+  const onCfg = { review: { crossVendor: true, acceptGithubReview: true } };
+
+  // 1. Approval of an old commit after new commits -> rejected (open and merged), never records head B as reviewed.
+  const staleOpen = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(staleOpen.accepted, false);
+  assert.equal(staleOpen.review, null);
+  assert.match(staleOpen.reason, /commit does not match/);
+
+  const staleMerged = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:30:00Z', head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(staleMerged.accepted, false);
+  assert.equal(staleMerged.review, null);
+
+  // Missing commit_id or missing PR head fails closed.
+  const missingCommitId = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(missingCommitId.accepted, false);
+  assert.equal(missingCommitId.review, null);
+
+  const missingHead = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(missingHead.accepted, false);
+  assert.equal(missingHead.review, null);
+
+  // 2. Dismissed approval -> rejected.
+  const dismissed = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(dismissed.accepted, false);
+  assert.equal(dismissed.review, null);
+  assert.match(dismissed.reason, /dismissed/i);
+
+  // 3. Changes requested after an approval -> rejected (same reviewer, even with later COMMENTED, and different cross-vendor reviewer).
+  const changesAfterApprove = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Wait, found a bug', submitted_at: '2026-12-08T11:10:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(changesAfterApprove.accepted, false);
+  assert.equal(changesAfterApprove.review, null);
+
+  const commentAfterChanges = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:30:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Fix race', submitted_at: '2026-12-08T11:10:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Clarifying note', submitted_at: '2026-12-08T11:15:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(commentAfterChanges.accepted, false);
+
+  const secondReviewerBlocked = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'gemini-code-assist[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Needs fix', submitted_at: '2026-12-08T11:12:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(secondReviewerBlocked.accepted, false);
+
+  // 4. Valid approval of the current head -> accepted, records rev.commit_id (never pr.head.sha), satisfies gate when on, blocked when off.
+  const valid = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB.toUpperCase() } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:20:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(valid.accepted, true);
+  assert.equal(valid.review.commit, shaB);
+  const reviewedTask = { ...task, githubReview: valid.review };
+  assert.equal(githubReviewSatisfiesGate(reviewedTask, onCfg), true);
+  assert.equal(gateFor(reviewedTask, 'done', onCfg), null);
+  assert.equal(githubReviewSatisfiesGate(reviewedTask, {}), false);
+  assert.equal(gateFor(reviewedTask, 'done', {}), 'dev');
+
+  // Saved githubReview without a recorded commit cannot satisfy the gate.
+  const unpinnedTask = { ...task, githubReview: { ...valid.review, commit: null } };
+  assert.equal(githubReviewSatisfiesGate(unpinnedTask, onCfg), false);
+});
+
+test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and when returning to dev', async () => {
+  const { Hub, gateFor } = await import('../src/store.js');
+  const { githubReviewSatisfiesGate } = await import('../src/workflow.js');
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const DELETE_SENTINEL = JSON.stringify(FieldValue.delete());
+  const docs = new Map();
+  const applyUpdate = (target, patch) => {
+    const next = structuredClone(target);
+    for (const [k, v] of Object.entries(patch)) {
+      const del = v && typeof v === 'object' && JSON.stringify(v) === DELETE_SENTINEL;
+      const parts = k.split('.');
+      let cur = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      const leaf = parts[parts.length - 1];
+      if (del) delete cur[leaf];
+      else cur[leaf] = structuredClone(v);
+    }
+    return next;
+  };
+  const makeRef = (pathKey) => ({
+    id: pathKey.split('/').pop(),
+    path: pathKey,
+    collection: (sub) => ({ doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${pathKey}/${sub}/${id}`) }),
+    async get() {
+      const data = docs.get(pathKey);
+      return { id: this.id, exists: data !== undefined, data: () => structuredClone(data) };
+    },
+    async create(data) { docs.set(pathKey, structuredClone(data)); },
+    async set(data, opts) {
+      const prev = opts?.merge && docs.has(pathKey) ? docs.get(pathKey) : {};
+      docs.set(pathKey, { ...structuredClone(prev), ...structuredClone(data) });
+    },
+    async update(patch) {
+      if (!docs.has(pathKey)) throw new Error(`missing ${pathKey}`);
+      docs.set(pathKey, applyUpdate(docs.get(pathKey), patch));
+    },
+  });
+  const fakeDb = {
+    collection: (name) => ({
+      doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${name}/${id}`),
+      where: () => ({ async get() { return { docs: [] }; } }),
+      async get() { return { docs: [] }; },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch),
+      };
+      return fn(tx);
+    },
+  };
+
+  let clock = new Date('2026-12-08T10:00:00Z');
+  const cfg = {
+    review: { crossVendor: true, acceptGithubReview: true },
+  };
+  const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  await h.setGates('app', true);
+
+  const prUrl = 'https://github.com/org/app/pull/262';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const shaC = 'c'.repeat(40);
+
+  const task = await h.addTask({
+    title: 'Revoke stale PR approvals',
+    project: 'app',
+    phase: 'dev',
+    builder: 'claude-cloud',
+    builderVendor: 'anthropic',
+  });
+  await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+
+  // 1. Valid approval of current head shaA is saved and satisfies the dev gate.
+  const approvedA = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:10:00Z' }],
+  });
+  assert.equal(approvedA.accepted, true);
+  assert.equal(approvedA.cleared, false);
+  assert.equal(approvedA.task.githubReview.commit, shaA);
+  assert.equal(githubReviewSatisfiesGate(approvedA.task, cfg), true);
+  assert.equal(gateFor(approvedA.task, 'done', cfg), null);
+
+  // 2. Dismissed approval on a later sync clears task.githubReview and re-engages the gate.
+  clock = new Date('2026-12-08T10:15:00Z');
+  const dismissedSync = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaA, submitted_at: '2026-12-08T10:10:00Z' }],
+  });
+  assert.equal(dismissedSync.accepted, false);
+  assert.equal(dismissedSync.cleared, true);
+  assert.equal(dismissedSync.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(dismissedSync.task, cfg), false);
+  assert.equal(gateFor(dismissedSync.task, 'done', cfg), 'dev');
+  const heldAfterDismiss = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'after dismiss' });
+  assert.equal(heldAfterDismiss.waitingReview, true);
+
+  // Reset pending review wait by moving back to dev for next revocation check.
+  await h.setPhase({ taskId: task.id, phase: 'dev', agent: 'claude-cloud', note: 'back to dev' });
+
+  // 3. Re-approve shaA, then receive CHANGES_REQUESTED after the approval -> clears task.githubReview.
+  clock = new Date('2026-12-08T10:20:00Z');
+  const reapprovedA = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:20:00Z' }],
+  });
+  assert.equal(reapprovedA.accepted, true);
+  assert.equal(githubReviewSatisfiesGate(reapprovedA.task, cfg), true);
+
+  clock = new Date('2026-12-08T10:25:00Z');
+  const changesSync = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:20:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaA, body: 'Fix edge case', submitted_at: '2026-12-08T10:25:00Z' },
+    ],
+  });
+  assert.equal(changesSync.accepted, false);
+  assert.equal(changesSync.cleared, true);
+  assert.equal(changesSync.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(changesSync.task, cfg), false);
+  assert.equal(gateFor(changesSync.task, 'done', cfg), 'dev');
+
+  // 4. Approve shaA, then push new commit shaB -> sync sees old approval for shaA against head shaB and clears task.githubReview.
+  clock = new Date('2026-12-08T10:30:00Z');
+  const approvedBeforePush = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:30:00Z' }],
+  });
+  assert.equal(approvedBeforePush.accepted, true);
+  assert.equal(approvedBeforePush.task.githubReview.commit, shaA);
+
+  clock = new Date('2026-12-08T10:35:00Z');
+  const staleAfterPush = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:30:00Z' }],
+  });
+  assert.equal(staleAfterPush.accepted, false);
+  assert.equal(staleAfterPush.cleared, true);
+  assert.equal(staleAfterPush.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(staleAfterPush.task, cfg), false);
+
+  // 5. Move to review, approve current head shaB (advances review -> runbook), then send task back to dev -> clears task.githubReview.
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'ready for review' });
+  clock = new Date('2026-12-08T10:40:00Z');
+  const approvedB = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T10:40:00Z' }],
+  });
+  assert.equal(approvedB.accepted, true);
+  assert.equal(approvedB.movedTo, 'runbook');
+  assert.equal(approvedB.task.githubReview.commit, shaB);
+
+  const returnedToDev = await h.setPhase({ taskId: task.id, phase: 'dev', agent: 'claude-cloud', note: 'rework needed' });
+  assert.equal(returnedToDev.phase, 'dev');
+  assert.equal(returnedToDev.githubReview, undefined);
+  const storedAfterDev = await h.getTask(task.id);
+  assert.equal(storedAfterDev.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(storedAfterDev, cfg), false);
+
+  // Moving back to review and trying to finish without a fresh review of the new head is blocked by the gate.
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'pushed shaC' });
+  const blockedAgain = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'trying with old approval' });
+  assert.equal(blockedAgain.waitingReview, true);
+
+  // 6. Valid approval of current head shaC satisfies the gate and finishes the task.
+  clock = new Date('2026-12-08T10:50:00Z');
+  const approvedC = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaC } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaC, submitted_at: '2026-12-08T10:50:00Z' }],
+  });
+  assert.equal(approvedC.accepted, true);
+  assert.equal(approvedC.movedTo, 'done');
+  assert.equal(approvedC.task.phase, 'done');
+  assert.equal(approvedC.task.githubReview.commit, shaC);
+});
+

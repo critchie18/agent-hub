@@ -514,6 +514,41 @@ Defaults:
   "maxChecksBytes": 200000, "retryMinutes": 30 } }
 ```
 
+### Settings (phases, cloud-build route, cross-vendor review, pilot metrics)
+
+All of these settings live in `~/.agent-hub/config.json` (manageable with `hub config list|get|set|unset`) and default to keeping existing behavior unchanged. See [settings](docs/settings.md) for the full schema.
+
+- **`phases.bySize`** (default `{}`): phase lists per task size, such as `{ "small": ["dev", "review"], "large": ["planning", "dev", "review"] }`. A task picks its size from the `size` field (`hub task new "..." --size small`) or a `size:<name>` label (including on imported GitHub issues). When a task's size matches an entry, new tasks start in the first configured phase and a passed review advances to the next configured phase (or `done` after the final phase). With no size set (or no matching entry), hub uses the standard phases.
+- **`route.cloudBuild`** (default `false`), **`route.cloudBuildVendors`** (default `["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"]`), and **`route.cloudBuildLabels`** (default `["cloud-build"]`): marks tasks built by a vendor cloud agent via a task field (`--cloud-build` / `route: "cloudBuild"`) or a matching label (`cloud-build`, `route:cloud-build`, or `cloud-build:<vendor>`). When enabled, hub only tracks those tasks (linking the PR and recording metrics) and never dispatches a local job for them. `route.cloudBuild` also accepts an object form `{ "enabled": true, "allowedVendors": [...], "labels": [...] }`.
+- **`review.crossVendor`** (default `true`, required): requires reviews to come from a different vendor than the task builder. Hub records the builder and `builderVendor` on the task (when created with `--builder`, claimed/moved in `dev`, or when linking a PR) so local dispatch and `hub task review` can check that the reviewer's vendor differs. Turning `review.crossVendor` off through `hub config set` requires a person in an interactive terminal.
+- **`review.acceptGithubReview`** (default `false`): when enabled, a cross-vendor review posted on the task's linked GitHub PR satisfies the hub review gate for `dev`, allowing a cloud-built task to reach `done`. It counts only when the reviewer's vendor differs from the task's recorded builder vendor and the PR is merged or approved (and not requesting changes or dismissed). Optional `review.githubReviewerVendors` maps custom GitHub logins to vendor or agent names.
+- **`pilot.metrics`** (default `false`): when enabled, records per-task pilot metrics on the task: start-to-merge time, review rounds and rejection reasons, builder and vendor, reviewer and vendor, phases used, PR link, CI failures (from GitHub check runs/statuses), and follow-up tasks filed (`--follow-up-of <id>`). It never scrapes credentials or usage screens.
+
+Example:
+
+```json
+{
+  "phases": {
+    "bySize": {
+      "small": ["dev", "review"],
+      "large": ["planning", "dev", "review"]
+    }
+  },
+  "route": {
+    "cloudBuild": true,
+    "cloudBuildVendors": ["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"],
+    "cloudBuildLabels": ["cloud-build"]
+  },
+  "review": {
+    "crossVendor": true,
+    "acceptGithubReview": true
+  },
+  "pilot": {
+    "metrics": true
+  }
+}
+```
+
 ### Background maintenance
 
 `hub tick` makes one pass. It syncs GitHub for linked projects known on this computer and for the current project, reaps dead or expired run leases, dispatches available work, and records a local heartbeat. `hub tick --no-github` skips GitHub sync. The heartbeat appears in `hub status` and `hub doctor`, with a warning after three tick intervals.
@@ -618,7 +653,9 @@ The rules also ask every AI to start commit messages with the task ID and end th
 
 ## Help and checking your setup
 
-- `hub help` lists every command. Two plain-language guides are built in:
+- The [Hub command reference](docs/commands.md) lists every command and marks person-only actions.
+- `hub help` lists commands in your terminal. The built-in guides cover these topics.
+  - `hub help process` follows the Hub workflow from task to deploy.
   - `hub help project`: turn the hub on for a project, and do your first handoff between two AIs.
   - `hub help signin`: sign in to each AI app, GitHub and Google, and what to do when a sign-in expires.
 - `hub version` shows which version you have; `hub update` updates just `hub` (the installer updates it too, along with everything else).
@@ -696,7 +733,7 @@ Hub checks for such paths when a task is written: the title and details (`hub ad
   - `"warn"`: the write is saved and the result adds a `Note:` line naming the path.
   - `"refuse"`: a new task or a link that names such a path is refused and nothing is saved. Notes, handoffs and GitHub issue imports are still saved, with the note: they record what happened.
   - `"off"`: no check.
-- `tasks.localPathsIgnore` (default `["~/.agent-hub/config.json"]`): paths that are fine to name, such as the settings file itself. Your list replaces the default, so keep `~/.agent-hub/config.json` in it. An entry ending in `/` covers everything in that folder. Home folders compare as `~`, so `~/x`, `$HOME/x`, `/home/<name>/x`, `/Users/<name>/x` and `C:\Users\<name>\x` are the same entry. An entry that covers `~/` or `~/.agent-hub/runs/` is refused, since those are the files this check is for.
+- `tasks.localPathsIgnore` (default `["~/.agent-hub/config.json"]`): paths that are fine to name, such as the settings file itself. Your list replaces the default, so keep `~/.agent-hub/config.json` in it. An entry ending in `/` covers everything in that folder. Home folders compare as `~`, so `~/x`, `$HOME/x`, `/home/<name>/x`, `/Users/<name>/x` and `C:\Users\<name>\x` are the same entry. An entry that covers `~/` or `~/.agent-hub/runs/`, or is inside `~/.agent-hub/runs/`, is refused, since those are the files this check is for.
 
 What counts: paths under `/home/`, `/Users/`, `/root`, `/tmp`, `/var/`, `/opt/`, `/mnt/`, `/srv/`; `~/`, `$HOME`, `%USERPROFILE%`; Windows drive paths (`C:\...`); network paths (`\\server\share\...`); and `file://` links. Web addresses (`https://...`), paths inside the repository (`docs/specs/x.md`) and `HEAD~1` don't count. In titles, details, notes and handoffs, text in `` `code` `` or a code block is skipped, so command examples are fine; a link is always checked in full.
 
@@ -730,6 +767,8 @@ hub github link you/app         # ...or say which one
 ```
 
 - **Every task gets an issue** titled like `AH-0042: Add password reset`, labelled with its phase (`phase: dev`) and priority (`P1`). What happens to the task (phase changes, notes, links, handoffs) is posted on the issue as comments, saying which AI did it and in what role. Finishing a task closes its issue (cancelling closes it as "not planned"); moving it back reopens it.
+- **Secrets and hidden text are kept out (AH-0115).** Before a task, note, handoff or link is stored, hub checks it for credentials (API keys, tokens, PEM private keys, passwords in URLs or connection strings, high-entropy tokens) and for hidden text (zero-width and bidirectional characters, invisible tag characters, HTML comments GitHub doesn't show, harness-style tags). By default it refuses the write and says which field holds what kind of finding, never the value. `hub config set guard.secrets redact` saves it with `[REDACTED]` instead, and `guard.hiddenText strip` removes hidden text; only a person can turn either `off`. Imported issues and comments are redacted and stripped rather than refused, and what hub shows AIs from the hub is labelled as data, not instructions. See [settings](docs/settings.md#guardsecrets).
+- Hub wraps `@handles` in backticks when sending task text to GitHub so they display as text without notifying anyone. By default, only the destination repository owner's handle can mention someone. Set `github.mentionAllowlist` in `~/.agent-hub/config.json` to replace that default, for example `{ "github": { "mentionAllowlist": ["you", "release-team/maintainers"] } }`. Handles compare without regard to case and can include a leading `@`. Use `[]` to suppress every mention. `hub doctor` warns when it finds handles in the prose of open task notes, history, or handoffs.
 - **Issues opened on GitHub become tasks** (when you link, and whenever an AI runs `hub start` or `hub github sync`). Closing or reopening an issue on GitHub closes or reopens its task, and people's comments on the issue are added to the task's history.
 - GitHub sync automatically approves new issues authored by an `OWNER` or `COLLABORATOR`. On an approved task, new comments keep the task approved only if every new comment is from one of those roles. An untrusted comment already on a newly imported issue also requires approval. Trusted comments leave any existing approval requirement in place.
 - Set `github.trustedAssociations` in `~/.agent-hub/config.json` to choose which of those two associations the computer trusts. The default is `["OWNER", "COLLABORATOR"]` and `[]` disables automatic approval. Issues by other authors, issues bound to existing tasks, reopens, and deploys require manual approval.
@@ -794,7 +833,9 @@ Search everyone's research notes.
 ## For developers
 
 - `npm test` runs the logic tests. They clear `HUB_AGENT` first, so they give the same result inside a hub job (AH-0206).
+- `test/guard.test.js` (part of `npm test`) covers the write-time secret and hidden-text guard (AH-0115): a key, a token, a PEM key, a URL password and hidden characters are refused, redacted or stripped, and messages never echo them. Its fixtures are fake values assembled at run time, so the repository never holds a key-shaped string; keep it that way when adding cases.
 - `npm run test:emulator` runs the full suite against a local Firestore emulator. It needs `firebase-tools` and Java.
 - GitHub runs the tests on Windows, Linux and Mac (Node 20, 24 and 26) for every change, and runs both installers on real Windows and fresh Ubuntu, Debian and Fedora on every installer change and weekly; see the Actions tab.
-- Code lives in `src/`: `store.js` (database logic), `cli.js` (commands) and `protocol.js` (the agents' rules).
+- Code lives in `src/`: `store.js` (database logic), `cli.js` (commands), `protocol.js` (the agents' rules) and `guard.js` (the secret and hidden-text guard).
+- Code copied or adapted from other projects is listed, with its license, in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Only MIT, Apache-2.0 or BSD code may be added, never GPL or unclear licenses.
 - Collections: `tasks`, `handoffs`, `notes`, `agents`, `projects`. No custom indexes are needed.
