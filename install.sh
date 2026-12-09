@@ -814,6 +814,12 @@ s_system_node() {
     [ "$($SUDO readlink "/usr/local/bin/$c" 2>/dev/null)" = "$dir/bin/$c" ] || $SUDO ln -sfn "$dir/bin/$c" "/usr/local/bin/$c" || return 1
   done
   for d in /opt/node-v*; do [ "$d" = "$dir" ] || [ ! -d "$d" ] || $SUDO rm -rf "$d"; done # older versions
+  # A hand-made npm under /usr/local/lib (pvm-ai, Dec 9) is unused once npm links to $dir: remove it
+  # when it's the only thing there and nothing links to it.
+  if [ -d /usr/local/lib/node_modules/npm ] && [ "$(ls -A /usr/local/lib/node_modules)" = npm ] &&
+      ! find /usr/local/bin -maxdepth 1 -lname '*lib/node_modules/npm*' 2>/dev/null | grep -q .; then
+    $SUDO rm -rf /usr/local/lib/node_modules && note "Removed an unused copy of npm from /usr/local/lib."
+  fi
   "/usr/local/bin/node" --version
 }
 
