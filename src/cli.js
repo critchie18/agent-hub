@@ -20,7 +20,7 @@ import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
-import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting } from './jobs.js';
+import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting, brokerSocketSetting } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { renderHelp } from './commands.js';
 import { hubVersion, ROOT } from './version.js';
@@ -39,7 +39,7 @@ import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot,
 
 export const HELP = renderHelp();
 
-const OPTIONS = {
+export const OPTIONS = {
   project: { type: 'string', short: 'p' },
   agent: { type: 'string', short: 'a' },
   json: { type: 'boolean' },
@@ -680,6 +680,8 @@ async function runCommand(argv, ctx, state = {}) {
         const { operatorUid } = personSettings(readConfig());
         if (runAs) checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs', detail: `"${runAs}", but running jobs as another user isn't built yet (AH-0241), so no AI job starts`, fix: 'remove jobs.runAs from ~/.agent-hub/config.json until AH-0241 is finished' });
         else checks.push({ group: 'Jobs', status: 'info', label: 'AI jobs run as', detail: 'this user (jobs.runAs not set). AH-0241 will move them to a separate user.' });
+        const sock = brokerSocketSetting(readConfig());
+        if (sock) checks.push({ group: 'Jobs', status: 'info', label: 'Job broker', detail: `jobs.brokerSocket ${sock} (hub broker serves it)` });
         const uid = process.getuid?.();
         if (operatorUid !== null) {
           checks.push(uid === operatorUid
@@ -687,7 +689,7 @@ async function runCommand(argv, ctx, state = {}) {
             : { group: 'Jobs', status: 'info', label: 'person.operatorUid', detail: `${operatorUid}, but this is user ID ${uid}, so person-only commands are refused here` });
         }
       } catch (e) {
-        checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs / person.operatorUid', detail: e.message, fix: 'correct the value in ~/.agent-hub/config.json' });
+        checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs / brokerSocket / person.operatorUid', detail: e.message, fix: 'correct the value in ~/.agent-hub/config.json' });
       }
       const connected = checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail));
       const openTasks = connected ? withTimeout(hub().openTasks(), 25000) : Promise.resolve([]);
@@ -1639,6 +1641,16 @@ async function runCommand(argv, ctx, state = {}) {
       // The online hub (Google Cloud Run runs this). Keeps running until stopped.
       const { startRemote } = await import('./remote.js');
       await startRemote({ getHub: ctx.getHub, run });
+      return new Promise(() => {});
+    }
+
+    case 'broker': {
+      // AH-0241: the job broker, run by the hub service as the operator. Keeps running until stopped.
+      refuseInsideJob('hub broker', ctx);
+      const { startBroker } = await import('./broker.js');
+      const socketPath = brokerSocketSetting(readConfig());
+      if (!socketPath) throw new HubError('Set jobs.brokerSocket in ~/.agent-hub/config.json first (for example "/run/agent-hub/broker.sock"). See docs/plans/AH-0241-separate-ai-user.md.');
+      await startBroker({ socketPath });
       return new Promise(() => {});
     }
 

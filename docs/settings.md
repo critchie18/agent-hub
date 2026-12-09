@@ -146,3 +146,11 @@ Once AI jobs run as their own OS user (AH-0241), person-only commands also requi
 | `jobs.runAs` | A Linux user name such as `"hub-ai"`, or `""` | `""` (jobs run as the user running hub) | This computer: every AI job hub starts here |
 
 The OS user that hub starts AI jobs as (AH-0241). Running jobs as another user isn't built yet, so any value other than `""` stops every job before launch (`hub doctor` shows why) instead of quietly running it as the current user. Leave it unset until the AH-0241 migration says to set it.
+
+## `jobs.brokerSocket`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `jobs.brokerSocket` | An absolute path of up to 100 characters, such as `"/run/agent-hub/broker.sock"`, or `""` | `""` (no broker) | This computer: `hub broker` |
+
+Where `hub broker` listens (AH-0241). Once AI jobs run as their own user, that user has no database key, so each `hub` command a job runs is sent to the broker (the job's `HUB_BROKER` points at this socket), and the broker runs it as the operator. The broker treats every caller as an AI job: it always sets `HUB_RUN_ID`, so person-only commands refuse, and it only runs the commands a job needs (`start`, `task`, `note`, `handoff`, `done`, `mcp` and similar). It won't start unless the socket's folder is closed to other users (mode 750, group = the AI user's group). Leave it unset until the AH-0241 migration says to set it.

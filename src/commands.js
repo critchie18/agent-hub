@@ -93,6 +93,7 @@ export const COMMAND_GROUPS = [
     ['online signout', '', 'Sign all apps out of the online Hub.'],
     ['online off', '', 'Remove the online service and keep the Hub data.'],
     ['serve', '', 'Start the online Hub server used by the Cloud Run container.'],
+    ['broker', '', 'Start the job broker (jobs.brokerSocket) that runs hub commands for AI jobs running as their own user (AH-0241).'],
     ['mcp', '[--agent <name>] [--desktop]', 'Serve Hub tools over MCP on standard input and output.'],
     ['statusline', '', 'Show usage in the Claude Code status line and save a local usage snapshot.'],
     ['hook session-start', '', 'Provide project memory when a Claude Code session starts.'],
