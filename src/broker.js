@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { HubError } from './errors.js';
+import { strictestGitHubMode } from './github-mode.js';
 
 /**
  * AH-0241 step 2: the job broker. Once AI jobs run as their own user (jobs.runAs), that user holds no
@@ -31,7 +32,23 @@ export const JOB_COMMANDS = Object.freeze([
 /** Environment a job may pass through. Everything else comes from the broker's own environment. */
 export const JOB_ENV = Object.freeze(['HUB_AGENT', 'HUB_RUN_ID', 'HUB_PROJECT', 'HUB_NO_DISPATCH', 'NO_COLOR']);
 
+/** Passed through only to make GitHub sync stricter (see jobEnv). */
+const CLIENT_ENV = Object.freeze([...JOB_ENV, 'HUB_GITHUB']);
+
 const MAX_HEADER = 256 * 1024;
+
+/** The commands that read their input, which the client passes through. */
+export const READS_INPUT = Object.freeze(['mcp', 'hook']);
+
+/** The hub command word in argv, parsed the way the CLI parses it. strict: throw on unknown options. */
+export function commandOf(argv, options, { strict = false } = {}) {
+  try {
+    return parseArgs({ args: argv, options, allowPositionals: true, strict: true }).positionals[0] ?? 'help';
+  } catch (e) {
+    if (strict) throw e;
+    return null;
+  }
+}
 
 /** Why this request can't run, or null. */
 export function requestProblem(req, options) {
@@ -41,7 +58,7 @@ export function requestProblem(req, options) {
   if (argv.some((a) => a.includes('\0'))) return 'argv contains a NUL character';
   let cmd;
   try {
-    [cmd = 'help'] = parseArgs({ args: argv, options, allowPositionals: true, strict: true }).positionals;
+    cmd = commandOf(argv, options, { strict: true });
   } catch (e) {
     return e.message;
   }
@@ -59,6 +76,9 @@ export function jobEnv(base, given = {}) {
     const v = given[k];
     if (typeof v === 'string' && !v.includes('\0')) env[k] = v;
   }
+  // A job may make GitHub sync stricter (off > defer > normal), never looser than the broker's own.
+  const github = strictestGitHubMode(base.HUB_GITHUB, typeof given.HUB_GITHUB === 'string' ? given.HUB_GITHUB : null);
+  if (github) env.HUB_GITHUB = github;
   // Fail closed: even a job that sent no run ID is a job here.
   if (!env.HUB_RUN_ID) env.HUB_RUN_ID = 'brokered';
   env.HUB_BROKERED = '1';
@@ -136,6 +156,11 @@ function handle(sock, { file, pre, env, log, options }) {
       send({ t: 'e', d: Buffer.from('hub broker: bad request\n').toString('base64') });
       return finish(2);
     }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      send({ t: 'e', d: Buffer.from('hub broker: bad request\n').toString('base64') });
+      if (child && child.exitCode === null) child.kill('SIGTERM');
+      return finish(2);
+    }
     if (!child) {
       const why = requestProblem(msg, options);
       if (why) {
@@ -187,17 +212,22 @@ function handle(sock, { file, pre, env, log, options }) {
  * The job side: runs `hub <argv>` through the broker at socketPath, passing stdin through and writing
  * the output here. Resolves to the exit code.
  */
-export function brokerClient(socketPath, argv, { cwd = process.cwd(), env = process.env, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr } = {}) {
+export async function brokerClient(socketPath, argv, { cwd = process.cwd(), env = process.env, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr } = {}) {
+  const { OPTIONS: options } = await import('./cli.js');
+  return brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, options });
+}
+
+function brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, options }) {
   return new Promise((resolve) => {
     const sock = net.createConnection(socketPath);
     let buf = '';
     let code = null;
     const given = {};
-    for (const k of JOB_ENV) if (typeof env[k] === 'string') given[k] = env[k];
+    for (const k of CLIENT_ENV) if (typeof env[k] === 'string') given[k] = env[k];
     sock.on('connect', () => {
       sock.write(frame({ argv, cwd, env: given }));
-      // Only hub mcp reads its input (registered as `hub mcp --agent <name>`); other commands get none.
-      if (stdin && !stdin.isTTY && argv[0] === 'mcp') {
+      // hub mcp and the Claude hooks (hub hook ...) read their input; other commands get none.
+      if (stdin && !stdin.isTTY && READS_INPUT.includes(commandOf(argv, options))) {
         stdin.on('data', (d) => sock.write(frame({ t: 'i', d: Buffer.from(d).toString('base64') })));
         stdin.on('end', () => sock.write(frame({ t: 'end' })));
       } else {

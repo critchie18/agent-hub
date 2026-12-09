@@ -5237,6 +5237,11 @@ test('AH-0241 broker: only job commands, always marked as a job, closed folder, 
   assert.equal(env.HUB_BROKERED, '1');
   assert.equal(env.HUB_BROKER, undefined);
   assert.equal(jobEnv({}, { HUB_RUN_ID: 'r1' }).HUB_RUN_ID, 'r1');
+  // GitHub sync: a job can make it stricter, never looser.
+  assert.equal(jobEnv({}, { HUB_GITHUB: 'off' }).HUB_GITHUB, 'off');
+  assert.equal(jobEnv({ HUB_GITHUB: 'off' }, { HUB_GITHUB: 'on' }).HUB_GITHUB, 'off');
+  assert.equal(jobEnv({ HUB_GITHUB: 'defer' }, { HUB_GITHUB: 'off' }).HUB_GITHUB, 'off');
+  assert.equal(jobEnv({}, { HUB_GITHUB: 'on' }).HUB_GITHUB, undefined);
   // Setting.
   assert.equal(brokerSocketSetting({}), '');
   assert.equal(brokerSocketSetting({ jobs: { brokerSocket: '/run/agent-hub/broker.sock' } }), '/run/agent-hub/broker.sock');
@@ -5287,6 +5292,22 @@ process.stdin.on('end', () => {
     input.end('{"jsonrpc":"2.0"}\n');
     const m = await pending;
     assert.equal(JSON.parse(m.out).input, '{"jsonrpc":"2.0"}\n');
+    // So do the Claude hooks, also with options in front.
+    const hookIn = new PassThrough();
+    const hookPending = call(['--agent', 'claude', 'hook', 'stop'], { HUB_GITHUB: 'defer' }, hookIn);
+    hookIn.end('{"stop_hook_active":true}');
+    assert.equal(JSON.parse((await hookPending).out).input, '{"stop_hook_active":true}');
+    // A frame that isn't an object ends that request, not the broker.
+    const net = await import('node:net');
+    const bad = await new Promise((resolve) => {
+      const c = net.createConnection(sock);
+      let got = '';
+      c.on('connect', () => c.write(`${JSON.stringify({ argv: ['mcp'], cwd: dir, env: {} })}\nnull\n`));
+      c.on('data', (d) => (got += d));
+      c.on('close', () => resolve(got));
+    });
+    assert.match(bad, /"code":2/);
+    assert.equal((await call(['task', 'show', 'AH-1'], {})).code, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
