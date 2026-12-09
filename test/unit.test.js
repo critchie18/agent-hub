@@ -5627,6 +5627,31 @@ test('AH-0266 gitread: top folder, origin and status without letting a repositor
     assert.ok(riskyGitConfig(repo), JSON.stringify(extra));
     fs.writeFileSync(cfg, before);
   }
+  // A repository another user can change (a shared folder) never gets git run in it: its config
+  // could change between the scan and git reading it (Codex P1 on #332).
+  {
+    const { sharedWithOthers } = await import('../src/gitread.js');
+    let ran = false;
+    assert.equal(safeGitStatus(repo, { shared: () => true, run: () => { ran = true; return ''; } }), null);
+    assert.equal(ran, false);
+    if (process.platform !== 'win32') {
+      assert.equal(sharedWithOthers(repo), false);
+      fs.chmodSync(path.join(repo, '.git'), 0o775);
+      assert.equal(sharedWithOthers(repo), true, 'group-writable git folder');
+      fs.chmodSync(path.join(repo, '.git'), 0o755);
+      assert.equal(sharedWithOthers(repo, { uid: process.getuid() + 1 }), true, 'owned by someone else');
+    }
+  }
+  // origin URL: url.<base>.insteadOf is applied like git remote get-url (Codex P2 on #332).
+  {
+    const { readOriginUrl: origin, rewriteUrl } = await import('../src/gitread.js');
+    const gcfg = path.join(root, 'gitconfig');
+    fs.writeFileSync(gcfg, '[url "https://github.com/"]\n\tinsteadOf = gh:\n[url "https://github.com/acme/"]\n\tinsteadOf = gh:acme/\n');
+    g('remote', 'set-url', 'origin', 'gh:me/proj.git');
+    assert.equal(origin(repo, { userFiles: [gcfg] }), 'https://github.com/me/proj.git');
+    assert.equal(rewriteUrl('gh:acme/x.git', [{ section: 'url', subsection: 'https://github.com/', key: 'insteadof', value: 'gh:' }, { section: 'url', subsection: 'https://github.com/acme/', key: 'insteadof', value: 'gh:acme/' }]), 'https://github.com/acme/x.git', 'longest prefix wins');
+    assert.equal(origin(repo, { userFiles: [] }), 'gh:me/proj.git');
+  }
   g('config', 'core.fsmonitor', prog);
   safeGitStatus(repo);
   assert.ok(!fs.existsSync(marker), 'the planted program never ran');

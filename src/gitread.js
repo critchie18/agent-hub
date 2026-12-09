@@ -101,11 +101,43 @@ function repoConfigEntries(top, options) {
   return texts && texts.flatMap((t) => parseGitConfig(t, options));
 }
 
-/** The URL of the repository's "origin" remote, read from its config file, or null. Never runs git. */
-export function readOriginUrl(dir = process.cwd()) {
+/** The user's and the system's own git config files (not the repository's), as git reads them. */
+export function userGitConfigFiles(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || '';
+  const xdg = env.XDG_CONFIG_HOME || (home && path.join(home, '.config'));
+  return [
+    ...(env.GIT_CONFIG_NOSYSTEM ? [] : [env.GIT_CONFIG_SYSTEM || '/etc/gitconfig']),
+    ...(env.GIT_CONFIG_GLOBAL ? [env.GIT_CONFIG_GLOBAL] : [xdg && path.join(xdg, 'git', 'config'), home && path.join(home, '.gitconfig')]),
+  ].filter(Boolean);
+}
+
+/** Applies url.<base>.insteadOf the way git does: the longest matching prefix wins. */
+export function rewriteUrl(url, entries) {
+  let best = null;
+  for (const e of entries) {
+    if (e.section !== 'url' || e.key !== 'insteadof' || e.subsection === null || !e.value) continue;
+    if (url.startsWith(e.value) && (!best || e.value.length > best.from.length)) best = { from: e.value, to: e.subsection };
+  }
+  return best ? best.to + url.slice(best.from.length) : url;
+}
+
+/**
+ * The URL of the repository's "origin" remote, read from its config file, or null. Never runs git.
+ * Like git remote get-url, url.<base>.insteadOf rewrites from any config level are applied.
+ */
+export function readOriginUrl(dir = process.cwd(), { userFiles = userGitConfigFiles() } = {}) {
   const entries = repoConfigEntries(findTop(dir));
   const url = entries?.filter((e) => e.section === 'remote' && e.subsection === 'origin' && e.key === 'url').pop();
-  return url ? url.value : null;
+  if (!url) return null;
+  const all = [...entries];
+  for (const f of userFiles) {
+    try {
+      all.unshift(...parseGitConfig(fs.readFileSync(f, 'utf8')));
+    } catch {
+      // missing file: nothing from it
+    }
+  }
+  return rewriteUrl(url.value, all);
 }
 
 // Config that can make git run a program, or pull in more config from elsewhere.
@@ -160,12 +192,38 @@ export function hasLinkedWorktrees(top) {
 }
 
 /**
- * Changed files in the repository at `dir` (git status --porcelain), or null when unknown: not a
- * repository, git failed, or the repository's own config could make git run a program.
+ * Can anyone but this user change the repository's folders or git config? Then its config could
+ * change between our scan and git reading it, so git must not run here as this user (AH-0266). A
+ * named ACL entry shows in the group write bit (the ACL mask), so shared folders count as shared.
+ * On Windows (no uids) nothing is shared this way.
  */
-export function safeGitStatus(dir, { run = (args, opts) => execFileSync('git', args, opts).toString() } = {}) {
+export function sharedWithOthers(top, { stat = fs.statSync, uid = typeof process.getuid === 'function' ? process.getuid() : null } = {}) {
+  if (uid === null) return false;
+  const dirs = gitDirs(top);
+  if (!dirs) return true;
+  const paths = [path.dirname(top), top, dirs.gitDir, dirs.common, path.join(dirs.common, 'config'), path.join(dirs.gitDir, 'config.worktree')];
+  for (const p of new Set(paths)) {
+    let st;
+    try {
+      st = stat(p);
+    } catch (e) {
+      if (e.code === 'ENOENT' && p.endsWith('config.worktree')) continue;
+      return true;
+    }
+    // The parent folder only matters if someone else could rename the repository away and back.
+    if (p === path.dirname(top) ? (st.mode & 0o022) !== 0 && !(st.mode & 0o1000) : st.uid !== uid || (st.mode & 0o022) !== 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Changed files in the repository at `dir` (git status --porcelain), or null when unknown: not a
+ * repository, git failed, the repository's own config could make git run a program, or another
+ * user can change the repository (an AI account's shared folder), where no scan can be trusted.
+ */
+export function safeGitStatus(dir, { run = (args, opts) => execFileSync('git', args, opts).toString(), shared = sharedWithOthers } = {}) {
   const top = findTop(dir);
-  if (!top || riskyGitConfig(top) || hasSubmodules(top)) return null;
+  if (!top || shared(top) || riskyGitConfig(top) || hasSubmodules(top)) return null;
   try {
     // Never look inside submodules: their own config could define filters too.
     const out = run([...SAFE_GIT_ARGS, '-C', top, 'status', '--porcelain', '--ignore-submodules=all'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
