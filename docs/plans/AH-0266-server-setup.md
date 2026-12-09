@@ -64,7 +64,22 @@ The installer runs itself again as the AI account: `sudo -u hub-ai -H bash insta
 
 ### 6. Sign-ins (interactive, one at a time)
 
-Each sign-in is skipped when its check already passes, so a rerun asks only for what's missing. Every check is the same one hub uses before starting a job (`src/signin-guard.js`), so "signed in" means the same thing everywhere. Codes and links appear in the terminal only, never in the log.
+Every sign-in a runner needs, by account. The installer asks for each one that is missing, checks it, and lists anything still missing in the summary.
+
+| Sign-in | Operator (srvadmin) | AI account (hub-ai) | Why |
+| --- | --- | --- | --- |
+| Google, for the hub database (`gcloud auth application-default login`, quota project, `hub init`) | yes | **never** | Only the operator and the broker hold the database key. |
+| Google Cloud CLI (`gcloud auth login --no-launch-browser`) | yes | see "Deploy sign-ins" | Cloud Run and other GCP commands. Separate from the database sign-in above (pvm-ai today has only the database one). |
+| Firebase CLI (`firebase login --no-localhost`; `firebase-tools` added to the tool list) | yes | see "Deploy sign-ins" | Firestore rules, emulator tests, Firebase deploys. |
+| Cloudflare (`cf auth login --no-browser`, checked with `cf whoami`) | yes | see "Deploy sign-ins" | Cloudflare projects and deploys. |
+| GitHub (`gh`) | yes (Casey's account, as today) | yes: fine-grained token (below) | The AIs push branches and open PRs as hub-ai. |
+| Claude Code, Codex, Grok, Antigravity, Muse | optional (`--with-<name>`) | yes | AI jobs run as hub-ai. |
+
+**Deploy sign-ins:** whether hub-ai also gets the Google Cloud, Firebase and Cloudflare sign-ins is Casey's decision (recorded on AH-0266). With them, an AI can carry out a deploy after `hub task approve <id> deploy`; without them, deploys stay with the operator account. Either way the installer asks for exactly the set that's chosen, on the account that's chosen.
+
+The AI account's sign-ins:
+
+Each sign-in (operator's and hub-ai's) is skipped when its check already passes, so a rerun asks only for what's missing. Every check is the same one hub uses before starting a job (`src/signin-guard.js`), so "signed in" means the same thing everywhere. Codes and links appear in the terminal only, never in the log.
 
 | Account | Sign-in (as hub-ai) | Check |
 | --- | --- | --- |
@@ -74,7 +89,6 @@ Each sign-in is skipped when its check already passes, so a rerun asks only for 
 | Google Antigravity | `agy` (link, then the code back) | hub's Antigravity check |
 | Meta Muse Code | `muse`, then *Sign in with your browser* | hub's Muse check |
 | GitHub | prompts for a fine-grained token (typed, not echoed) and stores it with `gh auth login --with-token`; then `gh auth setup-git` and a no-reply git identity | `gh auth status`, and the token can't push to `.github/workflows` |
-| Cloudflare (optional) | `cf auth login --no-browser` | `cf whoami` |
 
 The installer explains the GitHub token before asking: limited to the hub's repositories, Contents and Pull requests read/write, nothing else (AH-0241 step 7). It's typed into the terminal, never into a chat.
 
