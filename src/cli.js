@@ -3,172 +3,41 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval } from './store.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
 import { resolveProject, gitTop } from './project.js';
-import { dispatch, explainQueue } from './dispatch.js';
+import { DEFAULT_MAX_JOBS, dispatch, explainQueue, runSettings } from './dispatch.js';
 import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
-import { defaultKeyPath, hubDir, writeConfig, readConfig } from './config.js';
+import { defaultKeyPath, hubDir, writeConfig, readConfig, reviewLimits } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents, registerMcp } from './agents.js';
-import { runDoctor, formatDoctor } from './doctor.js';
+import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
+import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
+import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
+  requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
+import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
+import { renderHelp } from './commands.js';
 import { hubVersion, ROOT } from './version.js';
 import { toolList, loadCatalog, readUser, setOn, setOff, addTool, removeTool, installerCommand, osKey } from './tools.js';
 import { which, launch } from './doctor.js';
 import { execFileSync } from 'node:child_process';
 import { GitHub, parseRepo } from './github.js';
-import { restrictedGitHubMode } from './github-mode.js';
+import { restrictedGitHubMode, strictestGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
+import { labelRecalled } from './guard.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
 
-export const HELP = `hub - a shared database so several AI agents can take turns on the same work
-
-Guides (start here):
-  hub help process                             follow the hub workflow, from task to deploy
-  hub help project                             turn the hub on for a project; your first handoff
-  hub help signin                              sign in to each AI app, GitHub and Google
-  hub doctor                                   check this computer: what's ready, what to do
-  hub version                                  which version of hub you have (also: hub --version)
-  hub update                                   update just hub to the latest version
-  hub update all                               update hub and then your online hub
-
-Start and stop (what agents run):
-  hub start --agent <name>                     the last handoff, project memory, and a task to work on
-  hub done <task-id> --agent <name> --summary "..."
-  hub handoff --agent <name> --summary "what I did" --next "next step"
-
-Tasks (IDs like AH-0042; phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done, or cancelled;
-       tasks can skip phases or go back, and every change is logged with who and in what role):
-  hub task new "title" [--details "..."] [--priority 0|1|2|3] [--phase planning] [--kind triage]   (also: hub add)
-  hub ask <ai> "job" [--details "..."] [--kind triage]   send a job to another AI (e.g. hub ask muse "create a web page"):
-                                               it starts now in the background if that AI is on this computer
-                                               (--no-run: just leave it for that AI); otherwise it gets the
-                                               job first the next time it starts
-  Use --kind triage for triage-only work to close without review when there are no PR, spec, runbook, or deploy links.
-  hub task board [--all]                       tasks by phase
-  hub task show <id>                           details, links and full history
-  hub task approve <id> [deploy] [--note "..."] approve a GitHub task, or approve deploying a task (person only)
-  hub task priority <id> 0|1|2|3 [--agent <name>] [--role <role>] [--note "..."]
-  hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep]
-  hub task note <id> "what happened" --agent <name> [--role <role>]
-  hub task link <id> <kind> <url-or-path>      e.g. spec, pr, runbook, deploy
-  hub tasks [--done] [--all]                   the to-do list
-  hub claim [task-id] --agent <name> [--role <role>] [--force]
-  hub release <task-id> --agent <name>
-  Roles by phase: planning=planner, spec=spec-writer, design=designer, dev=developer, review=reviewer,
-                  runbook=runbook-writer, deploy=deployer
-
-Reviews (a different AI checks every phase's work before the task moves on: planning, spec, design, dev, runbook, deploy):
-  hub task review <id> pass|changes|fail --agent <name> [--note "what must change"] [--then <phase>] [--force]
-                                               pass: accepted (a task waiting for review moves on by itself)
-                                               changes: back to its author to make the changes, then it moves on
-                                               fail: back to its author to redo, then another review
-  hub task gates on|off                        on: a task can't move on until its work passes a review
-                                               (it waits, and moves on once passed); off: just a warning
-  hub task reviewers [phase=agent ...]         who reviews a phase's work, e.g. planning=antigravity spec=antigravity
-                                               (others: any other AI; phase= clears it)
-
-The automated loop (opt-in per project; when on, after each change the hub starts the next AI job):
-  hub loop on|off                              turn the automated loop on or off for this project (off by default)
-  hub run [--all]                              start the next jobs now, and see why other tasks are waiting
-  hub deployed <id> "what went live"           record a deploy (the user sees it in hub status)
-  hub pause ["why"]   hub resume                stop or restart the loop on this computer (running jobs finish)
-  hub agents unattended [ai on|off]            allow or stop hub starting a tool unattended (default: on for all)
-  Settings in ~/.agent-hub/config.json: maxJobs (2), devRunner (codex), unattended. Off for one command: HUB_NO_DISPATCH=1
-
-Knowledge base (shared memory for every AI; types: note decision fact howto gotcha runbook reference finding question):
-  hub note "title" --body "..." [--type decision] [--tags a,b] [--source <url>] [--task AH-0042] [--global]
-            [--confidence confirmed|proposed|unknown] [--evidence "what showed it" --method tested|read-code|docs|observed]
-  hub note "title" --type decision --replaces <note-id>     a new decision that amends an earlier one
-  hub note "title" --type finding --severity high|medium|low   a problem found (status open, fixed, wontfix)
-  hub note "title" --type question                          an open question someone must settle
-  hub note answer <note-id> "the answer" [--settled-by <note-id>]
-  hub note edit <note-id> [--title "..."] [--body "..."] [--type ...] [--tags ...] [--status ...] [--confidence ...]
-            [--evidence "..." --method ...] [--severity ...]   (keeps the old version)
-  Decision status: active, amended, reversed, expired (only active ones are shown at hub start)
-  hub search "words"                           search every note
-  hub kb [--type decision] [--status open]     this project's knowledge (and global)
-  hub kb agents [--plan "claude=Pro"]... [--account you@example.com]
-                                               add or update an entry for each AI tool (all projects),
-                                               with your plan and account for each (kept in your database)
-  hub memory                                   active decisions, gotchas, open findings and questions
-  hub notes                                    most recent notes everywhere
-
-GitHub issues (each task gets an issue; changes are posted as comments; closing an issue closes its task):
-  hub github link [owner/repo] [--no-import] [--dry-run]   once per project (default: this folder's GitHub repository);
-                                               open issues become tasks unless --no-import (approve them with hub task approve)
-                                               --dry-run previews creations, imports and marker bindings
-  hub github sync                              bring both sides up to date (hub start does this too)
-  hub github status                            which repository, and anything waiting to be sent
-  hub github unlink                            stop (issues and tasks are kept)
-  Add --no-github to any command to leave GitHub alone that time.
-
-Online hub (for apps that can't run hub on your computer: the ChatGPT app, Grok Bot):
-  hub online setup [--region us-central1]      put the hub online (Google Cloud Run in your project;
-                                               needs billing on, stays in the free amounts); shows your
-                                               passcode and how to connect each app
-  hub online update                            update it to this computer's hub version
-  hub online status                            its address and how to connect apps
-  hub online passcode [--keep]                 a new passcode (signs every app out, unless --keep)
-  hub online token --agent grok-bot            a fixed token for apps that send a header
-  hub online signout                           sign every app out
-  hub online off                               remove it (your hub data stays)
-
-Export to GitHub (Markdown files: knowledge base + task boards):
-  hub export setup <owner/repo>                once: link an (empty, private) GitHub repository
-  hub export [--no-push] [--to <folder>]       write, commit and push
-
-Tools the installer installs and updates (your choices on this computer):
-  hub tools                                    list every tool: on or off, installed or not
-  hub tools on <name> [...]                    install it from now on (e.g. hub tools on docker)
-  hub tools off <name> [...]                   stop installing/updating it (e.g. hub tools off muse)
-  hub tools add <name> [--winget <id>] [--apt <pkgs>] [--dnf <pkgs>] [--npm <pkg>] [--uv <pkg>]
-            [--script-windows <url>] [--script-linux <url>] [--command <cmd>] [--description "..."] [--off]
-                                               add a tool of your own
-  hub tools remove <name>                      remove a tool you added
-
-Usage limits:
-  hub out <name> [--until 3pm|2h|"tomorrow 9am"] [--note "..."]
-  hub back <name>
-  hub agents
-  hub usage [<name> ...] [--json]              how much of each AI's 5-hour/weekly limit is used and when it
-                                               resets (from each AI's own usage command; spends no usage)
-  hub agents order claude grok ...         who takes over when one runs out of usage, in order
-
-Overview and setup:
-  hub status                                   everything about this project
-  hub tick                                     sync linked projects, reap expired runs, dispatch, and record a heartbeat
-  hub daemon start [--interval <seconds>]       start local background ticks (default: 60 seconds)
-  hub daemon stop|status                        stop the daemon or check it
-  hub daemon setup                              print login/startup scheduler instructions
-  hub daemon run [--interval <seconds>]         run in the foreground for a scheduler
-  hub last                                     recent handoffs here
-  hub init <firebase-project-id>               connect this computer using your Google sign-in
-  hub init --key <downloaded-key.json>         ...or using a downloaded key file
-  hub init                                     test the connection
-  hub setup-project                            add the hub rules to this folder for every agent
-  hub setup-agents                             set up every AI tool on this computer: hub rules in
-                                               every folder, internet access for Codex's sandbox, Claude Code hooks
-  hub protocol [--agent <name>]                print the rules agents follow
-  hub mcp [--agent <name>]                     the hub as an MCP server (tools like hub_start, hub_handoff,
-                                               hub_search); hub setup-agents adds it to every AI tool
-  hub statusline                               Claude Code's status line (shows usage; installed by hub setup-agents)
-  hub hook session-start|stop|stop-failure     run by Claude Code (installed by hub setup-agents): project
-                                               memory when a session starts; a reminder to hand off or finish
-                                               a claimed task before stopping (once per session)
-
-Options: --project <name> (default: this folder's name), --json, --agent (or set HUB_AGENT).
-Agent names: ${KNOWN_AGENTS.join(', ')} (any other lowercase name works too).`;
+export const HELP = renderHelp();
 
 const OPTIONS = {
   project: { type: 'string', short: 'p' },
@@ -229,6 +98,11 @@ const OPTIONS = {
   region: { type: 'string' },
   'no-run': { type: 'boolean' },
   interval: { type: 'string' },
+  size: { type: 'string' },
+  labels: { type: 'string' },
+  'cloud-build': { type: 'boolean' },
+  builder: { type: 'string' },
+  'follow-up-of': { type: 'string' },
 };
 
 const list = (s) =>
@@ -276,22 +150,54 @@ function fmtEvent(e, now) {
 
 async function showTask(h, id, now) {
   const t = await h.getTask(id);
-  const events = await h.taskEvents(t.id);
+  const reviewing = t.review || phaseOf(t) === 'review';
+  const [events, breakers] = await Promise.all([h.taskEvents(t.id), reviewing && h.reviewBreakers()]);
+  const reviewBlocks = breakers ? [...breakers]
+    .filter(([agent]) => agent !== reviewWork(t).author)
+    .map(([agent, breaker]) => reviewBreakerReason(agent, breaker)) : [];
+  const stopped = ['done', 'cancelled'].includes(phaseOf(t)) ? null : taskStopReason(t, reviewLimits(readConfig()));
   const lines = [fmtTask({ ...t, stale: h.isStale(t, now) }, now), `Project: ${t.project}   Phase: ${phaseOf(t)}   Status: ${t.status}`];
+  const metaBits = [
+    t.size && `Size: ${t.size}`,
+    t.builder && `Builder: ${t.builder}${t.builderVendor ? ` (${t.builderVendor})` : ''}`,
+    (t.cloudBuild || t.route) && `Route: ${t.route || (typeof t.cloudBuild === 'string' ? `cloud-build (${t.cloudBuild})` : 'cloud-build')}`,
+    t.labels?.length && `Labels: ${t.labels.join(', ')}`,
+  ].filter(Boolean);
+  if (metaBits.length) lines.push(metaBits.join('   '));
   const need = approvalReason(t);
   if (need && !['done', 'cancelled'].includes(phaseOf(t))) lines.push(`Approval: waiting for the user (${need}; run: hub task approve ${t.id})`);
   else if (t.approvedBy) lines.push(`Approved by: ${t.approvedBy}${t.approvedAt ? ` (${relTime(t.approvedAt, now)})` : ''}`);
   if (needsDeployApproval(t)) lines.push(`Deploy: ready to deploy, waiting for your OK (run: hub task approve ${t.id} deploy)`);
   else if (t.deployApprovedBy) lines.push(`Deploy approved by: ${t.deployApprovedBy}${t.deployApprovedAt ? ` (${relTime(t.deployApprovedAt, now)})` : ''}`);
+  if (stopped) lines.push(`Stopped: ${stopped}`);
+  lines.push(...reviewBlocks);
   if (t.details) lines.push('', t.details);
   const links = Object.entries(t.links || {});
   if (links.length) lines.push('', 'Links:', ...links.map(([k, v]) => `  ${k}: ${v}`));
   const reviews = Object.entries(t.reviews || {});
-  if (reviews.length) lines.push('', 'Reviews:', ...reviews.map(([ph, r]) => `  ${ph}: ${String(r.verdict).toUpperCase()} by ${r.by}${r.note ? ` - ${r.note}` : ''}`));
+  if (reviews.length || t.githubReview) {
+    lines.push('', 'Reviews:', ...reviews.map(([ph, r]) => `  ${ph}: ${String(r.verdict).toUpperCase()} by ${r.by}${r.note ? ` - ${r.note}` : ''}`));
+    if (t.githubReview) {
+      const gr = t.githubReview;
+      lines.push(`  github-pr: ${gr.state || 'REVIEWED'} by ${gr.by}${gr.vendor ? ` (${gr.vendor})` : ''}${gr.merged ? ', merged' : gr.approved ? ', approved' : ''}`);
+    }
+  }
+  if (t.metrics) {
+    const m = t.metrics;
+    lines.push(
+      '',
+      'Pilot metrics:',
+      `  builder: ${m.builder || 'unknown'}${m.builderVendor ? ` (${m.builderVendor})` : ''}   reviewer: ${m.reviewer || 'none'}${m.reviewerVendor ? ` (${m.reviewerVendor})` : ''}`,
+      `  phases: ${(m.phasesUsed || []).join(' -> ') || 'none'}   review rounds: ${m.reviewRounds ?? 0}   CI failures: ${m.ciFailures ?? 0}`,
+      ...(m.startToMergeMs != null ? [`  start-to-merge: ${Math.round(m.startToMergeMs / 1000)}s`] : []),
+      ...(m.prLink ? [`  PR: ${m.prLink}`] : []),
+      ...(m.followUpTasks?.length ? [`  follow-ups: ${m.followUpTasks.join(', ')}`] : []),
+    );
+  }
   if (t.lastHandoff) lines.push('', 'Last handoff:', indent(fmtHandoff(t.lastHandoff, now), '  '));
   if (t.summary) lines.push('', `Done summary: ${t.summary}`);
   if (events.length) lines.push('', 'History (when, who, role, what):', ...events.map((e) => fmtEvent(e, now)));
-  return { t: { ...t, events }, text: lines.join('\n') };
+  return { t: { ...t, events, ...(stopped && { stopped }), ...(reviewBlocks.length && { reviewBlocks }) }, text: lines.join('\n') };
 }
 
 function fmtMemory(m) {
@@ -528,23 +434,24 @@ export async function forYou(hub, project, now, { person = false, read = readCon
   const deploys = (proj?.deploys || []).map((d) => ({ ...d, at: d.at?.toDate ? d.at.toDate() : new Date(d.at) })).filter((d) => !since || d.at > since);
   const unapproved = open.filter((t) => needsApproval(t));
   const readyDeploy = open.filter((t) => !needsApproval(t) && needsDeployApproval(t));
-  const stopped = open.filter((t) => Object.values(t.failCount || {}).some((n) => n >= 3) || (t.runFailures?.count || 0) >= 2);
+  const limits = reviewLimits(config);
+  const stopped = open.map((task) => ({ task, reason: taskStopReason(task, limits) })).filter((row) => row.reason);
   const lines = [];
   if (asks.length || deploys.length || unapproved.length || readyDeploy.length || stopped.length) lines.push('For you (the user):');
   for (const n of asks) lines.push(`  Question ${n.id}: ${n.title}${n.taskIds?.length ? ` (${n.taskIds.join(', ')})` : ''}   answer: hub note answer ${n.id} "..."`);
   for (const d of deploys) lines.push(`  Deployed ${relTime(d.at, now)}: ${d.what} (${d.task}, by ${d.by})`);
   for (const t of unapproved) lines.push(`  Approve ${t.id}: ${t.title} (${approvalReason(t)})   hub task approve ${t.id}`);
   for (const t of readyDeploy) lines.push(`  Deploy ${t.id}: ${t.title} (ready to deploy, waiting for your OK)   hub task approve ${t.id} deploy`);
-  for (const t of stopped) lines.push(`  Stopped: ${t.id} ${t.title}: ${(t.runFailures?.count || 0) >= 2 ? `jobs keep ending without moving it on (last: ${t.runFailures.lastAgent})` : 'failed review 3 times; see the question above'}`);
+  for (const { task, reason } of stopped) lines.push(`  Stopped: ${task.id} ${task.title}: ${reason}`);
   if (person) {
     try { write({ ...config, userLastLooked: now.toISOString() }); } catch { /* never fails the command */ }
   }
-  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, needsApproval: unapproved.map((t) => t.id), readyToDeploy: readyDeploy.map((t) => t.id), stopped: stopped.map((t) => t.id) } };
+  return { lines, data: { questions: asks.map((n) => ({ id: n.id, title: n.title, tasks: n.taskIds })), deploys, needsApproval: unapproved.map((t) => t.id), readyToDeploy: readyDeploy.map((t) => t.id), stopped: stopped.map(({ task }) => task.id) } };
 }
 
 /** Commands after which the hub starts the next AI job (AH-0013): anything that changes a task or who can work. */
 const DISPATCH_AFTER = {
-  add: true, ask: true, done: true, claim: true, start: true, handoff: true, release: true, out: true, back: true,
+  add: true, done: true, claim: true, start: true, handoff: true, release: true, out: true, back: true,
   loop: ['on'], task: ['new', 'phase', 'review', 'approve'], note: ['answer', 'edit'], github: ['sync'], hook: ['stop-failure'],
 };
 
@@ -557,7 +464,7 @@ const DISPATCH_AFTER = {
 export async function run(argv, ctx) {
   const state = {};
   const result = await runCommand(argv, ctx, state);
-  if (ctx.dispatch && !state.dryRun) await afterCommand(argv, ctx, state);
+  if (ctx.dispatch && !state.dryRun && !state.handledDispatch) await afterCommand(argv, ctx, state);
   return result;
 }
 
@@ -573,8 +480,8 @@ export function rememberFolder(values, cwd, { env = process.env, read = readConf
   return project;
 }
 
-function githubDispatchEnv(mode) {
-  return mode ? { ...process.env, HUB_GITHUB: mode } : process.env;
+function githubDispatchEnv(mode, env = process.env) {
+  return mode ? { ...env, HUB_GITHUB: mode } : env;
 }
 
 async function afterCommand(argv, ctx, state = {}) {
@@ -593,14 +500,29 @@ async function afterCommand(argv, ctx, state = {}) {
   }
   const when = DISPATCH_AFTER[cmd];
   if (!when || (Array.isArray(when) && !when.includes(sub)) || (cmd === 'ask' && values['no-run'])) return;
-  const { started, notes } = await dispatch(ctx.getHub(), { env: githubDispatchEnv(state.githubMode), now: (ctx.now || (() => new Date()))(), allowTask: state.allowTask || null });
+  const result = await dispatchAfterCommand(ctx, state.githubMode);
   if (values.json || cmd === 'hook') return; // keep machine-readable output clean
   const print = ctx.print || ((s) => console.log(s));
-  const lines = [
+  const lines = dispatchLines(result);
+  if (lines.length) print(lines.join('\n'));
+}
+
+function dispatchAfterCommand(ctx, mode, now = (ctx.now || (() => new Date()))(), reasons) {
+  return (ctx.dispatchJob || dispatch)(ctx.getHub(), { ...ctx.runnerOptions, env: githubDispatchEnv(mode, ctx.runnerOptions?.env), now, reasons });
+}
+
+function dispatchLines({ started, notes }) {
+  return [
     ...started.map((j) => `Started ${j.agent} on ${j.kind === 'review' ? 'the review of ' : j.kind === 'rework' ? 'the changes to ' : ''}${j.task} in the background (log: ${j.log}).`),
     ...notes.map((n) => `Note: ${n}`),
   ];
-  if (lines.length) print(lines.join('\n'));
+}
+
+function localJobSnapshot(ctx, config, tasks, now) {
+  return jobSnapshot({
+    settings: jobSettings(config), tasks, folders: config?.projectFolders,
+    scan: ctx.jobs?.scan(jobSettings(config)), liveLease: (run) => ctx.getHub().liveRun(run, now),
+  });
 }
 
 /** Runs one hub command (without the after-command steps). */
@@ -623,6 +545,9 @@ async function runCommand(argv, ctx, state = {}) {
   const now = clock();
   const project = () => resolveProject(values.project, cwd);
   const emit = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : text);
+  // AH-0115: text recalled from the hub (notes, handoffs, history, imported GitHub text) is shown
+  // to AIs under a label that says it is data, not instructions, with harness-style tags defused.
+  const emitRecalled = (data, text) => print(values.json ? JSON.stringify(data, null, 2) : labelRecalled(text));
   const hub = () => ctx.getHub();
   const limit = values.limit ? Math.max(1, Number(values.limit) || 10) : undefined;
   let ghClient = null;
@@ -630,7 +555,7 @@ async function runCommand(argv, ctx, state = {}) {
   const envMode = values['no-github'] ? 'off' : restrictedGitHubMode(process.env.HUB_GITHUB);
   const jobMode = ctx.viaMcp && ctx.jobGitHubMode && envMode !== 'off'
     ? await ctx.jobGitHubMode(project()) : null;
-  const githubMode = jobMode || envMode;
+  const githubMode = strictestGitHubMode(jobMode, envMode);
   state.githubMode = githubMode;
   // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
   const toGitHub = async (ids) => {
@@ -646,7 +571,7 @@ async function runCommand(argv, ctx, state = {}) {
     }
   };
   const emitTask = async (data, text, ids) => {
-    const warnings = await toGitHub(ids);
+    const warnings = [...(data?.guardNotes || []), ...(data?.localPathWarnings || []), ...await toGitHub(ids)];
     return emit(data, [text, ...warnings.map((w) => `Note: ${w}`)].join('\n'));
   };
 
@@ -675,6 +600,29 @@ async function runCommand(argv, ctx, state = {}) {
       );
     }
 
+    case 'config': {
+      const [action = 'list', key, value] = args;
+      const fmtVal = (v) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v));
+      if (action === 'list' && args.length <= 1) {
+        const data = listConfigSettings(readConfig());
+        return emit(data, [
+          ...data.settings.map((setting) => `${setting.key} = ${fmtVal(setting.value)} (${setting.source})`),
+          ...data.warnings.map((warning) => `Warning: ${warning}`),
+        ].join('\n'));
+      }
+      const writeOptions = { ctx, values, now };
+      let setting;
+      if (action === 'get' && args.length === 2) setting = getConfigSetting(key, readConfig());
+      else if (action === 'set' && args.length === 3) setting = setConfigSetting(key, value, writeOptions);
+      else if (action === 'unset' && args.length === 2) setting = unsetConfigSetting(key, writeOptions);
+      else throw new HubError('Use hub config list, get <key>, set <key> <value>, or unset <key>.');
+      return emit(setting, [
+        `${setting.key} = ${fmtVal(setting.value)} (${setting.source})`,
+        ...(setting.warning ? [`Warning: ${setting.warning}`] : []),
+        ...(setting.backup ? [`Backup: ${setting.backup}`] : []),
+      ].join('\n'));
+    }
+
     case 'doctor': {
       const pingHub = async () => {
         const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('ETIMEDOUT')), 25000).unref());
@@ -688,6 +636,33 @@ async function runCommand(argv, ctx, state = {}) {
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
         detail: formatHeartbeat(heartbeat) });
+      const connected = checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail));
+      const openTasks = connected ? withTimeout(hub().openTasks(), 25000) : Promise.resolve([]);
+      // AH-0219: live jobs per AI on this computer.
+      try {
+        const config = readConfig();
+        const settings = jobSettings(config);
+        const scan = localJobSnapshot(ctx, config, await openTasks, now);
+        checks.push(...jobDoctorChecks(scan, settings, { caps: parallelCapSettings(config).caps }));
+      } catch (e) {
+        checks.push({ group: 'Jobs', status: 'fix', label: 'Check', detail: `couldn't check live jobs: ${e.message}`, fix: 'fix the setting named above; until then hub starts no job' });
+      }
+      if (connected) {
+        // Read each task's history once for both checks.
+        const history = new Map();
+        const events = (id) => {
+          if (!history.has(id)) history.set(id, hub().taskEvents(id));
+          return history.get(id);
+        };
+        const [paths, mentions] = await Promise.allSettled([
+          openTasks.then((tasks) => withTimeout(localPathReport(tasks, events, localPathSettings(readConfig())), 60000)),
+          openTasks.then((tasks) => withTimeout(taskMentionCheck(tasks, events), 60000)),
+        ]);
+        if (paths.status === 'fulfilled') checks.push(...localPathChecks(paths.value));
+        else checks.push({ group: 'Task files', status: 'fix', label: 'Check', detail: `couldn't check tasks for files on one computer: ${paths.reason.message}`, fix: 'fix the setting named above, or run hub doctor again' });
+        if (mentions.status === 'rejected') checks.push({ group: 'Task notes', status: 'warn', label: 'GitHub @-mentions', detail: `couldn't check task notes: ${mentions.reason.message}` });
+        else if (mentions.value) checks.push(mentions.value);
+      }
       return emit(checks, formatDoctor(checks));
     }
 
@@ -749,7 +724,8 @@ async function runCommand(argv, ctx, state = {}) {
       ];
       if (rules) lines.push(rules);
       if (after.commit !== before.commit) lines.push('Projects pick up new hub rules when you run  hub setup-project  in them again.');
-      const updateOnline = (args[0] || '').toLowerCase() === 'all' || values.all;
+      const sub = (args[0] || '').toLowerCase();
+      const updateOnline = sub === 'all' || values.all;
       const onlineUrl = (readConfig() || {}).onlineUrl;
       if (!updateOnline && after.commit !== before.commit && onlineUrl) lines.push('Your online hub still runs the earlier version. Update it too:  hub online update   (or next time:  hub update all)');
       if (!updateOnline) return emit({ before, after }, lines.join('\n'));
@@ -945,7 +921,7 @@ async function runCommand(argv, ctx, state = {}) {
       } else {
         lines.push(`No open tasks in "${r.project}". Ask the user what to work on (and add it with hub task new), then continue.`);
       }
-      return emit(r, lines.join('\n'));
+      return emitRecalled(r, lines.join('\n'));
     }
 
     case 'status': {
@@ -955,6 +931,8 @@ async function runCommand(argv, ctx, state = {}) {
       const you = await forYou(hub(), project(), now, { person });
       const heartbeat = readHeartbeat(clock());
       const config = readConfig();
+      const parallelCaps = parallelCapSettings(config);
+      const maxJobs = Number(config?.maxJobs) || DEFAULT_MAX_JOBS;
       const usageBlocks = {};
       if (process.env.HUB_CLOUD !== '1' && usesUsage(config?.routing)) {
         const rows = await readAllUsage({ now, clock, config, readers: ctx.usageReaders });
@@ -970,19 +948,41 @@ async function runCommand(argv, ctx, state = {}) {
       const localBlocks = Object.entries(localAvailability)
         .filter(([agent, row]) => !seen.has(agent) && row.reason && row.reason !== 'not installed');
       const blocked = Object.entries(usageBlocks);
-      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability }, [
+      const reviewBlocks = agents.filter((agent) => agent.reviewBreaker?.open)
+        .map((agent) => reviewBreakerReason(agent.name, agent.reviewBreaker));
+      // AH-0219: the jobs holding each AI on this computer (not on the online hub, which runs none).
+      let jobs = null;
+      let jobLines = [];
+      if (process.env.HUB_CLOUD !== '1') {
+        try {
+          const h = hub();
+          const tasks = await h.openTasks();
+          const isLive = (run) => h.liveRun(run, now);
+          jobs = localJobSnapshot(ctx, config, tasks, now);
+          jobLines = jobStatusLines(jobs, tasks, { computer: os.hostname(), now, isLive, caps: parallelCaps.caps,
+            maxJobs });
+          const { countsByAgent, activeTasks: _activeTasks, ...status } = jobs;
+          jobs = { ...status, countsByAgent: Object.fromEntries(countsByAgent), maxJobs };
+        } catch (e) {
+          jobLines = ['', 'Jobs on this computer', `  couldn't check: ${e.message}`];
+        }
+      }
+      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps }, [
         fmtStatus({ ...s, agents }, now),
         formatHeartbeat(heartbeat),
+        ...jobLines,
+        ...parallelCaps.errors.map((warning) => `Warning: ${warning}`),
         ...(localBlocks.length ? ['', 'Local runner restrictions', ...localBlocks.map(([agent, row]) => `  ${agent}: ${row.reason}`)] : []),
         ...(blocked.length ? ['', 'Usage pauses', ...blocked.map(([agent, reason]) => `  ${agent} — ${reason}`)] : []),
+        ...reviewBlocks,
         ...(you.lines.length ? ['', ...you.lines] : []),
       ].join('\n'));
     }
 
     case 'loop': {
       const p = project();
-      const want = (args[0] || '').toLowerCase();
-      if (!want || want === 'status') {
+      const sub = (args[0] || '').toLowerCase();
+      if (!sub || sub === 'status') {
         const pr = await hub().getProject(p);
         const on = Boolean(pr?.loop);
         const paused = Boolean((readConfig() || {}).paused);
@@ -991,8 +991,8 @@ async function runCommand(argv, ctx, state = {}) {
           (on && paused ? '\nNote: the loop is paused on this computer (restart with  hub resume).' : '') +
           '\nChange:  hub loop on|off');
       }
-      if (!['on', 'off'].includes(want)) throw new HubError(`Unknown: hub loop ${args[0]}. Use: hub loop on|off`);
-      const on = await hub().setLoop(p, want === 'on');
+      if (sub !== 'on' && sub !== 'off') throw new HubError(`Unknown: hub loop ${args[0]}. Use: hub loop on|off`);
+      const on = await hub().setLoop(p, sub === 'on');
       const paused = Boolean((readConfig() || {}).paused);
       return emit({ project: p, loop: on }, on
         ? `Automated loop ON for "${p}": after each change, the hub starts the next AI job.${paused ? '\nNote: the loop is paused on this computer (restart with  hub resume).' : ''}`
@@ -1045,7 +1045,41 @@ async function runCommand(argv, ctx, state = {}) {
       return emit({ ...status, heartbeat }, [state, formatHeartbeat(heartbeat), ...(status.log ? [`Log: ${status.log}`] : [])].join('\n'));
     }
 
+    case 'review-reset': {
+      requireInteractivePerson(ctx, values, 'hub review-reset <ai>');
+      const agent = needArg(args[0], 'hub review-reset <ai>').toLowerCase();
+      if (!Object.hasOwn(RUNNERS, agent)) throw new HubError(`Unknown AI "${agent}".`);
+      await hub().resetReviewBreaker(agent);
+      return emit({ agent, reset: true }, `Cleared the review failure breaker for ${agent}.`);
+    }
+
     case 'run': {
+      if (args[0]) {
+        // AH-0218: start one named task now, even with the loop off. Every other check still applies,
+        // and nothing else starts. The loop switch is a person's, so AIs need run.agentsMayStartOne.
+        const id = args[0];
+        const settings = runSettings(readConfig());
+        if ((ctx.viaMcp || values.agent || process.env.HUB_AGENT) && !settings.agentsMayStartOne) {
+          throw new HubError(`Only a person can start one task with hub run <id> (the loop switch is theirs). Ask them to run  hub run ${id}  (or set run.agentsMayStartOne to true in ~/.agent-hub/config.json).`);
+        }
+        const task = await hub().getTask(id);
+        if (['done', 'cancelled'].includes(phaseOf(task))) throw new HubError(`${task.id} is closed (${phaseOf(task)}), so there's nothing to start.`);
+        const r = ctx.dispatch === false
+          ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] }
+          : await (ctx.dispatchJob || dispatch)(hub(), { now, env: githubDispatchEnv(githubMode), only: task.id });
+        if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
+        let why = null;
+        if (!r.started.length) {
+          const queue = await explainQueue(hub(), { project: task.project, allowTask: task.id, now, ...ctx.runnerOptions });
+          why = queue.find((q) => q.id === task.id)?.why || (r.notes.length ? null : 'nothing to start for it right now (hub status lists live jobs)');
+        }
+        const lines = [
+          ...r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`),
+          ...(r.started.length ? [] : [`${task.id} didn't start${why ? `: ${why}` : ''}.`]),
+          ...r.notes.map((n) => `Note: ${n}`),
+        ];
+        return emit({ ...r, task: { id: task.id, why } }, lines.join('\n'));
+      }
       // Start the next AI jobs now, and say why the others are waiting.
       const r = ctx.dispatch === false ? { started: [], notes: ['Starting AI jobs is switched off here (HUB_NO_DISPATCH).'] } : await (ctx.dispatchJob || dispatch)(hub(), { now, env: githubDispatchEnv(githubMode) });
       if (r.paused) r.notes.push(`The loop is paused on this computer${(readConfig() || {}).pausedReason ? ` (${readConfig().pausedReason})` : ''}. Restart it with  hub resume`);
@@ -1054,14 +1088,19 @@ async function runCommand(argv, ctx, state = {}) {
         const pr = await hub().getProject(p);
         if (!pr?.loop) r.notes.push(`The automated loop is off for "${p}". Turn it on:  hub loop on`);
       }
-      const queue = await explainQueue(hub(), { project: p, now, ...ctx.runnerOptions });
+      const [queue, breakers] = await Promise.all([
+        explainQueue(hub(), { project: p, now, ...ctx.runnerOptions }),
+        hub().reviewBreakers?.(),
+      ]);
+      const reviewBlocks = [...(breakers || [])].map(([agent, breaker]) => reviewBreakerReason(agent, breaker));
       const lines = [
         ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`) : ['Nothing new to start.']),
         ...r.notes.map((n) => `Note: ${n}`),
+        ...reviewBlocks,
       ];
       const waiting = queue.filter((q) => q.why && q.why !== 'closed');
       if (waiting.length) lines.push('', 'Waiting:', ...waiting.map((q) => `  ${q.id}  ${q.title}: ${q.why}`));
-      return emit({ ...r, queue }, lines.join('\n'));
+      return emit({ ...r, queue, reviewBlocks }, lines.join('\n'));
     }
 
     case 'pause':
@@ -1090,27 +1129,43 @@ async function runCommand(argv, ctx, state = {}) {
       const target = aliases[raw] || raw;
       const job = needArg(args.slice(1).join(' ').trim(), `hub ask ${target} "what to do"`);
       const from = values.agent || process.env.HUB_AGENT || 'user';
+      const immediate = !values['no-run'] && Object.hasOwn(RUNNERS, target);
       const t = await hub().addTask({
         title: job, details: values.details, project: project(), priority: values.priority ?? 2, kind: values.kind,
-        agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from,
+        agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from, askRun: immediate,
       });
-      if (!values['no-run']) state.allowTask = t.id;
+      state.handledDispatch = true;
+      const warnings = [...(t.guardNotes || []), ...(t.localPathWarnings || []), ...await toGitHub(t.id)];
       const lines = [`${t.id} is for ${target}: ${job}`];
-      // The job is started by the hub's dispatch step right after this command, with the same
-      // limits as every other job (one per AI, two at once, one writer per folder).
-      const availability = !values['no-run'] && Object.hasOwn(RUNNERS, target)
+      const availability = immediate
         ? await localRunnerAvailability(target, { config: readConfig(), ...ctx.runnerOptions })
         : null;
-      if (availability?.available) {
-        lines.push(ctx.dispatch ? `Follow it: hub task show ${t.id}` : `The hub starts ${target} on it with the next hub command run on this computer (or: hub run).`);
-      } else if (availability?.reason === 'not installed') {
-        lines.push(`${target} isn't installed on this computer, so it gets this task first the next time you start it in this project and say "start".`);
-      } else if (availability) {
-        lines.push(`The hub will not start ${target} automatically: ${availability.reason}.`);
-      } else {
-        lines.push(`${target} gets this task first the next time you open it in this project and say "start".`);
+      let result;
+      const reasons = new Map();
+      if (ctx.dispatch) {
+        try { rememberFolder(values, cwd); } catch { /* folder registration is best effort */ }
+        if (!values['no-run']) result = await dispatchAfterCommand(ctx, githubMode, now, reasons);
       }
-      return emitTask(availability ? { ...t, localAvailability: availability } : t, lines.join('\n'), t.id);
+      const started = result?.started.find(({ task }) => task === t.id);
+      let launch;
+      if (!immediate) {
+        launch = { status: 'task-only', reason: values['no-run'] ? 'immediate dispatch was not requested' : 'the target has no runnable CLI' };
+        lines.push(`${target} gets this task first the next time you open it in this project and say "start".`);
+      } else if (started) {
+        launch = { status: 'started', reason: started.reason, agent: started.agent };
+        lines.push(`Follow it: hub task show ${t.id}`);
+      } else {
+        const reason = reasons.get(t.id) || (result?.paused ? 'the loop is paused on this computer'
+          : result?.notes.find((note) => note.includes('dispatch is in progress'))
+            || availability?.reason || (!ctx.dispatch ? 'automatic dispatch is disabled here' : 'waiting for an eligible local runner'));
+        launch = { status: 'queued', reason, agent: target };
+        lines.push(`Queued: ${reason}.`);
+      }
+      if (result) lines.push(...dispatchLines(result));
+      lines.push(...warnings.map((warning) => `Note: ${warning}`));
+      const data = { ...t, ...(availability && { localAvailability: availability }), launch };
+      emit(data, lines.join('\n'));
+      return data;
     }
 
     case 'add': {
@@ -1122,7 +1177,12 @@ async function runCommand(argv, ctx, state = {}) {
         priority: values.priority ?? 2, kind: values.kind,
         agent: values.agent || process.env.HUB_AGENT || 'user',
         role: values.role,
-        phase: values.phase || 'planning',
+        phase: values.phase,
+        size: values.size,
+        labels: list(values.labels),
+        cloudBuild: values['cloud-build'] || undefined,
+        builder: values.builder,
+        followUpOf: values['follow-up-of'],
       });
       return emitTask(t, `Added ${t.id} to ${t.project} (phase: ${t.phase}): ${t.title}`, t.id);
     }
@@ -1140,7 +1200,7 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub === 'show') {
         const { t, text } = await showTask(hub(), needArg(rest[0], 'hub task show AH-0042'), now);
-        return emit(t, text);
+        return emitRecalled(t, text);
       }
       if (sub === 'approve') {
         if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
@@ -1200,7 +1260,7 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub === 'link') {
         const id = needArg(rest[0], 'hub task link AH-0042 pr https://github.com/...');
-        const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user' });
+        const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user', builder: values.builder });
         return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`, t.id);
       }
       if (sub === 'review') {
@@ -1279,10 +1339,10 @@ async function runCommand(argv, ctx, state = {}) {
       const id = needArg(args[0], 'hub show t-abc12');
       if (id.startsWith('n-')) {
         const n = await hub().getNote(id);
-        return emit(n, fmtNote(n, now, true));
+        return emitRecalled(n, fmtNote(n, now, true));
       }
       const { t, text } = await showTask(hub(), id, now);
-      return emit(t, text);
+      return emitRecalled(t, text);
     }
 
     case 'claim': {
@@ -1327,7 +1387,7 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'last': {
       const hs = await hub().handoffHistory({ project: values.all ? undefined : project(), limit: limit ?? 5 });
-      return emit(hs, hs.length ? hs.map((x) => (values.all ? `[${x.project}] ` : '') + fmtHandoff(x, now)).join('\n\n') : 'No handoffs yet.');
+      return emitRecalled(hs, hs.length ? hs.map((x) => (values.all ? `[${x.project}] ` : '') + fmtHandoff(x, now)).join('\n\n') : 'No handoffs yet.');
     }
 
     case 'note': {
@@ -1371,7 +1431,8 @@ async function runCommand(argv, ctx, state = {}) {
         replaces: values.replaces,
       });
       return emit(n, `Saved ${n.type === 'note' ? 'note' : n.type} ${n.id}${n.project ? ` (${n.project})` : ' (all projects)'}: ${n.title}` +
-        (n.replaces ? `\n${n.replaces} is now marked amended (kept as history).` : ''));
+        (n.replaces ? `\n${n.replaces} is now marked amended (kept as history).` : '') +
+        (n.guardNotes?.length ? `\n${n.guardNotes.map((w) => `Note: ${w}`).join('\n')}` : ''));
     }
 
     case 'kb': {
@@ -1397,12 +1458,12 @@ async function runCommand(argv, ctx, state = {}) {
         return emit(out.map((r) => ({ id: r.note.id, title: r.note.title, result: r.result })), lines.join('\n'));
       }
       const ns = await hub().listNotes({ project: values.all ? undefined : project(), type: values.type, status: values.status, limit: limit ?? 30 });
-      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : 'No knowledge entries yet. Add one: hub note "title" --type decision --body "..."');
+      return emitRecalled(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : 'No knowledge entries yet. Add one: hub note "title" --type decision --body "..."');
     }
 
     case 'memory': {
       const m = await hub().memory(project());
-      return emit(m, fmtMemory(m) || `No decisions, gotchas, open findings or open questions for "${project()}" yet. Add one: hub note "title" --type decision --body "..."`);
+      return emitRecalled(m, fmtMemory(m) || `No decisions, gotchas, open findings or open questions for "${project()}" yet. Add one: hub note "title" --type decision --body "..."`);
     }
 
     case 'export': {
@@ -1588,6 +1649,7 @@ async function runCommand(argv, ctx, state = {}) {
               ? `Unsaved work in the folder (not committed): ${changed.slice(0, 15).join(', ')}${changed.length > 15 ? ', ...' : ''}. Review it, commit it, then continue the task.`
               : 'Pull, then continue the task from its history.',
             files: changed ? changed.slice(0, 15) : [],
+            mayRefuse: false, // automatic: its secrets are redacted and hidden text stripped instead (AH-0115)
           }), 12000);
           if (next) print(`Agent Hub: handed off; next in your order: ${next}`);
           return;
@@ -1606,7 +1668,7 @@ async function runCommand(argv, ctx, state = {}) {
           if (m) lines.push('', m);
           const alert = usageAlert(readUsage(now));
           if (alert) lines.push('', `Your ${alert.window} usage is at ${alert.pct}%: keep commits small and pushed, and hand off (hub handoff) before you run out.`);
-          return print(lines.join('\n').slice(0, 9000));
+          return print(labelRecalled(lines.join('\n')).slice(0, 9000));
         }
         if (kind === 'stop') {
           if (input.stop_hook_active) return;
@@ -1655,13 +1717,13 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'notes': {
       const ns = await hub().recentNotes({ project: values.project ? project() : undefined, limit: limit ?? 10 });
-      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') : 'No notes yet.');
+      return emitRecalled(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') : 'No notes yet.');
     }
 
     case 'search': {
       const q = needArg(args.join(' '), 'hub search "pricing research"');
       const ns = await hub().searchNotes(q, { project: values.project ? project() : undefined, limit: limit ?? 10 });
-      return emit(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : `No notes match "${q}".`);
+      return emitRecalled(ns, ns.length ? ns.map((n) => fmtNote(n, now)).join('\n') + '\n\nRead one in full: hub show <note-id>' : `No notes match "${q}".`);
     }
 
     case 'out': {
@@ -1741,9 +1803,18 @@ async function runCommand(argv, ctx, state = {}) {
       // every AI tool hub knows about, plus any other agent that has checked in
       const names = [...new Set([...AGENT_PROFILES.map((p) => p.agent), ...seen.map((a) => a.name)])];
       const as = names.map((n) => ({ ...(seen.find((a) => a.name === n) || { name: n, status: 'never' }), ...(accounts[n]?.plan ? { plan: accounts[n].plan } : {}) }));
-      const local = await runnerAvailability(as, readConfig(), ctx.runnerOptions);
-      const rows = as.map((a) => withRunnerAvailability(a, local));
-      return emit(rows, rows.map((a) => fmtAgent(a, now)).join('\n'));
+      const config = readConfig();
+      const { caps, errors } = parallelCapSettings(config);
+      const local = await runnerAvailability(as, config, ctx.runnerOptions);
+      const rows = as.map((a) => ({
+        ...withRunnerAvailability(a, local),
+        ...(Object.hasOwn(RUNNERS, a.name) && { maxParallel: caps[a.name] }),
+      }));
+      const warnings = errors.map((warning) => `Warning: ${warning}`);
+      if (values.json && warnings.length) (ctx.stderr || process.stderr).write(warnings.join('\n') + '\n');
+      return emit(rows, [
+        ...rows.map((a) => fmtAgent(a, now)), '', PARALLEL_CAPS_LABEL, ...formatParallelCaps(config), ...warnings,
+      ].join('\n'));
     }
 
     default:

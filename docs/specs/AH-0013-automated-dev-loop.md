@@ -27,18 +27,19 @@ How the plan (`docs/plans/AH-0013-automated-dev-loop.md`) is built. Section numb
 - `projectFolders: { project: folder }`, saved whenever a command runs with the folder's project worked out from the folder itself. A project named by `--project` or `HUB_PROJECT` doesn't count.
 - `userLastLooked`: when the user last saw `hub start` or `hub status`. Only a person's command updates it: one without `--agent`, not through MCP, and not from a job the hub started (`HUB_AGENT` unset). AI calls to `hub_status` never hide deploys from the user.
 - `maxJobs`: default 2.
+- `agents.<ai>.maxParallel`: integer 1 or 2, default 1. See [AH-0164](AH-0164-per-ai-parallel-cap.md).
 - `devRunner`: default `codex`.
 
 ## Who gets a task: `nextJob(tasks, ctx)` in a new `src/dispatch.js`
 
 A pure function, so it's unit tested without a database.
-- **Input:** the open tasks, `out` (who's out of usage), `order` (the fallback order, defaulting to claude, codex, antigravity, grok, muse), `reviewers`, `canRun(agent)`, `running` (the live leases on this computer), `maxJobs`, `devRunner`, and `now`.
+- **Input:** the open tasks, `out` (who's out of usage), `order` (the fallback order, defaulting to claude, codex, antigravity, grok, muse), `reviewers`, `canRun(agent)`, `running` (the shared occupancy snapshot for this computer), `maxJobs`, `devRunner`, and `now`.
 - **Output:** `{ task, agent, kind }` or null.
 
 The rules, in order:
 1. If running jobs number `maxJobs` or more, nothing is started.
 2. A task is skipped if it has a live lease, `waitingOn` isn't empty, `runFailures.count >= 2`, a `failCount` of 3 or more, it's claimed and not stale, or it's in another project with no known folder.
-3. **Reviews** (`review` is set, or the phase is `review`): the chosen reviewer for that phase if it's usable. Otherwise the first usable AI in `order`. An AI is usable if it isn't the author, isn't out, `canRun` is true, and it isn't running a job.
+3. **Reviews** (`review` is set, or the phase is `review`): the chosen reviewer for that phase if it's usable. Otherwise the first usable AI in `order`. An AI is usable if it isn't the author, isn't out, `canRun` is true, and it is below its configured per-AI cap.
 4. **Rework** (`returnedTo` is set): `returnedTo` if usable, otherwise as for work.
 5. **Work:** the assignee if usable, then `devRunner`, then `order`.
 
@@ -53,9 +54,9 @@ Tasks are taken by `compareTasks` order. Claimed tasks are left alone unless sta
 
 1. If `HUB_CLOUD=1`, it returns at once: no jobs on the online hub.
 2. It reaps this computer's leases. A lease whose `pid` is gone, or with no `pid` after 60 seconds, is a failed run if the task hasn't moved past `run.step`. A failed run adds to `runFailures`, releases a claim held by that agent, and clears `run`.
-3. It always loads all open tasks, so that `running` (this computer's live leases), the job limit, one job per AI and one writer per folder are counted across every project. Only then does it narrow the candidates to `project`, if given, and to projects with a known folder. It loads `out`, `order` and the reviewers, and calls `nextJob`.
-4. It takes the lease in a transaction. It re-reads the task, checks there's still no live lease and the status is unchanged, and sets `run` with `pid: null`. If that fails, it goes back to step 3, at most 3 times.
-5. It writes the prompt file, starts the AI (the existing `RUNNERS`, `launch` and detached spawn), and updates `run.pid` and `run.log`. If the start fails, it clears `run` and records a failed run.
+3. It always loads all open tasks, so that `running` (this computer's live leases), the job limit, the per-AI cap and one writer per folder are counted across every project. Only then does it narrow the candidates to `project`, if given, and to projects with a known folder. It loads `out`, `order` and the reviewers, and calls `nextJob`.
+4. Under the per-computer dispatch lock, it writes a local reservation and takes a task lease carrying the reservation's ID. The lease transaction rechecks task state.
+5. A detached Hub supervisor verifies the lease, spawns the native runner, and updates the matching lease and reservation. It releases the reservation after all tracked job processes exit. A queued ask can use its one-time grant to start with the loop off.
 6. It repeats from step 3 until `nextJob` returns null or `maxJobs` is reached.
 7. It returns the jobs started, for the calling command to print (`Started codex on the review of AH-0003 (log: ...)`).
 
@@ -110,7 +111,7 @@ The deploy review checks the same things against the live service.
 - **Unit, `nextJob`:**
   - The reviewer rules: chosen reviewer, author excluded, AI out of usage, can't run here.
   - Rework to `returnedTo`, and work to assignee, then devRunner, then order.
-  - The `maxJobs` cap, one job per AI, and one writer per folder.
+  - The `maxJobs` cap, the per-AI cap, and one writer per folder.
   - Skips for a live lease, an open question, the fail cap and failed runs.
   - `HUB_CLOUD` returns nothing.
 - **Unit, prompts:** the review prompt has no `hub done` and no commit step; the phase prompt names the next phase; the command line stays under 1,000 characters for 8,000 characters of details.

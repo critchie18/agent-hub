@@ -24,8 +24,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
       - run: node --test test/installers-grok.test.js
@@ -38,7 +38,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
       - name: First run (installs everything), the way a user runs it (irm | iex)
         shell: powershell
@@ -147,7 +147,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Set up two copies of Codex, like a PC that used OpenAI's installer before
         shell: powershell
         run: |
@@ -182,7 +182,7 @@ jobs:
     env:
       AGENT_HUB_HOME: ${{ github.workspace }}/.test-hub-home
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Linux options
         if: runner.os == 'Linux'
         shell: bash
@@ -254,7 +254,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Clone and install like a user did (Windows line endings); the folder must stay clean
         shell: powershell
         run: |
@@ -321,7 +321,7 @@ jobs:
       - name: Install git
         run: |
           if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y git; else dnf install -y git; fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Install only the optional tools
         shell: bash
         env:
@@ -337,7 +337,7 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Install Docker Desktop only
         shell: powershell
         env:
@@ -351,7 +351,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Note which PostgreSQL servers this machine already has
         shell: powershell
         run: |
@@ -387,7 +387,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: First run
         env:
           AGENT_HUB_DIR: ${{ github.workspace }}
@@ -443,7 +443,7 @@ jobs:
       - name: Install git
         run: |
           if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y git; else dnf install -y git; fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: First run
         shell: bash
         env:

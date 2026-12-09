@@ -5,13 +5,15 @@ import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
-import { readConfig } from './config.js';
+import { readConfig, grokModelFor } from './config.js';
+import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
+import { listConfigSettings, parallelCapSettings } from './settings.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
-  RUNNER_ORDER, apiKeyVarsSet, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock,
+  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem,
 } from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
@@ -168,6 +170,9 @@ export async function runDoctor({
   const checkSignIn = createSignInCheck((cmd, args) => run(cmd, args, { env }), { env });
   const getSignIn = (app) => checkSignIn(app.key);
   const jobs = [];
+  for (const { path: diagPath, message, fix: diagFix } of listConfigSettings(resolvedConfig).diagnostics) {
+    jobs.push({ group: 'Jobs', status: 'fix', label: diagPath, detail: message, fix: diagFix });
+  }
 
   // ---- Hub ----
   jobs.push((async () => ok('Hub', 'Version', hubVersion().text.replace(/^hub /, '')))());
@@ -347,7 +352,14 @@ export async function runDoctor({
           todos.push(app.signin);
         }
 
-        const switchText = verdict(signInBlock(status));
+        if (app.key === 'grok' && status.kind === 'subscription') {
+          const modelProblem = grokModelProblem(grokModelFor(resolvedConfig), status.models);
+          if (modelProblem) {
+            problems.push(modelProblem);
+            todos.push('set agents.grok.model in ~/.agent-hub/config.json to a grok-* model listed by: grok models');
+          }
+        }
+        const switchText = verdict(signInBlock(status) || (problems.find((p) => p.startsWith('Grok model')) ?? null));
         if (problems.length) {
           const parts = status.kind === 'subscription' ? [signInText, ...problems, switchText] : [...problems, switchText];
           return fix(G, label, parts.join('; '), todos.join('; '));
@@ -507,13 +519,31 @@ export async function runDoctor({
   return checks;
 }
 
+/** Report handles in open task notes and handoffs without printing the note text. */
+export async function taskMentionCheck(tasks, events) {
+  const items = [];
+  for (const task of tasks) {
+    const notes = [task.details, task.lastHandoff?.summary, task.lastHandoff?.next];
+    for (const event of await events(task.id)) notes.push(event.note);
+    const handles = [...new Set(notes.flatMap(githubHandles).map((handle) => `@${handle.toLowerCase()}`))];
+    if (handles.length) items.push({ task: task.id, handles });
+  }
+  if (!items.length) return null;
+  const shown = items.slice(0, 20).map(({ task, handles }) => `${task} (${handles.join(', ')})`);
+  if (items.length > shown.length) shown.push(`and ${items.length - shown.length} more (hub doctor --json lists all)`);
+  return {
+    group: 'Task notes', status: 'warn', label: 'GitHub @-mentions', items,
+    detail: `@handles in ${shown.join(', ')}. Mirrored notes can notify only handles allowed by github.mentionAllowlist.`,
+  };
+}
+
 /** Plain-text report. */
 export function formatDoctor(checks) {
   const out = ['Agent Hub doctor', '================'];
   let group = null;
   for (const c of checks) {
     if (c.group !== group) { group = c.group; out.push('', c.group); }
-    const tag = c.status === 'ok' ? '[ok] ' : c.status === 'fix' ? '[fix]' : '[--] ';
+    const tag = c.status === 'ok' ? '[ok] ' : c.status === 'fix' ? '[fix]' : c.status === 'warn' ? '[warn]' : '[--] ';
     out.push(`  ${tag} ${c.label}${c.detail ? `: ${c.detail}` : ''}`);
     if (c.fix) out.push(`         -> ${c.fix}`);
   }

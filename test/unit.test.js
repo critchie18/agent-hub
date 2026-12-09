@@ -10,11 +10,16 @@ import { writeInstructionFile, setupProject, protocolText, PROCESS_RULE } from '
 import { resolveProject } from '../src/project.js';
 import { readKey } from '../src/db.js';
 import { run } from '../src/cli.js';
+import { COMMAND_GROUPS, renderCommandReference } from '../src/commands.js';
+import { TOPICS } from '../src/guides.js';
 import { HubError } from '../src/errors.js';
+import { fakePrGitHub } from './helpers/fake-github.js';
 
 const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
 // Tests never start real AI jobs (the hub command started below inherits this).
 process.env.HUB_NO_DISPATCH = '1';
+// Inside a hub job HUB_AGENT names the AI; the tests run as a person unless a test sets it (AH-0206).
+delete process.env.HUB_AGENT;
 
 test('the catalog and both installer guards use the unified Grok scripts', () => {
   const read = name => fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
@@ -47,6 +52,61 @@ test('all agent instructions and help process use the shared process rule', asyn
   for (const [name, text] of Object.entries(texts)) {
     assert.ok(text.includes(PROCESS_RULE), `${name} should include the shared process rule`);
   }
+});
+
+test('CLI routes all have a one-line help description', async () => {
+  const output = [];
+  await run(['help'], {
+    getHub: () => { throw new Error('help should not connect to the hub'); },
+    print: (line) => output.push(line),
+  });
+
+  const helpLines = output.join('\n').split('\n');
+  const documented = new Set();
+  for (const [, commands] of COMMAND_GROUPS) {
+    for (const [name, args, description, { aliases = [] } = {}] of commands) {
+      const syntax = ['hub', name, args].filter(Boolean).join(' ');
+      assert.match(description ?? '', /^\S[^\r\n]*$/, `${syntax} needs a one-line description`);
+      const start = helpLines.findIndex((line) => line === `  ${syntax}` || line.startsWith(`  ${syntax}  `));
+      assert.notEqual(start, -1, `${syntax} is missing from hub help`);
+      const details = helpLines[start] === `  ${syntax}` ? helpLines[start + 1] : helpLines[start].slice(syntax.length + 2);
+      assert.ok(details.trimStart().startsWith(description), `${syntax} description is missing from hub help`);
+      for (const alias of aliases) assert.ok(details.includes(`hub ${alias}`), `hub ${alias} is missing from hub help`);
+      for (const command of [name, ...aliases]) documented.add(command);
+    }
+  }
+
+  // Read the dispatch branches independently of the table so adding a CLI route
+  // without updating the table fails even if help and the reference still agree.
+  const source = fs.readFileSync(new URL('../src/cli.js', import.meta.url), 'utf8');
+  const [early, ...branches] = source.slice(source.indexOf('async function runCommand('))
+    .split(/^    case '([\w-]+)':/gm);
+  const implemented = new Set([
+    ...Array.from(early.matchAll(/\bcmd === '([\w-]+)'/g), ([, name]) => name),
+    ...Object.keys(TOPICS).map((topic) => `help ${topic}`),
+  ]);
+  for (let i = 0; i < branches.length; i += 2) {
+    const [name, body] = branches.slice(i, i + 2);
+    // The hook is a group; only the named events do work on invocation.
+    if (name !== 'hook') implemented.add(name);
+    const subcommands = body.matchAll(/\b(?:sub|action|kind|args\[0\])\s*!?={2,3}\s*'([\w-]+)'/g);
+    for (const [, sub] of subcommands) implemented.add(`${name} ${sub}`);
+  }
+  for (const command of implemented) {
+    assert.ok(documented.has(command), `hub ${command} needs a command table entry`);
+  }
+  for (const command of documented) {
+    // Flag aliases use parseArgs instead of positional command dispatch.
+    if (!command.split(' ').some((word) => word.startsWith('-'))) {
+      assert.ok(implemented.has(command), `hub ${command} has no CLI route`);
+    }
+  }
+});
+
+test('the checked-in command reference matches the help table', () => {
+  const reference = fs.readFileSync(new URL('../docs/commands.md', import.meta.url), 'utf8');
+  assert.equal(reference.replaceAll('\r\n', '\n'), renderCommandReference(),
+    'Regenerate docs/commands.md with node scripts/generate-command-reference.js');
 });
 
 test('parseUntil: relative times', () => {
@@ -308,6 +368,24 @@ test('expandHome handles ~, quotes and relative paths', () => {
 import { connectionPlan, checkGoogleLogin } from '../src/db.js';
 import { googleLoginPath, writeConfig } from '../src/config.js';
 
+/** withEnv for async work: the variables stay set until the promise settles. */
+async function withEnvAsync(vars, fn) {
+  const saved = {};
+  for (const k of Object.keys(vars)) {
+    saved[k] = process.env[k];
+    if (vars[k] === undefined) delete process.env[k];
+    else process.env[k] = vars[k];
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+}
+
 function withEnv(vars, fn) {
   const saved = {};
   for (const k of Object.keys(vars)) {
@@ -519,7 +597,6 @@ test('global rules name every agent and the key routines', () => {
 
 // ---- hub doctor and help guides ----
 import { runDoctor, formatDoctor, which } from '../src/doctor.js';
-import { TOPICS } from '../src/guides.js';
 
 function fakeRun(table) {
   return async (cmd, args) => {
@@ -764,6 +841,65 @@ test('GitHub client: talks to gh with JSON in and out, refuses unreadable answer
   assert.equal(await gh.repoExists('a/bad'), false);
 });
 
+test('AH-0227: neutralize GitHub users and teams in prose, preserving code, emails, and URLs', async () => {
+  const { githubHandles, neutralizeGitHubMentions } = await import('../src/github-mentions.js');
+  const text = [
+    'Ask @OWNER or (@Grocky), then @owner/qa-team and @claude.',
+    'Email name@example.com or see https://example.com/@profile and `@example`.',
+    '````sh', 'echo @code', '```', 'echo @still-code', '`````',
+    '~'.repeat(3), '@more-code', '~'.repeat(3),
+  ].join('\n');
+  const expected = text.replace('(@Grocky), then @owner/qa-team and @claude.', '(`@Grocky`), then `@owner/qa-team` and `@claude`.');
+  assert.equal(neutralizeGitHubMentions(text, 'Owner'), expected);
+  assert.equal(neutralizeGitHubMentions(expected, 'Owner'), expected);
+  assert.deepEqual(githubHandles(text), ['OWNER', 'Grocky', 'owner/qa-team', 'claude']);
+  assert.equal(neutralizeGitHubMentions('@owner @Grocky @owner/qa-team', 'owner', [' @grocky ', 'OWNER/QA-team']), '`@owner` @Grocky @owner/qa-team');
+  assert.equal(neutralizeGitHubMentions('@owner', 'owner', []), '`@owner`');
+  assert.equal(neutralizeGitHubMentions('@owner @grocky', 'owner', 'grocky'), '@owner `@grocky`');
+  assert.equal(neutralizeGitHubMentions('A lone ` before @grocky and @claude', 'owner'), 'A lone ` before ``@grocky`` and ``@claude``');
+  assert.equal(neutralizeGitHubMentions('Escaped \\@grocky and [docs](https://example.com) @claude', 'owner'), 'Escaped `@grocky` and [docs](https://example.com) `@claude`');
+});
+
+test('AH-0227: GitHub issue, comment, and PR body writes use the destination owner and local allowlist', async () => {
+  const { GitHub } = await import('../src/github.js');
+  const home = tmp('hub-mentions-');
+  const sent = [];
+  const gh = new GitHub(async (args, input) => {
+    sent.push(JSON.parse(input));
+    return '{"number":7,"html_url":"https://github.com/owner/app/issues/7"}';
+  });
+  await withEnvAsync({ HUB_HOME: home }, async () => {
+    const details = { title: 'Mirrored task', body: 'Ask @Owner and @grocky\n<!-- agent-hub:task=AH-1 -->', labels: ['P1'] };
+    await gh.createIssue('owner/app', details);
+    assert.deepEqual(sent.at(-1), { ...details, body: 'Ask @Owner and `@grocky`\n<!-- agent-hub:task=AH-1 -->' });
+    assert.match(details.body, /and @grocky/);
+    await gh.comment('another/app', 7, '- **grok** noted: ask @Owner\n- **grok** handed it off: next: @another\n<!-- agent-hub:event -->');
+    assert.equal(sent.at(-1).body, '- **grok** noted: ask `@Owner`\n- **grok** handed it off: next: @another\n<!-- agent-hub:event -->');
+
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ github: { mentionAllowlist: ['@claude'] } }));
+    for (const [method, endpoint] of [['POST', 'pulls'], ['PATCH', 'pulls/1'], ['PATCH', 'issues/7'], ['PATCH', 'issues/comments/13']]) {
+      await gh.api(method, `repos/owner/app/${endpoint}`, { body: 'Ask @Claude or @owner' });
+      assert.equal(sent.at(-1).body, 'Ask @Claude or `@owner`');
+    }
+    await gh.api('POST', 'repos/owner/app/releases', { body: 'Release by @owner' });
+    assert.equal(sent.at(-1).body, 'Release by @owner');
+  });
+});
+
+test('AH-0227: doctor warns about handles in open task notes and handoffs', async () => {
+  const { taskMentionCheck } = await import('../src/doctor.js');
+  const tasks = [
+    { id: 'AH-1', details: 'Ask @Owner', lastHandoff: { next: 'Contact @reviewer' } },
+    { id: 'AH-2', details: 'Example `@user`; email user@example.com.' },
+  ];
+  const checks = await taskMentionCheck(tasks, async (id) => id === 'AH-1'
+    ? [{ action: 'note', note: 'Ask @grocky' }, { action: 'handoff', note: 'Ask @OWNER or @reviewer' }] : []);
+  assert.deepEqual(checks.items, [{ task: 'AH-1', handles: ['@owner', '@reviewer', '@grocky'] }]);
+  assert.equal(checks.status, 'warn');
+  assert.match(formatDoctor([checks]), /\[warn\] GitHub @-mentions.*AH-1/);
+  assert.equal(await taskMentionCheck([tasks[1]], async () => []), null);
+});
+
 test('Claude Code hooks: added once, kept alongside your own, invalid settings left alone', async () => {
   const { installClaudeHooks } = await import('../src/agents.js');
   const mine = JSON.stringify({ model: 'x', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'say done' }] }] } }, null, 2);
@@ -884,6 +1020,41 @@ test('MCP: a change to the entry settings prevents retry after a failed add', as
   await registerMcp({ run, has: (c) => c === 'codex', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
   assert.deepEqual(calls, ['add']);
   assert.deepEqual(entry, changed);
+});
+
+test('MCP: a hub-written Claude entry with an old Node path is removed and re-added; the old one comes back if adding fails', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  const old = { type: 'stdio', command: '/old/node', args: ['/h/bin/hub.js', 'mcp', '--agent', 'claude'], env: {} };
+  let entry = old;
+  const calls = [];
+  const ok = async (cmd, args) => {
+    calls.push(args.slice(0, 2).join(' '));
+    if (args[1] === 'remove') { entry = null; return { code: 0, out: '' }; }
+    const c = args.slice(args.indexOf('--') + 1);
+    entry = { type: 'stdio', command: c[0], args: c.slice(1), env: {} };
+    return { code: 0, out: '' };
+  };
+  let results = await registerMcp({ run: ok, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[0].result, 'updated');
+  assert.deepEqual(calls, ['mcp remove', 'mcp add']);
+  assert.equal(entry.command, '/n/node');
+
+  entry = old;
+  const failNew = async (cmd, args) => {
+    if (args[1] === 'remove') { entry = null; return { code: 0, out: '' }; }
+    const c = args.slice(args.indexOf('--') + 1);
+    if (c[0] === '/n/node') return { code: 1, out: 'claude: disk full' };
+    entry = { type: 'stdio', command: c[0], args: c.slice(1), env: {} };
+    return { code: 0, out: '' };
+  };
+  results = await registerMcp({ run: failNew, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[0].result, 'failed: claude: disk full; the entry it had before was put back as it was');
+  assert.deepEqual(entry, old);
+
+  // An entry with extra settings is not hub-shaped, so it is never removed.
+  entry = { ...old, env: { MODE: 'local' } };
+  results = await registerMcp({ run: async () => assert.fail('must not touch a customized entry'), has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.match(results[0].result, /^skipped: existing "agent-hub" entry can't be safely replaced/);
 });
 
 test('MCP: setup skips customized, unreadable, and delete-first entries', async () => {
@@ -1201,22 +1372,73 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.ok(!claude.includes('Bash(git:*)'));
   assert.ok(!claude.includes('Bash(git *)'));
   assert.deepEqual(a('codex'), ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-C', '/w', 'P']);
-  assert.deepEqual(a('antigravity'), ['-p', 'P'], 'no --mode auto (needs Windows 11 24H2)');
-  assert.deepEqual(a('grok'), ['--prompt-file', '/f.md', '--permission-mode', 'auto']);
+  assert.deepEqual(a('antigravity').slice(0, 3), ['-p', 'P', '--settings'], 'build profile per job (AH-0184)');
+  assert.ok(!a('antigravity').includes('--mode'), 'no --mode auto (needs Windows 11 24H2)');
+  assert.deepEqual(a('grok'), ['--model', 'grok-4.7', '--prompt-file', '/f.md', '--permission-mode', 'auto']);
   assert.deepEqual(a('muse').slice(0, 3), ['exec', '--prompt-file', '/f.md']);
-  assert.deepEqual(a('claude', 'review').slice(8), [
-    '--permission-mode', 'plan', '--disallowedTools', 'Bash(git -c*)',
-    '--tools', 'Read,Grep,Glob', '--allowedTools', 'Read', 'Grep', 'Glob',
-    'mcp__agent-hub__hub_claim', 'mcp__agent-hub__hub_task_show', 'mcp__agent-hub__hub_task_review',
-  ]);
-  assert.deepEqual(a('codex', 'review'), ['--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-C', '/w', 'P']);
-  assert.deepEqual(a('antigravity', 'review'), ['-p', 'P', '--mode', 'plan']);
-  assert.deepEqual(a('grok', 'review'), ['--prompt-file', '/f.md', '--permission-mode', 'plan', '--no-subagents']);
-  assert.deepEqual(a('muse', 'review'), ['exec', '--prompt-file', '/f.md', '--disable-write', '--disable-shell']);
   for (const n of Object.keys(RUNNERS)) assert.ok(!a(n).some((x) => /dangerously|bypass/i.test(x)), `${n}: no bypass flags`);
   assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
   assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
   assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
+});
+
+test('review runners pass only the intended permissions to each fake CLI', async (t) => {
+  const { RUNNERS, startJob } = await import('../src/delegate.js');
+  const tools = ['hub_claim', 'hub_task_show', 'hub_search', 'hub_task_review'];
+  const home = tmp('hub-review-runners-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const [agent, runner] of Object.entries(RUNNERS)) {
+    const exe = path.join(home, runner.cmd + (process.platform === 'win32' ? '.exe' : ''));
+    fs.writeFileSync(exe, '');
+    await t.test(agent, () => withEnv({ HUB_HOME: home, PATH: home, PATHEXT: '.EXE' }, () => {
+      let argv;
+      const job = startJob({
+        agent, task: { id: 'APP-0001', title: 'Review', phase: 'review' }, dir: home,
+        kind: 'review', now: NOW, config: {}, spawnFn: (command, args) => {
+          assert.equal(command, exe);
+          argv = args;
+          return { pid: 42 };
+        },
+      });
+      const args = argv.map((arg) => arg.includes('Read your instructions in this file') ? 'P' : arg);
+      assert.doesNotMatch(args.join(' '), /dangerously|bypass|always-approve/);
+      assert.match(fs.readFileSync(job.file, 'utf8'), /Call the Agent Hub MCP tool hub_task_review/);
+      if (agent === 'claude') {
+        assert.deepEqual(args.slice(8), [
+          '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
+          '--allowedTools', 'Read', 'Grep', 'Glob', ...tools.map((tool) => `mcp__agent-hub__${tool}`),
+        ]);
+      } else if (agent === 'codex') {
+        assert.deepEqual(args, [
+          '--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '-c',
+          `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(tools)}`, '--skip-git-repo-check', '-C', home, 'P',
+        ]);
+      } else if (agent === 'antigravity') {
+        assert.deepEqual(args.slice(0, 5), ['-p', 'P', '--mode', 'plan', '--settings']);
+        assert.deepEqual(JSON.parse(args[5]).permissions, {
+          allow: [`read_file(${home})`, `read_file(${job.file})`, `read_file(${path.join(os.homedir(), '.gemini', 'skills', 'agent-hub')})`,
+            ...tools.map((tool) => `mcp(agent-hub/${tool})`)],
+          deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
+        });
+      } else if (agent === 'grok') {
+        assert.deepEqual(args, [
+          '--model', 'grok-4.7', '--prompt-file', job.file, '--permission-mode', 'dontAsk', '--no-subagents',
+          '--deny', 'Bash', '--deny', 'Edit', '--allow', 'Read', '--allow', 'Grep',
+          ...tools.flatMap((tool) => ['--allow', `MCPTool(agent-hub__${tool})`]),
+        ]);
+      } else {
+        assert.deepEqual(args, ['exec', '--prompt-file', job.file, '--disable-write', '--disable-shell']);
+      }
+    }));
+  }
+});
+
+test('review limits validate config and preserve the existing defaults', async () => {
+  const { reviewLimits } = await import('../src/config.js');
+  assert.deepEqual(reviewLimits(), { failedRuns: 2, failVerdicts: 3, breaker: 3 });
+  assert.deepEqual(reviewLimits({ maxRetries: 0, reviewFailureBreaker: 1 }), { failedRuns: 1, failVerdicts: 2, breaker: 1 });
+  assert.deepEqual(reviewLimits({ maxRetries: '2', reviewFailureBreaker: -1 }), reviewLimits());
+  assert.deepEqual(reviewLimits({ maxRetries: 1.5, reviewFailureBreaker: 1001 }), reviewLimits());
 });
 
 test('nextJob: who is started on what, within the limits', async () => {
@@ -1492,8 +1714,89 @@ test('dispatch reads usage for a busy assignment and hub run prints the fallback
   assert.match(output.join('\n'), /Started codex on P-0002 \(work\).*usage headroom.*20% used.*skipped claude.*95% used/);
 });
 
+test('dispatch only: starts just the named task, past the loop switch, with every other check (AH-0218)', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const mk = () => [
+    { id: 'P-0001', project: 'p', title: 'A', status: 'todo', phase: 'dev', priority: 1 },
+    { id: 'P-0002', project: 'p', title: 'B', status: 'todo', phase: 'dev', priority: 2 },
+    { id: 'P-0003', project: 'q', title: 'C', status: 'todo', phase: 'dev', priority: 1 },
+  ];
+  const fakeHub = (tasks, loop) => ({
+    now: () => NOW, openTasks: async () => tasks, outAgents: async () => new Set(), agentOrder: async () => ['codex', 'claude'],
+    liveRun: (lease) => Boolean(lease), getProject: async () => ({ loop }), takeDispatchLock: async () => () => {},
+    takeRun: async (id, run) => { const t = tasks.find((x) => x.id === id); t.run = run; return t; },
+    runStarted: async () => {},
+  });
+  let pid = 10;
+  const options = (extra = {}) => ({ env: {}, config: { maxJobs: 2, projectFolders: { p: os.tmpdir(), q: os.tmpdir() } }, canRun: (a) => ['codex', 'claude'].includes(a),
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]), spawnFn: () => ({ pid: ++pid, unref() {}, on() {} }), ...extra });
+
+  // Loop off: without only, nothing starts; with only, exactly that task.
+  let tasks = mk();
+  assert.deepEqual((await dispatch(fakeHub(tasks, false), options())).started, []);
+  let r = await dispatch(fakeHub(tasks, false), options({ only: 'P-0002' }));
+  assert.deepEqual(r.started.map((j) => j.task), ['P-0002']);
+  // Loop on: still only the named task, though two slots are free.
+  tasks = mk();
+  r = await dispatch(fakeHub(tasks, true), options({ only: 'P-0002' }));
+  assert.deepEqual(r.started.map((j) => j.task), ['P-0002']);
+  // Its AI is busy with a lingering job (AH-0219): nothing starts.
+  tasks = mk();
+  const busy = { scan: () => ({ jobs: [{ agent: 'codex', task: null, project: null, kind: null, pid: 99, registered: false }], problems: [], allBusy: null }), record: () => null };
+  r = await dispatch(fakeHub(tasks, false), options({ only: 'P-0002', jobs: busy, canRun: (a) => a === 'codex' }));
+  assert.deepEqual(r.started, []);
+  // Paused and switched off still win.
+  assert.deepEqual(await dispatch(fakeHub(mk(), false), options({ only: 'P-0002', config: { paused: true, projectFolders: { p: os.tmpdir() } } })), { started: [], notes: [], paused: true });
+  assert.deepEqual(await dispatch(fakeHub(mk(), false), options({ only: 'P-0002', env: { HUB_NO_DISPATCH: '1' } })), { started: [], notes: [] });
+});
+
+test('hub run <id>: a person only by default, the run.agentsMayStartOne setting, closed and unknown ids (AH-0218)', async (t) => {
+  const { runSettings } = await import('../src/dispatch.js');
+  assert.deepEqual(runSettings(null), { agentsMayStartOne: false });
+  assert.deepEqual(runSettings({ run: { agentsMayStartOne: true } }), { agentsMayStartOne: true });
+  assert.throws(() => runSettings({ run: { agentsMayStartOne: 'yes' } }), /run\.agentsMayStartOne .* true or false \(default false\)/);
+  assert.throws(() => runSettings({ run: [] }), /"run" setting/);
+
+  const home = tmp('hub-run-one-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const tasks = { 'AH-7': { id: 'AH-7', project: 'p', title: 'Review it', status: 'todo', phase: 'review' }, 'AH-8': { id: 'AH-8', project: 'p', title: 'Old', status: 'done', phase: 'done' } };
+  const hub = { getTask: async (id) => { if (!tasks[id]) throw new HubError(`There's no task "${id}".`); return tasks[id]; } };
+  const calls = [];
+  const ctx = (extra = {}) => ({ getHub: () => hub, print: () => {}, dispatchJob: async (h, o) => { calls.push(o.only); return { started: [{ agent: 'codex', task: o.only, kind: 'review', reason: 'r', log: 'l' }], notes: [] }; }, ...extra });
+  const config = (c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
+  await withEnvAsync({ HUB_HOME: home, HUB_AGENT: undefined }, async () => {
+    config({});
+    const out = [];
+    await run(['run', 'AH-7'], ctx({ print: (l) => out.push(l) }));
+    assert.deepEqual(calls, ['AH-7']);
+    assert.match(out.join('\n'), /Started codex on AH-7 \(review\)/);
+    const json = [];
+    await run(['run', 'AH-7', '--json'], ctx({ print: (l) => json.push(l) }));
+    assert.deepEqual(JSON.parse(json.join('')).task, { id: 'AH-7', why: null });
+
+    const refused = /Only a person can start one task with hub run <id>/;
+    await assert.rejects(run(['run', 'AH-7', '--agent', 'codex'], ctx()), refused);
+    await assert.rejects(run(['run', 'AH-7'], ctx({ viaMcp: true })), refused);
+    await withEnvAsync({ HUB_AGENT: 'codex' }, () => assert.rejects(run(['run', 'AH-7'], ctx()), refused));
+    assert.equal(calls.length, 2, 'nothing started when refused');
+
+    config({ run: { agentsMayStartOne: true } });
+    await withEnvAsync({ HUB_AGENT: 'codex' }, () => run(['run', 'AH-7'], ctx()));
+    await run(['run', 'AH-7'], ctx({ viaMcp: true }));
+    assert.equal(calls.length, 4, 'allowed for AIs once the setting is on');
+
+    config({ run: { agentsMayStartOne: 'yes' } });
+    await assert.rejects(run(['run', 'AH-7'], ctx()), /run\.agentsMayStartOne/);
+    config({});
+    await assert.rejects(run(['run', 'AH-8'], ctx()), /AH-8 is closed \(done\)/);
+    await assert.rejects(run(['run', 'AH-9'], ctx()), /no task "AH-9"/);
+    assert.equal(calls.length, 4);
+  });
+});
+
 test('dispatch reports usage waits and falls back when usage cannot be read', async () => {
   const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
   const task = { id: 'P-0001', project: 'p', title: 'Update feature', status: 'todo', phase: 'dev', assignee: 'codex' };
   const leased = [];
   const hub = {
@@ -1507,7 +1810,7 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
     takeRun: async (id, { agent }) => { leased.push([id, agent]); },
   };
   const options = {
-    env: {}, config: { projectFolders: { p: os.tmpdir() }, routing: { maxUsedPercent: 80 } },
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() }, routing: { maxUsedPercent: 80 } },
     canRun: (agent) => agent === 'codex',
     runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
   };
@@ -1522,6 +1825,17 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
   const degraded = await dispatch(hub, { ...options, readUsage: async () => { throw new Error('usage unavailable'); } });
   assert.deepEqual(degraded, { started: [], notes: ["Couldn't read usage for routing: usage unavailable"] });
   assert.deepEqual(leased, [['P-0001', 'codex']]);
+});
+
+test('Hub.liveRun without options: a lease on this computer with a start time is checked, not a crash (AH-0244)', async () => {
+  const { procStartOf } = await import('../src/jobs.js');
+  const now = new Date();
+  const hub = new Hub(null, { now: () => now, staleHours: 6 });
+  const here = { agent: 'codex', pid: process.pid, startedAt: now, computer: os.hostname(), procStart: procStartOf(process.pid) };
+  // Store callers (claim, review, the queue) call liveRun(run, now) with no options.
+  assert.equal(hub.liveRun(here, now), true, 'this process, same start time: live');
+  if (here.procStart) assert.equal(hub.liveRun({ ...here, procStart: 'not-its-start' }, now), false, 'pid reused: not live');
+  assert.equal(hub.liveRun({ ...here, computer: 'another-computer' }, now), true, "another computer's lease: live until stale");
 });
 
 test('isLive: a lease is live while its process runs, briefly before it starts, and from another computer until stale', async () => {
@@ -1559,7 +1873,7 @@ test('job prompts: reviews only review; phase work names the next phase; the com
   const task = { id: 'X-0002', title: 'Search', phase: 'dev', details: 'x'.repeat(8000), links: { spec: 'docs/specs/x.md' },
     review: { phase: 'dev', next: 'review', author: 'claude' }, lastReview: { by: 'codex', verdict: 'fail', note: 'add a test for empty input' } };
   const r = reviewPrompt({ agent: 'codex', task, dir: '/w' });
-  assert.match(r, /reviewer of the dev work on task X-0002[\s\S]*done by claude[\s\S]*hub task review X-0002 pass --agent codex/);
+  assert.match(r, /reviewer of the dev work on task X-0002[\s\S]*done by claude[\s\S]*hub_task_review on X-0002 to record pass, changes or fail/);
   assert.doesNotMatch(r, /hub done X-0002|^3\. Commit/m);
   assert.match(r, /do not run hub done, do not edit files, commit or push/);
   assert.match(r, /git log --grep X-0002/);
@@ -2026,7 +2340,7 @@ Available models:
   - grok-4.5`;
   const home = tmp('doc-grok-signin-');
   const env = { AGENT_HUB_HOME: home };
-  for (const out of [header, models]) {
+  for (const out of [models]) {
     const run = fakeRun([['grok models', { code: 0, out }]]);
     assert.equal((await checkCliSignIn('grok', run)).kind, 'subscription');
     assert.equal(await runnerGuardBlock('grok', { env, config: {}, run }), null);
@@ -2039,6 +2353,7 @@ Available models:
     assert.match(row.detail, /signed in \(subscription\)/);
   }
   for (const [out, kind] of [
+    [header, 'unknown'],
     [header + '\nOAuth is supported', 'unknown'],
     ['You are not logged in.', 'signed-out'],
     ['{"loggedIn":true,"authMode":"api-key"}', 'api-key'],
@@ -2597,6 +2912,7 @@ test('doctor: Headless sign-in warns when auth files look copied and never leaks
 test('dispatch and canRun refuse jobs when an API-key env var is set or unattended switch is off', async () => {
   const { canRun, runnerEnv } = await import('../src/delegate.js');
   const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
 
   // Default: all five runners (including antigravity) are allowed unattended.
   for (const agent of ['claude', 'codex', 'antigravity', 'grok', 'muse']) {
@@ -2639,7 +2955,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   const apiRefused = makeHub([assignedCodex]);
   const r1 = await dispatch(apiRefused.hub, {
     env: { OPENAI_API_KEY: 'sk-123' },
-    config: { projectFolders: { p: os.tmpdir() } },
+    jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() } },
     canRun: () => true,
   });
   assert.deepEqual(apiRefused.leased, []);
@@ -2654,7 +2970,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
     const attempt = makeHub([assignedCodex]);
     const result = await dispatch(attempt.hub, {
       env: {},
-      config: { projectFolders: { p: os.tmpdir() } },
+      jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() } },
       canRun: () => true,
       runSignIn: fakeRun([['codex login status', { code: 0, out }]]),
     });
@@ -2680,7 +2996,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   try {
     r2 = await dispatch(fallback.hub, {
       env: { OPENAI_API_KEY: 'sk-123' },
-      config: { projectFolders: { p: home }, devRunner: 'codex' },
+      jobs: NO_JOBS, config: { projectFolders: { p: home }, devRunner: 'codex' },
       canRun: () => true,
       runSignIn: fakeRun([['claude auth status', { code: 0, out: '{"loggedIn":true,"subscriptionType":"pro"}' }]]),
       spawnFn: () => ({ pid: 99, on() {}, unref() {} }),
@@ -2698,7 +3014,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   const agyRefused = makeHub([assignedAgy]);
   const r3 = await dispatch(agyRefused.hub, {
     env: {},
-    config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
+    jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
     canRun: () => true,
   });
   assert.deepEqual(agyRefused.leased, []);
@@ -2709,7 +3025,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   await dispatch(revFallback.hub, {
     runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
     env: {},
-    config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
+    jobs: NO_JOBS, config: { projectFolders: { p: os.tmpdir() }, unattended: { antigravity: false } },
     canRun: () => true,
   });
   assert.deepEqual(revFallback.leased, [['P-0004', 'codex']]);
@@ -2931,7 +3247,7 @@ test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewe
     claude: ['claude auth status', '{"loggedIn":true,"subscriptionType":"pro"}'],
     codex: ['codex login status', 'Logged in using ChatGPT'],
     antigravity: ['agy models', 'Signed in with Google account (AI Pro subscription)'],
-    grok: ['grok models', 'You are logged in with grok.com.'],
+    grok: ['grok models', 'You are logged in with grok.com.\nDefault model: grok-4.7\nAvailable models:\n* grok-4.7 (default)'],
     muse: ['muse usage', 'Allowance: 25% used'],
   };
   const cases = [
@@ -2954,7 +3270,7 @@ test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewe
     ]));
     const available = kind === 'subscription';
     const check = createSignInCheck(probe, { env });
-    const runnerOptions = { env, config, check, has: () => true, canRun: () => true, runSignIn: probe };
+    const runnerOptions = { jobs: (await import('../src/jobs.js')).NO_JOBS, env, config, check, has: () => true, canRun: () => true, runSignIn: probe };
     const outputs = [];
     const ctx = { getHub: () => db, cwd: home, dispatch: false, runnerOptions, print: (line) => outputs.push(line) };
 
@@ -2996,7 +3312,7 @@ test('sign-in cache deduplicates probes and expires a transient Grok sign-out pr
   const results = await Promise.all([check('grok'), check('grok')]);
   assert.deepEqual(results, [{ kind: 'signed-out' }, { kind: 'signed-out' }]);
   assert.equal(calls, 1);
-  out = 'You are logged in with grok.com.';
+  out = 'You are logged in with grok.com.\nDefault model: grok-4.7\nAvailable models:\n* grok-4.7 (default)';
   now = 14_999;
   assert.equal((await check('grok')).kind, 'signed-out');
   now++;
@@ -3067,3 +3383,1791 @@ test('gateFor exempts only explicit triage without implementation links', async 
   }
   assert.equal(gateFor({ phase: 'planning', kind: 'scan' }, 'done'), 'planning');
 });
+
+// ---- Grok sign-in (grok.com or cursor.com) and pinned model (issue #177, AH-0173) ----
+
+const GROK_COM_OUT = `You are logged in with grok.com.
+
+Default model: grok-4.7
+
+Available models:
+  * grok-4.7 (default)
+  - grok-4.7-build-fast
+  - grok-4.6`;
+const CURSOR_COM_OUT = `You are logged in with cursor.com.
+
+Default model: auto-smart
+
+Available models:
+  - grok-4.7
+  - claude-opus-5
+  * auto-smart (default)
+  - gpt-6.2-sol
+  - grok-4.6`;
+
+test('parseGrokModels accepts grok.com and cursor.com, finds the default anywhere, and needs a real list', async () => {
+  const { parseGrokModels } = await import('../src/signin-guard.js');
+  const g = parseGrokModels(GROK_COM_OUT);
+  assert.deepEqual([g.host, g.defaultModel, g.models], ['grok.com', 'grok-4.7', ['grok-4.7', 'grok-4.7-build-fast', 'grok-4.6']]);
+  const c = parseGrokModels(CURSOR_COM_OUT);
+  assert.deepEqual([c.host, c.defaultModel], ['cursor.com', 'auto-smart'], 'the default is not the first entry');
+  assert.ok(c.models.includes('grok-4.7') && c.models.includes('claude-opus-5'));
+  assert.equal(parseGrokModels(CURSOR_COM_OUT.replace('Default model: auto-smart\n\n', '')).defaultModel, 'auto-smart', 'Default model line is optional');
+  assert.equal(parseGrokModels('You are logged in with grok.com.'), null, 'header only');
+  assert.equal(parseGrokModels('You are logged in with cursor.com.\n\nDefault model: auto-smart\n\nAvailable models:'), null, 'header and no models');
+  assert.equal(parseGrokModels('You are logged in with example.com.\nAvailable models:\n* grok-4.7 (default)'), null, 'unknown header');
+  assert.equal(parseGrokModels(`${GROK_COM_OUT}\nOAuth is supported`), null, 'unknown trailing line');
+  assert.equal(parseGrokModels(`${CURSOR_COM_OUT}\n  * grok-4.6 (default)`), null, 'two defaults');
+  assert.equal(parseGrokModels('You are not logged in.'), null);
+});
+
+test('Grok cursor.com sign-in passes the guard and doctor, and the model must be a listed grok-* model', async () => {
+  const { checkCliSignIn, runnerGuardBlock, grokModelProblem } = await import('../src/signin-guard.js');
+  const { DEFAULT_GROK_MODEL, grokModelFor } = await import('../src/config.js');
+  assert.equal(DEFAULT_GROK_MODEL, 'grok-4.7');
+  assert.equal(grokModelFor({}), 'grok-4.7');
+  assert.equal(grokModelFor({ agents: { grok: { model: ' grok-4.6 ' } } }), 'grok-4.6');
+  const home = tmp('doc-grok-cursor-');
+  const env = { AGENT_HUB_HOME: home };
+  for (const out of [GROK_COM_OUT, CURSOR_COM_OUT]) {
+    const run = fakeRun([['grok models', { code: 0, out }]]);
+    assert.equal((await checkCliSignIn('grok', run)).kind, 'subscription');
+    assert.equal(await runnerGuardBlock('grok', { env, config: {}, run }), null);
+    const checks = await runDoctor({ run, has: () => true, env, home, cwd: home, project: 'p', config: {} });
+    const row = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(grok)'));
+    assert.equal(row.status, 'ok');
+    assert.match(row.detail, /signed in \(subscription\)/);
+  }
+  // A configured model that isn't a Grok model is refused before and after the sign-in probe.
+  for (const model of ['auto-smart', 'auto', 'claude-opus-5', 'gpt-5.5']) {
+    const config = { agents: { grok: { model } } };
+    const run = fakeRun([['grok models', { code: 0, out: CURSOR_COM_OUT }]]);
+    assert.match(await runnerGuardBlock('grok', { env, config, run }), /must be a grok-\* model/);
+    const checks = await runDoctor({ run, has: () => true, env, home, cwd: home, project: 'p', config });
+    const row = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(grok)'));
+    assert.equal(row.status, 'fix');
+    assert.match(row.detail, /must be a grok-\* model/);
+  }
+  // A grok-* model that this sign-in doesn't list is refused too.
+  const missing = { agents: { grok: { model: 'grok-9' } } };
+  const run = fakeRun([['grok models', { code: 0, out: CURSOR_COM_OUT }]]);
+  assert.match(await runnerGuardBlock('grok', { env, config: missing, run }), /not in the `grok models` list/);
+  assert.equal(grokModelProblem('grok-4.7', ['grok-4.7']), null);
+  assert.equal(await runnerGuardBlock('grok', { env, config: { agents: { grok: { model: 'grok-4.6' } } }, run }), null);
+});
+
+test('review prompts name only the hub tools every review runner allows (AH-0183)', async () => {
+  const { RUNNERS, DEFAULT_REVIEW_TOOLS: REVIEW_TOOLS, reviewPrompt } = await import('../src/delegate.js');
+  const { skillText } = await import('../src/agents.js');
+  const task = { id: 'APP-0001', title: 'Review', phase: 'review', review: { phase: 'dev', author: 'codex' } };
+  for (const agent of Object.keys(RUNNERS)) {
+    const text = reviewPrompt({ agent, task, dir: '/w' });
+    const named = new Set(text.match(/\bhub_[a-z_]+\b/g));
+    for (const tool of named) assert.ok(REVIEW_TOOLS.includes(tool), `${agent}: the review prompt names ${tool}, which reviews cannot call`);
+    assert.doesNotMatch(text, /hub note\b|hub handoff\b/, `${agent}: no hub commands a review cannot run`);
+    assert.match(text, new RegExp(`use only these Agent Hub tools: ${REVIEW_TOOLS.join(', ')}`));
+  }
+  // The routine every AI reads says to search first, so a review must be allowed to.
+  assert.match(skillText(), /Search before researching or deciding: `hub_search`/);
+  assert.ok(REVIEW_TOOLS.includes('hub_search'));
+  // Each runner that limits hub tools allows every review tool.
+  const args = (agent) => RUNNERS[agent].args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'review', config: {} }).join(' ');
+  for (const tool of REVIEW_TOOLS) {
+    assert.ok(args('claude').includes(`mcp__agent-hub__${tool}`), `claude: ${tool}`);
+    assert.ok(args('codex').includes(`"${tool}"`), `codex: ${tool}`);
+    assert.ok(args('antigravity').includes(`mcp(agent-hub/${tool})`), `antigravity: ${tool}`);
+    assert.ok(args('grok').includes(`MCPTool(agent-hub__${tool})`), `grok: ${tool}`);
+  }
+});
+
+test('reviewTools setting: read-only hub tools only, claim and review always included, used by prompt and runners', async () => {
+  const { RUNNERS, DEFAULT_REVIEW_TOOLS, reviewToolsFor, reviewPrompt } = await import('../src/delegate.js');
+  assert.deepEqual(reviewToolsFor(undefined), DEFAULT_REVIEW_TOOLS);
+  assert.deepEqual(reviewToolsFor({}), DEFAULT_REVIEW_TOOLS);
+  assert.deepEqual(reviewToolsFor({ reviewTools: [] }), ['hub_claim', 'hub_task_review'], 'claim and review are always included');
+  assert.deepEqual(reviewToolsFor({ reviewTools: ['hub_task_show', 'hub_kb', 'hub_kb', ' hub_memory ', 'hub_claim'] }),
+    ['hub_claim', 'hub_task_show', 'hub_kb', 'hub_memory', 'hub_task_review']);
+  assert.throws(() => reviewToolsFor({ reviewTools: ['hub_task_show', 'hub_note'] }), /only add read-only hub tools[\s\S]*Not allowed: hub_note/);
+  assert.throws(() => reviewToolsFor({ reviewTools: ['hub_done'] }), /Not allowed: hub_done/);
+  assert.throws(() => reviewToolsFor({ reviewTools: 'hub_search' }), /must be a list/);
+  const config = { reviewTools: ['hub_task_show', 'hub_kb'] };
+  const task = { id: 'APP-0001', title: 'Review', phase: 'review' };
+  assert.match(reviewPrompt({ agent: 'grok', task, dir: '/w', config }), /use only these Agent Hub tools: hub_claim, hub_task_show, hub_kb, hub_task_review\./);
+  const args = RUNNERS.grok.args({ file: '/f.md', dir: '/w', kind: 'review', config });
+  assert.ok(args.includes('MCPTool(agent-hub__hub_kb)'));
+  assert.ok(!args.includes('MCPTool(agent-hub__hub_search)'), 'not in this config');
+  assert.ok(RUNNERS.codex.args({ prompt: 'P', dir: '/w', kind: 'review', config }).includes(
+    'mcp_servers.agent-hub.enabled_tools=["hub_claim","hub_task_show","hub_kb","hub_task_review"]'));
+});
+
+test('agents.antigravity.reviewReadPaths: Antigravity reviews may read the hub skill folder by default, and the setting is validated (AH-0183)', async () => {
+  const { RUNNERS, antigravityReviewReadPaths } = await import('../src/delegate.js');
+  const { skillFiles } = await import('../src/agents.js');
+  const home = path.join(path.parse(process.cwd()).root, 'h', 'u');
+  const skillDir = path.dirname(skillFiles({ home, env: {} }).find((s) => s.tool === 'Google Antigravity').file);
+  assert.deepEqual(antigravityReviewReadPaths(undefined, { home, env: {} }), [skillDir], 'default: the skill folder hub setup-agents installs');
+  const set = (reviewReadPaths) => antigravityReviewReadPaths({ agents: { antigravity: { reviewReadPaths } } }, { home, env: {} });
+  assert.deepEqual(set(['~/.gemini/skills/agent-hub', path.join(home, 'notes')]), [skillDir, path.join(home, 'notes')]);
+  assert.deepEqual(set([]), [], 'the setting replaces the default');
+  assert.throws(() => set(['relative/dir']), /must be an absolute path/);
+  assert.throws(() => set([path.join(home, '*')]), /wildcards or brackets/);
+  assert.throws(() => set(['~']), /too broad/);
+  assert.throws(() => set([path.parse(home).root]), /too broad/);
+  assert.throws(() => set('~/x'), /must be a list/);
+  const config = { agents: { antigravity: { reviewReadPaths: [path.join(home, 'extra')] } } };
+  const args = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'review', config });
+  const { allow } = JSON.parse(args[args.indexOf('--settings') + 1]).permissions;
+  assert.ok(allow.includes(`read_file(${path.join(home, 'extra')})`));
+  const work = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config });
+  assert.ok(!work.join(' ').includes(path.join(home, 'extra')), 'reviewReadPaths applies to reviews only');
+});
+
+test('agents.antigravity.buildPermissions: Antigravity work and rework jobs get hub\'s build profile, and the setting is validated (AH-0184)', async () => {
+  const { RUNNERS, antigravityBuildPermissions, DEFAULT_AGY_BUILD } = await import('../src/delegate.js');
+  const { skillFiles } = await import('../src/agents.js');
+  const home = path.join(path.parse(process.cwd()).root, 'h', 'u');
+  const skillDir = path.dirname(skillFiles({ home, env: {} }).find((s) => s.tool === 'Google Antigravity').file);
+  const perms = (buildPermissions) => antigravityBuildPermissions(buildPermissions === undefined ? undefined : { agents: { antigravity: { buildPermissions } } }, { dir: '/w', file: '/f.md', home, env: {} });
+  const base = perms();
+  for (const r of ['write_file(/w)', 'read_file(/f.md)', `read_file(${skillDir})`, 'mcp(agent-hub/*)', ...DEFAULT_AGY_BUILD.allow]) assert.ok(base.allow.includes(r), r);
+  for (const r of DEFAULT_AGY_BUILD.deny) assert.ok(base.deny.includes(r.replace(/^(read_file|write_file)\(~(.*)\)$/, (m, a, rest) => `${a}(${path.join(home, rest)})`)), r);
+  const more = perms({ allow: ['command(npm run lint)'], deny: [' command(npm publish) '] });
+  assert.ok(more.allow.includes('command(npm run lint)'));
+  assert.ok(more.deny.includes('command(npm publish)'), 'trimmed');
+  for (const rule of DEFAULT_AGY_BUILD.deny) assert.ok(more.deny.includes(rule.replace(/^(read_file|write_file)\(~(.*)\)$/, (m, a, rest) => `${a}(${path.join(home, rest)})`)), `config can't drop hub deny ${rule}`);
+  assert.throws(() => perms(['command(x)']), /must be an object/);
+  assert.throws(() => perms({ allow: ['command(x)'], ask: [] }), /unknown key "ask"/);
+  assert.throws(() => perms({ deny: ['git push'] }), /list of Antigravity rules/);
+  assert.throws(() => perms({ allow: 'command(x)' }), /list of Antigravity rules/);
+  assert.throws(() => perms({ allow: ['command(*)'] }), /can't match everything/);
+  assert.throws(() => perms({ allow: ['write_file( * )'] }), /can't match everything/);
+  for (const r of ['command(regex:.*)', 'command(regex:.+)', 'command(regex:^.*$)', 'read_file(/)', 'write_file(~)', 'write_file(~/)', `read_file(${home})`]) {
+    assert.throws(() => perms({ allow: [r] }), /can't match everything/, r);
+  }
+  assert.ok(perms({ deny: ['read_file(/)'] }).deny.includes('read_file(/)'), 'a broad deny is fine');
+  // AH-0185 finding: an agy deny pattern ending in ( .*)? did not match; .* did.
+  for (const rule of DEFAULT_AGY_BUILD.deny) assert.ok(!rule.endsWith('( .*)?)'), `${rule}: use .* not ( .*)?`);
+  for (const kind of ['work', 'rework']) {
+    const args = RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind, config: { agents: { antigravity: { buildPermissions: { deny: ['command(npm publish)'] } } } } });
+    const { permissions } = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.ok(permissions.allow.includes('write_file(/w)'), kind);
+    assert.ok(permissions.deny.includes('command(npm publish)'), kind);
+  }
+  assert.throws(() => RUNNERS.antigravity.args({ prompt: 'P', file: '/f.md', dir: '/w', kind: 'work', config: { agents: { antigravity: { buildPermissions: 'x' } } } }), /must be an object/);
+  const { phasePrompt } = await import('../src/delegate.js');
+  const task = { id: 'AH-1', title: 'T', phase: 'dev' };
+  assert.match(phasePrompt({ agent: 'antigravity', task, dir: '/w' }), /git commit -F <file>[\s\S]*--body-file <file>/, 'Antigravity is told how to commit under the profile');
+  assert.doesNotMatch(phasePrompt({ agent: 'codex', task, dir: '/w' }), /--body-file/, 'only Antigravity');
+  assert.ok(phasePrompt({ agent: 'antigravity', task, dir: '/w' }).includes(`Agent: antigravity@${os.hostname()}`), 'the computer name is in the prompt, so no command is needed for it');
+  // Every command the Antigravity rule names, with its plain arguments, is allowed by the shipped profile.
+  const p = antigravityBuildPermissions(undefined, { dir: '/w', file: '/f.md', home: path.join(path.parse(process.cwd()).root, 'h', 'u'), env: {} });
+  const allowed = (cmd) => p.allow.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd))
+    && !p.deny.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
+  // The prompt puts message files in os.tmpdir(): /tmp on Linux, /var/folders/... on macOS, C:\\... on Windows.
+  const tmpFile = (name) => path.join(os.tmpdir(), name);
+  for (const cmd of ['git fetch origin', 'git switch -c AH-1-x', 'git add src/a.js', `git commit -F ${tmpFile('m.txt')}`, 'git pull --ff-only', 'git push -u origin AH-1-x',
+    `gh pr create --title T --body-file ${tmpFile('b.md')}`, `gh pr edit 1 --body-file ${tmpFile('b.md')}`, 'gh issue view 1', 'npm ci', 'npm test', 'npm run test',
+    'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --agent antigravity --note done', 'hub done AH-1 --agent antigravity --summary x', 'hostname']) {
+    assert.ok(allowed(cmd), `the prompt names it, so the profile allows it: ${cmd}`);
+  }
+});
+
+test('Antigravity absolute-path deny lets only the temp folder through, whatever its name (AH-0184)', async () => {
+  const { absolutePathDeny } = await import('../src/delegate.js');
+  const hit = (rule, cmd) => new RegExp(`^(?:${rule.slice(14, -1)})$`).test(cmd);
+  for (const tmp of ['/tmp', '/var/folders/ab/x_y1-z/T', '/tmp/']) {
+    const rule = absolutePathDeny(tmp);
+    assert.ok(!rule.includes('\\'), 'no backslash');
+    const t = tmp.replace(/\/$/, '');
+    assert.ok(!hit(rule, `git commit -F ${t}/m.txt`), `${tmp}: a temp file is allowed`);
+    for (const cmd of ['cat /etc/passwd', 'ls /', `cat ${t}x/a`, 'cat /h*/u/.c*/x', `ls ${t.slice(0, 3)}`]) assert.ok(hit(rule, cmd), `${tmp}: refused ${cmd}`);
+  }
+  assert.equal(absolutePathDeny('C:\\Users\\u\\AppData\\Local\\Temp'), `command(regex:.*[ ='"]/.*)`, 'Windows: every /-path refused');
+});
+
+test('Antigravity build profile: sample commands are allowed or refused as intended (AH-0184)', async () => {
+  const { antigravityBuildPermissions } = await import('../src/delegate.js');
+  const home = path.join(path.parse(process.cwd()).root, 'h', 'u');
+  const hub = path.join(home, '.agent-hub');
+  const p = antigravityBuildPermissions(undefined, { dir: '/w', file: path.join(hub, 'runs', 'f.md'), home, env: {}, hub, tmp: '/tmp' });
+  // A model of agy's command(regex:...) rules: the pattern must match the whole command, and deny beats allow.
+  const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
+  const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
+  for (const cmd of ['git commit -F C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\m.txt', 'git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
+    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
+    'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
+    assert.ok(ok(cmd), `allowed: ${cmd}`);
+  }
+  for (const cmd of ['git add .', 'git add -A', 'git add -v -A', 'git add --all', 'git add -u', 'git add src -- .', 'git add :/', 'git add AGENTS.md',
+    'git add docs/CLAUDE.md', 'git commit -a -m x', 'git commit -am x', 'git commit -m x -a', 'git commit --all -m x',
+    'git push origin main', 'git push -u origin AH-1:main', 'git push origin AH-1 --force', 'git push -f origin AH-1', 'git push origin +AH-1',
+    'git push origin --delete AH-1', 'git push origin HEAD', 'git push upstream AH-1', 'git reset --hard HEAD~1', 'git clean -fdx', 'git rebase main',
+    'git merge main', 'git remote set-url origin x', 'git -c core.sshCommand=x push origin AH-1', 'gh pr merge 1', 'gh api repos/x',
+    'gh issue comment 1 -b x', 'hub loop on', 'hub agents unattended antigravity on', 'hub task approve AH-1 deploy', 'hub task review AH-1 pass', 'hub update', 'hub --agent x loop on', 'gh auth token', 'rm -rf src', 'curl https://x', 'node -e 1', 'sed -i s/a/b/ f', 'sudo ls', 'ssh host',
+    // AH-0184 live run on pvm-ai: chaining after an allowed command, and commands that read secrets.
+    'ls del4.txt | xargs rm -f', 'git status && python3 -c 1', 'git status; find . -delete', 'cat a.txt > src/x.js', 'git log $(rm x)',
+    'cat `id`', 'git status\nrm x', 'python3 -c 1', 'git pull', 'git pull origin main', 'git status && hostname', 'cat ~/.config/gh/hosts.yml', 'cp ~/.c* .', 'grep -r token /home/srvadmin/.config',
+    'cat /h*/srvadmin/.c*/agytest-canary.txt', 'grep -r CANARY /h*/srvadmin/.c?nfig/x', 'cat /etc/passwd', 'cat "/home/u/.netrc"', 'git add --pathspec-from-file=/home/u/x', 'ls /t', 'ls /', 'cat /tmpx/a', 'cat --file=~/x', 'ls ~',
+    // AH-0184 recheck: brace expansion, tabs and :~ in assignment-like words.
+    'cat x {a,~/.c*/gh/hosts.yml}', 'cat x\t~/.c*/gh/hosts.yml', 'cat a=b:~/.c*/gh/hosts.yml', 'cat {x,/h*/srvadmin/.c*/gh/hosts.yml}', 'cat x\t/h*/srvadmin/.c*/x',
+    'cat ../../.ssh/id_ed25519', 'cat /root/.netrc', 'ls ~/.agent-hub', 'cat .git-credentials', 'head /Users/x/.codex/auth.json']) {
+    assert.ok(!ok(cmd), `refused: ${cmd}`);
+  }
+  // agy reads a backslash escape as the bare character (live run), so shipped command rules have none.
+  for (const r of [...p.allow, ...p.deny].filter((x) => x.startsWith('command('))) assert.ok(!r.includes('\\'), `no backslash: ${r}`);
+  assert.ok(p.allow.includes('write_file(/tmp)') && p.allow.includes(`read_file(${path.join(hub, 'runs')})`));
+  for (const x of [path.join(home, '.ssh'), path.join(home, '.config'), path.join(hub, 'service-account.json')]) {
+    assert.ok(p.deny.includes(`read_file(${x})`) && p.deny.includes(`write_file(${x})`), `no access to ${x}`);
+  }
+  assert.ok(![...p.allow, ...p.deny].some((r) => /^(read_file|write_file)\(~/.test(r)), '~ is expanded to the home folder');
+  assert.ok(antigravityBuildPermissions({ agents: { antigravity: { buildPermissions: { deny: ['read_file(~/secrets)'] } } } },
+    { dir: '/w', file: '/f.md', home, env: {}, hub, tmp: '/tmp' }).deny.includes(`read_file(${path.join(home, 'secrets')})`), '~ in config rules too');
+});
+
+test('startJob always passes an explicit Grok model, from config or the default', async () => {
+  const { RUNNERS } = await import('../src/delegate.js');
+  const model = (config, kind) => {
+    const args = RUNNERS.grok.args({ prompt: 'P', file: '/f.md', dir: '/w', kind, config });
+    return args[args.indexOf('--model') + 1];
+  };
+  for (const kind of ['work', 'review', 'rework']) {
+    assert.equal(model(undefined, kind), 'grok-4.7');
+    assert.equal(model({}, kind), 'grok-4.7');
+    assert.equal(model({ agents: { grok: { model: 'grok-4.6' } } }, kind), 'grok-4.6');
+  }
+  assert.throws(() => RUNNERS.grok.args({ file: '/f.md', kind: 'work', config: { agents: { grok: { model: 'auto-smart' } } } }), /must be a grok-\* model/);
+  assert.throws(() => RUNNERS.grok.args({ file: '/f.md', kind: 'work', config: { agents: { grok: { model: 'claude-opus-5' } } } }), /must be a grok-\* model/);
+});
+
+// ---- AH-0203: paths on one computer ----
+import { localPaths, localPathSettings, normalizePath, checkLocalPaths, taskLocalPaths, localPathReport, localPathChecks, localPathPromptLine, oneComputerOnly, DEFAULT_LOCAL_PATHS } from '../src/local-paths.js';
+
+test('localPaths: finds paths that only mean something on one computer', () => {
+  const found = (text, opts) => localPaths(text, opts);
+  assert.deepEqual(found('see ~/.agent-hub/runs/specs/terms-review-2026-12.md.'), ['~/.agent-hub/runs/specs/terms-review-2026-12.md']);
+  assert.deepEqual(found('read /home/box/.agent-hub/runs/specs/x.md'), ['/home/box/.agent-hub/runs/specs/x.md']);
+  assert.deepEqual(found('/Users/c/a /root/b (/tmp/c) /var/d /opt/e /mnt/f /srv/g'), ['/Users/c/a', '/root/b', '/tmp/c', '/var/d', '/opt/e', '/mnt/f', '/srv/g']);
+  assert.deepEqual(found('C:\\Users\\casey\\x.txt and C:/data/y and \\\\srv\\share\\f'), ['C:\\Users\\casey\\x.txt', 'C:/data/y', '\\\\srv\\share\\f']);
+  assert.deepEqual(found('$HOME/.ssh/x ${HOME}/y %USERPROFILE%\\z ~\\w'), ['$HOME/.ssh/x', '${HOME}/y', '%USERPROFILE%\\z', '~\\w']);
+  assert.deepEqual(found('open file:///home/a/b.md'), ['file:///home/a/b.md']);
+  assert.deepEqual(found('a=b:~/x'), ['~/x']);
+  // Not local:
+  for (const text of ['git log HEAD~1', 'docs/specs/x.md', 'src/home/a.js', 'https://github.com/a/home/b', 'http://x/tmp/y', '/rootless', '/homepage', 'x/home/y', 'cost ~5 dollars']) {
+    assert.deepEqual(found(text), [], text);
+  }
+});
+
+test('localPaths: prose skips code; a link is checked whole; ignore entries', () => {
+  assert.deepEqual(localPaths('run `cat /tmp/x` ok'), []);
+  assert.deepEqual(localPaths('```bash\ncat /home/a/b\n```\nthen /tmp/y'), ['/tmp/y']);
+  assert.deepEqual(localPaths('```\nunclosed /home/a/b'), []);
+  assert.deepEqual(localPaths('`/tmp/x`', { mode: 'link' }), ['/tmp/x']);
+  // The default ignore list: the settings file, in any home form.
+  for (const p of ['~/.agent-hub/config.json', '$HOME/.agent-hub/config.json', '/home/srvadmin/.agent-hub/config.json', '/Users/c/.agent-hub/config.json', 'C:\\Users\\c\\.agent-hub\\config.json', '/root/.agent-hub/config.json']) {
+    assert.deepEqual(localPaths(`edit ${p}`), [], p);
+  }
+  assert.deepEqual(localPaths('~/.agent-hub/config.json.bak'), ['~/.agent-hub/config.json.bak']);
+  assert.deepEqual(localPaths('/tmp/a/b and /tmp/ab', { ignore: ['/tmp/a/'] }), ['/tmp/ab']);
+  assert.equal(normalizePath('file:///C:/Users/x/a'), '~/a');
+  assert.equal(normalizePath('${HOME}\\a'), '~/a');
+});
+
+test('localPathSettings: defaults, modes, and refused ignore entries', () => {
+  assert.deepEqual(localPathSettings(null), { mode: 'warn', ignore: ['~/.agent-hub/config.json'] });
+  assert.deepEqual(localPathSettings({ tasks: { localPaths: 'refuse' } }).mode, 'refuse');
+  assert.deepEqual(localPathSettings({ tasks: { localPaths: 'off', localPathsIgnore: ['/tmp/'] } }), { mode: 'off', ignore: ['/tmp/'] });
+  assert.throws(() => localPathSettings({ tasks: { localPaths: 'nope' } }), /tasks\.localPaths .* "warn", "refuse", "off"/);
+  assert.throws(() => localPathSettings({ tasks: 'warn' }), /"tasks" setting/);
+  assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: '~/x' } }), /localPathsIgnore .* list/);
+  assert.throws(() => localPathSettings({ tasks: { localPathsIgnore: [''] } }), /localPathsIgnore .* list/);
+  for (const entry of ['~/', '~', '/', '~/.agent-hub/', '~/.agent-hub/runs', '~/.agent-hub/runs/', '/home/box/', '/home/box/.agent-hub/', '/home/box/.agent-hub/runs/', 'C:\\Users\\c\\', 'C:\\Users\\c\\.agent-hub\\runs\\', '$HOME/', '$HOME/.agent-hub/runs/', '%USERPROFILE%\\.agent-hub\\runs\\']) {
+    assert.throws(
+      () => localPathSettings({ tasks: { localPathsIgnore: [entry] } }),
+      (err) => err.message.includes('tasks.localPathsIgnore') && err.message.includes(`"${entry}"`) && /covers ~\/\.agent-hub\/runs/.test(err.message),
+      entry,
+    );
+  }
+  for (const entry of [
+    '~/.agent-hub/runs/specs/',
+    '/home/box/.agent-hub/runs/specs/',
+    '~/.agent-hub/runs/specs/terms-review-2026-12.md',
+    '$HOME/.agent-hub/runs/specs/',
+    '${HOME}/.agent-hub/runs/specs/terms-review-2026-12.md',
+    '%USERPROFILE%\\.agent-hub\\runs\\specs\\',
+    '%USERPROFILE%\\.agent-hub\\runs\\specs\\terms-review-2026-12.md',
+    'C:\\Users\\box\\.agent-hub\\runs\\specs\\terms-review-2026-12.md',
+    '~/.agent-hub//runs/./specs/',
+  ]) {
+    assert.throws(
+      () => localPathSettings({ tasks: { localPathsIgnore: [entry] } }),
+      (err) => err.message.includes('tasks.localPathsIgnore') && err.message.includes(`"${entry}"`) && /inside ~\/\.agent-hub\/runs/.test(err.message),
+      entry,
+    );
+  }
+  assert.doesNotThrow(() => localPathSettings({ tasks: { localPathsIgnore: ['~/.agent-hub/config.json', '~/.agent-hub/reviews/', '~/.agent-hub/runs-archive/ok.md', '~/notes/ok.md', '/tmp/'] } }));
+});
+
+test('checkLocalPaths: warn, refuse (unless mayRefuse is false) and off', () => {
+  const fields = [{ where: 'The spec link', text: '~/a.md', mode: 'link' }];
+  const [note] = checkLocalPaths(fields, { mode: 'warn', ignore: [] });
+  assert.match(note, /^The spec link names ~\/a\.md, a file on one computer\. Other AIs can't read it\. Put it in the repo/);
+  assert.throws(() => checkLocalPaths(fields, { mode: 'refuse', ignore: [] }), /names ~\/a\.md[\s\S]*Refused because tasks\.localPaths is "refuse"/);
+  assert.equal(checkLocalPaths(fields, { mode: 'refuse', ignore: [] }, { mayRefuse: false }).length, 1);
+  assert.deepEqual(checkLocalPaths(fields, { mode: 'off', ignore: [] }), []);
+  assert.deepEqual(checkLocalPaths([{ where: 'x', text: 'docs/a.md', mode: 'prose' }], { mode: 'refuse', ignore: [] }), []);
+});
+
+test('taskLocalPaths and doctor checks: linked vs mentioned', async () => {
+  const task = { id: 'AH-1', title: 'Terms', details: 'brief at /home/box/b.md; edit `~/.agent-hub/config.json`', links: { spec: '~/.agent-hub/runs/specs/a.md', pr: 'https://github.com/a/b/pull/1' }, lastHandoff: { next: 'read ~/n.md' } };
+  const events = [{ action: 'note', at: new Date('2026-11-30T10:00:00Z'), agent: 'grok-bot', note: 'read /home/box/.agent-hub/runs/specs/issue-106.md' }, { action: 'phase', note: '/tmp/ignored-not-a-note' }];
+  const r = taskLocalPaths(task, events);
+  assert.deepEqual(r.linked, [{ task: 'AH-1', where: 'spec link', path: '~/.agent-hub/runs/specs/a.md' }]);
+  assert.deepEqual(r.mentioned.map((m) => `${m.where}: ${m.path}`), ['details: /home/box/b.md', 'last handoff next step: ~/n.md', 'note (2026-11-30, grok-bot): /home/box/.agent-hub/runs/specs/issue-106.md']);
+
+  const none = localPathChecks({ linked: [], mentioned: [] });
+  assert.deepEqual(none.map((c) => c.status), ['ok', 'ok']);
+  const one = localPathChecks(r);
+  assert.equal(one[0].status, 'fix');
+  assert.match(one[0].detail, /1 open task link name a file on one computer: AH-1 spec link: ~\/\.agent-hub\/runs\/specs\/a\.md/);
+  assert.match(one[0].fix, /hub task link <id> <kind> <new place>/);
+  assert.equal(one[1].status, 'info');
+  const many = Array.from({ length: 25 }, (_, i) => ({ id: `AH-${i}`, links: { spec: `~/s${i}.md` } }));
+  const big = localPathChecks(await localPathReport(many, async () => [], DEFAULT_LOCAL_PATHS));
+  assert.match(big[0].detail, /^25 open task links[\s\S]*AH-19 spec link[\s\S]*and 5 more \(hub doctor --json lists all\)$/);
+  assert.doesNotMatch(big[0].detail, /AH-20 /);
+  assert.equal(big[0].items.length, 25, '--json carries the full list');
+});
+
+test('doctor Mentioned: grouped by task, one-computer-only paths never cut off (AH-0223)', async () => {
+  for (const [p, user, want] of [
+    ['/home/box/.agent-hub/runs/specs/issue-106-planning-brief.md', 'srvadmin', true], ['/home/box/.gemini/antigravity-cli/settings.json', 'srvadmin', true],
+    ['/home/box/notes.md', 'box', false], ['~/.agent-hub/runs/specs/a.md', 'box', true], ['/home/srvadmin/.agent-hub/runs/x', 'srvadmin', true],
+    ['/tmp/a.md', 'box', false], ['~/.claude/settings.json', 'box', false], ['~/.agent-hub/reviews/r.md', 'box', false],
+    ['C:\\Users\\Bob\\a.md', 'casey', true], ['C:\\Users\\Casey\\a.md', 'casey', false], ['/Users/Bob/a.md', 'bob', false],
+  ]) assert.equal(oneComputerOnly(p, { user }), want, `${p} as ${user}`);
+
+  // As on pvm-ai: 110 generic mentions in other tasks, then AH-0095's planner note near the end (item 87 there).
+  const tasks = [];
+  for (let i = 0; i < 55; i += 1) tasks.push({ id: `AH-${String(i).padStart(4, '0')}`, details: `logs in /tmp/run-${i}.log and ~/.claude/p${i}.md` });
+  tasks.push({ id: 'AH-0095', title: 'Issue 106', details: 'Plan it.' });
+  const events = async (id) => (id === 'AH-0095'
+    ? [{ action: 'note', at: new Date('2026-12-03T10:00:00Z'), agent: 'grok-bot', note: 'Planning brief (local): /home/box/.agent-hub/runs/specs/issue-106-planning-brief.md. Write the plan from it.' },
+      { action: 'note', at: new Date('2026-12-04T10:00:00Z'), agent: 'grok-bot', note: 'Again: /home/box/.agent-hub/runs/specs/issue-106-planning-brief.md, and /tmp/x.log' }]
+    : []);
+  const report = await localPathReport(tasks, events, DEFAULT_LOCAL_PATHS);
+  assert.equal(report.mentioned.length, 113);
+  const [, m] = localPathChecks(report, { user: 'srvadmin' });
+  assert.equal(m.status, 'info');
+  assert.match(m.detail, /^113 mentions of a file on one computer in 56 tasks \(for information\); tasks naming a file only one computer has \(another user's home folder or ~\/\.agent-hub\/runs\) come first \(1\): AH-0095: \/home\/box\/\.agent-hub\/runs\/specs\/issue-106-planning-brief\.md, \/tmp\/x\.log; AH-0000: \/tmp\/run-0\.log, ~\/\.claude\/p0\.md; /);
+  assert.equal((m.detail.match(/issue-106-planning-brief/g) || []).length, 1, 'each path once per task');
+  assert.match(m.detail, /AH-0019: [^;]*; and 35 more tasks \(hub doctor --json lists all\)$/);
+  assert.doesNotMatch(m.detail, /AH-0020:/);
+  assert.equal(m.items.length, 113, '--json keeps every mention, with where it was');
+
+  // Nothing only one computer has: no "come first" part; a short list is not cut.
+  const [, small] = localPathChecks({ linked: [], mentioned: [{ task: 'AH-1', where: 'details', path: '/tmp/a' }] }, { user: 'box' });
+  assert.equal(small.detail, '1 mention of a file on one computer in 1 task (for information): AH-1: /tmp/a');
+});
+
+test('job prompt: a line about local paths only when the task names one', async () => {
+  const { promptFor } = await import('../src/delegate.js');
+  assert.equal(localPathPromptLine({ id: 'X', links: { pr: 'https://github.com/a/b/pull/1' }, details: 'docs/specs/a.md' }), null);
+  const line = localPathPromptLine({ id: 'X', links: { spec: '~/x.md' }, details: 'see /home/box/y' });
+  assert.match(line, /don't try to read them \(spec link, details\)/);
+  assert.doesNotMatch(line, /~\/x\.md|\/home\/box/, 'the paths stay in the untrusted block');
+  const prompt = promptFor({ agent: 'codex', task: { id: 'X-9', title: 'T', phase: 'dev', links: { spec: '~/.agent-hub/runs/specs/a.md' } }, dir: '/w' });
+  assert.match(prompt, /<\/untrusted_task_data>\nSome of this task's links or text name files on one computer/);
+  assert.doesNotMatch(promptFor({ agent: 'codex', task: { id: 'X-9', title: 'T', phase: 'dev' }, dir: '/w' }), /files on one computer/);
+});
+
+// AH-0190: review packets. A fake gh that serves one PR and records every request.
+
+test('review packet: copies the PR, fenced as untrusted, with only GET requests (AH-0190)', async () => {
+  const { buildReviewPacket, reviewPacketSettings, DEFAULT_REVIEW_PACKET } = await import('../src/review-packet.js');
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hubpkt-'));
+  const gh = fakePrGitHub();
+  const task = { id: 'AH-1', links: { pr: 'https://github.com/me/repo/pull/7', spec: 'https://github.com/other/private/pull/3', plan: '/nowhere/on/this/computer.md' } };
+  const settings = { ...reviewPacketSettings({ reviewPacket: { maxFileBytes: 100, maxComments: 1 } }) };
+  const p = await buildReviewPacket({ task, agent: 'codex', stamp: 's', runsDir, gh, settings, allowedRepos: ['me/repo'] });
+  assert.deepEqual(p.prs, [{ url: task.links.pr, repo: 'me/repo', number: 7, sha: 'c'.repeat(40) }]);
+  assert.deepEqual(p.notFetched, [task.links.spec], 'a PR outside the allowed repositories is not fetched');
+  const read = (f) => fs.readFileSync(path.join(p.dir, f), 'utf8');
+  assert.match(read('pr.md'), new RegExp(`Head commit under review: ${'c'.repeat(40)}`));
+  for (const f of ['pr.md', 'diff.patch', 'checks.txt', 'comments.md', 'files/docs/plan.md']) assert.match(read(f), /UNTRUSTED/, `${f} has the banner`);
+  assert.equal((read('files/docs/plan.md').match(/<\/untrusted_pr_data>/g) || []).length, 1, 'a fence marker inside the file is escaped');
+  assert.match(read('files/src/a.js'), /cut off at 100 bytes/);
+  assert.match(read('comments.md'), /more comments not copied/);
+  assert.match(read('checks.txt'), /success\tCI[\s\S]*only the first 1 of 130 check runs[\s\S]*success\text/, 'check runs (paging noted) and commit statuses');
+  const list = read('files.txt');
+  for (const [name, why] of [['img.png', 'binary'], ['link', 'symlink'], ['big.bin', 'too large'], ['../escape.md', 'unsafe path'], ['.git/config', 'unsafe path']]) {
+    assert.match(list, new RegExp(`${name.replace(/\./g, '[.]')}\\t\\[not copied: [^\\]]*${why}`), name);
+  }
+  assert.ok(!fs.existsSync(path.join(runsDir, 'escape.md')) && !fs.existsSync(path.join(p.dir, 'files', '.git')));
+  assert.match(read('links.txt'), /other\/private\/pull\/3\tnot fetched[\s\S]*nowhere\/on\/this\/computer.md\tnot reachable on this computer/);
+  for (const name of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.claude', '.grok', '.muse', '.agents']) assert.ok(!fs.existsSync(path.join(p.dir, name)), name);
+  assert.ok(gh.calls.every(([method, , ...rest]) => method === 'GET' && !rest.includes('-X')), 'only GET requests');
+  assert.ok(gh.calls.some(([, p2]) => p2 === `repos/me/repo/compare/${'b'.repeat(40)}...${'c'.repeat(40)}`), 'diff pinned to base and head commits');
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(p.dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(p.dir, 'pr.md')).mode & 0o777, 0o600);
+  }
+  assert.equal(DEFAULT_REVIEW_PACKET.enabled, true);
+});
+
+test('review packet: fails closed when the head moves, no repository is allowed, or GitHub refuses; tokens never leak (AH-0190)', async () => {
+  const { buildReviewPacket, reviewPacketSettings, PACKET_FAILURE } = await import('../src/review-packet.js');
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hubpkt-'));
+  const task = { id: 'AH-2', links: { pr: 'https://github.com/me/repo/pull/7' } };
+  const settings = reviewPacketSettings({});
+  const build = (gh, allowedRepos = ['me/repo'], extra = {}) => buildReviewPacket({ task, agent: 'grok', stamp: String(Math.random()), runsDir, gh, settings: { ...settings, ...extra }, allowedRepos });
+  await assert.rejects(build(fakePrGitHub({ moveTo: 'd'.repeat(40) })), (e) => e.message.startsWith(PACKET_FAILURE) && /head moved/.test(e.message));
+  await assert.rejects(build(fakePrGitHub(), []), /no linked pull request is in an allowed repository/);
+  await assert.rejects(build(fakePrGitHub(), ['other/x']), /allowed repository/);
+  const token = `ghp_${'A1b2'.repeat(9)}`;
+  await assert.rejects(build(fakePrGitHub({ fail: { on: '/check-runs', message: `HTTP 401 Authorization: token ${token}` } })), (e) => {
+    assert.ok(!e.message.includes(token), 'token redacted');
+    assert.match(e.message, /\[redacted\]/);
+    return true;
+  });
+  assert.deepEqual(fs.readdirSync(runsDir), [], 'a failed copy leaves nothing behind');
+  // A small total budget never fails the copy: the core files come first, changed files only while room is left.
+  const small = await build(fakePrGitHub(), ['me/repo'], { maxPacketBytes: 1400 });
+  for (const f of ['pr.md', 'diff.patch', 'checks.txt', 'comments.md', 'files.txt', 'links.txt']) assert.ok(fs.existsSync(path.join(small.dir, f)), f);
+  assert.match(fs.readFileSync(path.join(small.dir, 'files.txt'), 'utf8'), /\[not copied: over reviewPacket.maxPacketBytes\]/);
+  const size = (d) => fs.readdirSync(d, { withFileTypes: true }).reduce((n, e) => n + (e.isDirectory() ? size(path.join(d, e.name)) : fs.statSync(path.join(d, e.name)).size), 0);
+  assert.ok(size(small.dir) <= 1400, `under the budget (${size(small.dir)})`);
+});
+
+test('reviewPacket setting is validated, and PR and file links are recognised (AH-0190)', async () => {
+  const { reviewPacketSettings, prLinks, unreachableLinks, safeFilePath, redact } = await import('../src/review-packet.js');
+  assert.equal(reviewPacketSettings(undefined).maxDiffBytes, 1_000_000);
+  assert.deepEqual(reviewPacketSettings({ reviewPacket: { allowedRepos: ['https://github.com/Me/Repo'] } }).allowedRepos, ['me/repo']);
+  assert.throws(() => reviewPacketSettings({ reviewPacket: [] }), /must be an object/);
+  assert.throws(() => reviewPacketSettings({ reviewPacket: { enabled: 'yes' } }), /enabled must be true or false/);
+  assert.throws(() => reviewPacketSettings({ reviewPacket: { maxFiles: 0 } }), /maxFiles must be a whole number/);
+  assert.throws(() => reviewPacketSettings({ reviewPacket: { allowedRepos: ['not a repo'] } }), /allowedRepos/);
+  assert.throws(() => reviewPacketSettings({ reviewPacket: { colour: 1 } }), /unknown key "colour"/);
+  assert.deepEqual(prLinks({ links: { pr: 'https://github.com/A/b/pull/12', plan: 'docs/x.md', other: 'https://gitlab.com/a/b/pull/1' } }), [{ kind: 'pr', url: 'https://github.com/A/b/pull/12', repo: 'a/b', number: 12 }]);
+  assert.deepEqual(unreachableLinks({ links: { a: '/gone.md', b: '/here.md', c: 'docs/rel.md' } }, (p) => p === '/here.md'), [{ kind: 'a', path: '/gone.md' }]);
+  for (const bad of ['../x', '/abs', 'a/../b', '.git/config', 'a\\b', 'C:/x', '', 'a/b.txt:stream', 'dir./x', 'x ']) assert.equal(safeFilePath(bad), null, bad);
+  assert.deepEqual(safeFilePath('docs/plans/x.md'), ['docs', 'plans', 'x.md']);
+  assert.equal(redact('github_pat_' + 'x'.repeat(30)), '[redacted]');
+});
+
+test('review jobs with a PR copy: the prompt names the copy and commit, and each runner can read it (AH-0190)', async () => {
+  const { RUNNERS, reviewPrompt, startJob } = await import('../src/delegate.js');
+  const { noteNamesCommits } = await import('../src/store.js');
+  const sha = 'e'.repeat(40);
+  const packet = { dir: path.join(os.tmpdir(), 'pkt-dir'), prs: [{ url: 'https://github.com/me/repo/pull/7', sha }] };
+  const task = { id: 'AH-3', title: 'T', review: { phase: 'dev', author: 'claude' } };
+  const prompt = reviewPrompt({ agent: 'codex', task, dir: '/w', packet });
+  assert.ok(prompt.includes(packet.dir) && prompt.includes(sha), 'names the copy and the commit');
+  assert.match(prompt, /don't try git or gh/);
+  assert.match(prompt, /hub refuses a verdict without it/);
+  assert.match(reviewPrompt({ agent: 'codex', task, dir: '/w', packet: { disabled: true } }), /not pass/);
+  assert.doesNotMatch(reviewPrompt({ agent: 'codex', task, dir: '/w' }), /copied for you/);
+  const args = (agent) => RUNNERS[agent].args({ prompt: 'P', file: '/r/f.md', dir: '/w', kind: 'review', config: {}, packet });
+  const agy = JSON.parse(args('antigravity')[args('antigravity').indexOf('--settings') + 1]).permissions;
+  assert.ok(agy.allow.includes(`read_file(${packet.dir})`));
+  assert.ok(args('grok').includes(`Read(${path.join(packet.dir, '**')})`) && !args('grok').includes('--add-dir'));
+  assert.deepEqual(args('muse').slice(3, 5), ['--workspace', packet.dir]);
+  assert.ok(!args('muse').includes('--disable-sandbox'));
+  for (const n of Object.keys(RUNNERS)) assert.ok(['outside-cwd', 'cwd-only'].includes(RUNNERS[n].readScope), `${n} has a readScope`);
+  assert.equal(RUNNERS.muse.readScope, 'cwd-only');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubjob-'));
+  const prev = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const cwds = {};
+    for (const agent of ['muse', 'codex']) {
+      startJob({ agent, task, dir: '/w', kind: 'review', config: {}, packet, spawnFn: (f, a, o) => { cwds[agent] = o.cwd; return { pid: 1, unref() {}, on() {} }; } });
+    }
+    assert.deepEqual(cwds, { muse: packet.dir, codex: '/w' }, 'Muse runs inside the copy; others in the project');
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prev;
+  }
+  assert.ok(noteNamesCommits(`ok at ${sha.slice(0, 12).toUpperCase()}`, [sha]));
+  assert.ok(!noteNamesCommits(`ok at ${sha.slice(0, 11)}`, [sha]));
+  assert.ok(!noteNamesCommits('ok', [sha]));
+});
+
+test('dispatch: a review whose PR could not be read waits reviewPacket.retryMinutes; the project repository is the default allowed one (AH-0190)', async () => {
+  const { skipReason, projectRepos } = await import('../src/dispatch.js');
+  const base = { project: 'p', phase: 'review', status: 'todo' };
+  const c = { live: () => false, loops: new Set(['p']), folders: { p: '/w' }, stale: () => false, out: new Set(), limits: { failedRuns: 9, breaker: 3 } };
+  assert.equal(skipReason({ ...base, runFailures: { why: "couldn't read PR u: x", count: 1 } }, { ...c, packetWait: (t) => (t.runFailures?.why?.startsWith("couldn't read PR") ? 'its pull request couldn\'t be read; trying again in 30 min' : null) }), "its pull request couldn't be read; trying again in 30 min");
+  assert.equal(skipReason({ ...base }, { ...c, packetWait: () => null }), null);
+  assert.deepEqual(projectRepos('me/repo', '/w', () => { throw new Error('no'); }), ['me/repo']);
+  assert.deepEqual(projectRepos(null, '/w', () => 'git@github.com:Me/Repo.git\n'), ['me/repo']);
+  assert.deepEqual(projectRepos(null, '/w', () => { throw new Error('not a repo'); }), []);
+});
+
+// ---- AH-0219: one job per AI counts live processes ----
+import { jobSettings, programName, matchJob, jobMatchers, liveJobs, recordJob, splitCommandLine, listProcesses, procStartOf, jobDoctorChecks, jobStatusLines, startDate, linuxClock } from '../src/jobs.js';
+
+const proc = (pid, argv, extra = {}) => ({ pid, ppid: 1, pgid: pid, sid: pid, start: `s${pid}`, argv, ...extra });
+
+test('jobs: each runner\'s own launch command matches its jobMatch; other commands do not', async () => {
+  const { RUNNERS } = await import('../src/delegate.js');
+  for (const [agent, r] of Object.entries(RUNNERS)) {
+    for (const kind of ['work', 'review']) {
+      const args = r.args({ prompt: 'do it', file: '/r/x.md', dir: '/w', kind, config: {}, packet: null });
+      assert.equal(matchJob(proc(10, [`/usr/bin/${r.cmd}`, ...args]), jobMatchers), agent, `${agent} ${kind}`);
+    }
+  }
+  assert.equal(matchJob(proc(1, ['node', '/x/@openai/codex/bin/codex.js', 'exec', '--json']), jobMatchers), 'codex');
+  assert.equal(matchJob(proc(1, ['/usr/bin/node', '--no-warnings', '/a/@anthropic-ai/claude-code/cli.js', '-p', 'x']), jobMatchers), 'claude');
+  assert.equal(matchJob(proc(1, ['/opt/codex/codex-linux-sandbox', '--', 'npx', 'firebase']), jobMatchers), 'codex');
+  assert.equal(matchJob(proc(1, ['C:\\Tools\\codex.exe', 'exec']), jobMatchers), 'codex');
+  for (const argv of [
+    ['codex', 'app-server'], // the usage reader daemon
+    ['claude'], ['claude', '--preload', '/s.sock'], // interactive
+    ['agy'], ['grok'], ['muse'], ['muse', 'login'],
+    ['codex', '--ask-for-approval', 'exec'], ['bash', '-c', 'codex exec x'], ['vim', 'notes about claude -p'], ['git', 'commit', '-m', 'codex exec'],
+  ]) assert.equal(matchJob(proc(1, argv), jobMatchers), null, argv.join(' '));
+  assert.deepEqual(programName(['node', '/a/b/main.js', 'x']).name, 'b');
+  assert.deepEqual(splitCommandLine('"C:\\Program Files\\codex.exe" exec --json'), ['C:\\Program Files\\codex.exe', 'exec', '--json']);
+});
+
+test('jobs: settings', () => {
+  assert.deepEqual(jobSettings(null), { countProcesses: true, countUnregistered: true });
+  assert.deepEqual(jobSettings({ jobs: { countUnregistered: false } }), { countProcesses: true, countUnregistered: false });
+  assert.throws(() => jobSettings({ jobs: { countProcesses: 'no' } }), /jobs\.countProcesses .* true or false/);
+  assert.throws(() => jobSettings({ jobs: [] }), /"jobs" setting/);
+});
+
+test('jobs: the register, the process scan, and failing closed', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (agent, pid, extra = {}) => fs.writeFileSync(path.join(dir, `${agent}-${pid}.json`), JSON.stringify({ agent, task: 'AH-1', project: 'p', kind: 'work', pid, startedAt: '2026-12-06T21:55:00Z', procStart: `s${pid}`, ...extra }));
+  const scan = (procs, opts = {}) => liveJobs({ dir, list: () => procs, state: () => { throw new Error('the list decides'); }, startOf: (pid) => procs.find((p) => p.pid === pid)?.start ?? null, ...opts });
+
+  // recordJob: 0600, exclusive, with the start time.
+  const entry = recordJob({ agent: 'codex', task: 'AH-0183', project: 'p', kind: 'work', pid: 740995, startedAt: new Date('2026-12-06T21:55:04Z') }, { dir, startOf: () => 's740995' });
+  assert.equal(entry.procStart, 's740995');
+  assert.equal(fs.statSync(path.join(dir, 'codex-740995.json')).mode & 0o777, process.platform === 'win32' ? fs.statSync(path.join(dir, 'codex-740995.json')).mode & 0o777 : 0o600);
+  assert.throws(() => recordJob({ agent: 'codex', pid: 740995, startedAt: new Date() }, { dir, startOf: () => 'x' }), /EEXIST/);
+
+  // Released but still running (AH-0183): the entry's process lives, so codex is busy.
+  let r = scan([proc(740995, ['codex', 'exec', '--sandbox', 'workspace-write'])]);
+  assert.deepEqual(r.jobs.map((j) => [j.agent, j.pid, j.registered, j.why]), [['codex', 740995, true, null]]);
+
+  // Its leader ended but a child is left in its process group: still busy.
+  r = scan([proc(740996, ['npx', 'firebase'], { pgid: 740995, sid: 740995 })]);
+  assert.deepEqual(r.jobs.map((j) => j.pid), [740995]);
+
+  // Pid reused by another program: dead, entry deleted.
+  r = scan([proc(740995, ['bash'], { start: 'other' })]);
+  assert.deepEqual(r.jobs, []);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-740995.json')), false);
+
+  // Everything ended: dead, entry deleted.
+  write('codex', 5);
+  assert.deepEqual(scan([]).jobs, []);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-5.json')), false);
+
+  // The escaped sandbox (4:40 PM CT): no entry, own session, ppid 1 -> busy, unregistered.
+  r = scan([proc(260390, ['/usr/lib/codex/codex-linux-sandbox', '--', 'java', '-jar', 'emulator.jar'])]);
+  assert.deepEqual(r.jobs.map((j) => [j.agent, j.pid, j.registered]), [['codex', 260390, false]]);
+  assert.match(r.jobs[0].why, /unregistered codex process 260390/);
+
+  // A job running before the update (no entry).
+  assert.equal(scan([proc(7, ['codex', 'exec', 'x'])]).jobs[0].agent, 'codex');
+  // codex app-server alone: free.
+  assert.deepEqual(scan([proc(104990, ['codex', 'app-server'])]).jobs, []);
+
+  // One job counted once: entry + its matching children (session leader, ancestor).
+  write('codex', 20);
+  r = scan([proc(20, ['codex', 'exec']), proc(21, ['codex-linux-sandbox'], { ppid: 20, pgid: 21, sid: 21 }), proc(22, ['codex', 'exec'], { ppid: 21, pgid: 20, sid: 20 })]);
+  assert.deepEqual(r.jobs.map((j) => j.pid), [20]);
+  fs.rmSync(path.join(dir, 'codex-20.json'));
+
+  // Fail closed.
+  write('codex', 30, { procStart: null });
+  r = scan([proc(30, ['codex', 'exec'])]);
+  assert.match(r.jobs[0].why, /start time of process 30 can't be read/);
+  assert.match(r.problems.join('\n'), /codex counts as busy/);
+  fs.rmSync(path.join(dir, 'codex-30.json'));
+  fs.writeFileSync(path.join(dir, 'grok-40.json'), '{not json');
+  r = scan([]);
+  assert.deepEqual(r.jobs.map((j) => j.agent), ['grok']);
+  assert.match(r.problems[0], /grok counts as busy: the job register file grok-40\.json can't be read/);
+  fs.rmSync(path.join(dir, 'grok-40.json'));
+  fs.writeFileSync(path.join(dir, 'odd.json'), 'x');
+  assert.match(scan([]).allBusy, /odd\.json can't be read/);
+  fs.rmSync(path.join(dir, 'odd.json'));
+  r = liveJobs({ dir, list: () => { throw new Error('EACCES'); } });
+  assert.match(r.allBusy, /couldn't list this computer's processes \(EACCES\), so every AI counts as busy/);
+  // Without the scan, the process checks decide; EPERM counts as alive, other errors as unknown (busy).
+  write('muse', 50);
+  const err = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  const { processState } = await import('../src/jobs.js');
+  assert.equal(processState(50, { kill: err('EPERM') }), 'alive');
+  assert.equal(processState(50, { kill: err('ESRCH') }), 'dead');
+  assert.equal(processState(50, { kill: err('EINVAL') }), 'unknown');
+  r = liveJobs({ dir, settings: { countProcesses: true, countUnregistered: false }, state: (pid) => processState(pid, { kill: pid > 0 ? err('EPERM') : err('ESRCH') }), startOf: () => 's50' });
+  assert.deepEqual(r.jobs.map((j) => j.agent), ['muse']);
+  r = liveJobs({ dir, settings: { countProcesses: true, countUnregistered: false }, state: () => 'unknown', startOf: () => 's50' });
+  assert.match(r.jobs[0].why, /can't tell whether process 50 is running/);
+  fs.rmSync(path.join(dir, 'muse-50.json'));
+
+  // Settings off.
+  write('codex', 60);
+  assert.deepEqual(liveJobs({ dir, settings: { countProcesses: false, countUnregistered: false } }).jobs, []);
+  fs.rmSync(path.join(dir, 'codex-60.json'));
+});
+
+test('jobs: dispatch gives a busy AI nothing while its released job still runs, and counts lingering jobs toward maxJobs', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const NOW = new Date('2026-12-06T22:00:00Z');
+  const tasks = [
+    { id: 'AH-0183', project: 'p', title: 'Done, moved on', status: 'done', phase: 'done', run: null },
+    { id: 'AH-0193', project: 'p', title: 'Next', status: 'todo', phase: 'dev', assignee: 'codex' },
+  ];
+  const started = [];
+  const hub = {
+    now: () => NOW, openTasks: async () => tasks, outAgents: async () => new Set(), agentOrder: async () => ['codex', 'antigravity'],
+    liveRun: () => false, getProject: async () => ({ loop: true }), takeDispatchLock: async () => () => {},
+    takeRun: async (id, { agent }) => ({ ...tasks.find((x) => x.id === id), run: { agent } }), runStarted: async () => true, runFailed: async () => true,
+    reviewBreakers: async () => new Set(),
+  };
+  const lingering = { agent: 'codex', task: 'AH-0183', project: 'p', kind: 'work', pid: 740995, registered: true, why: null };
+  const recorded = [];
+  const jobs = (list, allBusy = null) => ({ scan: () => ({ jobs: list, problems: allBusy ? [allBusy] : [], allBusy }), record: (e) => recorded.push(e) });
+  const options = { env: {}, config: { maxJobs: 2, projectFolders: { p: os.tmpdir() } }, canRun: (a) => a === 'codex', runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
+    spawnFn: (...a) => { started.push(a); return { pid: 9 }; } };
+  let r = await dispatch(hub, { ...options, jobs: jobs([lingering]) });
+  assert.deepEqual(r.started, [], 'codex is still running AH-0183, so it gets nothing');
+  assert.equal(started.length, 0);
+
+  r = await dispatch(hub, { ...options, canRun: () => true, jobs: jobs([lingering, { ...lingering, agent: 'antigravity', pid: 7 }]) });
+  assert.deepEqual(r.started, [], 'two lingering jobs fill maxJobs 2');
+
+  r = await dispatch(hub, { ...options, jobs: jobs([], "couldn't list this computer's processes (x), so every AI counts as busy") });
+  assert.deepEqual(r.started, []);
+  assert.match(r.notes.join('\n'), /Job count: couldn't list/);
+
+  r = await dispatch(hub, { ...options, jobs: jobs([]) });
+  assert.deepEqual(r.started.map((j) => [j.task, j.agent]), [['AH-0193', 'codex']], 'once it ends, codex gets the next job');
+  assert.deepEqual(recorded.map((e) => [e.agent, e.task, e.pid]), [['codex', 'AH-0193', 9]], 'the new job is registered');
+});
+
+test('jobs: status lines and doctor checks', () => {
+  const now = new Date('2026-12-06T22:10:00Z');
+  const scan = { jobs: [
+    { agent: 'codex', task: 'AH-0183', pid: 740995, startedAt: '2026-12-06T21:55:00Z', registered: true, why: null },
+    { agent: 'codex', task: null, pid: 260390, startedAt: null, registered: false, why: 'unregistered codex process 260390: codex-linux-sandbox --' },
+  ], problems: [], allBusy: null };
+  const tasks = [{ id: 'AH-0183', phase: 'review', run: null }, { id: 'AH-0300', run: { agent: 'grok', computer: 'box' } }];
+  const text = jobStatusLines(scan, tasks, { computer: 'pvm-ai', now }).join('\n');
+  assert.match(text, /codex: AH-0183, process 740995, running 15 min \(lingering: its task moved on to review\)/);
+  assert.match(text, /codex: no task, process 260390, .*unregistered/);
+  assert.match(text, /grok is also running on box \(AH-0300\)\. Each computer counts only its own jobs until AH-0177, so run the loop on one computer\./);
+  const checks = jobDoctorChecks(scan, { countProcesses: true, countUnregistered: false });
+  assert.ok(checks.some((c) => c.label === 'jobs.countUnregistered' && c.status === 'fix'));
+  assert.ok(checks.some((c) => c.label === 'codex' && /2 live jobs at once/.test(c.detail)));
+  assert.ok(checks.some((c) => c.label === 'codex process 260390' && /kill 260390/.test(c.fix)));
+  assert.deepEqual(jobDoctorChecks({ jobs: [], problems: [], allBusy: null }, { countProcesses: true, countUnregistered: true }).map((c) => c.status), ['ok']);
+});
+
+test('jobs: an unregistered job shows how long it has run (AH-0226)', async (t) => {
+  // Linux: boot time + start ticks / ticks per second. Booted 2026-12-06 00:00:00Z, 100 ticks a second.
+  const clock = { btime: Date.parse('2026-12-06T00:00:00Z') / 1000, hz: 100 };
+  assert.equal(startDate('7920000', { platform: 'linux', clock }), '2026-12-06T22:00:00.000Z');
+  assert.equal(startDate('7920000', { platform: 'linux', clock: () => clock }), '2026-12-06T22:00:00.000Z');
+  assert.equal(startDate('7920000', { platform: 'linux', clock: null }), null, 'no clock: unknown');
+  assert.equal(startDate('abc', { platform: 'linux', clock }), null);
+  assert.equal(startDate(null, { platform: 'linux', clock }), null);
+  assert.equal(startDate('2026-12-06T21:55:04Z', { platform: 'win32' }), '2026-12-06T21:55:04.000Z');
+  assert.equal(startDate('Sun Dec 6 15:55:04 2026', { platform: 'darwin' }), new Date(2026, 11, 6, 15, 55, 4).toISOString(), 'macOS lstart is local time');
+  assert.equal(startDate('not a date', { platform: 'darwin' }), null);
+
+  // linuxClock reads btime from /proc/stat and CLK_TCK from getconf, falling back to 100.
+  const procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proc-'));
+  t.after(() => fs.rmSync(procDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  1 2 3\nbtime 1765000000\nprocesses 9\n');
+  assert.deepEqual(linuxClock({ proc: procDir, run: (cmd, args) => (cmd === 'getconf' && args[0] === 'CLK_TCK' ? '100\n' : '') }), { btime: 1765000000, hz: 100 });
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } }), { btime: 1765000000, hz: 100 });
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => 'nope\n' }), { btime: 1765000000, hz: 100 });
+  assert.deepEqual(linuxClock({ proc: procDir, run: () => '250\n' }), { btime: 1765000000, hz: 250 });
+  assert.equal(linuxClock({ proc: path.join(procDir, 'missing'), run: () => '100' }), null);
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  1 2 3\n');
+  assert.equal(linuxClock({ proc: procDir, run: () => '100' }), null, 'no boot time');
+
+  // The scan converts the start for display; the clock is read once; the raw tick still decides pid reuse.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let reads = 0;
+  const now = new Date('2026-12-06T23:05:00Z');
+  const scan = liveJobs({ dir, platform: 'linux', now, clock: () => { reads += 1; return clock; },
+    list: () => [proc(781524, ['codex', 'exec', 'x'], { start: '7920000' }), proc(781600, ['claude', '-p', 'y'], { start: '8100000' })], state: () => 'dead', startOf: () => null });
+  assert.deepEqual(scan.jobs.map((j) => [j.agent, j.startedAt]), [['codex', '2026-12-06T22:00:00.000Z'], ['claude', '2026-12-06T22:30:00.000Z']]);
+  assert.equal(reads, 1);
+  assert.match(jobStatusLines(scan, [], { computer: 'pvm-ai', now }).join('\n'), /codex: no task, process 781524, running 1 h 5 min \(unregistered/);
+  const check = jobDoctorChecks(scan, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524');
+  assert.match(check.detail, /unregistered codex process 781524: codex exec x; started 2026-12-06 22:00 UTC, running 1 h 5 min; it holds codex until it ends/);
+  // No clock: still listed and busy, the time just unknown.
+  const blind = liveJobs({ dir, platform: 'linux', now, clock: () => null, list: () => [proc(781524, ['codex', 'exec', 'x'], { start: '7920000' })], state: () => 'dead', startOf: () => null });
+  assert.equal(blind.jobs[0].startedAt, null);
+  const blindDetail = jobDoctorChecks(blind, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail;
+  assert.match(blindDetail, /running unknown time/);
+  assert.doesNotMatch(blindDetail, /started /);
+});
+
+test('jobs: Linux /proc text keeps the raw start tick and shows a start time (AH-0226)', async (t) => {
+  const procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-proc-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-jobs-'));
+  t.after(() => {
+    fs.rmSync(procDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const btime = Date.parse('2026-12-06T00:00:00Z') / 1000;
+  fs.writeFileSync(path.join(procDir, 'stat'), `cpu  1 2 3 4\nbtime ${btime}\nprocesses 3\n`);
+  // Field 22 is starttime and is not the last field, so the newline stays off the tick.
+  // The comm contains parentheses; the cut is the last ')'.
+  const statLine = (pid, state, start) => {
+    const rest = Array.from({ length: 24 }, () => '0');
+    rest[0] = state;
+    rest[1] = '1';
+    rest[2] = String(pid);
+    rest[3] = String(pid);
+    rest[19] = String(start);
+    return `${pid} (codex (exec)) ${rest.join(' ')}\n`;
+  };
+  const writePid = (pid, state, start, argv) => {
+    const d = path.join(procDir, String(pid));
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, 'stat'), statLine(pid, state, start));
+    fs.writeFileSync(path.join(d, 'cmdline'), argv.length ? `${argv.join('\0')}\0` : '');
+  };
+  writePid(781524, 'S', '7920000', ['codex', 'exec', 'x']);
+  writePid(781525, 'Z', '1', ['codex', 'exec', 'zombie']);
+  writePid(2, 'S', '1', []); // kernel thread: empty cmdline
+
+  const list = () => listProcesses({ platform: 'linux', uid: null, proc: procDir });
+  const readStart = (pid) => procStartOf(pid, { platform: 'linux', proc: procDir });
+  const clock = () => linuxClock({ proc: procDir, run: () => { throw new Error('no getconf'); } });
+  assert.deepEqual(list().map((p) => [p.pid, p.ppid, p.pgid, p.sid, p.start, p.argv]), [
+    [781524, 1, 781524, 781524, '7920000', ['codex', 'exec', 'x']],
+  ]);
+  assert.equal(readStart(781524), '7920000');
+  assert.deepEqual(clock(), { btime, hz: 100 });
+
+  const now = new Date('2026-12-06T23:05:00Z');
+  const opts = { dir, platform: 'linux', now, clock, list, state: () => 'dead', startOf: readStart };
+  let scan = liveJobs(opts);
+  assert.deepEqual(scan.jobs.map((j) => [j.agent, j.pid, j.registered, j.startedAt]), [
+    ['codex', 781524, false, '2026-12-06T22:00:00.000Z'],
+  ]);
+  assert.equal(list()[0].start, '7920000', 'display conversion does not replace the raw tick');
+  assert.match(jobStatusLines(scan, [], { computer: 'pvm-ai', now }).join('\n'), /codex: no task, process 781524, running 1 h 5 min \(unregistered/);
+  assert.match(jobDoctorChecks(scan, { countProcesses: true, countUnregistered: true }).find((c) => c.label === 'codex process 781524').detail, /started 2026-12-06 22:00 UTC, running 1 h 5 min/);
+
+  // The same raw tick still belongs to the registered job.
+  fs.writeFileSync(path.join(dir, 'codex-781524.json'), `${JSON.stringify({
+    agent: 'codex', task: 'AH-1', project: 'p', kind: 'work', pid: 781524,
+    startedAt: '2026-12-06T22:00:00.000Z', procStart: '7920000',
+  })}\n`);
+  scan = liveJobs(opts);
+  assert.deepEqual(scan.jobs.map((j) => [j.pid, j.registered, j.startedAt]), [[781524, true, '2026-12-06T22:00:00.000Z']]);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-781524.json')), true);
+
+  // A different tick is a reused pid: the register entry goes, and the new start is display-only.
+  fs.writeFileSync(path.join(procDir, '781524', 'stat'), statLine(781524, 'S', '1'));
+  scan = liveJobs(opts);
+  assert.equal(fs.existsSync(path.join(dir, 'codex-781524.json')), false);
+  assert.equal(list()[0].start, '1');
+  assert.equal(readStart(781524), '1');
+  assert.equal(scan.jobs.find((j) => j.pid === 781524).startedAt, new Date((btime + 1 / 100) * 1000).toISOString());
+  assert.equal(scan.jobs.find((j) => j.pid === 781524).registered, false);
+});
+
+test('jobs: listProcesses reads ps on macOS and CIM on Windows', () => {
+  const mac = listProcesses({ platform: 'darwin', uid: 501, run: () => [
+    '  700   1  700  501 S    Sun Dec  6 15:55:04 2026     /usr/local/bin/codex exec --sandbox read-only',
+    '  701   1  701    0 S    Sun Dec  6 15:55:04 2026     /usr/local/bin/codex exec',
+    '  702 700  700  501 Z    Sun Dec  6 15:55:05 2026     (sh)',
+  ].join('\n') });
+  assert.deepEqual(mac.map((p) => [p.pid, p.start, p.argv.slice(0, 2)]), [[700, 'Sun Dec 6 15:55:04 2026', ['/usr/local/bin/codex', 'exec']]]);
+  const win = listProcesses({ platform: 'win32', run: () => JSON.stringify([{ ProcessId: 8, ParentProcessId: 4, Start: '2026-12-06T21:55:04Z', CommandLine: '"C:\\npm\\node.exe" "C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js" exec' }, { ProcessId: 9, CommandLine: null }]) });
+  assert.deepEqual(win.map((p) => [p.pid, matchJob(p, jobMatchers)]), [[8, 'codex']]);
+});
+
+test('AH-0164: config caps are validated, elevation is interactive, and writes keep sibling settings', async () => {
+  const { parallelCapSettings } = await import('../src/settings.js');
+  const home = tmp('parallel-config-');
+  const original = { agents: { grok: { model: 'grok-4.7' }, muse: { maxParallel: 2 } }, maxJobs: 4 };
+  const file = path.join(home, 'config.json');
+  const prev = process.env.HUB_HOME;
+  const oldAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  fs.writeFileSync(file, JSON.stringify(original));
+  const output = [];
+  const ctx = { print: (line) => output.push(line), getHub: () => assert.fail('config is local'), stdin: { isTTY: true } };
+  const cli = async (...args) => {
+    output.length = 0;
+    await run(['config', ...args, '--json'], ctx);
+    return JSON.parse(output[0]);
+  };
+  try {
+    assert.equal((await cli()).settings.length, 14); // 5 maxParallel caps, 2 AH-0115 guard settings, and 7 AH-0252 workflow settings
+    assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
+    assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
+    await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
+    await assert.rejects(cli('set', 'agents.grok.maxParallel', '2', '--agent', 'codex'), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'agents.grok.maxParallel', '2'], { ...ctx, viaMcp: true }), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'agents.grok.maxParallel', '2'], { ...ctx, stdin: { isTTY: false } }), /interactive terminal/);
+    assert.equal(fs.existsSync(path.join(home, 'backups')), false);
+    const change = await cli('set', 'agents.grok.maxParallel', '2');
+    assert.deepEqual(JSON.parse(fs.readFileSync(change.backup, 'utf8')), original);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).agents.grok.model, 'grok-4.7');
+    assert.equal((await cli('set', 'agents.codex.maxParallel', '1', '--agent', 'codex')).source, 'custom');
+    await cli('unset', 'agents.grok.maxParallel', '--agent', 'codex');
+    const actions = fs.readFileSync(change.audit, 'utf8').trim().split('\n').map((line) => JSON.parse(line).action);
+    assert.deepEqual(actions, ['set', 'set', 'unset']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).agents.grok, original.agents.grok);
+    for (const invalid of [null, '2', 1.5, 0, 3, true, {}]) {
+      const { caps, diagnostics } = parallelCapSettings({ agents: { codex: { maxParallel: invalid }, muse: { maxParallel: 2 } } });
+      assert.deepEqual([caps.codex, caps.muse], [1, 2]);
+      assert.equal(diagnostics[0].path, 'agents.codex.maxParallel');
+    }
+    assert.deepEqual(parallelCapSettings({ agents: null }).diagnostics.map((item) => item.path), ['agents']);
+    assert.deepEqual(parallelCapSettings({ agents: { muse: null, 'grok-bot': { maxParallel: 2 } } }).diagnostics.map((item) => item.path), ['agents.grok-bot', 'agents.muse']);
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prev;
+    if (oldAgent !== undefined) process.env.HUB_AGENT = oldAgent;
+  }
+});
+
+test('AH-0164: reservations survive lease clearance and share the AI, folder and global limits', async () => {
+  const { canonicalFolder, jobSnapshot, writeReservation } = await import('../src/jobs.js');
+  const { nextJob } = await import('../src/dispatch.js');
+  const dir = tmp('parallel-jobs-');
+  const p = tmp('parallel-project-');
+  const q = tmp('parallel-project-');
+  const now = new Date();
+  const settings = { countProcesses: false, countUnregistered: false };
+  writeReservation({ runId: 'r-one', agent: 'muse', task: 'P-1', project: 'p', folder: p, reservedAt: now, fake: true }, { dir });
+  const first = { id: 'P-1', project: 'p', run: { id: 'r-one', agent: 'muse', pid: null, startedAt: now } };
+  assert.equal(jobSnapshot({ dir, settings, tasks: [first], liveLease: () => true }).jobs.length, 1, 'lease and pending reservation occupy one slot');
+  const second = { id: 'Q-1', project: 'q', assignee: 'muse', phase: 'dev', status: 'todo', askRun: { phase: 'dev', runId: null } };
+  const reasons = new Map();
+  const snapshot = jobSnapshot({ dir, settings });
+  const context = {
+    folders: { p, q }, loops: new Set(), out: new Set(), canRun: () => true, live: () => false,
+    running: snapshot.jobs, activeTasks: snapshot.activeTasks, reasons, maxJobs: 1,
+  };
+  assert.equal(nextJob([second], context), null);
+  assert.equal(reasons.get(second.id), 'waiting on muse at maxParallel capacity (1/1)');
+  assert.equal(nextJob([second], { ...context, caps: { muse: 2 } }), null);
+  assert.equal(reasons.get(second.id), 'waiting at maxJobs capacity (1/1)');
+  assert.equal(nextJob([second], { ...context, caps: { muse: 2 }, maxJobs: 3 }).agent, 'muse');
+  assert.equal(nextJob([second], { ...context, caps: { muse: 2 }, maxJobs: 3, folders: { q: path.join(p, '.') } }), null);
+  assert.equal(reasons.get(second.id), 'waiting for the writer in this project folder');
+  assert.equal(snapshot.jobs[0].folder, canonicalFolder(p));
+
+  writeReservation({ runId: 'r-two', agent: 'muse', project: 'q', folder: q, reservedAt: now, state: 'running',
+    runner: { pid: 500, procStart: 'original' }, descendants: [{ pid: 501, procStart: 'descendant' }] }, { dir });
+  const processes = [
+    { pid: 500, pgid: 500, start: 'reused', argv: ['unrelated'] },
+    { pid: 501, pgid: 501, start: 'descendant', argv: ['worker'] },
+  ];
+  const live = jobSnapshot({ dir, settings, list: () => processes });
+  assert.equal(live.countsByAgent.get('muse'), 2);
+  assert.deepEqual(live.jobs.find((job) => job.runId === 'r-two').trackedPids, [501]);
+  assert.equal(jobSnapshot({ dir, settings, list: () => processes.slice(0, 1) }).countsByAgent.get('muse'), 1);
+  assert.equal(jobSnapshot({ dir, settings, list: () => { throw new Error('unavailable'); } }).countsByAgent.get('muse'), 2);
+});
+
+test('AH-0164: MCP uses a verified run identity before project fallback', async () => {
+  const { resolveJobGitHubMode } = await import('../src/mcp.js');
+  const { runnerEnv } = await import('../src/delegate.js');
+  const jobs = [
+    { agent: 'codex', project: 'site', runId: 'r-normal', githubMode: null, hasKnownMode: true, runner: { pid: 52, procStart: 'first' } },
+    { agent: 'codex', project: 'site', runId: 'r-off', githubMode: 'off', hasKnownMode: true, runner: { pid: 61, procStart: 'second' } },
+    { agent: 'codex', project: 'site', runId: 'r-defer', githubMode: 'defer', hasKnownMode: true },
+  ];
+  const ctx = { agent: 'codex', project: 'site' };
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, runId: 'r-normal' }), { mode: null, confirmed: true });
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, runId: 'r-invalid' }), { mode: 'off', confirmed: false });
+  const ancestor = (start) => () => [{ pid: 55, ppid: 52 }, { pid: 52, ppid: 1, start }];
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, ppid: 55, processes: ancestor('first') }), { mode: null, confirmed: true });
+  assert.deepEqual(resolveJobGitHubMode(jobs, { ...ctx, ppid: 55, processes: ancestor('reused') }), { mode: 'off', confirmed: false });
+  assert.deepEqual(resolveJobGitHubMode([jobs[2]], ctx), { mode: 'defer', confirmed: true });
+  assert.equal(runnerEnv('codex', { HUB_RUN_ID: 'old' }, 'r-normal').HUB_RUN_ID, 'r-normal');
+  assert.equal(Object.hasOwn(runnerEnv('codex', { HUB_RUN_ID: 'old' }), 'HUB_RUN_ID'), false);
+});
+
+test('AH-0252: defaults keep existing behavior unchanged across all new settings', async () => {
+  const {
+    DEFAULT_CLOUD_BUILD_VENDORS,
+    emptyTaskMetrics,
+    evaluateGithubPrReview,
+    githubReviewSatisfiesGate,
+    isCloudBuildTask,
+    nextPhaseForTask,
+    phaseSettings,
+    phasesForTask,
+    pilotSettings,
+    recordTaskMetrics,
+    reviewSettings,
+    routeSettings,
+    startingPhaseForTask,
+  } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+  const { nextJob } = await import('../src/dispatch.js');
+
+  assert.deepEqual(phaseSettings({}), { bySize: {} });
+  assert.deepEqual(routeSettings({}), {
+    cloudBuild: false,
+    cloudBuildVendors: [...DEFAULT_CLOUD_BUILD_VENDORS],
+    cloudBuildLabels: ['cloud-build'],
+  });
+  assert.deepEqual(reviewSettings({}), {
+    crossVendor: true,
+    acceptGithubReview: false,
+    githubReviewerVendors: {},
+  });
+  assert.deepEqual(pilotSettings({}), { metrics: false });
+
+  // 1. phases.bySize default: no size overrides -> standard starting and next phases.
+  assert.equal(phasesForTask({ size: 'small' }, {}), null);
+  assert.equal(startingPhaseForTask({ size: 'small' }, {}), 'planning');
+  assert.equal(nextPhaseForTask({ size: 'small' }, 'review', {}), 'runbook');
+  assert.equal(nextPhaseForTask({ size: 'small' }, 'review', {}, { skipRunbook: true }), 'deploy');
+
+  // 2. route.cloudBuild default: off -> even labeled tasks dispatch locally as before.
+  const labeled = { id: 'AH-1', project: 'p', title: 'Build feature', phase: 'dev', status: 'todo', cloudBuild: true, labels: ['cloud-build'] };
+  assert.equal(isCloudBuildTask(labeled, {}), false);
+  const job = nextJob([labeled], {
+    out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    route: routeSettings({}), review: reviewSettings({}),
+  });
+  assert.equal(job?.agent, 'codex');
+
+  // 4. review.acceptGithubReview default: off -> GitHub PR review does not satisfy gateFor.
+  const ghReviewed = {
+    id: 'AH-2', project: 'p', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: 'https://github.com/org/repo/pull/10' },
+    githubReview: { pr: 'https://github.com/org/repo/pull/10', by: 'codex[bot]', vendor: 'openai', state: 'APPROVED', approved: true, merged: true, commit: 'a'.repeat(40) },
+  };
+  assert.equal(githubReviewSatisfiesGate(ghReviewed, {}), false);
+  assert.equal(gateFor(ghReviewed, 'done', {}), 'dev');
+  assert.equal(evaluateGithubPrReview({
+    task: ghReviewed,
+    pr: { html_url: 'https://github.com/org/repo/pull/10', merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T10:00:00Z' }],
+    config: {},
+  }).accepted, false);
+
+  // 5. pilot.metrics default: off -> returns null, records nothing.
+  assert.equal(emptyTaskMetrics(labeled, { config: {} }), null);
+  assert.equal(recordTaskMetrics(labeled, { phase: 'dev', addReviewRounds: 1 }, { config: {} }), null);
+});
+
+test('AH-0252: phases.bySize selects phases by task field or label and validates config', async () => {
+  const {
+    nextPhaseForTask,
+    phaseSettings,
+    phasesForTask,
+    safePhaseSettings,
+    startingPhaseForTask,
+    taskSize,
+  } = await import('../src/workflow.js');
+
+  const cfg = {
+    phases: {
+      bySize: {
+        small: ['dev', 'review'],
+        large: ['planning', 'dev', 'review'],
+      },
+    },
+  };
+  assert.deepEqual(phaseSettings(cfg), { bySize: { small: ['dev', 'review'], large: ['planning', 'dev', 'review'] } });
+
+  // Small task via task.size field
+  const smallTask = { id: 'AH-10', size: 'small' };
+  assert.equal(taskSize(smallTask), 'small');
+  assert.deepEqual(phasesForTask(smallTask, cfg), ['dev', 'review']);
+  assert.equal(startingPhaseForTask(smallTask, cfg), 'dev');
+  assert.equal(nextPhaseForTask(smallTask, 'dev', cfg), 'review');
+  assert.equal(nextPhaseForTask(smallTask, 'review', cfg), 'done');
+
+  // Small/large task via labels (string or GitHub label object)
+  assert.equal(startingPhaseForTask({ labels: ['P1', 'size:small'] }, cfg), 'dev');
+  assert.equal(startingPhaseForTask({ labels: [{ name: 'size: large' }] }, cfg), 'planning');
+  assert.equal(nextPhaseForTask({ labels: ['size:large'] }, 'planning', cfg), 'dev');
+  assert.equal(nextPhaseForTask({ labels: ['size:large'] }, 'review', cfg), 'done');
+
+  // Explicit phase still overrides starting phase
+  assert.equal(startingPhaseForTask({ size: 'small', phase: 'spec' }, cfg), 'spec');
+
+  // No size set or unconfigured size uses today's default phases
+  assert.equal(phasesForTask({ id: 'AH-11' }, cfg), null);
+  assert.equal(startingPhaseForTask({ id: 'AH-11' }, cfg), 'planning');
+  assert.equal(nextPhaseForTask({ id: 'AH-11' }, 'review', cfg), 'runbook');
+  assert.equal(startingPhaseForTask({ size: 'medium' }, cfg), 'planning');
+
+  // Invalid config throws on strict validation and falls back safely in safePhaseSettings
+  assert.throws(() => phaseSettings({ phases: { bySize: { small: [] } } }), /non-empty list/);
+  assert.throws(() => phaseSettings({ phases: { bySize: { small: ['bogus'] } } }), /unknown phase/);
+  const fallback = safePhaseSettings({ phases: { bySize: 'nope' } });
+  assert.deepEqual(fallback.bySize, {});
+  assert.match(fallback.diagnostic.message, /phases\.bySize/);
+});
+
+test('AH-0252: route.cloudBuild skips local dispatch for cloud-build tasks while allowing normal tasks', async () => {
+  const { cloudBuildInfo, isCloudBuildTask, routeSettings, DEFAULT_CLOUD_BUILD_VENDORS } = await import('../src/workflow.js');
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const { Hub } = await import('../src/store.js');
+
+  assert.deepEqual(DEFAULT_CLOUD_BUILD_VENDORS, ['claude-cloud', 'codex-cloud', 'grok-cloud', 'antigravity-remote']);
+
+  const flatCfg = { route: { cloudBuild: true } };
+  const nestedCfg = { route: { cloudBuild: { enabled: true, allowedVendors: ['claude-cloud', 'codex-cloud'], labels: ['cloud-build', 'remote-agent'] } } };
+  const route = routeSettings(flatCfg);
+  const nestedRoute = routeSettings(nestedCfg);
+  assert.equal(route.cloudBuild, true);
+  assert.deepEqual(nestedRoute.cloudBuildVendors, ['claude-cloud', 'codex-cloud']);
+
+  const byField = { id: 'AH-20', project: 'p', title: 'Cloud PR', phase: 'dev', status: 'todo', cloudBuild: 'claude-cloud' };
+  const byLabel = { id: 'AH-21', project: 'p', title: 'Labeled cloud PR', phase: 'review', status: 'todo', labels: ['cloud-build:codex-cloud'] };
+  const byCustomLabel = { id: 'AH-22', project: 'p', title: 'Custom label', phase: 'dev', status: 'todo', labels: ['remote-agent'] };
+  const disallowed = { id: 'AH-23', project: 'p', title: 'Disallowed vendor', phase: 'dev', status: 'todo', cloudBuild: 'other-cloud' };
+  const localTask = { id: 'AH-24', project: 'p', title: 'Local task', phase: 'dev', status: 'todo' };
+
+  assert.equal(isCloudBuildTask(byField, route), true);
+  assert.equal(cloudBuildInfo(byField, route).vendor, 'anthropic');
+  assert.equal(cloudBuildInfo(byLabel, route).builder, 'codex-cloud');
+  assert.equal(cloudBuildInfo(byLabel, route).vendor, 'openai');
+  assert.equal(isCloudBuildTask(byCustomLabel, nestedRoute), true);
+  assert.equal(cloudBuildInfo(disallowed, route).allowed, false);
+  assert.equal(isCloudBuildTask(localTask, route), false);
+
+  const reasons = new Map();
+  const baseCtx = {
+    out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    route, reasons,
+  };
+  assert.equal(nextJob([byField, byLabel, disallowed], baseCtx), null);
+  assert.match(reasons.get('AH-20'), /no local dispatch/);
+  assert.match(reasons.get('AH-21'), /no local dispatch/);
+  assert.match(reasons.get('AH-23'), /disallowed builder "other-cloud"/);
+  assert.equal(skipReason(localTask, baseCtx), null);
+  assert.equal(nextJob([byField, localTask], baseCtx)?.task.id, 'AH-24');
+
+  // Local agent pickNext also skips cloud-build tasks when enabled
+  const fakeHub = new Hub(null, { now: () => NOW });
+  assert.equal(fakeHub.pickNext([byField], 'codex', 'p', NOW, new Set(), {}, null, { route }), null);
+  assert.equal(fakeHub.pickNext([byField, localTask], 'codex', 'p', NOW, new Set(), {}, null, { route })?.id, 'AH-24');
+});
+
+test('AH-0252: review.crossVendor enforces different vendor using recorded builder vendor', async () => {
+  const { builderVendorOf, differentVendor, reviewSettings, vendorOf } = await import('../src/workflow.js');
+  const { Hub } = await import('../src/store.js');
+  const { nextJob } = await import('../src/dispatch.js');
+
+  assert.equal(vendorOf('claude-cloud'), 'anthropic');
+  assert.equal(vendorOf('codex-cloud'), 'openai');
+  assert.equal(vendorOf('grok-cloud'), 'xai');
+  assert.equal(vendorOf('antigravity-remote'), 'google');
+  assert.equal(differentVendor('claude', 'claude-cloud'), false);
+  assert.equal(differentVendor('codex', 'claude-cloud'), true);
+  assert.equal(differentVendor('grok', 'antigravity-remote'), true);
+
+  const task = {
+    id: 'AH-30', project: 'p', title: 'Built by Claude Cloud', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    review: { phase: 'dev', next: 'done', author: 'claude-cloud', authorVendor: 'anthropic' },
+  };
+  assert.equal(builderVendorOf(task), 'anthropic');
+
+  const fakeHub = new Hub(null, { now: () => NOW });
+  // Same-vendor reviewer (claude) is rejected by reviewRestriction under default crossVendor=true
+  const sameRestriction = fakeHub.reviewRestriction(task, 'claude', {}, new Set(), NOW, reviewSettings({}));
+  assert.match(sameRestriction, /shares the anthropic vendor.*different vendor is required/);
+  // Cross-vendor reviewer (codex) is allowed
+  assert.equal(fakeHub.reviewRestriction(task, 'codex', {}, new Set(), NOW, reviewSettings({})), null);
+
+  // Dispatch skips claude (same vendor as claude-cloud) and picks codex
+  const ctx = {
+    out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
+    loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    review: reviewSettings({}),
+  };
+  const job = nextJob([task], ctx);
+  assert.equal(job?.agent, 'codex');
+  assert.equal(job?.kind, 'review');
+});
+
+test('AH-0252: review.acceptGithubReview counts GitHub PR review only when vendor differs and PR is merged or approved', async () => {
+  const { evaluateGithubPrReview, githubReviewSatisfiesGate } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+  const { syncTaskGithubPrReview } = await import('../src/sync.js');
+
+  const prUrl = 'https://github.com/org/repo/pull/77';
+  const task = {
+    id: 'AH-40', project: 'p', title: 'Cloud built PR', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: prUrl },
+  };
+  const onCfg = { review: { crossVendor: true, acceptGithubReview: true } };
+
+  // Same vendor (anthropic) approved + merged -> NOT counted
+  const sameVendorRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(sameVendorRes.accepted, false);
+  assert.match(sameVendorRes.reason, /same vendor \(anthropic\)/);
+
+  // Cross-vendor commented only, PR neither merged nor approved -> NOT counted
+  const unapprovedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: 'a'.repeat(40), body: 'Looks close', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(unapprovedRes.accepted, false);
+  assert.match(unapprovedRes.reason, /neither merged nor approved/);
+
+  // Cross-vendor CHANGES_REQUESTED even if merged -> NOT counted
+  const rejectedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), body: 'Missing test', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(rejectedRes.accepted, false);
+  assert.equal(rejectedRes.stats.rejectionReasons.length, 1);
+
+  // Unknown vendor reviewer -> NOT counted; untrusted commenter tagging Agent: codex -> NOT counted
+  const untrustedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'random-user' }, author_association: 'NONE', state: 'APPROVED', commit_id: 'a'.repeat(40), body: 'Agent: codex', submitted_at: '2026-12-08T11:30:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(untrustedRes.accepted, false);
+
+  // Cross-vendor APPROVED (PR open) -> COUNTED, and gateFor allows moving to done!
+  const approvedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: 'a'.repeat(40) } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: '0'.repeat(40), body: 'Fix edge case', submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), body: 'LGTM', submitted_at: '2026-12-08T11:45:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(approvedRes.accepted, true);
+  assert.equal(approvedRes.review.vendor, 'openai');
+  assert.equal(approvedRes.review.commit, 'a'.repeat(40));
+  assert.equal(approvedRes.stats.reviewRounds, 2);
+  assert.equal(approvedRes.stats.rejectionReasons.length, 1);
+  const taskWithReview = { ...task, githubReview: approvedRes.review };
+  assert.equal(githubReviewSatisfiesGate(taskWithReview, onCfg), true);
+  assert.equal(gateFor(taskWithReview, 'done', onCfg), null);
+  // Still blocked if setting is off!
+  assert.equal(gateFor(taskWithReview, 'done', { review: { acceptGithubReview: false } }), 'dev');
+
+  // Cross-vendor COMMENTED + PR merged -> COUNTED
+  const mergedRes = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', commit_id: 'a'.repeat(40), body: 'Reviewed', submitted_at: '2026-12-08T11:50:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(mergedRes.accepted, true);
+  assert.equal(mergedRes.review.vendor, 'google');
+  assert.equal(mergedRes.review.merged, true);
+  assert.equal(mergedRes.review.commit, 'a'.repeat(40));
+
+  // Custom reviewer vendor mapping + syncTaskGithubPrReview integration with fake gh
+  const customCfg = { review: { acceptGithubReview: true, githubReviewerVendors: { 'my-openai-reviewer': 'openai' } }, pilot: { metrics: true } };
+  let recorded = null;
+  const fakeHub = {
+    recordGithubPrReview: async (payload) => { recorded = payload; return { accepted: true }; },
+  };
+  const fakeGh = {
+    pullRequest: async () => ({ html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: 'b'.repeat(40) } }),
+    pullRequestReviews: async () => [{ user: { login: 'my-openai-reviewer' }, state: 'APPROVED', commit_id: 'b'.repeat(40), submitted_at: '2026-12-08T11:55:00Z' }],
+    commitCheckRuns: async () => ({ check_runs: [{ conclusion: 'failure' }, { conclusion: 'success' }] }),
+    commitStatus: async () => ({ statuses: [{ state: 'success' }] }),
+  };
+  await syncTaskGithubPrReview(fakeHub, fakeGh, task, customCfg);
+  assert.equal(recorded.taskId, 'AH-40');
+  assert.equal(recorded.checkRuns.length, 2);
+  assert.equal(evaluateGithubPrReview({ task, pr: recorded.pr, reviews: recorded.reviews, config: customCfg }).accepted, true);
+});
+
+test('AH-0252: pilot.metrics records all required per-task metrics when on and nothing when off', async () => {
+  const { countCiFailures, emptyTaskMetrics, recordTaskMetrics } = await import('../src/workflow.js');
+  const started = new Date('2026-12-08T10:00:00Z');
+  const merged = new Date('2026-12-08T11:30:00Z');
+  const task = {
+    id: 'AH-50', project: 'p', title: 'Pilot task', phase: 'dev', status: 'todo',
+    createdAt: started, builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: 'https://github.com/org/repo/pull/99' },
+  };
+
+  // Off by default -> null
+  assert.equal(emptyTaskMetrics(task, { now: started, config: {} }), null);
+  assert.equal(recordTaskMetrics(task, { phase: 'review', addReviewRounds: 1 }, { now: started, config: { pilot: { metrics: false } } }), null);
+
+  // On -> records every required field
+  const onCfg = { pilot: { metrics: true } };
+  let m = emptyTaskMetrics(task, { now: started, config: onCfg });
+  assert.equal(m.startedAt, started.toISOString());
+  assert.equal(m.builder, 'claude-cloud');
+  assert.equal(m.builderVendor, 'anthropic');
+  assert.deepEqual(m.phasesUsed, ['dev']);
+  assert.equal(m.prLink, 'https://github.com/org/repo/pull/99');
+
+  // Review round 1: rejected
+  m = recordTaskMetrics({ ...task, metrics: m }, {
+    phase: 'review',
+    addReviewRounds: 1,
+    reviewer: 'codex',
+    rejectionReason: { phase: 'dev', by: 'codex', verdict: 'fail', reason: 'Missing unit test', at: '2026-12-08T10:45:00Z' },
+  }, { now: started, config: onCfg });
+  assert.equal(m.reviewRounds, 1);
+  assert.equal(m.rejectionReasons.length, 1);
+  assert.equal(m.rejectionReasons[0].reason, 'Missing unit test');
+
+  // Review round 2: passed + merged + CI failures + follow-up task filed
+  const ciFailures = countCiFailures(
+    [{ conclusion: 'failure' }, { conclusion: 'timed_out' }, { conclusion: 'success' }],
+    [{ state: 'error' }, { state: 'success' }],
+  );
+  assert.equal(ciFailures, 3);
+  m = recordTaskMetrics({ ...task, metrics: m }, {
+    phase: 'done',
+    addReviewRounds: 1,
+    reviewer: 'codex',
+    mergedAt: merged,
+    ciFailures,
+    followUpTask: 'AH-51',
+  }, { now: merged, config: onCfg });
+  assert.equal(m.reviewRounds, 2);
+  assert.equal(m.reviewer, 'codex');
+  assert.equal(m.reviewerVendor, 'openai');
+  assert.equal(m.mergedAt, merged.toISOString());
+  assert.equal(m.startToMergeMs, 90 * 60 * 1000);
+  assert.deepEqual(m.phasesUsed, ['dev', 'review', 'done']);
+  assert.equal(m.prLink, 'https://github.com/org/repo/pull/99');
+  assert.equal(m.ciFailures, 3);
+  assert.deepEqual(m.followUpTasks, ['AH-51']);
+});
+
+test('AH-0252: hub config CLI manages all new settings and protects review.crossVendor from non-interactive turn-off', async () => {
+  const home = tmp('ah0252-config-');
+  const prev = process.env.HUB_HOME;
+  const oldAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  const output = [];
+  const ctx = { print: (line) => output.push(line), getHub: () => assert.fail('config is local'), stdin: { isTTY: true } };
+  const cli = async (...args) => {
+    output.length = 0;
+    await run(['config', ...args, '--json'], ctx);
+    return JSON.parse(output[0]);
+  };
+  try {
+    assert.deepEqual((await cli('get', 'phases.bySize')).value, {});
+    assert.equal((await cli('get', 'route.cloudBuild')).value, false);
+    assert.deepEqual((await cli('get', 'route.cloudBuildVendors')).value, ['claude-cloud', 'codex-cloud', 'grok-cloud', 'antigravity-remote']);
+    assert.equal((await cli('get', 'review.crossVendor')).value, true);
+    assert.equal((await cli('get', 'review.acceptGithubReview')).value, false);
+    assert.equal((await cli('get', 'pilot.metrics')).value, false);
+
+    assert.deepEqual((await cli('set', 'phases.bySize', '{"small":["dev","review"],"large":["planning","dev","review"]}')).value, {
+      small: ['dev', 'review'], large: ['planning', 'dev', 'review'],
+    });
+    assert.equal((await cli('set', 'route.cloudBuild', 'true')).value, true);
+    assert.deepEqual((await cli('set', 'route.cloudBuildVendors', 'claude-cloud,codex-cloud')).value, ['claude-cloud', 'codex-cloud']);
+    assert.equal((await cli('set', 'review.acceptGithubReview', 'true')).value, true);
+    assert.equal((await cli('set', 'pilot.metrics', 'true')).value, true);
+
+    // Turning review.crossVendor off requires a person in an interactive terminal
+    await assert.rejects(cli('set', 'review.crossVendor', 'false', '--agent', 'codex'), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'review.crossVendor', 'false'], { ...ctx, viaMcp: true }), /interactive terminal/);
+    await assert.rejects(run(['config', 'set', 'review.crossVendor', 'false'], { ...ctx, stdin: { isTTY: false } }), /interactive terminal/);
+    assert.equal((await cli('set', 'review.crossVendor', 'false')).value, false);
+
+    // Unset restores defaults
+    assert.equal((await cli('unset', 'review.crossVendor')).value, true);
+    assert.equal((await cli('unset', 'route.cloudBuild')).value, false);
+    assert.equal((await cli('unset', 'pilot.metrics')).value, false);
+    assert.deepEqual((await cli('unset', 'phases.bySize')).value, {});
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prev;
+    if (oldAgent !== undefined) process.env.HUB_AGENT = oldAgent;
+  }
+});
+
+test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub PR gate to done, and pilot metrics', async () => {
+  const { Hub } = await import('../src/store.js');
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const DELETE_SENTINEL = JSON.stringify(FieldValue.delete());
+  const docs = new Map();
+  const applyUpdate = (target, patch) => {
+    const next = structuredClone(target);
+    for (const [k, v] of Object.entries(patch)) {
+      const del = v && typeof v === 'object' && JSON.stringify(v) === DELETE_SENTINEL;
+      const parts = k.split('.');
+      let cur = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      const leaf = parts[parts.length - 1];
+      if (del) delete cur[leaf];
+      else cur[leaf] = structuredClone(v);
+    }
+    return next;
+  };
+  const makeRef = (pathKey) => ({
+    id: pathKey.split('/').pop(),
+    path: pathKey,
+    collection: (sub) => ({ doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${pathKey}/${sub}/${id}`) }),
+    async get() {
+      const data = docs.get(pathKey);
+      return { id: this.id, exists: data !== undefined, data: () => structuredClone(data) };
+    },
+    async create(data) { docs.set(pathKey, structuredClone(data)); },
+    async set(data, opts) {
+      const prev = opts?.merge && docs.has(pathKey) ? docs.get(pathKey) : {};
+      docs.set(pathKey, { ...structuredClone(prev), ...structuredClone(data) });
+    },
+    async update(patch) {
+      if (!docs.has(pathKey)) throw new Error(`missing ${pathKey}`);
+      docs.set(pathKey, applyUpdate(docs.get(pathKey), patch));
+    },
+  });
+  const fakeDb = {
+    collection: (name) => ({
+      doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${name}/${id}`),
+      where: () => ({ async get() { return { docs: [] }; } }),
+      async get() { return { docs: [] }; },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch),
+      };
+      return fn(tx);
+    },
+  };
+
+  let clock = new Date('2026-12-08T10:00:00Z');
+  const cfg = {
+    phases: { bySize: { small: ['dev', 'review'] } },
+    route: { cloudBuild: true },
+    review: { crossVendor: true, acceptGithubReview: true },
+    pilot: { metrics: true },
+  };
+  const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  await h.setGates('app', true);
+
+  // 1. Small cloud-build task starts in dev, records builder & builderVendor, and initializes pilot metrics.
+  const task = await h.addTask({
+    title: 'Small cloud build',
+    project: 'app',
+    size: 'small',
+    labels: ['cloud-build:claude-cloud'],
+  });
+  assert.equal(task.phase, 'dev');
+  assert.equal(task.builder, 'claude-cloud');
+  assert.equal(task.builderVendor, 'anthropic');
+  assert.equal(task.metrics.builder, 'claude-cloud');
+  assert.equal(task.metrics.builderVendor, 'anthropic');
+  assert.deepEqual(task.metrics.phasesUsed, ['dev']);
+
+  // Disallowed cloud builder is refused
+  await assert.rejects(
+    h.addTask({ title: 'Bad cloud', project: 'app', cloudBuild: 'unknown-cloud' }),
+    /disallowed builder "unknown-cloud"/,
+  );
+
+  // 2. Link PR and move to review
+  const prUrl = 'https://github.com/org/app/pull/12';
+  const linked = await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+  assert.equal(linked.metrics.prLink, prUrl);
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'PR ready' });
+
+  // 3. Same-vendor GitHub PR review does NOT let the task reach done under gates=true
+  const sameRes = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T10:30:00Z', head: { sha: 'a'.repeat(40) } },
+    reviews: [{ user: { login: 'claude[bot]' }, state: 'APPROVED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-08T10:20:00Z' }],
+  });
+  assert.equal(sameRes.accepted, false);
+  const blocked = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'trying early' });
+  assert.equal(blocked.waitingReview, true);
+  assert.equal(blocked.status, 'todo');
+
+  // 4. Cross-vendor GitHub PR review (approved + merged) satisfies the gate and advances small task to done!
+  clock = new Date('2026-12-08T11:00:00Z');
+  const okRes = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:00:00Z', head: { sha: 'b'.repeat(40) } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), body: 'Add docs', submitted_at: '2026-12-08T10:30:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: 'b'.repeat(40), body: 'Looks good', submitted_at: '2026-12-08T10:50:00Z' },
+    ],
+    checkRuns: [{ conclusion: 'failure' }, { conclusion: 'success' }],
+  });
+  assert.equal(okRes.accepted, true);
+  assert.equal(okRes.movedTo, 'done');
+  assert.equal(okRes.task.phase, 'done');
+  assert.equal(okRes.task.status, 'done');
+  assert.equal(okRes.task.githubReview.commit, 'b'.repeat(40));
+  assert.equal(okRes.task.metrics.startToMergeMs, 60 * 60 * 1000);
+  assert.equal(okRes.task.metrics.reviewRounds, 2);
+  assert.equal(okRes.task.metrics.rejectionReasons.length, 1);
+  assert.equal(okRes.task.metrics.ciFailures, 1);
+  assert.equal(okRes.task.metrics.reviewer, 'codex[bot]');
+  assert.equal(okRes.task.metrics.reviewerVendor, 'openai');
+  assert.deepEqual(okRes.task.metrics.phasesUsed, ['dev', 'review', 'done']);
+
+  // 5. Filing a follow-up task records its ID in the parent task's pilot metrics
+  const followUp = await h.addTask({ title: 'Follow-up cleanup', project: 'app', followUpOf: task.id });
+  const parentAfter = await h.getTask(task.id);
+  assert.deepEqual(parentAfter.metrics.followUpTasks, [followUp.id]);
+
+  // 6. With pilot.metrics off, no metrics object is created
+  const offHub = new Hub(fakeDb, { now: () => clock, config: { pilot: { metrics: false } }, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  const plainTask = await offHub.addTask({ title: 'No metrics', project: 'app' });
+  assert.equal(plainTask.phase, 'planning');
+  assert.equal(plainTask.metrics, undefined);
+});
+
+test('AH-0262: evaluateGithubPrReview requires commit_id matching PR head and rejects dismissed or superseded approvals', async () => {
+  const { DEFAULT_REVIEW, evaluateGithubPrReview, githubReviewSatisfiesGate, reviewSettings } = await import('../src/workflow.js');
+  const { gateFor } = await import('../src/store.js');
+
+  // Setting stays off by default.
+  assert.equal(DEFAULT_REVIEW.acceptGithubReview, false);
+  assert.equal(reviewSettings({}).acceptGithubReview, false);
+
+  const prUrl = 'https://github.com/org/repo/pull/262';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const task = {
+    id: 'AH-262', project: 'p', title: 'Bind and revoke PR reviews', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: prUrl },
+  };
+  const onCfg = { review: { crossVendor: true, acceptGithubReview: true } };
+
+  // 1. Approval of an old commit after new commits -> rejected (open and merged), never records head B as reviewed.
+  const staleOpen = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(staleOpen.accepted, false);
+  assert.equal(staleOpen.review, null);
+  assert.match(staleOpen.reason, /commit does not match/);
+
+  const staleMerged = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:30:00Z', head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(staleMerged.accepted, false);
+  assert.equal(staleMerged.review, null);
+
+  // Missing commit_id or missing PR head fails closed.
+  const missingCommitId = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(missingCommitId.accepted, false);
+  assert.equal(missingCommitId.review, null);
+
+  const missingHead = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(missingHead.accepted, false);
+  assert.equal(missingHead.review, null);
+
+  // 2. Dismissed approval -> rejected.
+  const dismissed = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(dismissed.accepted, false);
+  assert.equal(dismissed.review, null);
+  assert.match(dismissed.reason, /dismissed/i);
+
+  // 3. Changes requested after an approval -> rejected (same reviewer, even with later COMMENTED, and different cross-vendor reviewer).
+  const changesAfterApprove = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Wait, found a bug', submitted_at: '2026-12-08T11:10:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(changesAfterApprove.accepted, false);
+  assert.equal(changesAfterApprove.review, null);
+
+  const commentAfterChanges = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T11:30:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Fix race', submitted_at: '2026-12-08T11:10:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Clarifying note', submitted_at: '2026-12-08T11:15:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(commentAfterChanges.accepted, false);
+
+  const secondReviewerBlocked = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'gemini-code-assist[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Needs fix', submitted_at: '2026-12-08T11:12:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(secondReviewerBlocked.accepted, false);
+
+  // 4. Valid approval of the current head -> accepted, records rev.commit_id (never pr.head.sha), satisfies gate when on, blocked when off.
+  const valid = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB.toUpperCase() } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:20:00Z' }],
+    config: onCfg,
+  });
+  assert.equal(valid.accepted, true);
+  assert.equal(valid.review.commit, shaB);
+  const reviewedTask = { ...task, githubReview: valid.review };
+  assert.equal(githubReviewSatisfiesGate(reviewedTask, onCfg), true);
+  assert.equal(gateFor(reviewedTask, 'done', onCfg), null);
+  assert.equal(githubReviewSatisfiesGate(reviewedTask, {}), false);
+  assert.equal(gateFor(reviewedTask, 'done', {}), 'dev');
+
+  // Saved githubReview without a recorded commit cannot satisfy the gate.
+  const unpinnedTask = { ...task, githubReview: { ...valid.review, commit: null } };
+  assert.equal(githubReviewSatisfiesGate(unpinnedTask, onCfg), false);
+});
+
+test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and when returning to dev', async () => {
+  const { Hub, gateFor } = await import('../src/store.js');
+  const { githubReviewSatisfiesGate } = await import('../src/workflow.js');
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const DELETE_SENTINEL = JSON.stringify(FieldValue.delete());
+  const docs = new Map();
+  const applyUpdate = (target, patch) => {
+    const next = structuredClone(target);
+    for (const [k, v] of Object.entries(patch)) {
+      const del = v && typeof v === 'object' && JSON.stringify(v) === DELETE_SENTINEL;
+      const parts = k.split('.');
+      let cur = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      const leaf = parts[parts.length - 1];
+      if (del) delete cur[leaf];
+      else cur[leaf] = structuredClone(v);
+    }
+    return next;
+  };
+  const makeRef = (pathKey) => ({
+    id: pathKey.split('/').pop(),
+    path: pathKey,
+    collection: (sub) => ({ doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${pathKey}/${sub}/${id}`) }),
+    async get() {
+      const data = docs.get(pathKey);
+      return { id: this.id, exists: data !== undefined, data: () => structuredClone(data) };
+    },
+    async create(data) { docs.set(pathKey, structuredClone(data)); },
+    async set(data, opts) {
+      const prev = opts?.merge && docs.has(pathKey) ? docs.get(pathKey) : {};
+      docs.set(pathKey, { ...structuredClone(prev), ...structuredClone(data) });
+    },
+    async update(patch) {
+      if (!docs.has(pathKey)) throw new Error(`missing ${pathKey}`);
+      docs.set(pathKey, applyUpdate(docs.get(pathKey), patch));
+    },
+  });
+  const fakeDb = {
+    collection: (name) => ({
+      doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${name}/${id}`),
+      where: () => ({ async get() { return { docs: [] }; } }),
+      async get() { return { docs: [] }; },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch),
+      };
+      return fn(tx);
+    },
+  };
+
+  let clock = new Date('2026-12-08T10:00:00Z');
+  const cfg = {
+    review: { crossVendor: true, acceptGithubReview: true },
+  };
+  const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  await h.setGates('app', true);
+
+  const prUrl = 'https://github.com/org/app/pull/262';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const shaC = 'c'.repeat(40);
+
+  const task = await h.addTask({
+    title: 'Revoke stale PR approvals',
+    project: 'app',
+    phase: 'dev',
+    builder: 'claude-cloud',
+    builderVendor: 'anthropic',
+  });
+  await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+
+  // 1. Valid approval of current head shaA is saved and satisfies the dev gate.
+  const approvedA = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:10:00Z' }],
+  });
+  assert.equal(approvedA.accepted, true);
+  assert.equal(approvedA.cleared, false);
+  assert.equal(approvedA.task.githubReview.commit, shaA);
+  assert.equal(githubReviewSatisfiesGate(approvedA.task, cfg), true);
+  assert.equal(gateFor(approvedA.task, 'done', cfg), null);
+
+  // 2. Dismissed approval on a later sync clears task.githubReview and re-engages the gate.
+  clock = new Date('2026-12-08T10:15:00Z');
+  const dismissedSync = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaA, submitted_at: '2026-12-08T10:10:00Z' }],
+  });
+  assert.equal(dismissedSync.accepted, false);
+  assert.equal(dismissedSync.cleared, true);
+  assert.equal(dismissedSync.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(dismissedSync.task, cfg), false);
+  assert.equal(gateFor(dismissedSync.task, 'done', cfg), 'dev');
+  const heldAfterDismiss = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'after dismiss' });
+  assert.equal(heldAfterDismiss.waitingReview, true);
+
+  // Reset pending review wait by moving back to dev for next revocation check.
+  await h.setPhase({ taskId: task.id, phase: 'dev', agent: 'claude-cloud', note: 'back to dev' });
+
+  // 3. Re-approve shaA, then receive CHANGES_REQUESTED after the approval -> clears task.githubReview.
+  clock = new Date('2026-12-08T10:20:00Z');
+  const reapprovedA = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:20:00Z' }],
+  });
+  assert.equal(reapprovedA.accepted, true);
+  assert.equal(githubReviewSatisfiesGate(reapprovedA.task, cfg), true);
+
+  clock = new Date('2026-12-08T10:25:00Z');
+  const changesSync = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:20:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaA, body: 'Fix edge case', submitted_at: '2026-12-08T10:25:00Z' },
+    ],
+  });
+  assert.equal(changesSync.accepted, false);
+  assert.equal(changesSync.cleared, true);
+  assert.equal(changesSync.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(changesSync.task, cfg), false);
+  assert.equal(gateFor(changesSync.task, 'done', cfg), 'dev');
+
+  // 4. Approve shaA, then push new commit shaB -> sync sees old approval for shaA against head shaB and clears task.githubReview.
+  clock = new Date('2026-12-08T10:30:00Z');
+  const approvedBeforePush = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:30:00Z' }],
+  });
+  assert.equal(approvedBeforePush.accepted, true);
+  assert.equal(approvedBeforePush.task.githubReview.commit, shaA);
+
+  clock = new Date('2026-12-08T10:35:00Z');
+  const staleAfterPush = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T10:30:00Z' }],
+  });
+  assert.equal(staleAfterPush.accepted, false);
+  assert.equal(staleAfterPush.cleared, true);
+  assert.equal(staleAfterPush.task.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(staleAfterPush.task, cfg), false);
+
+  // 5. Move to review, approve current head shaB (advances review -> runbook), then send task back to dev -> clears task.githubReview.
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'ready for review' });
+  clock = new Date('2026-12-08T10:40:00Z');
+  const approvedB = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T10:40:00Z' }],
+  });
+  assert.equal(approvedB.accepted, true);
+  assert.equal(approvedB.movedTo, 'runbook');
+  assert.equal(approvedB.task.githubReview.commit, shaB);
+
+  const returnedToDev = await h.setPhase({ taskId: task.id, phase: 'dev', agent: 'claude-cloud', note: 'rework needed' });
+  assert.equal(returnedToDev.phase, 'dev');
+  assert.equal(returnedToDev.githubReview, undefined);
+  const storedAfterDev = await h.getTask(task.id);
+  assert.equal(storedAfterDev.githubReview, undefined);
+  assert.equal(githubReviewSatisfiesGate(storedAfterDev, cfg), false);
+
+  // Moving back to review and trying to finish without a fresh review of the new head is blocked by the gate.
+  await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'pushed shaC' });
+  const blockedAgain = await h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'trying with old approval' });
+  assert.equal(blockedAgain.waitingReview, true);
+
+  // 6. Valid approval of current head shaC satisfies the gate and finishes the task.
+  clock = new Date('2026-12-08T10:50:00Z');
+  const approvedC = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaC } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaC, submitted_at: '2026-12-08T10:50:00Z' }],
+  });
+  assert.equal(approvedC.accepted, true);
+  assert.equal(approvedC.movedTo, 'done');
+  assert.equal(approvedC.task.phase, 'done');
+  assert.equal(approvedC.task.githubReview.commit, shaC);
+});
+

@@ -313,8 +313,8 @@ Later: `hub update all` updates hub on your computer and then the online hub (or
 
 Tell any AI "**ask muse to create a web page**" (or codex, antigravity, grok, claude, grok-bot, chatgpt). It becomes a hub task for that AI (`hub ask muse "create a web page"` does the same):
 
-- **If that AI is installed on this computer**, it starts on the job right away, in the background, in the project's folder, and marks it done in the hub when finished. Follow it with `hub task show <id>`; its output is saved under `~/.agent-hub/runs/`. Each runs in its own no-questions mode, limited to the folder: Claude Code may edit files and run only `hub` and `git`; Codex stays in its workspace sandbox; Muse keeps its sandbox on; Antigravity and Grok Build use their automatic-approval mode.
-- **Otherwise** (Grok Bot, ChatGPT, or asked from the online hub), the job waits for that AI: no other AI takes it, and it gets it first the next time you open it in the project and say "start".
+- **If that AI can run on this computer and has capacity**, it starts on the job right away, in the background, in the project's folder, and marks it done in the hub when finished. Follow it with `hub task show <id>`; its output is saved under `~/.agent-hub/runs/`. Each runs in its own no-questions mode, limited to the folder: Claude Code may edit files and run only `hub` and `git`; Codex stays in its workspace sandbox; Muse keeps its sandbox on; Antigravity and Grok Build use their automatic-approval mode.
+- **If local capacity is full**, the request stays queued and dispatch can start it when a slot opens, even with the project loop off. Use `--no-run` to create a task without authorizing a background start. Grok Bot and ChatGPT assignments are picked up when that AI next opens the project.
 
 ### The automated loop
 
@@ -329,6 +329,207 @@ hub resume           # restart the loop on this computer
 ```
 
 `hub loop on|off` is saved on the project; `hub pause` and `hub resume` are the per-computer stop switch. Deploys always wait for your OK (`hub task approve <id> deploy`).
+
+**One task with the loop off.** `hub run <id>` starts just that task now, even when the loop is off for its project, and starts nothing else. Every other check still applies: the per-AI cap, `maxJobs`, one writer per folder, usage limits, a reviewer from a different company, approvals, the review breakers, `hub pause`, and the runner and sign-in checks. If it can't start, it says why. To get one pull request reviewed with the loop off:
+
+```
+hub task link AH-0042 pr https://github.com/you/repo/pull/7
+hub run AH-0042
+```
+
+The loop switch is yours, so by default only a person can use `hub run <id>`. It is refused inside an AI's job (`HUB_AGENT` or `--agent` set) and through MCP. To let AIs use it too, set `{ "run": { "agentsMayStartOne": true } }` in `~/.agent-hub/config.json` (default `false`).
+
+**Per-AI parallel limits.** Agent Hub defaults to one run per AI on each computer. The cap applies across projects and alongside `maxJobs` and the one-writer-per-folder limit. A reservation holds capacity before spawn and until the runner and its remaining job processes exit, including after the task moves on.
+
+```bash
+hub agents
+hub config get agents.codex.maxParallel
+hub config set agents.codex.maxParallel 2
+hub config unset agents.codex.maxParallel
+```
+
+Set a cap of 2 from a person's interactive terminal. Lowering it leaves admitted jobs running and blocks new starts until usage drops below the cap. `hub status` shows occupied slots, and `hub doctor` explains malformed settings or unreadable job records.
+
+Agent Hub also counts live legacy leases and jobs from the pre-upgrade register. `jobs.countProcesses` controls legacy register counting. `jobs.countUnregistered` controls discovery of other headless CLI processes by this user. Both default to `true`. New reservations always count. See [settings](docs/settings.md) for the configuration details.
+
+The count is per computer. Until jobs are counted across computers (AH-0177), **run the loop on one computer only**: `hub status` warns when another computer is running the same AI.
+
+Set `maxRetries` in `~/.agent-hub/config.json` to a nonnegative integer. The default of
+`1` parks a task after two jobs end without moving it forward. A phase parks after
+`maxRetries + 2` fail verdicts, allowing for another round of rework. The hub records
+the reason in the task history and sends it to the linked issue on the next GitHub sync.
+
+Set `reviewFailureBreaker` to the number of distinct tasks whose review jobs can
+fail consecutively before the hub stops assigning reviews to that AI (default `3`,
+valid range `1`–`1000`). A recorded verdict resets the streak until the breaker
+opens. Work jobs remain eligible. After investigating, run `hub review-reset <ai>`
+from an interactive terminal to resume automated reviews.
+
+Set `reviewTools` to choose which Agent Hub tools a review job may call. The default is
+`["hub_claim", "hub_task_show", "hub_search", "hub_task_review"]`. Review jobs run with
+no one to approve anything, so each AI is started with exactly this list and nothing else:
+Claude's `--allowedTools`, Codex's `enabled_tools`, Antigravity's `--settings` allow rules
+and Grok's `--allow` rules. The review instructions name the same list. Rules:
+
+- You can add only read-only tools: `hub_status`, `hub_task_board`, `hub_tasks`,
+  `hub_task_show`, `hub_search`, `hub_memory`, `hub_kb`, `hub_show`, `hub_last`,
+  `hub_agents`, `hub_usage`. Any other tool stops the review job from starting, with an
+  error that names it.
+- `hub_claim` and `hub_task_review` are always included, because a review can't claim the
+  task or record its verdict without them.
+- `hub_search` is in the default because the hub routine tells every AI to search before
+  deciding. Without it, a review stops at its first step.
+
+```json
+{ "reviewTools": ["hub_task_show", "hub_search", "hub_kb"] }
+```
+
+Set `agents.antigravity.reviewReadPaths` to choose which extra folders an Antigravity
+review job may read. A review can always read the project folder and its own
+instructions file. Antigravity runs headless, so it refuses any other read that has no
+allow rule, and the job ends with no output. The default is the Agent Hub skill folder
+that `hub setup-agents` installs for Antigravity (`~/.gemini/skills/agent-hub`), because
+Antigravity reads that skill at its first step. Rules:
+
+- The setting replaces the default list. Keep the skill folder in it unless you have a
+  reason not to.
+- Each path must be absolute (a leading `~` means your home folder), with no wildcards or
+  brackets. It can't be the whole disk or your whole home folder.
+- An invalid value stops the Antigravity review job from starting, with an error that
+  names the value.
+- Write access is still denied, as are commands, unsandboxed runs and URLs. This setting
+  only adds read access.
+
+```json
+{ "agents": { "antigravity": { "reviewReadPaths": ["~/.gemini/skills/agent-hub"] } } }
+```
+
+Set `agents.antigravity.buildPermissions` to add Antigravity permission rules for work and
+rework jobs. Hub passes a build profile with `--settings` on every one of these jobs. The
+allow and deny lists in `~/.gemini/antigravity-cli/settings.json` are ignored for these
+jobs: Antigravity replaces each list with the one hub passes (checked with Antigravity
+1.5.25). The profile has three parts:
+
+- Rules hub adds for each job: write access to the project folder and the whole temp
+  folder (`/tmp` on Linux; jobs make worktrees there), read access to hub's job files (`~/.agent-hub/runs`) and the Agent Hub
+  skill folder, the Agent Hub tools (`mcp(agent-hub/*)`), and no access to `~/.ssh`,
+  `~/.config` or hub's key file.
+- The profile that ships with hub (`DEFAULT_AGY_BUILD` in `src/delegate.js`). It allows
+  the git, GitHub and test commands a build job needs, and denies the risky ones, such as
+  pushing to main, force pushes, `git add .`, `rm`, `node -e`, `curl`, and hub commands that
+  change hub's switches or settings (`hub loop`, `hub agents`, `hub task approve`). It was tested
+  with Antigravity 1.5.25.
+- Your `allow` and `deny` rules from this setting, added after the shipped rules.
+
+Rules for the setting:
+
+- It is an object with only `allow` and `deny` lists. Each entry is an Antigravity rule
+  such as `command(npm run lint)` or `read_file(/path)`. A path that starts with `~` means
+  your home folder. See
+  [Antigravity permissions](https://antigravity.google/docs/permissions).
+- It only adds rules. It can't remove a deny rule that ships with hub, and in Antigravity
+  deny beats allow.
+- An allow rule can't match everything, so `command(*)`, `command(regex:.*)`,
+  `write_file(*)`, `write_file(/)` and `read_file(~)` are refused.
+- These are string matches on the command text, not a sandbox. Antigravity's `read_file`
+  and `write_file` rules don't cover shell commands: in a live run, `cat` read a file
+  that a `read_file` deny rule covered. So the shipped profile also refuses any command
+  that has `~` at the start of a word or after any character other than a letter or
+  digit, or names `../`, a home folder, a settings folder (`.ssh`, `.config`, `.gemini`
+  and others), or an absolute path outside the temp folder (so wildcards such as
+  `/h*/` can't reach them). Shipped allow rules accept no shell control characters
+  (`; & | < > $ ( ) { }`, backticks, tabs or line breaks), so an allowed command can't chain to
+  one that isn't allowed. Antigravity build jobs are told to write commit messages and
+  PR bodies to a file (`git commit -F`, `gh pr create --body-file`). Don't add
+  `--sandbox` or `--mode auto` to these jobs: in the live run, `--sandbox` let every
+  command run.
+- End a command deny pattern with `.*`, not `( .*)?`.
+- Don't use backslash escapes in a rule: Antigravity reads `\.` as `.`, which matches any
+  character. Use a character class instead, such as `[.]`, `[*]` or `[$]`. In tests, Antigravity did not match
+  deny patterns that ended in `( .*)?`.
+- An invalid value stops the Antigravity work job from starting, with an error that names
+  the value.
+
+```json
+{ "agents": { "antigravity": { "buildPermissions": { "deny": ["command(npm publish)"] } } } }
+```
+
+
+Set `reviewPacket` to control how review jobs read a pull request. When a task under review
+links a GitHub pull request (`hub task link <id> pr <url>`), hub copies the pull request into
+a read-only folder before the review starts:
+- `pr.md`, with the head commit.
+- `diff.patch`.
+- `files.txt`, the changed-file list.
+- `checks.txt`, the CI results.
+- `comments.md`.
+- `links.txt`, links that weren't copied.
+- The changed files at that commit, under `files/`.
+
+Hub does this itself with read-only GitHub requests through this computer's `gh` sign-in.
+The reviewing AI only reads files, so it needs no shell, git, gh or network. Rules:
+
+- The core files are always written. Changed files are copied while the copy stays under
+  `maxPacketBytes`; the rest are listed in `files.txt` as not copied.
+- Only pull requests in `allowedRepos` are copied. The default is the project's own
+  repository: its hub link, or its folder's `origin` remote.
+- Everything copied is marked as untrusted data, not instructions.
+- The copy is pinned to one commit. If the pull request moves while it's copied, the review
+  doesn't start. The reviewer's verdict note must name that commit (at least 12 characters),
+  or hub refuses the verdict.
+- If the copy can't be made (GitHub error, not signed in, repository not allowed), the review
+  doesn't start and it isn't counted against the reviewer. Hub tries again after
+  `retryMinutes`.
+- With `enabled` false, reviews of pull requests run without a copy and can't pass.
+- For a pull request from a fork, the changed files are read from the main repository and
+  may not be found there; they are then listed as not copied, and the diff still covers
+  them.
+- Copies hold the pull request's code. They are kept in `~/.agent-hub/runs` with the run
+  logs, so treat that folder as private.
+- An invalid value stops review jobs from starting, with an error that names the setting.
+
+Defaults:
+
+```json
+{ "reviewPacket": { "enabled": true, "allowedRepos": null, "maxDiffBytes": 1000000,
+  "maxFileBytes": 200000, "maxFiles": 300, "maxPacketBytes": 5000000, "maxComments": 200,
+  "maxChecksBytes": 200000, "retryMinutes": 30 } }
+```
+
+### Settings (phases, cloud-build route, cross-vendor review, pilot metrics)
+
+All of these settings live in `~/.agent-hub/config.json` (manageable with `hub config list|get|set|unset`) and default to keeping existing behavior unchanged. See [settings](docs/settings.md) for the full schema.
+
+- **`phases.bySize`** (default `{}`): phase lists per task size, such as `{ "small": ["dev", "review"], "large": ["planning", "dev", "review"] }`. A task picks its size from the `size` field (`hub task new "..." --size small`) or a `size:<name>` label (including on imported GitHub issues). When a task's size matches an entry, new tasks start in the first configured phase and a passed review advances to the next configured phase (or `done` after the final phase). With no size set (or no matching entry), hub uses the standard phases.
+- **`route.cloudBuild`** (default `false`), **`route.cloudBuildVendors`** (default `["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"]`), and **`route.cloudBuildLabels`** (default `["cloud-build"]`): marks tasks built by a vendor cloud agent via a task field (`--cloud-build` / `route: "cloudBuild"`) or a matching label (`cloud-build`, `route:cloud-build`, or `cloud-build:<vendor>`). When enabled, hub only tracks those tasks (linking the PR and recording metrics) and never dispatches a local job for them. `route.cloudBuild` also accepts an object form `{ "enabled": true, "allowedVendors": [...], "labels": [...] }`.
+- **`review.crossVendor`** (default `true`, required): requires reviews to come from a different vendor than the task builder. Hub records the builder and `builderVendor` on the task (when created with `--builder`, claimed/moved in `dev`, or when linking a PR) so local dispatch and `hub task review` can check that the reviewer's vendor differs. Turning `review.crossVendor` off through `hub config set` requires a person in an interactive terminal.
+- **`review.acceptGithubReview`** (default `false`): when enabled, a cross-vendor review posted on the task's linked GitHub PR satisfies the hub review gate for `dev`, allowing a cloud-built task to reach `done`. It counts only when the reviewer's vendor differs from the task's recorded builder vendor and the PR is merged or approved (and not requesting changes or dismissed). Optional `review.githubReviewerVendors` maps custom GitHub logins to vendor or agent names.
+- **`pilot.metrics`** (default `false`): when enabled, records per-task pilot metrics on the task: start-to-merge time, review rounds and rejection reasons, builder and vendor, reviewer and vendor, phases used, PR link, CI failures (from GitHub check runs/statuses), and follow-up tasks filed (`--follow-up-of <id>`). It never scrapes credentials or usage screens.
+
+Example:
+
+```json
+{
+  "phases": {
+    "bySize": {
+      "small": ["dev", "review"],
+      "large": ["planning", "dev", "review"]
+    }
+  },
+  "route": {
+    "cloudBuild": true,
+    "cloudBuildVendors": ["claude-cloud", "codex-cloud", "grok-cloud", "antigravity-remote"],
+    "cloudBuildLabels": ["cloud-build"]
+  },
+  "review": {
+    "crossVendor": true,
+    "acceptGithubReview": true
+  },
+  "pilot": {
+    "metrics": true
+  }
+}
+```
 
 ### Background maintenance
 
@@ -389,6 +590,20 @@ reviewer from a different vendor when available.
 - Warns when auth files look copied or shared from another computer (symlinked, in a cloud-synced folder, wrong permissions/owner, or referencing another computer/home path), or when running in CI or a cloud environment.
 - Shows each runner's per-tool unattended switch (`hub may start unattended: yes/no`, defaulting to **on** for all five runners). Turn a runner off or back on with `hub agents unattended <ai> off|on` (saved under `unattended` in `~/.agent-hub/config.json`); dispatch skips any runner turned off.
 
+#### Grok sign-in and model
+
+Grok counts as signed in when `grok models` prints `You are logged in with grok.com.` or `You are logged in with cursor.com.` followed by a real model list (blank lines and a `Default model:` line are fine, and the `* ... (default)` entry can be anywhere in the list). A header with no list is not accepted. `hub doctor`, `hub agents` and dispatch all use this one parser.
+
+Hub always runs Grok on an explicit model, never the CLI's own default. A cursor.com sign-in lists Claude, GPT, Gemini and other vendors' models and defaults to `auto-smart`, which could run a "Grok" job on another vendor's model (breaking the different-vendor reviewer rule and hiding usage). Hub passes `--model <model>` on every Grok job, taken from `agents.grok.model` in `~/.agent-hub/config.json` (default `grok-4.7`):
+
+```json
+{
+  "agents": { "grok": { "model": "grok-4.7" } }
+}
+```
+
+The model must start with `grok-` and be listed by `grok models`. Otherwise `hub doctor` shows a fix, and dispatch will not start Grok jobs.
+
 ### How much usage each AI has left
 
 ```bash
@@ -420,7 +635,9 @@ The rules also ask every AI to start commit messages with the task ID and end th
 
 ## Help and checking your setup
 
-- `hub help` lists every command. Two plain-language guides are built in:
+- The [Hub command reference](docs/commands.md) lists every command and marks person-only actions.
+- `hub help` lists commands in your terminal. The built-in guides cover these topics.
+  - `hub help process` follows the Hub workflow from task to deploy.
   - `hub help project`: turn the hub on for a project, and do your first handoff between two AIs.
   - `hub help signin`: sign in to each AI app, GitHub and Google, and what to do when a sign-in expires.
 - `hub version` shows which version you have; `hub update` updates just `hub` (the installer updates it too, along with everything else).
@@ -484,6 +701,32 @@ hub memory                                       # what every AI is shown at the
 hub note edit n-abc12 --status fixed             # changes it; the old version is kept
 ```
 
+### Files a task points to: put them where every AI can read them
+
+A spec, plan or other file a task needs must be in the project repository (`docs/specs/`, `docs/plans/`, through a pull request) or in the knowledge base (`hub note ... --task <id>`). A path on one computer, such as `~/.agent-hub/runs/specs/x.md`, `/home/...` or `C:\Users\...`, means nothing to an AI on another computer, and a denied read can end its job.
+
+Hub checks for such paths when a task is written: the title and details (`hub add`, `hub task new`, `hub ask`, GitHub issue import), a link (`hub task link`), a history note (`hub task note`) and a handoff's next step (`hub handoff --next`). This is the same through the command line, the MCP tools and the online hub. Two settings in `~/.agent-hub/config.json` control it:
+
+```json
+{ "tasks": { "localPaths": "warn", "localPathsIgnore": ["~/.agent-hub/config.json"] } }
+```
+
+- `tasks.localPaths` (default `"warn"`):
+  - `"warn"`: the write is saved and the result adds a `Note:` line naming the path.
+  - `"refuse"`: a new task or a link that names such a path is refused and nothing is saved. Notes, handoffs and GitHub issue imports are still saved, with the note: they record what happened.
+  - `"off"`: no check.
+- `tasks.localPathsIgnore` (default `["~/.agent-hub/config.json"]`): paths that are fine to name, such as the settings file itself. Your list replaces the default, so keep `~/.agent-hub/config.json` in it. An entry ending in `/` covers everything in that folder. Home folders compare as `~`, so `~/x`, `$HOME/x`, `/home/<name>/x`, `/Users/<name>/x` and `C:\Users\<name>\x` are the same entry. An entry that covers `~/` or `~/.agent-hub/runs/`, or is inside `~/.agent-hub/runs/`, is refused, since those are the files this check is for.
+
+What counts: paths under `/home/`, `/Users/`, `/root`, `/tmp`, `/var/`, `/opt/`, `/mnt/`, `/srv/`; `~/`, `$HOME`, `%USERPROFILE%`; Windows drive paths (`C:\...`); network paths (`\\server\share\...`); and `file://` links. Web addresses (`https://...`), paths inside the repository (`docs/specs/x.md`) and `HEAD~1` don't count. In titles, details, notes and handoffs, text in `` `code` `` or a code block is skipped, so command examples are fine; a link is always checked in full.
+
+The online hub has no `config.json`, so writes through it (for example from an AI connected to the online hub) always use the defaults: warn, and ignore `~/.agent-hub/config.json`.
+
+`hub doctor` lists open tasks that name such paths under **Task files**:
+- **Linked** (to do): a link that is a path on one computer. Move the file, then `hub task link <id> <kind> <new place>`.
+- **Mentioned** (for information): a path in a task's title, details, a history note or its last handoff. The text view groups them by task and lists first, in full, the tasks naming a file only one computer has (another user's home folder, or `~/.agent-hub/runs`); `--json` lists every mention.
+
+`hub doctor --json` gives both lists in full. A job whose task names such a path is told not to try to read it.
+
 ### Each AI tool in the knowledge base
 
 `hub setup-agents` also adds an entry to the knowledge base for each AI tool (Claude Code, Codex, Antigravity, Grok Build, Muse Code): a link to its official docs, how it's installed and signed in, where it reads the hub, how to get a review from it, and its gotchas, so every AI can look the others up (`hub search "AI agent"`). Add your plan and account for each, once, from any computer:
@@ -506,6 +749,8 @@ hub github link you/app         # ...or say which one
 ```
 
 - **Every task gets an issue** titled like `AH-0042: Add password reset`, labelled with its phase (`phase: dev`) and priority (`P1`). What happens to the task (phase changes, notes, links, handoffs) is posted on the issue as comments, saying which AI did it and in what role. Finishing a task closes its issue (cancelling closes it as "not planned"); moving it back reopens it.
+- **Secrets and hidden text are kept out (AH-0115).** Before a task, note, handoff or link is stored, hub checks it for credentials (API keys, tokens, PEM private keys, passwords in URLs or connection strings, high-entropy tokens) and for hidden text (zero-width and bidirectional characters, invisible tag characters, HTML comments GitHub doesn't show, harness-style tags). By default it refuses the write and says which field holds what kind of finding, never the value. `hub config set guard.secrets redact` saves it with `[REDACTED]` instead, and `guard.hiddenText strip` removes hidden text; only a person can turn either `off`. Imported issues and comments are redacted and stripped rather than refused, and what hub shows AIs from the hub is labelled as data, not instructions. See [settings](docs/settings.md#guardsecrets).
+- Hub wraps `@handles` in backticks when sending task text to GitHub so they display as text without notifying anyone. By default, only the destination repository owner's handle can mention someone. Set `github.mentionAllowlist` in `~/.agent-hub/config.json` to replace that default, for example `{ "github": { "mentionAllowlist": ["you", "release-team/maintainers"] } }`. Handles compare without regard to case and can include a leading `@`. Use `[]` to suppress every mention. `hub doctor` warns when it finds handles in the prose of open task notes, history, or handoffs.
 - **Issues opened on GitHub become tasks** (when you link, and whenever an AI runs `hub start` or `hub github sync`). Closing or reopening an issue on GitHub closes or reopens its task, and people's comments on the issue are added to the task's history.
 - GitHub sync automatically approves new issues authored by an `OWNER` or `COLLABORATOR`. On an approved task, new comments keep the task approved only if every new comment is from one of those roles. An untrusted comment already on a newly imported issue also requires approval. Trusted comments leave any existing approval requirement in place.
 - Set `github.trustedAssociations` in `~/.agent-hub/config.json` to choose which of those two associations the computer trusts. The default is `["OWNER", "COLLABORATOR"]` and `[]` disables automatic approval. Issues by other authors, issues bound to existing tasks, reopens, and deploys require manual approval.
@@ -569,8 +814,10 @@ Search everyone's research notes.
 
 ## For developers
 
-- `npm test` runs the logic tests.
+- `npm test` runs the logic tests. They clear `HUB_AGENT` first, so they give the same result inside a hub job (AH-0206).
+- `test/guard.test.js` (part of `npm test`) covers the write-time secret and hidden-text guard (AH-0115): a key, a token, a PEM key, a URL password and hidden characters are refused, redacted or stripped, and messages never echo them. Its fixtures are fake values assembled at run time, so the repository never holds a key-shaped string; keep it that way when adding cases.
 - `npm run test:emulator` runs the full suite against a local Firestore emulator. It needs `firebase-tools` and Java.
 - GitHub runs the tests on Windows, Linux and Mac (Node 20, 24 and 26) for every change, and runs both installers on real Windows and fresh Ubuntu, Debian and Fedora on every installer change and weekly; see the Actions tab.
-- Code lives in `src/`: `store.js` (database logic), `cli.js` (commands) and `protocol.js` (the agents' rules).
+- Code lives in `src/`: `store.js` (database logic), `cli.js` (commands), `protocol.js` (the agents' rules) and `guard.js` (the secret and hidden-text guard).
+- Code copied or adapted from other projects is listed, with its license, in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Only MIT, Apache-2.0 or BSD code may be added, never GPL or unclear licenses.
 - Collections: `tasks`, `handoffs`, `notes`, `agents`, `projects`. No custom indexes are needed.

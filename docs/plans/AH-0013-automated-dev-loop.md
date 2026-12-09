@@ -26,8 +26,8 @@ For each open, unclaimed task in the project, in priority order:
 | Work to do in a phase | The assignee if there is one, otherwise the first available AI in the fallback order. |
 | Waiting on the user (open business question) | Nobody. |
 
-"Available" means: not out of usage, installed here (`canRun`), and not already running a hub job. The limits:
-- One job per AI.
+"Available" means: not out of usage, installed here (`canRun`), and below its configured parallel-run cap. The limits:
+- Per AI, `agents.<ai>.maxParallel` jobs across all projects on this computer (default 1, maximum 2, [AH-0164](../specs/AH-0164-per-ai-parallel-cap.md)).
 - At most two jobs at once on this computer, across all projects (a setting, default 2).
 - **At most one job that writes in a project folder at a time** (work and rework). The second slot can hold a review, which only reads and records a verdict, or a job in another project. Two writers in one folder would clash over uncommitted files and git's lock.
 
@@ -37,7 +37,7 @@ Dispatch also picks up stale claims and claims stranded by an AI that's out of u
 
 ## 3. Never two jobs for one task
 
-Before starting a job, dispatch takes a **run lease** on the task in a transaction: `run: { agent, kind: work|review|rework, computer, pid: null, startedAt }`. It fills in `pid` and the log after the start, and drops the lease if the start fails.
+Before starting a job, dispatch takes a **run lease** on the task in a transaction: `run: { agent, kind: work|review|rework, computer, pid: null, startedAt }`. The lease shares a run ID with a local reservation. A supervisor fills in `pid` and the log after startup, and holds the slot until the runner and its job processes exit.
 - A lease with no `pid` yet is live for a short grace window (a minute).
 - Process checks are only made on the computer that holds the lease.
 - Otherwise a lease is stale when its process is gone or after the stale-claim time (6 hours).
@@ -80,7 +80,7 @@ Automation means AIs run with nobody watching, so it makes AH-0007 more urgent. 
 
 ## 9. Tests
 
-- Unit tests for choosing who gets each state, the two-job limit, one job per AI, the loop cap, and nothing on the online hub.
+- Unit tests for choosing who gets each state, the global and per-AI job limits, the loop cap, and nothing on the online hub.
 - Firestore tests for the lease: two dispatches at once start one job, and stale leases are taken over.
 - A CLI test showing that `task review ... fail` starts the author's rework job, through a fake spawn.
 

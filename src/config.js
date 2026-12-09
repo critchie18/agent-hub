@@ -43,3 +43,29 @@ export function googleLoginPath() {
       : path.join(os.homedir(), '.config', 'gcloud');
   return path.join(base, 'application_default_credentials.json');
 }
+
+/** Grok model hub passes to every Grok job when `agents.grok.model` isn't set in config.json. */
+export const DEFAULT_GROK_MODEL = 'grok-4.7';
+
+/**
+ * The Grok model for hub jobs: `agents.grok.model` from config.json, else DEFAULT_GROK_MODEL.
+ * Hub always passes it to `grok --model`, never relying on the CLI's own default ("auto-smart" on a
+ * cursor.com sign-in can route to another vendor's model).
+ */
+export function grokModelFor(config) {
+  const value = config?.agents?.grok?.model;
+  if (value === undefined || value === null || String(value).trim() === '') return DEFAULT_GROK_MODEL;
+  return String(value).trim();
+}
+
+// Retry counts exclude the first attempt. The failed-verdict limit retains one extra attempt
+// for author rework, preserving the previous defaults of two failed jobs and three fail verdicts.
+function countSetting(value, fallback, minimum, maximum) {
+  return Number.isSafeInteger(value) && value >= minimum && value <= maximum ? value : fallback;
+}
+
+export function reviewLimits(config) {
+  const retries = countSetting(config?.maxRetries, 1, 0, Number.MAX_SAFE_INTEGER - 2);
+  const breaker = countSetting(config?.reviewFailureBreaker, 3, 1, 1000);
+  return { failedRuns: retries + 1, failVerdicts: retries + 2, breaker };
+}

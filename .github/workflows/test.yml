@@ -23,14 +23,14 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         node: [20, 24, 26]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ matrix.node }}
 
       # The Firestore emulator (a local test copy of the database) needs Java.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '21'
@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Build the image from the Dockerfile
         run: docker build -t agent-hub-online:ci .
       - name: Run it and check it answers like the real service

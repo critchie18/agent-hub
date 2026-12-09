@@ -2,9 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const KNOWN_AGENTS = ['claude', 'antigravity', 'codex', 'grok', 'muse'];
-export const PROCESS_RULE = `Agent Hub already defines the process: use its tasks and phases, have a different AI review the work, open a pull request, run CI, and follow the deploy process. Follow it and never invent a parallel process. Fix process problems through a hub task, a review, and a pull request. The user's role is to merge pull requests and answer business questions. The AIs make the other decisions, and the reviewer checks them.
+export const PROCESS_RULE = `Goal: get as much work done as possible without waiting on the user, while every AI stays within its own monthly subscription.
 
-Use only native vendor CLIs, with each user's own subscription sign-in in their own environment. Each computer signs in separately. Do not use API billing, API keys for subscription tools, SDKs, proxies or relays, copied or shared sign-ins or auth files, or subscription authentication in CI or the cloud.`;
+Agent Hub already defines the process: use its tasks and phases, have a different AI review the work, open a pull request, run CI, and follow the deploy process. Follow it and never invent a parallel process. Fix process problems through a hub task, a review, and a pull request. The user's role is to merge pull requests, approve deploys and answer business questions. The AIs make the other decisions, and the reviewer checks them.
+
+- All code is written by AI, and a different AI (from another vendor) must review every phase's work before it moves on. Never review or approve your own work.
+- Only the user merges pull requests. Never merge or approve a pull request on GitHub (you post as the user there), never turn on auto-merge, never push directly to the default branch, and never change branch protection or rulesets. Record reviews with hub task review.
+- Every deploy waits for the user's OK (hub task approve <id> deploy). Never deploy without it.
+- Use only native vendor CLIs, with each user's own subscription sign-in in their own environment. Each computer signs in separately. Do not use API billing, API keys for subscription tools, SDKs, proxies or relays, copied or shared sign-ins or auth files, or subscription authentication in CI or the cloud. Do not turn on pay-as-you-go, overage or on-demand usage in any tool: when a tool is out of usage, hand off.`;
 
 const START = '<!-- agent-hub:start -->';
 const END = '<!-- agent-hub:end -->';
@@ -37,7 +42,7 @@ ${PROCESS_RULE}
 - New work: \`hub task new "title" --details "..." --phase planning\` gives it an ID like AH-0042.
 - Log what matters as you go: \`hub task note <id> "what you found or decided" --agent ${name}\`.
 - Attach what you produce: \`hub task link <id> spec docs/specs/AH-0042.md\`, \`hub task link <id> pr <url>\`, \`... runbook ...\`.
-- When your phase is finished, move it on: \`hub task phase <id> <next phase> --agent ${name} --note "what you did"\`. Prefer a different AI for review than the one that developed it.
+- When your phase is finished, move it on: \`hub task phase <id> <next phase> --agent ${name} --note "what you did"\`. A different AI must review it; never review your own work.
 
 ### Knowledge base (shared memory for every AI)
 - Before researching or deciding something, search: \`hub search "words"\` and check \`hub memory\`.
@@ -47,7 +52,7 @@ ${PROCESS_RULE}
 - Correct an entry instead of duplicating it: \`hub note edit <note-id> --body "..."\` (the old version is kept).
 
 ### While you work
-- In a git repository, work on a task branch (for example \`git checkout -b ah-0042-short-name\` from \`main\`, or continue the task's existing branch); do not push directly to \`main\`/\`master\`. Commit and push to your branch in small steps with clear messages, so nothing is lost if you're cut off. Start the subject with the task ID (\`AH-0042: ...\`) and end the message with a line \`Agent: ${name}@<computer name>\` (what \`hostname\` prints). Open a pull request (\`gh pr create\`), link it with \`hub task link <id> pr <url>\`, and make sure CI passes before merging. Do the git steps yourself; don't ask the user to run git commands.
+- In a git repository, work on a task branch (for example \`git checkout -b ah-0042-short-name\` from \`main\`, or continue the task's existing branch); do not push directly to \`main\`/\`master\`. Commit and push to your branch in small steps with clear messages, so nothing is lost if you're cut off. Start the subject with the task ID (\`AH-0042: ...\`) and end the message with a line \`Agent: ${name}@<computer name>\` (what \`hostname\` prints). Open a pull request (\`gh pr create\`), link it with \`hub task link <id> pr <url>\`, and make sure CI passes. The user merges it; never merge it yourself. Do the git steps yourself; don't ask the user to run git commands.
 - If the project is linked to GitHub issues (\`hub github status\`), each task has an issue that hub keeps up to date for you: don't edit or close those issues yourself, use \`hub\`. In a pull request that finishes a task, write "Closes #<issue number>" and the task ID.
 
 ### Before you stop (when finished, or as soon as you're near a usage limit: early, not late)

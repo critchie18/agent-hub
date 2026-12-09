@@ -29,7 +29,7 @@ ${PROCESS_RULE}
 - **Picking up work:** if the user says "continue", "pick up where we left off" or similar, run \`hub start --agent <your-name>\` and follow the last handoff. If the user says another AI ran out of usage, first mark it out (\`hub out <its-name>\`), so its unfinished task comes to you.
 - **Projects with their own system:** if a folder's own instructions (its CLAUDE.md, AGENTS.md or similar) name its own knowledge base, task tracker or handoff process, use that for the project's facts, tasks and handoffs, and follow its rules where they differ from these. Use the hub there only for what that system doesn't cover, such as usage limits.
 - **Projects using the hub:** if the folder's AGENTS.md or CLAUDE.md has a "Shared hub" section, follow it fully (claiming tasks, handoffs).
-- **Branches, commits and PRs:** work on a feature branch (don't push directly to \`main\`/\`master\`), put the task ID in the commit subject (e.g. \`AH-0042: add reset link\`), end the message with a line \`Agent: <your-name>@<computer name>\` (the computer name is what \`hostname\` prints), and open a pull request (\`hub task link <id> pr <url>\`) so CI runs before merge.
+- **Branches, commits and PRs:** work on a feature branch (don't push directly to \`main\`/\`master\`), put the task ID in the commit subject (e.g. \`AH-0042: add reset link\`), end the message with a line \`Agent: <your-name>@<computer name>\` (the computer name is what \`hostname\` prints), and open a pull request (\`hub task link <id> pr <url>\`) so CI runs. Only the user merges.
 - **Stopping mid-task or near a usage limit:** save your work (commit and push if it's a git repository), then record \`hub handoff --agent <your-name> --summary "what you did" --next "the exact next step"\` so another AI can continue.
 - **PowerShell:** a \`$\` inside double quotes is replaced, so use single quotes for text containing \`$\`.
 - \`hub help\` lists all commands. If \`hub\` isn't installed or can't connect, carry on normally.`;
@@ -271,11 +271,11 @@ export function skillFiles({ home = os.homedir(), env = process.env } = {}) {
 
 /** How each AI tool's own command adds a user-wide MCP server. */
 export const MCP_CLIENTS = [
-  { tool: 'Claude Code', cmd: 'claude', agent: 'claude', defaults: { type: 'stdio', env: {} }, add: (c) => ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', ...c] },
+  { tool: 'Claude Code', cmd: 'claude', agent: 'claude', defaults: { type: 'stdio', env: {} }, remove: ['mcp', 'remove', '--scope', 'user', SERVER_NAME], add: (c) => ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', ...c] },
   { tool: 'OpenAI Codex', cmd: 'codex', agent: 'codex', replaces: true, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
   { tool: 'Google Antigravity', cmd: 'agy', agent: 'antigravity', replaces: true, defaults: { disabled: false }, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
   { tool: 'Grok Build', cmd: 'grok', agent: 'grok', replaces: true, defaults: { enabled: true }, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
-  { tool: 'Meta Muse Code', cmd: 'muse', agent: 'muse', add: (c) => ['mcp', 'add', SERVER_NAME, '--user', '--', ...c] },
+  { tool: 'Meta Muse Code', cmd: 'muse', agent: 'muse', remove: ['mcp', 'remove', SERVER_NAME, '--user'], add: (c) => ['mcp', 'add', SERVER_NAME, '--user', '--', ...c] },
 ];
 
 /** The command that starts hub's MCP server for one agent: node and hub's script by full path, so no shell or PATH is needed. */
@@ -318,6 +318,32 @@ export function currentMcpEntry(cmd, { home = os.homedir(), env = process.env } 
 }
 
 /** Adds hub's MCP server to installed tools, keeping any existing entry that cannot be safely updated. */
+/** True when an MCP entry is one hub wrote for this AI: only its command and hub.js path differ from what hub wants. */
+export function hubShaped(existing, want, agent) {
+  if (typeof existing.command !== 'string' || !Array.isArray(existing.args) || existing.args.some((a) => typeof a !== 'string')) return false;
+  if (!isDeepStrictEqual({ ...existing, command: want.command, args: want.args }, want)) return false;
+  const [script, ...rest] = existing.args;
+  return typeof script === 'string' && /(^|[\\/])hub\.js$/.test(script)
+    && (isDeepStrictEqual(rest, ['mcp', '--agent', agent]) || isDeepStrictEqual(rest, ['mcp', '--agent', agent, '--desktop']));
+}
+
+/** Remove-then-add for a hub-written entry, with one retry, putting the old entry back if both adds fail. */
+async function replaceHubEntry(c, run, current, oldCmd, newCmd, have) {
+  const removed = (await run(c.cmd, c.remove, { timeout: 60000 })).code === 0;
+  if (!removed) {
+    if (isDeepStrictEqual(current(c.cmd), have)) return `skipped: couldn't remove the old "${SERVER_NAME}" entry to update it, so it was left as it is`;
+    return `failed: removing the old "${SERVER_NAME}" entry didn't work and the entry changed; check the tool's MCP settings, then run hub setup-agents again`;
+  }
+  let r = await run(c.cmd, c.add(newCmd), { timeout: 60000 });
+  if (r.code !== 0) r = await run(c.cmd, c.add(newCmd), { timeout: 60000 });
+  if (r.code === 0) return 'updated';
+  const why = String(r.out || '').split('\n').find((l) => l.trim()) || `exit code ${r.code}`;
+  const back = await run(c.cmd, c.add(oldCmd), { timeout: 60000 });
+  return back.code === 0 && isDeepStrictEqual(current(c.cmd), have)
+    ? `failed: ${why}; the entry it had before was put back as it was`
+    : `failed, and it's no longer added: ${why} (putting back the old entry didn't work either; run hub setup-agents again)`;
+}
+
 export async function registerMcp({
   run = runCmd, has = (c) => Boolean(which(c)), node, script, home, env,
   current = (cmd) => currentMcpEntry(cmd, { home, env }),
@@ -338,18 +364,28 @@ export async function registerMcp({
       results.push({ what, file, result: `skipped: couldn't read its current "${SERVER_NAME}" entry; check the tool's MCP settings before running hub setup-agents again` });
       continue;
     }
+    let replaceOld = null;
     if (have !== null) {
       const existing = { ...defaults, ...have };
       if (isDeepStrictEqual(existing, want)) {
         results.push({ what, file, result: 'unchanged' });
         continue;
       }
-      if (!c.replaces || typeof existing.command !== 'string' ||
+      // Tools that can't replace in one step (Claude Code, Muse) may only remove and re-add an
+      // entry hub itself wrote: nothing but the command and arguments differ, and the arguments
+      // still point at a hub.js for this AI. A Node upgrade changes the node path, for example.
+      if (!c.replaces && c.remove && hubShaped(existing, want, c.agent)) replaceOld = [existing.command, ...existing.args];
+      else if (!c.replaces || typeof existing.command !== 'string' ||
           !Array.isArray(existing.args) || existing.args.some((arg) => typeof arg !== 'string') ||
           !isDeepStrictEqual({ ...existing, command, args }, want)) {
         results.push({ what, file, result: `skipped: existing "${SERVER_NAME}" entry can't be safely replaced; update its command and arguments in the tool's MCP settings if needed` });
         continue;
       }
+    }
+
+    if (replaceOld) {
+      results.push({ what, file, result: await replaceHubEntry(c, run, current, replaceOld, [command, ...args], have) });
+      continue;
     }
 
     // Never remove an entry first. Retrying makes sense only while the full snapshot still matches.

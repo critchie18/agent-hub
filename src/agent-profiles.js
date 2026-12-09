@@ -70,7 +70,7 @@ ${COMMON_TAIL('codex', 'codex mcp add agent-hub -- node <hub>/bin/hub.js mcp --a
 
 ## Install, update, sign in
 - Google's script: antigravity.google/cli/install.ps1 (Windows) or install.sh (Linux). It updates itself in the background; the installer leaves an existing copy in place.
-- Sign in: run \`agy\` and follow the prompt (or set GEMINI_API_KEY). Check: \`agy models\` asks you to sign in if you aren't.
+- Sign in: run \`agy\` and follow the prompt with your subscription account. Don't set GEMINI_API_KEY: API billing isn't used, and the hub refuses to run this tool while it is set. Check: \`agy models\` asks you to sign in if you aren't.
 
 ## Models and usage
 - Gemini 4 Neon has a context window of up to 512K tokens. List model IDs with \`agy models\`. For example, \`agy --model gemini-4-neon-high\` selects the High variant. See <https://antigravity.google/docs/models>.
@@ -94,7 +94,7 @@ ${COMMON_TAIL('antigravity', 'agy mcp add agent-hub -- node <hub>/bin/hub.js mcp
 
 ## Install, update, sign in
 - xAI's script: x.ai/cli/install.ps1 (Windows) or install.sh (Linux); installs to ~/.grok/bin.
-- Sign in: \`grok login\` (or set XAI_API_KEY). Check: \`grok models\` says it isn't authenticated if you aren't.
+- Sign in: \`grok login\` with your subscription account. Don't set XAI_API_KEY: API billing isn't used, and the hub refuses to run this tool while it is set. Check: \`grok models\` says it isn't authenticated if you aren't.
 
 ## Subscription tiers
 - Team seat tiers are Premium, Super and Ultra. See <https://docs.x.ai/x-subscription/pricing>.
@@ -117,7 +117,7 @@ ${COMMON_TAIL('grok', 'grok mcp add agent-hub -- node <hub>/bin/hub.js mcp --age
 
 ## Install, update, sign in
 - Meta's script: dev.meta.ai/install.ps1 (Windows, installs muse.cmd under %LOCALAPPDATA%\\Programs\\muse) or install.sh (Linux, ~/.local/bin).
-- Sign in: \`muse login\` (or set META_API_KEY). Check: \`muse usage\` says not logged in if you aren't.
+- Sign in: \`muse login\` with your subscription account. Don't set META_API_KEY: API billing isn't used, and the hub refuses to run this tool while it is set. Check: \`muse usage\` says not logged in if you aren't.
 
 ## Models
 - Use \`/models\` inside a Muse Code session to choose a model. See <https://dev.meta.ai/docs/muse-code/configuration>.
@@ -125,7 +125,7 @@ ${COMMON_TAIL('grok', 'grok mcp add agent-hub -- node <hub>/bin/hub.js mcp --age
 ## Where it reads hub things
 - Rules: reads Codex's \`~/.codex/AGENTS.md\` and Claude's files (so the hub rules there apply).
 - Skill: reads Claude Code's \`~/.claude/skills\` (so the agent-hub skill is there). \`muse skills list\` shows it.
-- Hub tools: \`muse mcp list --user\`. \`muse mcp add\` refuses a name that already exists. Hub setup leaves existing entries in place.
+- Hub tools: \`muse mcp list --user\`. \`muse mcp add\` refuses a name that already exists, so hub removes and re-adds an entry only when hub wrote it, and leaves customized entries in place.
 
 ## Gotchas
 - Reviews by Muse from Claude Code: optional community plugin (rtravellin/muse-code-plugin-cc, not by Meta), off by default: \`hub tools on muse-plugin\`, then \`/muse:review\`.

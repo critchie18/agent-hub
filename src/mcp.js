@@ -2,6 +2,9 @@ import os from 'node:os';
 import readline from 'node:readline';
 import { explain } from './explain.js';
 import { TASK_KINDS } from './store.js';
+import { readConfig } from './config.js';
+import { jobSettings, jobSnapshot, listProcesses } from './jobs.js';
+import { strictestGitHubMode } from './github-mode.js';
 import { hubVersion } from './version.js';
 
 /**
@@ -54,9 +57,30 @@ export const TOOLS = [
   {
     name: 'hub_task_new',
     description: 'Add a task. It gets an ID like AH-0042.',
-    props: { title: str('Short title'), details: str('What needs doing, in a few lines'), priority: { type: 'integer', enum: [0, 1, 2, 3], description: '0 critical, 1 high, 2 normal, 3 low' }, phase: oneOf(PHASES, 'Starting phase (default planning)'), kind: oneOf(TASK_KINDS, 'Mark triage-only work') },
+    props: {
+      title: str('Short title'),
+      details: str('What needs doing, in a few lines'),
+      priority: { type: 'integer', enum: [0, 1, 2, 3], description: '0 critical, 1 high, 2 normal, 3 low' },
+      phase: oneOf(PHASES, 'Starting phase (default from phases.bySize if configured, else planning)'),
+      kind: oneOf(TASK_KINDS, 'Mark triage-only work'),
+      size: str('Task size for phases.bySize, e.g. small or large'),
+      labels: list('Labels, e.g. ["size:small", "cloud-build"]'),
+      cloud_build: bool('Mark as a track-only cloud-build task when route.cloudBuild is enabled'),
+      builder: str('Builder agent name (records builder vendor on the task)'),
+      follow_up_of: str('Parent task ID if this is a follow-up task'),
+    },
     required: ['title'],
-    cmd: (a) => argv(['add', a.title], { details: a.details, priority: a.priority, phase: a.phase, kind: a.kind }),
+    cmd: (a) => argv(['add', a.title], {
+      details: a.details,
+      priority: a.priority,
+      phase: a.phase,
+      kind: a.kind,
+      size: a.size,
+      labels: a.labels,
+      'cloud-build': a.cloud_build,
+      builder: a.builder,
+      'follow-up-of': a.follow_up_of,
+    }),
   },
   {
     name: 'hub_ask',
@@ -68,7 +92,7 @@ export const TOOLS = [
       kind: oneOf(TASK_KINDS, 'Mark triage-only work'),
     },
     required: ['agent', 'job'],
-    cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, kind: a.kind, 'no-run': a.run === false || !a.folder }),
+    cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, kind: a.kind, 'no-run': a.run === false }),
   },
   { name: 'hub_task_board', description: 'Tasks by phase.', props: { all: bool('All projects') }, cmd: (a) => argv(['task', 'board'], { all: a.all }) },
   { name: 'hub_tasks', description: 'The to-do list (or finished tasks with done: true).', props: { done: bool('Finished tasks instead'), all: bool('All projects') }, cmd: (a) => argv(['tasks'], { done: a.done, all: a.all }) },
@@ -103,11 +127,11 @@ export const TOOLS = [
     cmd: (a) => argv(['task', 'review', a.id, a.verdict], { note: a.note, then: a.then }),
   },
   { name: 'hub_task_note', description: "Add a line to a task's history (what you found or did).", props: { id: str('Task ID'), note: str('What happened'), role: str('Your role') }, required: ['id', 'note'], cmd: (a) => argv(['task', 'note', a.id], { note: a.note, role: a.role }) },
-  { name: 'hub_task_link', description: 'Attach a link to a task: spec, pr, runbook, deploy, or any name.', props: { id: str('Task ID'), kind: str('Link name, e.g. pr'), url: str('URL or path') }, required: ['id', 'kind', 'url'], cmd: (a) => argv(['task', 'link', a.id, a.kind, a.url]) },
+  { name: 'hub_task_link', description: 'Attach a link to a task: spec, pr, runbook, deploy, or any name.', props: { id: str('Task ID'), kind: str('Link name, e.g. pr'), url: str('URL or path'), builder: str('Builder agent name when linking a PR') }, required: ['id', 'kind', 'url'], cmd: (a) => argv(['task', 'link', a.id, a.kind, a.url], { builder: a.builder }) },
   { name: 'hub_done', description: 'Mark a task finished.', props: { id: str('Task ID'), summary: str('What was done') }, required: ['id', 'summary'], cmd: (a) => argv(['done', a.id], { summary: a.summary }) },
   { name: 'hub_release', description: 'Put a task you claimed back in the queue.', props: { id: str('Task ID') }, required: ['id'], cmd: (a) => argv(['release', a.id]) },
   { name: 'hub_deployed', description: "Record that a task's work went live (in the deploy phase, after checking it works). The user is told about it.", props: { id: str('Task ID'), what: str('What went live, e.g. "online hub revision 00009"') }, required: ['id', 'what'], cmd: (a) => argv(['deployed', a.id, a.what]) },
-  { name: 'hub_run', description: 'Start the next AI jobs now (reviews, rework, next phases) and see why other tasks are waiting.', props: {}, required: [], cmd: () => argv(['run']) },
+  { name: 'hub_run', description: 'Start the next AI jobs now (reviews, rework, next phases) and see why other tasks are waiting. With id: start only that task, even with the loop off (only if the person set run.agentsMayStartOne).', props: { id: str('Task ID (optional)') }, required: [], cmd: (a) => argv(a.id ? ['run', a.id] : ['run']) },
   {
     name: 'hub_handoff',
     description: 'Record where you left off, so another AI can continue. Do this before you stop mid-task or when you are near a usage limit (commit and push first).',
@@ -173,8 +197,13 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
   if (agent) flags.push('--agent', agent);
   if (args.project) flags.push('--project', String(args.project));
   try {
-    await run([...flags, ...tool.cmd(args, agent)], { ...ctx, cwd: args.folder || ctx.cwd, print: (s) => out.push(s), viaMcp: true });
-    return { content: [{ type: 'text', text: out.join('\n') || 'Done.' }] };
+    const data = await run([...flags, ...tool.cmd(args, agent)], { ...ctx, cwd: args.folder || ctx.cwd, print: (s) => out.push(s), viaMcp: true });
+    const ask = name === 'hub_ask' && data?.launch;
+    const text = out.join('\n') || 'Done.';
+    return {
+      content: [{ type: 'text', text: ask ? `${text}\nLaunch: ${data.launch.status} (${data.launch.reason}).` : text }],
+      ...(ask && { structuredContent: data }),
+    };
   } catch (e) {
     return { content: [{ type: 'text', text: [out.join('\n'), explain(e)].filter(Boolean).join('\n') }], isError: true };
   }
@@ -185,7 +214,8 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
  * stdout, so anything else printed goes to stderr.
  */
 /** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
-const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage']);
+/** Tools that only read. Also the only extra tools a review job may be given (reviewTools in config.json). */
+export const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage']);
 /** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
 const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run', 'hub_usage']); // the online hub has no AI tools to start or ask
 
@@ -236,28 +266,59 @@ export async function handleRpc(msg, { run, ctx, agent, desktop = false, online 
   }
 }
 
-/**
- * Serves MCP over stdin/stdout until stdin closes. Nothing but protocol messages may reach
- * stdout, so anything else printed goes to stderr.
- */
+/** Resolve the launching job before falling back to project-scoped candidates. */
+export function resolveJobGitHubMode(jobs, { agent, project, runId, ppid, processes = listProcesses }) {
+  const matches = jobs.filter((job) => job.agent === agent);
+  const direct = runId && matches.find((job) => job.runId === runId && job.hasKnownMode);
+  if (direct) return { confirmed: true, mode: direct.githubMode };
+  if (ppid && matches.some((job) => job.runner || job.supervisor)) {
+    try {
+      const byPid = new Map(processes().map((proc) => [proc.pid, proc]));
+      const seen = new Set();
+      let parent = byPid.get(ppid);
+      while (parent && !seen.has(parent.pid)) {
+        seen.add(parent.pid);
+        const ancestors = matches.filter((job) => job.hasKnownMode && [job.runner, job.supervisor]
+          .some((identity) => identity?.pid === parent.pid && identity.procStart && identity.procStart === parent.start));
+        if (ancestors.length === 1) return { confirmed: true, mode: ancestors[0].githubMode };
+        if (ancestors.length > 1) return { confirmed: false, mode: strictestGitHubMode(...ancestors.map((job) => job.githubMode)) };
+        parent = byPid.get(parent.ppid);
+      }
+    } catch {
+      // The local register may still identify this MCP session without a process listing.
+    }
+  }
+  const candidates = matches.filter((job) => !job.project || job.project === project);
+  return {
+    confirmed: candidates.length === 1 && candidates[0].hasKnownMode && candidates[0].project === project,
+    mode: strictestGitHubMode(...candidates.map((job) => job.githubMode)),
+  };
+}
+
+/** Serves newline-delimited MCP over stdio until the input closes. */
 export function serveMcp({ run, ctx, agent, desktop = false, input = process.stdin, output = process.stdout }) {
   console.log = (...a) => console.error(...a);
   if (agent && !desktop) {
     const computer = os.hostname();
-    const lookups = new Map();
-    let jobMode;
-    // There is at most one dispatched job per agent on this computer. Read its
-    // lease even if the runner stripped the environment. Keep the mode for this
-    // session after a tool such as hub_done clears the lease.
+    const runId = process.env.HUB_RUN_ID;
+    let mode = strictestGitHubMode(process.env.HUB_GITHUB);
+    let confirmed = false;
     const jobGitHubMode = async (project) => {
-      if (jobMode) return jobMode;
-      if (!lookups.has(project)) {
-        const hub = ctx.getHub();
-        lookups.set(project, hub.openTasks(project).then((tasks) => tasks.find(({ run }) =>
-          run?.githubMode && run.agent === agent && run.computer === computer && hub.liveRun(run))?.run.githubMode));
-      }
-      jobMode ||= await lookups.get(project);
-      return jobMode;
+      if (confirmed) return mode;
+      const hub = ctx.getHub();
+      const config = readConfig();
+      const tasks = await hub.openTasks();
+      if (confirmed) return mode;
+      const settings = jobSettings(config);
+      const scan = jobSnapshot({
+        settings, tasks, computer, folders: config?.projectFolders,
+        scan: ctx.jobs?.scan(settings), fakeAlive: ctx.runnerOptions?.alive,
+        liveLease: (lease) => hub.liveRun(lease),
+      });
+      const resolved = resolveJobGitHubMode(scan.jobs, { agent, project, runId, ppid: process.ppid });
+      mode = strictestGitHubMode(mode, resolved.mode);
+      confirmed = resolved.confirmed;
+      return mode;
     };
     ctx = { ...ctx, jobGitHubMode };
   }

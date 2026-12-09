@@ -1,14 +1,6 @@
 import { normalizeUsage } from './usage.js';
 import { usageWindowSettings } from './usage-windows.js';
-
-// The vendor is the tool provider, even when the tool can use other vendors' models.
-const vendors = {
-  claude: 'anthropic', codex: 'openai', chatgpt: 'openai',
-  antigravity: 'google', grok: 'xai', 'grok-bot': 'xai', muse: 'meta',
-};
-
-export const differentVendor = (agent, author) =>
-  Object.hasOwn(vendors, agent) && Object.hasOwn(vendors, author) && vendors[agent] !== vendors[author];
+export { KNOWN_VENDORS, vendorOf, differentVendor } from './workflow.js';
 
 const kinds = [
   ['triage', /\b(triage|scan)\b/i],
