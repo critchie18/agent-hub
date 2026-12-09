@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { JOB_WRAPPER, brokerSocketSetting, runAsSetting } from './jobs.js';
 import { restrictedGitHubMode } from './github-mode.js';
 
@@ -15,6 +16,21 @@ export function jobUser(config) {
   } catch {
     return '';
   }
+}
+
+/**
+ * The AI user's home folder, the one the wrapper gives its jobs (HOME from getent). Throws when the
+ * user can't be looked up, so no job starts with rules built for the wrong home.
+ */
+export function jobUserHome(user, { lookup = (u) => execFileSync('getent', ['passwd', u], { encoding: 'utf8' }) } = {}) {
+  let home = '';
+  try {
+    home = String(lookup(user)).split('\n')[0].split(':')[5] || '';
+  } catch {
+    // reported below
+  }
+  if (!home.startsWith('/')) throw new Error(`Couldn't find the home folder of jobs.runAs user "${user}" (getent passwd), so no job starts.`);
+  return home;
 }
 
 /** The command that runs `cmd args` once as the AI user (sign-in and usage checks). */

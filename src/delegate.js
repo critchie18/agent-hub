@@ -6,7 +6,7 @@ import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
-import { asJobUser, jobUser, startAsJobUser } from './runas.js';
+import { asJobUser, jobUser, jobUserHome, startAsJobUser } from './runas.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
@@ -255,16 +255,17 @@ export const RUNNERS = {
     // A process running this AI's headless job command (AH-0219: counted as busy).
     jobMatch: jobMatchers.antigravity,
     readScope: 'outside-cwd',
-    args: ({ prompt, kind, dir, file, config, packet }) => ['-p', prompt, ...(kind === 'review' ? [
+    // `home`/`env`: the job user's, when jobs run as jobs.runAs (AH-0241), so ~ rules name its folders.
+    args: ({ prompt, kind, dir, file, config, packet, home, env }) => ['-p', prompt, ...(kind === 'review' ? [
       '--mode', 'plan', '--settings', JSON.stringify({
         permissions: {
           allow: [`read_file(${dir})`, `read_file(${file})`, ...(packet?.dir ? [`read_file(${packet.dir})`] : []),
-            ...antigravityReviewReadPaths(config).map((p) => `read_file(${p})`),
+            ...antigravityReviewReadPaths(config, { ...(home && { home }), ...(env && { env }) }).map((p) => `read_file(${p})`),
             ...reviewToolsFor(config).map((tool) => `mcp(agent-hub/${tool})`)],
           deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'execute_url(*)'],
         },
       }),
-    ] : ['--settings', JSON.stringify({ permissions: antigravityBuildPermissions(config, { dir, file }) })])],
+    ] : ['--settings', JSON.stringify({ permissions: antigravityBuildPermissions(config, { dir, file, ...(home && { home }), ...(env && { env }) }) })])],
   },
   grok: {
     cmd: 'grok',
@@ -506,7 +507,7 @@ export function jobFiles(task, agent, kind, stamp) {
  * The full instructions go in a file; the command line only says where it is, so it stays short
  * (Windows' command-line limit) whatever the task's details are.
  */
-export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null, runAsCheck = runAsBlock }) {
+export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null, runAsCheck = runAsBlock, jobHome = jobUserHome }) {
   if (spawnFn === spawn && !watch) throw new Error('Use dispatch to start a runner.');
   const r = RUNNERS[agent];
   const { file, log } = jobFiles(task, agent, kind, runId || now.toISOString().replace(/[:.]/g, '-'));
@@ -518,7 +519,9 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   if (blocked) throw new Error(blocked);
   const user = jobUser(config);
   const exe = user ? r.cmd : (which(r.cmd, env) || r.cmd);
-  const args = r.args({ prompt, file, dir, kind, config, packet });
+  // As jobs.runAs, home-based rules name the AI user's folders, and its environment is the wrapper's fixed one.
+  const as = user ? { home: jobHome(user), env: {} } : {};
+  const args = r.args({ prompt, file, dir, kind, config, packet, ...as });
   // AH-0241: as jobs.runAs, through the root-owned wrapper, with the instructions on standard input
   // (this user's files are closed to the AI user).
   const [f, a, extra] = user

@@ -5538,13 +5538,24 @@ test('AH-0241 wrapper: jobs, sign-in and usage checks start as jobs.runAs throug
       return { pid: 4242, on() {}, unref() {} };
     };
     const task = { id: 'AH-9', title: 't', phase: 'dev' };
-    const job = startJob({ agent: 'codex', task, dir: home, spawnFn, env: { PATH: '/usr/bin' }, config, runId: 'run-1', runAsCheck: () => null });
+    const job = startJob({ agent: 'codex', task, dir: home, spawnFn, env: { PATH: '/usr/bin' }, config, runId: 'run-1', runAsCheck: () => null, jobHome: () => '/home/hub-ai' });
     assert.equal(job.pid, 4242);
     assert.equal(calls[0].file, 'sudo');
     assert.deepEqual(calls[0].args.slice(0, 9), ['-n', '-u', 'hub-ai', WRAPPER, 'start', '--cmd', 'codex', '--run', 'run-1']);
     assert.ok(calls[0].args.includes(job.file), 'the wrapper is told which path to replace');
     assert.equal(calls[0].input, 'fd', 'instructions go on standard input');
     assert.match(fs.readFileSync(job.log, 'utf8'), /as hub-ai/);
+    // Antigravity's home-based rules name the AI user's skill folder, not this user's.
+    for (const kind of ['work', 'review']) {
+      startJob({ agent: 'antigravity', task, dir: home, kind, spawnFn, env: { PATH: '/usr/bin' }, config, runId: `agy-${kind}`, runAsCheck: () => null, jobHome: () => '/home/hub-ai' });
+      const rules = calls.at(-1).args.find((a) => a.startsWith('{'));
+      assert.match(rules, /read_file\(\/home\/hub-ai\/\.gemini\/skills\/agent-hub\)/, kind);
+      assert.doesNotMatch(rules, new RegExp(`read_file\\(${os.homedir().replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}/\\.gemini`), kind);
+    }
+    const { jobUserHome } = await import('../src/runas.js');
+    assert.equal(jobUserHome('hub-ai', { lookup: () => 'hub-ai:x:1001:1001::/home/hub-ai:/bin/bash\n' }), '/home/hub-ai');
+    assert.throws(() => jobUserHome('ghost', { lookup: () => { throw new Error('exit 2'); } }), /home folder of jobs\.runAs user "ghost"/);
+    calls.length = 1;
     // Not ready: no job starts, and never as this user.
     assert.throws(() => startJob({ agent: 'codex', task, dir: home, spawnFn, env: { PATH: '/usr/bin' }, config, runId: 'run-2', runAsCheck: () => 'not ready' }), /not ready/);
     assert.equal(calls.length, 1);
