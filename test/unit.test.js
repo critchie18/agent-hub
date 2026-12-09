@@ -965,9 +965,7 @@ test('MCP: every AI tool installed gets hub tools under its own agent name; miss
   const results = await registerMcp({ run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js', current: () => null });
   assert.deepEqual(results.map((r) => r.result), ['added', 'added', 'added', 'failed: grok: not signed in', 'not installed']);
   assert.deepEqual(calls, [
-    'claude mcp remove --scope user agent-hub',
     'claude mcp add --scope user agent-hub -- /n/node /h/bin/hub.js mcp --agent claude',
-    'codex mcp remove agent-hub',
     'codex mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent codex',
     'agy mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent antigravity',
     'grok mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent grok',
@@ -975,7 +973,7 @@ test('MCP: every AI tool installed gets hub tools under its own agent name; miss
   ], 'a failed add is tried once more');
 });
 
-test('MCP: a failed re-add is retried, and says so plainly if the tool is left without the hub', async () => {
+test('MCP: a failed first add is retried and a persistent failure is reported', async () => {
   const { registerMcp } = await import('../src/agents.js');
   let codexAdds = 0;
   const run = async (cmd, args) => {
@@ -989,47 +987,113 @@ test('MCP: a failed re-add is retried, and says so plainly if the tool is left w
   assert.equal(codexAdds, 2);
 });
 
-test('MCP: a different working entry is put back exactly when replacing it fails; an unreadable one is never removed', async () => {
-  const { registerMcp, MCP_UNKNOWN } = await import('../src/agents.js');
-  const old = ['C:\\old\\node.exe', 'C:\\old\\hub.js', 'mcp', '--agent', 'claude'];
-  let entry = old; // what Claude has registered
+test('MCP: persistent update failures leave the old entry intact', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  const home = tmp('mcp-failure-');
+  const config = path.join(home, 'config.toml');
+  const old = '[mcp_servers.agent-hub]\ncommand = "/old/node"\nargs = ["old-hub.js"]\n';
+  fs.writeFileSync(config, old);
   const calls = [];
   const run = async (cmd, args) => {
-    calls.push(args.join(' '));
+    calls.push(args[1]);
+    // A remove would succeed even when all subsequent adds fail.
+    if (args[1] === 'remove') {
+      fs.writeFileSync(config, '');
+      return { code: 0, out: '' };
+    }
+    return { code: 1, out: 'disk full' };
+  };
+  const results = await registerMcp({ run, has: (c) => c === 'codex', home, env: { CODEX_HOME: home }, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[1].result, 'failed: disk full');
+  assert.deepEqual(calls, ['add', 'add']);
+  assert.equal(fs.readFileSync(config, 'utf8'), old);
+});
+
+test('MCP: a change to the entry settings prevents retry after a failed add', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  const before = { command: '/old/node', args: ['old-hub.js'] };
+  const changed = { ...before, env: { MODE: 'local' } };
+  let entry = before;
+  const calls = [];
+  const run = async (cmd, args) => {
+    calls.push(args[1]);
+    entry = changed;
+    return { code: 1, out: 'busy' };
+  };
+  await registerMcp({ run, has: (c) => c === 'codex', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.deepEqual(calls, ['add']);
+  assert.deepEqual(entry, changed);
+});
+
+test('MCP: a hub-written Claude entry with an old Node path is removed and re-added; the old one comes back if adding fails', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  const old = { type: 'stdio', command: '/old/node', args: ['/h/bin/hub.js', 'mcp', '--agent', 'claude'], env: {} };
+  let entry = old;
+  const calls = [];
+  const ok = async (cmd, args) => {
+    calls.push(args.slice(0, 2).join(' '));
     if (args[1] === 'remove') { entry = null; return { code: 0, out: '' }; }
-    const command = args.slice(args.indexOf('--') + 1);
-    if (command[0] === '/n/node') return { code: 1, out: 'claude: disk full' }; // the new entry can't be added
-    entry = command;
+    const c = args.slice(args.indexOf('--') + 1);
+    entry = { type: 'stdio', command: c[0], args: c.slice(1), env: {} };
     return { code: 0, out: '' };
   };
-  let results = await registerMcp({ run, has: (c) => c === 'claude', node: '/n/node', script: '/h/bin/hub.js', current: () => entry });
-  assert.equal(results[0].result, 'failed: claude: disk full; the entry it had before was put back as it was');
-  assert.deepEqual(entry, old, 'exactly the old entry');
-  assert.equal(calls.length, 4, 'remove, two tries, put back');
-  // If putting it back doesn't stick either, it says so.
+  let results = await registerMcp({ run: ok, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[0].result, 'updated');
+  assert.deepEqual(calls, ['mcp remove', 'mcp add']);
+  assert.equal(entry.command, '/n/node');
+
   entry = old;
-  const stuck = async (cmd, args) => (args[1] === 'remove' ? ((entry = null), { code: 0, out: '' }) : { code: 1, out: 'claude: disk full' });
-  results = await registerMcp({ run: stuck, has: (c) => c === 'claude', node: '/n/node', script: '/h/bin/hub.js', current: () => entry });
-  assert.match(results[0].result, /^failed, and it's no longer added: claude: disk full \(putting back the old entry didn't work either/);
-  // An entry that can't be read is left alone.
-  calls.length = 0;
-  results = await registerMcp({ run, has: (c) => c === 'claude', node: '/n/node', script: '/h/bin/hub.js', current: () => MCP_UNKNOWN });
-  assert.match(results[0].result, /^skipped: couldn't read its current "agent-hub" entry/);
-  assert.deepEqual(calls, []);
+  const failNew = async (cmd, args) => {
+    if (args[1] === 'remove') { entry = null; return { code: 0, out: '' }; }
+    const c = args.slice(args.indexOf('--') + 1);
+    if (c[0] === '/n/node') return { code: 1, out: 'claude: disk full' };
+    entry = { type: 'stdio', command: c[0], args: c.slice(1), env: {} };
+    return { code: 0, out: '' };
+  };
+  results = await registerMcp({ run: failNew, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[0].result, 'failed: claude: disk full; the entry it had before was put back as it was');
+  assert.deepEqual(entry, old);
+
+  // An entry with extra settings is not hub-shaped, so it is never removed.
+  entry = { ...old, env: { MODE: 'local' } };
+  results = await registerMcp({ run: async () => assert.fail('must not touch a customized entry'), has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.match(results[0].result, /^skipped: existing "agent-hub" entry can't be safely replaced/);
+});
+
+test('MCP: setup skips customized, unreadable, and delete-first entries', async () => {
+  const { registerMcp } = await import('../src/agents.js');
+  const home = tmp('mcp-skip-');
+  const claude = path.join(home, '.claude.json');
+  const config = path.join(home, 'config.toml');
+  const muse = path.join(home, 'muse', 'settings.json');
+  fs.mkdirSync(path.dirname(muse));
+  const customized = '[mcp_servers.agent-hub]\ncommand = "/n/node"\nargs = ["/h/bin/hub.js", "mcp", "--agent", "codex"]\nstartup_timeout_sec = 2\n[mcp_servers.agent-hub.env]\nMODE = "local"\n';
+  fs.writeFileSync(config, customized);
+  fs.writeFileSync(claude, JSON.stringify({ mcpServers: { 'agent-hub': { command: '/old/node', args: ['old-hub.js'] } } }));
+  fs.writeFileSync(muse, '{invalid');
+  const results = await registerMcp({
+    run: async () => assert.fail('setup must leave these entries in place'),
+    has: (c) => ['claude', 'codex', 'muse'].includes(c),
+    home, env: { CODEX_HOME: home, XDG_CONFIG_HOME: home }, node: '/n/node', script: '/h/bin/hub.js',
+  });
+  assert.match(results[0].result, /^skipped: existing "agent-hub" entry can't be safely replaced/);
+  assert.match(results[1].result, /^skipped: existing "agent-hub" entry can't be safely replaced/);
+  assert.match(results[4].result, /^skipped: couldn't read its current "agent-hub" entry/);
+  assert.equal(fs.readFileSync(config, 'utf8'), customized);
 });
 
 test('hub update shows each AI tool whose hub entry failed or was skipped, and nothing else', async () => {
   const { setupProblems } = await import('../src/cli.js');
   const out = [
     'Claude Code: hub rules: already set  (C:\\u\\.claude\\CLAUDE.md)',
-    'Claude Code: hub tools (MCP server "agent-hub"): failed: claude: disk full; the entry it had before was put back as it was  (claude mcp)',
-    'OpenAI Codex: hub tools (MCP server "agent-hub"): skipped: couldn\'t read its current "agent-hub" entry, so it was left as it is (check it, then run  hub setup-agents  again)  (codex mcp)',
+    'Claude Code: hub tools (MCP server "agent-hub"): failed: claude: disk full  (claude mcp)',
+    'OpenAI Codex: hub tools (MCP server "agent-hub"): skipped: couldn\'t read its current "agent-hub" entry; check the tool\'s MCP settings before running hub setup-agents again  (codex mcp)',
     'Claude Code: hooks (project memory at start, reminder before stopping): skipped, because C:\\u\\settings.json isn\'t valid JSON. Fix that file, then run  hub setup-agents  again',
     'Grok Build: hub tools (MCP server "agent-hub"): added  (grok mcp)',
   ].join('\r\n');
   const notes = setupProblems(out);
   assert.equal(notes.length, 3);
-  assert.match(notes[0], /^Note: Claude Code: hub tools .*failed: claude: disk full; the entry it had before was put back/);
+  assert.match(notes[0], /^Note: Claude Code: hub tools .*failed: claude: disk full/);
   assert.match(notes[1], /^Note: OpenAI Codex: .*skipped: couldn't read/);
   assert.match(notes[2], /^Note: Claude Code: hooks .*skipped, because/);
   assert.deepEqual(setupProblems(undefined), []);
@@ -1039,41 +1103,53 @@ test('MCP: an entry that is already right is left alone, so a failing add can\'t
   const { registerMcp } = await import('../src/agents.js');
   const calls = [];
   const run = async (cmd, args) => { calls.push(`${cmd} ${args[1]}`); return { code: 1, out: 'down' }; };
-  const right = (cmd) => ['/n/node', '/h/bin/hub.js', 'mcp', '--agent', { claude: 'claude', codex: 'codex', muse: 'muse' }[cmd]];
+  const right = (cmd) => ({ command: '/n/node', args: ['/h/bin/hub.js', 'mcp', '--agent', cmd] });
   const results = await registerMcp({ run, has: (c) => ['claude', 'codex', 'muse'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: right });
   assert.deepEqual(results.filter((r) => r.result !== 'not installed').map((r) => r.result), ['unchanged', 'unchanged', 'unchanged']);
   assert.deepEqual(calls, [], 'nothing removed or added');
 });
 
-test('currentMcpCommand reads the hub entry from Claude, Codex and Muse settings', async () => {
-  const { currentMcpCommand } = await import('../src/agents.js');
+test('currentMcpEntry reads the hub entry from Claude, Codex and Muse settings', async () => {
+  const { currentMcpEntry } = await import('../src/agents.js');
   const home = tmp('mcp-cur-');
   fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'agent-hub': { type: 'stdio', command: 'C:\\node.exe', args: ['C:\\h\\hub.js', 'mcp', '--agent', 'claude'] } } }));
   fs.mkdirSync(path.join(home, '.codex'));
-  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), "model = \"x\"\r\n[mcp_servers.agent-hub]\r\ncommand = 'C:\\node.exe'\r\nargs = [\r\n    'C:\\h\\hub.js',\r\n    \"mcp\",\r\n    \"--agent\",\r\n    \"codex\",\r\n]\r\n[other]\r\nargs = [\"no\"]\r\n");
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), "model = \"x\"\r\n[mcp_servers.agent-hub]\r\ncommand = 'C:\\node.exe'\r\nargs = [\r\n    'C:\\h\\hub.js',\r\n    \"mcp\",\r\n    \"--agent\",\r\n    \"codex\",\r\n]\r\nenabled = false\r\n[mcp_servers.agent-hub.env]\r\nMODE = \"local\"\r\n[other]\r\nargs = [\"no\"]\r\n");
   fs.mkdirSync(path.join(home, '.config', 'muse'), { recursive: true });
   fs.writeFileSync(path.join(home, '.config', 'muse', 'settings.json'), JSON.stringify({ mcpServers: { 'agent-hub': { command: '/n', args: ['a'] } } }));
-  assert.deepEqual(currentMcpCommand('claude', { home, env: {} }), ['C:\\node.exe', 'C:\\h\\hub.js', 'mcp', '--agent', 'claude']);
-  assert.deepEqual(currentMcpCommand('codex', { home, env: {} }), ['C:\\node.exe', 'C:\\h\\hub.js', 'mcp', '--agent', 'codex']);
-  assert.deepEqual(currentMcpCommand('muse', { home, env: {} }), ['/n', 'a']);
-  assert.equal(currentMcpCommand('claude', { home: tmp('mcp-none-'), env: {} }), null);
+  assert.deepEqual(currentMcpEntry('claude', { home, env: {} }), { type: 'stdio', command: 'C:\\node.exe', args: ['C:\\h\\hub.js', 'mcp', '--agent', 'claude'] });
+  const codex = currentMcpEntry('codex', { home, env: {} });
+  assert.deepEqual({ ...codex, env: { ...codex.env } }, { command: 'C:\\node.exe', args: ['C:\\h\\hub.js', 'mcp', '--agent', 'codex'], env: { MODE: 'local' }, enabled: false });
+  assert.deepEqual(currentMcpEntry('muse', { home, env: {} }), { command: '/n', args: ['a'] });
+  assert.equal(currentMcpEntry('claude', { home: tmp('mcp-none-'), env: {} }), null);
 });
 
 test('online hub: wrong passcodes slow one address down (growing delay, expiry), never others, one check at a time', async () => {
   const http = await import('node:http');
   const { createRemoteHandler, hashPasscode, clientAddress } = await import('../src/remote.js');
   let clock = new Date('2026-11-29T12:00:00Z');
-  let hold = null; // when set, the passcode read waits for it (to test two checks at once)
+  let onPasscodeRead;
+  let passcodeReads = 0;
   const stored = hashPasscode('abcde-fghij');
   const client = { client_id: 'c1', client_name: 'ChatGPT', redirect_uris: ['https://x.example/cb'] };
-  const doc = (data) => ({ get: async () => { if (hold) await hold; return { exists: Boolean(data), data: () => data, ref: {} }; }, set: async () => {} });
-  const db = { collection: (name) => ({ doc: () => (name === 'meta' ? doc({ passcode: stored }) : name === 'remoteClients' ? { get: async () => ({ exists: true, data: () => client }) } : doc(null)) }) };
+  const doc = (data, beforeRead) => ({
+    get: async () => {
+      await beforeRead?.();
+      return { exists: Boolean(data), data: () => data, ref: {} };
+    },
+    set: async () => {},
+  });
+  const readPasscode = async () => {
+    passcodeReads++;
+    await onPasscodeRead?.();
+  };
+  const db = { collection: (name) => ({ doc: () => (name === 'meta' ? doc({ passcode: stored }, readPasscode) : name === 'remoteClients' ? doc(client) : doc(null)) }) };
   const server = http.createServer(createRemoteHandler({ getHub: () => ({ db }), run: async () => {}, now: () => clock }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   const q = { client_id: 'c1', redirect_uri: 'https://x.example/cb', code_challenge: 'abc', code_challenge_method: 'S256', agent: 'chatgpt' };
   const tryCode = async (ip, passcode) => {
-    const r = await fetch(`${base}/authorize`, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': `6.6.6.6, ${ip}` }, body: new URLSearchParams({ ...q, passcode }).toString() });
+    const r = await fetch(`${base}/authorize`, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000), headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': `6.6.6.6, ${ip}` }, body: new URLSearchParams({ ...q, passcode }).toString() });
     const text = await r.text();
     return r.status === 302 ? 'in' : (text.match(/class="err">([^<]+)</) || [])[1];
   };
@@ -1090,14 +1166,24 @@ test('online hub: wrong passcodes slow one address down (growing delay, expiry),
     later(15 * 60);
     for (let i = 0; i < 5; i++) assert.match(await tryCode('203.0.113.1', 'nope'), /isn&#39;t right/, 'old wrong tries expire after 15 minutes');
     // Two checks at once from one address: the second is turned away, not let past the delay.
-    let release;
-    hold = new Promise((r) => (release = r));
+    let signalRead, releaseRead;
+    const started = new Promise((resolve) => { signalRead = resolve; });
+    const hold = new Promise((resolve) => { releaseRead = resolve; });
+    const before = passcodeReads;
+    onPasscodeRead = () => {
+      signalRead();
+      return hold;
+    };
     const first = tryCode('192.0.2.5', 'nope');
-    await new Promise((r) => setTimeout(r, 50));
-    assert.match(await tryCode('192.0.2.5', 'nope'), /being checked/);
-    hold = null;
-    release();
+    try {
+      await Promise.race([started, first.then(() => assert.fail('first request never read the passcode'))]);
+      assert.match(await tryCode('192.0.2.5', 'nope'), /being checked/);
+    } finally {
+      releaseRead();
+      onPasscodeRead = undefined;
+    }
     assert.match(await first, /isn&#39;t right/);
+    assert.equal(passcodeReads - before, 1, 'the concurrent request did not read the passcode');
     // The bucket comes from the last X-Forwarded-For entry, so a caller can't choose it.
     assert.equal(clientAddress({ headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2' }, socket: {} }), '2.2.2.2');
     assert.equal(clientAddress({ headers: {}, socket: { remoteAddress: '::1' } }), '::1');

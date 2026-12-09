@@ -2,7 +2,9 @@
 
 These rules are Casey's, for this repository, and apply to every AI that works here: Claude Code, OpenAI Codex, Google Antigravity, Grok (in Cursor or Grok Build) and Meta Muse Code. They add to the shared hub rules below; where the two differ, these win.
 
+- **Purpose:** we use the hub to write the hub, so that we can then use the hub to write other software. Every change should move Agent Hub toward running reliably on its own.
 - **Goal:** make Agent Hub run as autonomously as possible while every AI stays within the terms of its monthly subscription. Never use API billing for any AI.
+- **Usage is money:** each AI is on a small flat-rate plan Casey pays for (Claude Pro, ChatGPT Plus, Google AI Pro, Grok: $20 to $30 a month each). Spend usage only on work that earns it: no duplicate or speculative runs, one review per change plus a re-review after fixes. Spread work across the AIs by how much usage each has left, so none runs dry while another sits idle.
 - **Who writes and who reviews:** all code here is written by AI. A different AI must review it before Casey merges.
 - **Merges:** only Casey merges pull requests. No AI merges, approves on GitHub, or turns on auto-merge.
 - **Deploys:** Casey approves every deploy (`hub task approve <id> deploy`). No AI deploys without it.
@@ -21,6 +23,7 @@ Agent Hub already defines the process: use its tasks and phases, have a differen
 - All code is written by AI, and a different AI (from another vendor) must review every phase's work before it moves on. Never review or approve your own work.
 - Only the user merges pull requests. Never merge or approve a pull request on GitHub (you post as the user there), never turn on auto-merge, never push directly to the default branch, and never change branch protection or rulesets. Record reviews with hub task review.
 - Every deploy waits for the user's OK (hub task approve <id> deploy). Never deploy without it.
+- Each AI's subscription is a small flat-rate allowance that costs the user real money. Spend it only on work that earns it: no duplicate or speculative runs, one review per change plus a re-review after fixes, and spread work across the AIs by how much usage each has left.
 - Use only native vendor CLIs, with each user's own subscription sign-in in their own environment. Each computer signs in separately. Do not use API billing, API keys for subscription tools, SDKs, proxies or relays, copied or shared sign-ins or auth files, or subscription authentication in CI or the cloud. Do not turn on pay-as-you-go, overage or on-demand usage in any tool: when a tool is out of usage, hand off.
 
 ### When you start
