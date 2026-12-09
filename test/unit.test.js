@@ -5618,6 +5618,15 @@ test('AH-0266 gitread: top folder, origin and status without letting a repositor
     assert.equal(ran, false, `${k}: git isn't run at all`);
     fs.writeFileSync(cfg, before);
   }
+  // Syntax git accepts but a line parser may misread fails closed: a lone carriage return, a
+  // header without the space, a value continued on the next line (Codex P1 on #332).
+  for (const extra of [`[filter "evil"]\rclean = ${prog}\r`, `[filter"evil"]\n\tclean = ${prog}\n`, `[user]\n\tname = a \\\n${prog}\n`]) {
+    const cfg = path.join(repo, '.git', 'config');
+    const before = fs.readFileSync(cfg, 'utf8');
+    fs.appendFileSync(cfg, extra);
+    assert.ok(riskyGitConfig(repo), JSON.stringify(extra));
+    fs.writeFileSync(cfg, before);
+  }
   g('config', 'core.fsmonitor', prog);
   safeGitStatus(repo);
   assert.ok(!fs.existsSync(marker), 'the planted program never ran');
