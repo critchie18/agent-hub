@@ -5316,6 +5316,22 @@ process.stdin.on('end', () => {
       c.on('close', () => resolve(got));
     });
     assert.match(odd, /"code":0/);
+    // A character split across two reads arrives whole.
+    const split = await new Promise((resolve) => {
+      const c = net.createConnection(sock);
+      let got = '';
+      const bytes = Buffer.from(`${JSON.stringify({ argv: ['note', 'café'], cwd: dir, env: {} })}\n${JSON.stringify({ t: 'end' })}\n`);
+      const at = bytes.indexOf(Buffer.from('é')) + 1;
+      c.on('connect', () => {
+        c.write(bytes.subarray(0, at));
+        setTimeout(() => c.write(bytes.subarray(at)), 20);
+      });
+      c.setEncoding('utf8');
+      c.on('data', (d) => (got += d));
+      c.on('close', () => resolve(got));
+    });
+    const outFrame = split.split('\n').map((l) => l && JSON.parse(l)).find((f) => f && f.t === 'o');
+    assert.deepEqual(JSON.parse(Buffer.from(outFrame.d, 'base64').toString()).argv, ['note', 'café']);
     // Claude's status line passes its input through too.
     const slIn = new PassThrough();
     const slPending = call(['statusline'], {}, slIn);

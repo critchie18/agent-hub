@@ -188,8 +188,9 @@ function handle(sock, { file, pre, env, log, options }) {
     if (msg.t === 'i' && typeof msg.d === 'string') child.stdin.write(Buffer.from(msg.d, 'base64'));
     else if (msg.t === 'end') child.stdin.end();
   };
+  sock.setEncoding('utf8'); // keeps a character split across reads whole
   sock.on('data', (chunk) => {
-    buf += chunk.toString('utf8');
+    buf += chunk;
     if (!child && buf.length > MAX_HEADER) {
       send({ t: 'e', d: Buffer.from('hub broker: request too large\n').toString('base64') });
       return finish(2);
@@ -244,8 +245,9 @@ function brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, opti
         sock.write(frame({ t: 'end' }));
       }
     });
+    sock.setEncoding('utf8');
     sock.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
+      buf += chunk;
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i);
