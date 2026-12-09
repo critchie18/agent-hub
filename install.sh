@@ -712,6 +712,8 @@ ai_works() {
   warn "Couldn't run a command as the AI account '$AI_USER' (sudo -u $AI_USER), so its access can't be checked."
   return 1
 }
+# Whether you can open a file for writing: without following a link, creating anything or writing.
+op_can_write() { "$OP_NODE" -e 'const fs = require("fs"); fs.closeSync(fs.openSync(process.argv[1], fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW));' "$1" 2>/dev/null; }
 # Root-owned files and folders get the SELinux labels their place calls for (a no-op without SELinux).
 fix_labels() {
   have restorecon || return 0
@@ -839,21 +841,22 @@ s_folders() {
   # Review copies: you write them, the AI account only reads them. Entries, not just the folder's group,
   # because you aren't in the AI account's group, so your hub can't keep setgid on the folders it makes.
   $SUDO setfacl -m "u:$OP_USER:rwX,g:$AI_USER:rX" "$SHARE_DIR" && $SUDO setfacl -d -m "u:$OP_USER:rwX,g:$AI_USER:rX" "$SHARE_DIR" || return 1
-  # Checked both ways, not assumed (each side with a strict umask, as the AI tools may use). The test
-  # folder is yours with a name nobody can guess; you only ever create new files in it (set -C), and
-  # whether each side may change the other's files is asked (test -w), never tried by writing.
-  # Made with plain mkdir (never changed afterwards, so nothing can be swapped in between), and the
-  # sticky projects folder keeps the AI account from renaming it; your file goes straight into it.
+  # Checked both ways by really doing it, not assumed and not asked (test -w can answer from the
+  # mode bits alone and miss these entries). Each side uses a strict umask, as the AI tools may.
+  # The check folder is made with plain mkdir (never changed afterwards, so nothing can be swapped in
+  # between), and the sticky projects folder keeps the AI account from renaming it. You never write
+  # through anything the AI account made: its file is only opened for writing, without following a
+  # link and without creating anything (op_can_write).
   t="$PROJECTS_DIR/.install-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   (umask 077; mkdir "$t") || { warn "You can't create folders in $PROJECTS_DIR."; return 1; }
   if ! as_ai sh -c 'umask 077; mkdir "$1/ai" && echo ai >"$1/ai/a"' _ "$t"; then
     ok=0; warn "The AI account can't create folders in $PROJECTS_DIR."
-  elif ! { test -w "$t/ai" && test -w "$t/ai/a"; }; then
+  elif ! op_can_write "$t/ai/a"; then
     ok=0; warn "You can't change files the AI account creates in $PROJECTS_DIR."
   elif ! (umask 077; set -C; echo op >"$t/b"); then
     ok=0; warn "You can't create files in $PROJECTS_DIR."
-  elif ! as_ai sh -c 'test -w "$1" && test -w "$1/b"' _ "$t"; then
-    ok=0; warn "The AI account can't change files you create in $PROJECTS_DIR."
+  elif ! as_ai sh -c 'umask 077; set -C; echo ai >>"$1/b" && echo ai >"$1/c"' _ "$t"; then
+    ok=0; warn "The AI account can't change files or folders you create in $PROJECTS_DIR."
   fi
   rm -rf "$t" || warn "Couldn't remove the test folder $t; remove it yourself."
   [ "$ok" = 1 ] || return 1
@@ -861,14 +864,15 @@ s_folders() {
   t="$SHARE_DIR/.install-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   if ! (umask 077; mkdir "$t" && set -C && echo op >"$t/b" && chmod 640 "$t/b"); then
     ok=0; warn "You can't create files in $SHARE_DIR."
-  elif ! as_ai test -r "$t/b"; then
+  elif ! as_ai cat "$t/b" >/dev/null 2>&1; then
     ok=0; warn "The AI account can't read what you put in $SHARE_DIR."
   else
-    for d in "$SHARE_DIR" "$t" "$t/b"; do
-      as_ai test -w "$d" || continue
-      ok=0; warn "The AI account can change $d; it should only read what's in $SHARE_DIR. Its permissions:"
-      $SUDO getfacl -p "$d" 2>/dev/null | sed 's/^/    /'; ls -ld "$d" | sed 's/^/    /'
+    for d in "$SHARE_DIR" "$t"; do
+      as_ai sh -c 'set -C; : >"$1/.ai-write-check"' _ "$d" 2>/dev/null || continue
+      ok=0; warn "The AI account can add files to $d; it should only read what's in $SHARE_DIR."
+      $SUDO rm -f "$d/.ai-write-check"
     done
+    if as_ai sh -c ': >>"$1"' _ "$t/b" 2>/dev/null; then ok=0; warn "The AI account can change files you put in $SHARE_DIR; it should only read them."; fi
   fi
   rm -rf "$t" || warn "Couldn't remove the test folder $t; remove it yourself."
   [ "$ok" = 1 ] || return 1
