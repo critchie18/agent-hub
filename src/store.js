@@ -624,14 +624,19 @@ export class Hub {
   gateMove(tx, ref, task, { to, agent, role, note, now, force, gatesOn, warnings, verb, summary, config = null }) {
     const from = phaseOf(task);
     const gate = gateFor(task, to, config);
+    // dev -> review needs no gate of its own, but a dev review already pending must survive it.
+    const pendingIntoReview = Boolean(task.review) && from === 'dev' && to === 'review';
+    if (!gate && !pendingIntoReview) return null;
+    // A pending review stays as it is when the task is asked to move on again, also after review
+    // gates are turned off (AH-0014).
+    if (task.review && !force) {
+      const update = summary && summary !== task.summary ? { summary, updatedAt: now } : null;
+      if (update) tx.update(ref, update);
+      if (task.review.next !== to) warnings.push(`It's already waiting for a review of the ${task.review.phase} work, to move to ${task.review.next}; that stays as it is.`);
+      return { ...task, ...(update || {}), from, warnings, waitingReview: true };
+    }
     if (!gate) return null;
     if (gatesOn && !force) {
-      if (task.review) {
-        const update = summary && summary !== task.summary ? { summary, updatedAt: now } : null;
-        if (update) tx.update(ref, update);
-        if (task.review.next !== to) warnings.push(`It's already waiting for a review of the ${task.review.phase} work, to move to ${task.review.next}; that stays as it is.`);
-        return { ...task, ...(update || {}), from, warnings, waitingReview: true };
-      }
       const author = task.workedBy?.[gate] || (gate === 'dev' ? builderOf(task) : null) || (task.status === 'claimed' ? task.claimedBy : null) || agent;
       const authorVendor = (gate === 'dev' ? builderVendorOf(task) : null) || vendorOf(author);
       const review = { phase: gate, next: to, author, ...(authorVendor ? { authorVendor } : {}), requestedBy: agent, at: now, note };

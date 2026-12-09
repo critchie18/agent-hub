@@ -126,10 +126,10 @@ button{background:#5319e7;color:#fff;border:0;margin-top:1.2rem;cursor:pointer}.
 }
 
 /**
- * Who's asking: the last entry of X-Forwarded-For, which is the one the hosting front end adds
- * (earlier entries are whatever the caller sent, so they aren't trusted and can't pick the bucket).
- * Google documents this layout for its load balancers but not for a run.app address, so the deploy
- * review checks it against the live service through /health's `you` (AH-0003).
+ * On the direct run.app endpoint, use the last X-Forwarded-For entry as the caller address.
+ * Deploy review verifies that layout through /health's `you`, with and without a caller-supplied
+ * header. Google's external Application Load Balancer appends the caller and then the load
+ * balancer's address, so its layout is different.
  */
 export function clientAddress(req) {
   const fwd = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
