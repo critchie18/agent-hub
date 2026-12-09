@@ -491,7 +491,7 @@ jobs:
       - name: First run
         env:
           AGENT_HUB_DIR: ${{ github.workspace }}
-        run: bash install.sh --server
+        run: umask 077 && bash install.sh --server # a strict umask must not leave root's files unreadable
       - name: The AI account, folders, wrapper, sudo rule and services are right
         shell: bash
         run: |

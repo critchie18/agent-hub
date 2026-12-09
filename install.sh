@@ -714,7 +714,7 @@ put_root_file() {
       [ "$($SUDO stat -c '%a %U:%G' "$dest")" = "$mode root:root" ]; then
     rm -f "$tmp"; return 0
   fi
-  $SUDO mkdir -p "$(dirname "$dest")" && $SUDO install -m "$mode" -o root -g root "$tmp" "$dest" || rc=1
+  { $SUDO test -d "$(dirname "$dest")" || $SUDO install -d -m 755 "$(dirname "$dest")"; } && $SUDO install -m "$mode" -o root -g root "$tmp" "$dest" || rc=1
   rm -f "$tmp"
   [ "$rc" = 0 ] && SRV_CHANGED="$SRV_CHANGED $dest"
   return "$rc"
@@ -806,7 +806,7 @@ s_system_node() {
     fi
     $SUDO rm -rf "$dir.part" && $SUDO mkdir -p "$dir.part" &&
       $SUDO tar -xzf "$tmp/$file" -C "$dir.part" --strip-components=1 --no-same-owner &&
-      $SUDO chown -R root:root "$dir.part" && $SUDO chmod -R go-w "$dir.part" &&
+      $SUDO chown -R root:root "$dir.part" && $SUDO chmod -R u+rwX,go=rX "$dir.part" &&
       $SUDO mv "$dir.part" "$dir" || { rm -rf "$tmp"; $SUDO rm -rf "$dir.part"; return 1; }
     rm -rf "$tmp"
   fi
@@ -828,7 +828,7 @@ s_system_hub() {
     if ! git -C "$INSTALL_DIR" archive --format=tar "$commit" | $SUDO tar -x -C "$new" --no-same-owner ||
         ! (cd / && $SUDO env HOME=/root PATH=/usr/local/bin:/usr/bin:/bin npm --prefix "$new" ci --omit=dev --ignore-scripts --no-audit --no-fund --no-update-notifier --loglevel=error) ||
         ! printf '%s\n' "$commit" | $SUDO tee "$new/.hub-commit" >/dev/null ||
-        ! $SUDO chown -R root:root "$new" || ! $SUDO chmod -R go-w "$new"; then
+        ! $SUDO chown -R root:root "$new" || ! $SUDO chmod -R u+rwX,go=rX "$new"; then
       $SUDO rm -rf "$new"; return 1
     fi
     $SUDO rm -rf /opt/agent-hub.old
