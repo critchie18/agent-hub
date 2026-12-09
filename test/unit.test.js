@@ -5578,3 +5578,70 @@ test('AH-0241 wrapper: jobs, sign-in and usage checks start as jobs.runAs throug
     assert.match(r.stderr, /--cmd must be one of/);
   }
 });
+
+test('AH-0266 gitread: top folder, origin and status without letting a repository run programs as the operator', { skip: process.platform === 'win32' }, async () => {
+  const { findTop, readOriginUrl, parseGitConfig, riskyGitConfig, safeGitStatus } = await import('../src/gitread.js');
+  const { spawnSync } = await import('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gitread-'));
+  const repo = path.join(root, 'proj');
+  const g = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8' });
+  fs.mkdirSync(path.join(repo, 'src', 'deep'), { recursive: true });
+  assert.equal(spawnSync('git', ['init', '-q', repo]).status, 0);
+  g('remote', 'add', 'origin', 'https://github.com/me/proj.git');
+  assert.equal(findTop(path.join(repo, 'src', 'deep')), repo);
+  assert.equal(findTop(root), null);
+  assert.equal(readOriginUrl(path.join(repo, 'src')), 'https://github.com/me/proj.git');
+  // A linked worktree's .git file points at the shared config.
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a');
+  g('-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.'); g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x');
+  const wt = path.join(root, 'wt');
+  assert.equal(g('worktree', 'add', '-q', wt).status, 0);
+  assert.equal(readOriginUrl(wt), 'https://github.com/me/proj.git');
+  // Config parsing: old [a.b] spelling, quoted values, comments, inline section content.
+  assert.deepEqual(parseGitConfig('[remote "origin"]\n\turl = "x y" ; note\n[core.thing]\n fsmonitor\n'),
+    [{ section: 'remote', subsection: 'origin', key: 'url', value: 'x y' }, { section: 'core', subsection: 'thing', key: 'fsmonitor', value: 'true' }]);
+  // Status works on an ordinary repository...
+  fs.writeFileSync(path.join(repo, 'b.txt'), 'b');
+  assert.deepEqual(safeGitStatus(repo), ['b.txt']);
+  assert.equal(riskyGitConfig(repo), null);
+  // ...and refuses, without running git, when the repository's config could run a program.
+  const marker = path.join(root, 'ran');
+  const prog = path.join(root, 'evil.sh');
+  fs.writeFileSync(prog, `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+  for (const [k, v] of [['core.fsmonitor', prog], ['filter.x.clean', prog], ['include.path', '/tmp/x'], ['diff.x.textconv', prog]]) {
+    const cfg = path.join(repo, '.git', 'config');
+    const before = fs.readFileSync(cfg, 'utf8');
+    g('config', k, v);
+    assert.ok(riskyGitConfig(repo), k);
+    let ran = false;
+    assert.equal(safeGitStatus(repo, { run: () => { ran = true; return ''; } }), null, k);
+    assert.equal(ran, false, `${k}: git isn't run at all`);
+    fs.writeFileSync(cfg, before);
+  }
+  g('config', 'core.fsmonitor', prog);
+  safeGitStatus(repo);
+  assert.ok(!fs.existsSync(marker), 'the planted program never ran');
+});
+
+test('AH-0266 hub project move: moves the folder, keeps its name, updates projectFolders, refuses while a job runs', async () => {
+  const { moveProjectFolder } = await import('../src/cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-move-'));
+  const from = path.join(root, 'home', 'shop');
+  fs.mkdirSync(path.join(from, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(from, 'work.txt'), 'uncommitted');
+  fs.mkdirSync(path.join(root, 'srv'));
+  let config = { projectFolders: { shop: from, other: '/x/other' } };
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [] };
+  assert.throws(() => moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
+  assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
+  assert.throws(() => moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
+  assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);
+  const r = moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io);
+  assert.equal(r.to, path.join(root, 'srv', 'shop'));
+  assert.equal(fs.readFileSync(path.join(r.to, 'work.txt'), 'utf8'), 'uncommitted', 'uncommitted work moves with it');
+  assert.ok(!fs.existsSync(from));
+  assert.deepEqual(config.projectFolders, { shop: r.to, other: '/x/other' });
+  fs.mkdirSync(path.join(root, 'home', 'shop'));
+  config.projectFolders.shop = path.join(root, 'home', 'shop');
+  assert.throws(() => moveProjectFolder('shop', r.to, io), /already exists/);
+});

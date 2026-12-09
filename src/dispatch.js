@@ -7,11 +7,11 @@ import { readAllUsage } from './usage.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
-import { execFileSync } from 'node:child_process';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
 import { toDate } from './time.js';
 import path from 'node:path';
 import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { readOriginUrl } from './gitread.js';
 import { jobSettings, jobSnapshot, packetRunsDir, runAsSetting, newRunId, canonicalFolder, writeReservation, updateReservation, removeReservation } from './jobs.js';
 import { DEFAULT_MAX_PARALLEL, parallelCapSettings } from './settings.js';
 import { launchSupervisor, dispatchLock } from './supervisor-launch.js';
@@ -236,7 +236,7 @@ async function selectJob(tasks, context, { guard, checked, env, config, check })
 }
 
 /** The project's own GitHub repository: its hub link, else its folder's origin remote (read-only git). */
-export function projectRepos(linked, folder, origin = (dir) => execFileSync('git', ['-C', dir, 'remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })) {
+export function projectRepos(linked, folder, origin = (dir) => readOriginUrl(dir) || '') { // never runs git (AH-0266)
   if (linked) return [linked];
   try {
     const repo = folder && parseRepo(origin(folder).trim());

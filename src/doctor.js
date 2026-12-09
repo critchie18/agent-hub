@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { findTop, readOriginUrl } from './gitread.js';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -503,10 +504,10 @@ export async function runDoctor({
   jobs.push((async () => {
     const G = `This folder (${project})`;
     if (!has('git')) return info(G, 'Git repository', 'git is not installed');
-    const top = await run('git', ['-C', cwd, 'rev-parse', '--show-toplevel']);
-    if (top.code !== 0) return info(G, 'Git repository', 'not a git repository, so the AIs can\'t pass code to each other through GitHub here');
-    const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin']);
-    if (remote.code !== 0 || !remote.out) return info(G, 'Git repository', 'yes, but not linked to GitHub (no "origin"), so other computers won\'t get the work');
+    // Read from the repository's files, never by running git there (AH-0266).
+    if (!findTop(cwd)) return info(G, 'Git repository', 'not a git repository, so the AIs can\'t pass code to each other through GitHub here');
+    const remote = { out: readOriginUrl(cwd) || '' };
+    if (!remote.out) return info(G, 'Git repository', 'yes, but not linked to GitHub (no "origin"), so other computers won\'t get the work');
     return ok(G, 'Git repository', `linked to ${firstLine(remote.out).replace(/^https?:\/\/(www\.)?github\.com\//, 'GitHub: ').replace(/\.git$/, '')}`);
   })());
 

@@ -47,6 +47,8 @@ export const COMMAND_GROUPS = [
     ['review-reset', '<ai>', "Clear an AI's review failure breaker.", { access: 'Person only, from an interactive terminal' }],
   ]],
   ['Automated loop and settings', [
+    ['project', '', "List this computer's project folders."],
+    ['project move', '<project> <new folder>', "Move a project's working folder on this computer and update the hub's record of it.", { access: 'Person only' }],
     ['loop status', '', 'Show whether the project loop is enabled and whether this computer is paused.', { aliases: ['loop'] }],
     ['loop on', '', 'Enable automatic jobs for this project.'],
     ['loop off', '', 'Disable new automatic jobs for this project.'],

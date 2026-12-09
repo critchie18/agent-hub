@@ -1,0 +1,133 @@
+// AH-0266 (AH-0241 step 5): reading a git repository without running git.
+//
+// Once AI jobs run as their own user, the project folders are theirs to change, and a repository's
+// own config can make git run any program (core.fsmonitor, filter drivers, hooks, include.path...).
+// The hub's operator-side code therefore reads what it needs (the top folder, the origin URL)
+// straight from the files, and runs git there only through safeGitStatus, which refuses when the
+// repository's config names anything git could run.
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+/** The top folder of the repository `dir` is in (the nearest folder with a .git entry), or null. */
+export function findTop(dir = process.cwd()) {
+  let d = path.resolve(dir);
+  for (;;) {
+    try {
+      if (fs.existsSync(path.join(d, '.git'))) return d;
+    } catch {
+      // unreadable: keep going up
+    }
+    const up = path.dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+
+/** The repository's git folder and its shared ("common") folder, or null. Handles worktrees (.git file). */
+export function gitDirs(top) {
+  if (!top) return null;
+  const dotGit = path.join(top, '.git');
+  let gitDir;
+  try {
+    const st = fs.statSync(dotGit);
+    if (st.isDirectory()) gitDir = dotGit;
+    else {
+      const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+      if (!m) return null;
+      gitDir = path.resolve(top, m[1]);
+    }
+  } catch {
+    return null;
+  }
+  let common = gitDir;
+  try {
+    common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim());
+  } catch {
+    // not a linked worktree
+  }
+  return { gitDir, common };
+}
+
+/** Parses git config text into [{ section, subsection, key, value }] (enough for remotes and a risk scan). */
+export function parseGitConfig(text) {
+  const out = [];
+  let section = '';
+  let subsection = null;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.replace(/^\s+/, '');
+    if (!line || line[0] === '#' || line[0] === ';') continue;
+    const head = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]\s*(.*)$/.exec(line);
+    if (head) {
+      const [, name, sub, rest] = head;
+      const dot = name.indexOf('.');
+      // [section.sub] is the old spelling of [section "sub"]
+      section = (dot >= 0 ? name.slice(0, dot) : name).toLowerCase();
+      subsection = sub !== undefined ? sub.replace(/\\(.)/g, '$1') : dot >= 0 ? name.slice(dot + 1).toLowerCase() : null;
+      if (!rest.trim() || /^[#;]/.test(rest.trim())) continue;
+      out.push(...parseGitConfig(`[x]\n${rest}`).map((e) => ({ ...e, section, subsection })));
+      continue;
+    }
+    const kv = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=\s*(.*))?$/.exec(line);
+    if (!kv) continue;
+    let value = kv[2] ?? 'true';
+    value = value.replace(/\s+[#;].*$/, '').trim().replace(/^"(.*)"$/, '$1');
+    out.push({ section, subsection, key: kv[1].toLowerCase(), value });
+  }
+  return out;
+}
+
+function repoConfigEntries(top) {
+  const dirs = gitDirs(top);
+  if (!dirs) return null;
+  const files = [path.join(dirs.common, 'config'), path.join(dirs.gitDir, 'config.worktree')];
+  const entries = [];
+  for (const f of [...new Set(files)]) {
+    try {
+      entries.push(...parseGitConfig(fs.readFileSync(f, 'utf8')));
+    } catch {
+      // missing file: nothing from it
+    }
+  }
+  return entries;
+}
+
+/** The URL of the repository's "origin" remote, read from its config file, or null. Never runs git. */
+export function readOriginUrl(dir = process.cwd()) {
+  const entries = repoConfigEntries(findTop(dir));
+  const url = entries?.filter((e) => e.section === 'remote' && e.subsection === 'origin' && e.key === 'url').pop();
+  return url ? url.value : null;
+}
+
+// Config that can make git run a program, or pull in more config from elsewhere.
+const RISKY = [
+  (e) => e.section === 'core' && ['fsmonitor', 'hookspath', 'sshcommand', 'pager', 'editor', 'askpass', 'gitproxy', 'worktree'].includes(e.key),
+  (e) => ['filter', 'diff', 'merge', 'include', 'includeif', 'credential', 'gpg', 'uploadpack', 'receivepack', 'alias', 'sequence', 'protocol'].includes(e.section),
+  (e) => e.section === 'pager' || e.section === 'remote' && ['uploadpack', 'receivepack', 'proxy', 'vcs'].includes(e.key),
+];
+
+/** What in the repository's own config could make git run a program, or null when nothing does. */
+export function riskyGitConfig(dir) {
+  const entries = repoConfigEntries(findTop(dir));
+  if (!entries) return null;
+  const hit = entries.find((e) => RISKY.some((r) => r(e)));
+  return hit ? `${hit.section}${hit.subsection !== null ? `.${hit.subsection}` : ''}.${hit.key}` : null;
+}
+
+/** Settings given to every git command hub still runs in a project folder: no fsmonitor, no hooks. */
+export const SAFE_GIT_ARGS = Object.freeze(['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.untrackedCache=false']);
+
+/**
+ * Changed files in the repository at `dir` (git status --porcelain), or null when unknown: not a
+ * repository, git failed, or the repository's own config could make git run a program.
+ */
+export function safeGitStatus(dir, { run = (args, opts) => execFileSync('git', args, opts).toString() } = {}) {
+  const top = findTop(dir);
+  if (!top || riskyGitConfig(top)) return null;
+  try {
+    const out = run([...SAFE_GIT_ARGS, '-C', top, 'status', '--porcelain'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+    return out.split('\n').filter((l) => l.trim()).map((l) => l.slice(3));
+  } catch {
+    return null;
+  }
+}
