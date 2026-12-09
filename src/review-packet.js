@@ -100,7 +100,14 @@ class PacketError extends Error {}
  * throws an Error whose message starts with PACKET_FAILURE. `gh` is a GitHub client (src/github.js).
  * Only GET requests are made.
  */
-export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, settings, allowedRepos, exists = fs.existsSync }) {
+export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, settings, allowedRepos, exists = fs.existsSync, shared = false }) {
+  // AH-0241: in jobs.shareDir the AI user reads the copy through the folder's group; nobody else can.
+  // Shared folders keep setgid (2750), so everything inside keeps the folder's group, not the operator's.
+  const [dirMode, fileMode] = shared ? [0o2750, 0o640] : [0o700, 0o600];
+  const makeDir = (d) => {
+    fs.mkdirSync(d, { recursive: true, mode: dirMode });
+    if (shared) fs.chmodSync(d, dirMode); // the umask may have taken the group's bits
+  };
   const links = prLinks(task);
   const allowed = new Set((settings.allowedRepos || allowedRepos || []).map((r) => String(r).toLowerCase()));
   const fetch = links.filter((l) => allowed.has(l.repo));
@@ -119,11 +126,15 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
     if (Buffer.byteLength(data) > budget[pool]) data = ''; // not even the cut-off note fits
     budget[pool] -= Buffer.byteLength(data);
     const file = path.join(dir, ...rel.split('/'));
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
+    // Each folder inside the copy gets the same mode, top folder first.
+    const missing = [];
+    for (let d = path.dirname(file); d !== dir && d.startsWith(dir + path.sep) && !fs.existsSync(d); d = path.dirname(d)) missing.unshift(d);
+    for (const d of missing) makeDir(d);
+    fs.writeFileSync(file, data, { mode: fileMode, flag: 'wx' });
+    if (shared) fs.chmodSync(file, fileMode);
   };
   try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    makeDir(dir);
     const prs = [];
     const summary = [];
     for (const [i, link] of fetch.entries()) {

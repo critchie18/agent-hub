@@ -1,0 +1,84 @@
+#!/bin/bash
+# AH-0241: hub-job, the only way the hub service (the operator, e.g. srvadmin) starts anything as the
+# AI user (e.g. hub-ai). Install it owned by root, mode 755, as /usr/local/libexec/hub-job, and allow
+# only this with sudo (visudo -f /etc/sudoers.d/agent-hub):
+#   srvadmin ALL=(hub-ai) NOPASSWD: /usr/local/libexec/hub-job
+# sudo resets the environment; this script builds the AI user's own from fixed values.
+#
+#   hub-job start --cmd <ai> --run <run id> --prompt-file <path> [--broker <socket>] [--github off|defer] -- <args...>
+#       Starts an AI job. Its instructions come on standard input and are saved where only the AI
+#       user can read them; <path> in <args> is replaced with that copy. Stops the job's whole
+#       process group on SIGTERM/SIGINT/SIGHUP.
+#   hub-job run --cmd <ai> [--timeout <seconds>] -- <args...>
+#       Runs the AI's command once (sign-in and usage checks), with no hub access. It and everything
+#       it starts are stopped after <seconds> (default 60, at most 600) from this side, because the
+#       operator can't signal the AI user's processes.
+set -euo pipefail
+umask 077
+
+die() { echo "hub-job: $*" >&2; exit 2; }
+
+[ "$(id -u)" -ne 0 ] || die "refusing to run as root; run it as the AI user (sudo -u <AI user>)"
+case "${1:-}" in start|run) mode=$1; shift ;; *) die "use: hub-job start|run ..." ;; esac
+
+cmd= run= prompt= broker=/run/agent-hub/broker.sock github= limit=60
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cmd) cmd=${2:-}; shift 2 ;;
+    --run) run=${2:-}; shift 2 ;;
+    --prompt-file) prompt=${2:-}; shift 2 ;;
+    --broker) broker=${2:-}; shift 2 ;;
+    --github) github=${2:-}; shift 2 ;;
+    --timeout) limit=${2:-}; shift 2 ;;
+    --) shift; break ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+
+case "$cmd" in claude|codex|agy|grok|muse) ;; *) die "--cmd must be one of claude, codex, agy, grok, muse" ;; esac
+[[ "$broker" =~ ^/run/agent-hub/[A-Za-z0-9._-]+\.sock$ ]] || die "--broker must be a socket in /run/agent-hub"
+case "$github" in ''|off|defer) ;; *) die "--github must be off or defer" ;; esac
+[[ "$limit" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$limit" -le 600 ] || die "--timeout must be 1 to 600 seconds"
+
+user=$(id -un)
+home=$(getent passwd "$user" | cut -d: -f6)
+[ -n "$home" ] && [ -d "$home" ] || die "no home folder for $user"
+
+# A fixed environment: nothing from the operator's.
+env_args=(
+  "HOME=$home" "USER=$user" "LOGNAME=$user" "SHELL=/bin/bash" "LANG=${LANG:-C.UTF-8}"
+  "PATH=$home/.local/bin:$home/.npm-global/bin:$home/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+  "NO_COLOR=1"
+)
+exe=$(env -i "${env_args[@]}" bash -c 'command -v "$1"' _ "$cmd") || die "$cmd isn't installed for $user"
+
+if [ "$mode" = run ]; then
+  # timeout leads a process group of its own and ends all of it at the deadline (KILL 5s later).
+  exec timeout -k 5 "$limit" env -i "${env_args[@]}" "$exe" "$@"
+fi
+
+[[ "$run" =~ ^[A-Za-z0-9._:-]{1,80}$ ]] || die "--run must be a run id"
+[ -n "$prompt" ] || die "--prompt-file is required"
+jobs="$home/.hub-jobs"
+mkdir -p "$jobs"
+copy="$jobs/$run.md"
+cat > "$copy"
+args=()
+for a in "$@"; do args+=("${a//"$prompt"/"$copy"}"); done
+
+env_args+=("HUB_AGENT=$( [ "$cmd" = agy ] && echo antigravity || echo "$cmd" )" "HUB_RUN_ID=$run" "HUB_BROKER=$broker")
+[ -z "$github" ] || env_args+=("HUB_GITHUB=$github")
+
+# The job gets a process group of its own; a stop signal to this script stops all of it.
+setsid env -i "${env_args[@]}" "$exe" "${args[@]}" < /dev/null &
+job=$!
+trap 'kill -TERM -- -"$job" 2>/dev/null || true' TERM INT HUP
+set +e
+wait "$job"; rc=$?
+# wait returns early when a trapped signal arrives: wait for the job itself to end.
+while kill -0 "$job" 2>/dev/null; do wait "$job"; rc=$?; done
+# Hub counts this job as running while this script runs, so stay until everything the job started
+# in its process group has ended too (a stop signal still ends all of it).
+while kill -0 -- -"$job" 2>/dev/null; do sleep 2 & wait $!; done
+rm -f "$copy"
+exit "$rc"
