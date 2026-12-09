@@ -836,8 +836,9 @@ s_system_hub() {
     $SUDO mv "$new" /opt/agent-hub && $SUDO rm -rf /opt/agent-hub.old || return 1
   fi
   printf '#!/bin/sh\nexec /usr/local/bin/node /opt/agent-hub/bin/hub.js "$@"\n' | put_root_file /usr/local/bin/hub 755 || return 1
-  git -C "$INSTALL_DIR" show "$commit:scripts/hub-job" | put_root_file /usr/local/libexec/hub-job 755 || return 1
   tmp="$(mktemp)"
+  git -C "$INSTALL_DIR" show "$commit:scripts/hub-job" >"$tmp" && [ -s "$tmp" ] && put_root_file /usr/local/libexec/hub-job 755 <"$tmp" ||
+    { rm -f "$tmp"; warn "Couldn't install the job wrapper (scripts/hub-job)."; return 1; }
   printf '%s ALL=(%s) NOPASSWD: /usr/local/libexec/hub-job\n' "$OP_USER" "$AI_USER" >"$tmp"
   if ! $SUDO visudo -cqf "$tmp"; then rm -f "$tmp"; warn "The sudo rule didn't pass visudo's check."; return 1; fi
   put_root_file /etc/sudoers.d/agent-hub 440 <"$tmp" || { rm -f "$tmp"; return 1; }
@@ -881,11 +882,12 @@ s_services() {
   set_op_setting jobs.brokerSocket /run/agent-hub/broker.sock || return 1
   set_op_setting jobs.shareDir "$SHARE_DIR" || return 1
   SRV_CHANGED=""
-  server_unit "Agent Hub job broker: runs AI jobs' hub commands as $OP_USER (AH-0241)" broker "" |
-    put_root_file /etc/systemd/system/agent-hub-broker.service 644 || return 1
-  server_unit "Agent Hub background service (hub daemon run); the loop itself stays off until you run hub loop on" "daemon run" \
-    $'After=agent-hub-broker.service\nWants=agent-hub-broker.service' |
-    put_root_file /etc/systemd/system/agent-hub.service 644 || return 1
+  # Not in a pipeline: put_root_file must run in this shell so SRV_CHANGED reaches the restart check.
+  put_root_file /etc/systemd/system/agent-hub-broker.service 644 \
+    < <(server_unit "Agent Hub job broker: runs AI jobs' hub commands as $OP_USER (AH-0241)" broker "") || return 1
+  put_root_file /etc/systemd/system/agent-hub.service 644 \
+    < <(server_unit "Agent Hub background service (hub daemon run); the loop itself stays off until you run hub loop on" "daemon run" \
+      $'After=agent-hub-broker.service\nWants=agent-hub-broker.service') || return 1
   if [ ! -d /run/systemd/system ]; then
     note "systemd isn't running here, so the services were written but not started."
     return 0
