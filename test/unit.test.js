@@ -5654,22 +5654,35 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   fs.writeFileSync(path.join(from, 'work.txt'), 'uncommitted');
   fs.mkdirSync(path.join(root, 'srv'));
   let config = { projectFolders: { shop: from, other: '/x/other' } };
-  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [] };
-  assert.throws(() => moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
-  assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
-  assert.throws(() => moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
-  assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);
+  const held = [];
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  await assert.rejects(moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);
   fs.mkdirSync(path.join(from, '.git', 'worktrees', 'w1'), { recursive: true });
-  assert.throws(() => moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io), /linked worktrees/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io), /linked worktrees/);
   fs.rmSync(path.join(from, '.git', 'worktrees'), { recursive: true });
-  const r = moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io);
+  const r = await moveProjectFolder('shop', path.join(root, 'srv', 'shop'), io);
   assert.equal(r.to, path.join(root, 'srv', 'shop'));
   assert.equal(fs.readFileSync(path.join(r.to, 'work.txt'), 'utf8'), 'uncommitted', 'uncommitted work moves with it');
   assert.ok(!fs.existsSync(from));
   assert.deepEqual(config.projectFolders, { shop: r.to, other: '/x/other' });
   fs.mkdirSync(path.join(root, 'home', 'shop'));
   config.projectFolders.shop = path.join(root, 'home', 'shop');
-  assert.throws(() => moveProjectFolder('shop', r.to, io), /already exists/);
+  await assert.rejects(moveProjectFolder('shop', r.to, io), /already exists/);
+  // The dispatch lock is held for every attempt and always released.
+  assert.equal(held.filter((h) => h === 'lock').length, held.filter((h) => h === 'unlock').length);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv2', 'shop'), { ...io, lock: async () => null }), /starting jobs on this computer/);
+  // Reservations: a file that vanishes mid-scan is skipped; one that can't be read refuses the move.
+  const { readReservations } = await import('../src/cli.js');
+  const jobs = path.join(root, 'jobs');
+  fs.mkdirSync(jobs);
+  fs.writeFileSync(path.join(jobs, 'res-a.json'), JSON.stringify({ project: 'shop', runId: 'r2' }));
+  assert.deepEqual(readReservations(jobs), [{ project: 'shop', runId: 'r2' }]);
+  fs.writeFileSync(path.join(jobs, 'res-b.json'), '{broken');
+  assert.throws(() => readReservations(jobs), /isn't valid JSON/);
+  assert.deepEqual(readReservations(path.join(root, 'none')), []);
 });
 
 // AH-0266: install.sh --server writes the AH-0241 server settings through hub config set.

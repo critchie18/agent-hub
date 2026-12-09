@@ -11,6 +11,7 @@ import { resolveProject, gitTop } from './project.js';
 import { JOB_COMMANDS } from './broker.js';
 import { hasLinkedWorktrees, readOriginUrl, safeGitStatus } from './gitread.js';
 import { DEFAULT_MAX_JOBS, dispatch, explainQueue, runSettings } from './dispatch.js';
+import { dispatchLock } from './supervisor-launch.js';
 import { routingUsage, usageBlock, usesUsage } from './routing.js';
 import { formatUsageWindows, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, readHeartbeat, runDaemon, startDaemon, stopDaemon, tick } from './daemon.js';
@@ -510,39 +511,67 @@ export function rememberFolder(values, cwd, { env = process.env, read = readConf
   return project;
 }
 
+/** Every job reservation on this computer. Throws when one can't be read, so a move never guesses. */
+export function readReservations(dir = jobsDir()) {
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((f) => /^res-.*\.json$/.test(f));
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw new HubError(`Couldn't list job reservations in ${dir}: ${e.message}`);
+  }
+  const out = [];
+  for (const f of names) {
+    let text;
+    try {
+      text = fs.readFileSync(path.join(dir, f), 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT') continue; // the job finished while we looked
+      throw new HubError(`Couldn't read job reservation ${f}: ${e.message}`);
+    }
+    try {
+      out.push(JSON.parse(text));
+    } catch {
+      throw new HubError(`Job reservation ${f} isn't valid JSON, so hub can't tell which project it's for.`);
+    }
+  }
+  return out;
+}
+
 /**
  * AH-0266: moves a project's working folder (for example into the shared projects folder) and
  * updates projectFolders. Refuses while a job for the project is reserved or running here, when the
  * destination exists, or when the folder has a different name (the hub names a project after its folder).
  */
-export function moveProjectFolder(name, dest, { read = readConfig, write = writeConfig, reservations = () => {
-  try {
-    return fs.readdirSync(jobsDir()).filter((f) => /^res-.*\.json$/.test(f)).map((f) => JSON.parse(fs.readFileSync(path.join(jobsDir(), f), 'utf8')));
-  } catch {
-    return [];
-  }
-} } = {}) {
+export async function moveProjectFolder(name, dest, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {} } = {}) {
   const project = normalizeName(name, 'project');
-  const config = read() || {};
-  const from = config.projectFolders?.[project];
-  if (!from) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json).`);
-  const to = path.resolve(dest);
-  if (path.basename(to) !== path.basename(from)) throw new HubError(`Keep the folder's name: the hub names a project after its folder. Use .../${path.basename(from)}.`);
-  if (fs.existsSync(to)) throw new HubError(`${to} already exists. Choose a new folder.`);
-  if (!fs.existsSync(path.dirname(to))) throw new HubError(`${path.dirname(to)} doesn't exist. Create it first (the installer's --server step makes /srv/agent-hub/projects).`);
-  if (hasLinkedWorktrees(from)) throw new HubError(`${from} is a git worktree or has linked worktrees (git worktree list); moving it would break them. Remove them first (git worktree remove), then move it.`);
-  const busy = reservations().filter((r) => r?.project === project);
-  if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
+  // Hold the dispatch lock for the whole move, so no job can be started for the old folder meanwhile.
+  const unlock = await lock();
+  if (!unlock) throw new HubError('Another hub process is starting jobs on this computer right now. Try again in a moment.');
   try {
-    fs.renameSync(from, to);
-  } catch (e) {
-    if (e.code !== 'EXDEV') throw new HubError(`Couldn't move ${from} to ${to}: ${e.message}`);
-    // Another disk: copy everything (git files included), then remove the old folder.
-    fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-    fs.rmSync(from, { recursive: true, force: true });
+    const config = read() || {};
+    const from = config.projectFolders?.[project];
+    if (!from) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json).`);
+    const to = path.resolve(dest);
+    if (path.basename(to) !== path.basename(from)) throw new HubError(`Keep the folder's name: the hub names a project after its folder. Use .../${path.basename(from)}.`);
+    if (fs.existsSync(to)) throw new HubError(`${to} already exists. Choose a new folder.`);
+    if (!fs.existsSync(path.dirname(to))) throw new HubError(`${path.dirname(to)} doesn't exist. Create it first (the installer's --server step makes /srv/agent-hub/projects).`);
+    if (hasLinkedWorktrees(from)) throw new HubError(`${from} is a git worktree or has linked worktrees (git worktree list); moving it would break them. Remove them first (git worktree remove), then move it.`);
+    const busy = reservations().filter((r) => r?.project === project);
+    if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
+    try {
+      fs.renameSync(from, to);
+    } catch (e) {
+      if (e.code !== 'EXDEV') throw new HubError(`Couldn't move ${from} to ${to}: ${e.message}`);
+      // Another disk: copy everything (git files included), then remove the old folder.
+      fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      fs.rmSync(from, { recursive: true, force: true });
+    }
+    write({ ...config, projectFolders: { ...(config.projectFolders || {}), [project]: to } });
+    return { project, from, to };
+  } finally {
+    await unlock();
   }
-  write({ ...config, projectFolders: { ...(config.projectFolders || {}), [project]: to } });
-  return { project, from, to };
 }
 
 function githubDispatchEnv(mode, env = process.env) {
@@ -1087,7 +1116,7 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders) or hub project move <project> <new folder>');
       refuseInsideJob('hub project move', ctx);
-      const r = moveProjectFolder(args[1], args[2]);
+      const r = await moveProjectFolder(args[1], args[2], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
       return emit(r, `Moved project "${r.project}" from ${r.from} to ${r.to}. The hub now uses the new folder on this computer.`);
     }
 
