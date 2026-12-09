@@ -172,12 +172,12 @@ export function killTree(child, platform = process.platform) {
   }
 }
 
-function startChild(cmd, args, stdio) {
+function startChild(cmd, args, stdio, timeoutMs = TIMEOUT_MS) {
   // AH-0241: with jobs.runAs set, each AI's usage is that user's: ask through the wrapper.
   const user = jobUser(readConfig());
   const exe = user ? 'sudo' : which(cmd);
   if (!exe) return { missing: true };
-  const [file, fileArgs, extra] = user ? [...asJobUser(user, cmd, args), {}] : launch(exe, args);
+  const [file, fileArgs, extra] = user ? [...asJobUser(user, cmd, args, { timeoutMs }), {}] : launch(exe, args);
   try {
     // detached on Linux/macOS: a group of its own, so a deadline can stop everything it started
     const child = spawn(file, fileArgs, { ...extra, windowsHide: true, detached: process.platform !== 'win32', stdio, env: { ...process.env, NO_COLOR: '1' } });
@@ -193,7 +193,7 @@ function startChild(cmd, args, stdio) {
  */
 export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    const { child, missing, failed } = startChild(cmd, args, ['ignore', 'pipe', 'pipe']);
+    const { child, missing, failed } = startChild(cmd, args, ['ignore', 'pipe', 'pipe'], timeout);
     if (missing) return resolve({ missing: true, code: null, stdout: '', stderr: '' });
     if (failed) return resolve({ code: null, stdout: '', stderr: '' });
     const out = [];
@@ -228,7 +228,7 @@ export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS } = {}) {
  */
 export function codexRateLimits({ timeout = TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    const { child, missing, failed } = startChild('codex', ['app-server'], ['pipe', 'pipe', 'ignore']);
+    const { child, missing, failed } = startChild('codex', ['app-server'], ['pipe', 'pipe', 'ignore'], timeout);
     if (missing) return resolve({ missing: true });
     if (failed) return resolve({ error: "Codex couldn't be started" });
     let done = false;

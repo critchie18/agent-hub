@@ -9,8 +9,10 @@
 #       Starts an AI job. Its instructions come on standard input and are saved where only the AI
 #       user can read them; <path> in <args> is replaced with that copy. Stops the job's whole
 #       process group on SIGTERM/SIGINT/SIGHUP.
-#   hub-job run --cmd <ai> -- <args...>
-#       Runs the AI's command once (sign-in and usage checks), with no hub access.
+#   hub-job run --cmd <ai> [--timeout <seconds>] -- <args...>
+#       Runs the AI's command once (sign-in and usage checks), with no hub access. It and everything
+#       it starts are stopped after <seconds> (default 60, at most 600) from this side, because the
+#       operator can't signal the AI user's processes.
 set -euo pipefail
 umask 077
 
@@ -19,7 +21,7 @@ die() { echo "hub-job: $*" >&2; exit 2; }
 [ "$(id -u)" -ne 0 ] || die "refusing to run as root; run it as the AI user (sudo -u <AI user>)"
 case "${1:-}" in start|run) mode=$1; shift ;; *) die "use: hub-job start|run ..." ;; esac
 
-cmd= run= prompt= broker=/run/agent-hub/broker.sock github=
+cmd= run= prompt= broker=/run/agent-hub/broker.sock github= limit=60
 while [ $# -gt 0 ]; do
   case "$1" in
     --cmd) cmd=${2:-}; shift 2 ;;
@@ -27,6 +29,7 @@ while [ $# -gt 0 ]; do
     --prompt-file) prompt=${2:-}; shift 2 ;;
     --broker) broker=${2:-}; shift 2 ;;
     --github) github=${2:-}; shift 2 ;;
+    --timeout) limit=${2:-}; shift 2 ;;
     --) shift; break ;;
     *) die "unknown option $1" ;;
   esac
@@ -35,6 +38,7 @@ done
 case "$cmd" in claude|codex|agy|grok|muse) ;; *) die "--cmd must be one of claude, codex, agy, grok, muse" ;; esac
 [[ "$broker" =~ ^/run/agent-hub/[A-Za-z0-9._-]+\.sock$ ]] || die "--broker must be a socket in /run/agent-hub"
 case "$github" in ''|off|defer) ;; *) die "--github must be off or defer" ;; esac
+[[ "$limit" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$limit" -le 600 ] || die "--timeout must be 1 to 600 seconds"
 
 user=$(id -un)
 home=$(getent passwd "$user" | cut -d: -f6)
@@ -49,7 +53,8 @@ env_args=(
 exe=$(env -i "${env_args[@]}" bash -c 'command -v "$1"' _ "$cmd") || die "$cmd isn't installed for $user"
 
 if [ "$mode" = run ]; then
-  exec env -i "${env_args[@]}" "$exe" "$@"
+  # timeout leads a process group of its own and ends all of it at the deadline (KILL 5s later).
+  exec timeout -k 5 "$limit" env -i "${env_args[@]}" "$exe" "$@"
 fi
 
 [[ "$run" =~ ^[A-Za-z0-9._:-]{1,80}$ ]] || die "--run must be a run id"

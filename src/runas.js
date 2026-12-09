@@ -34,8 +34,10 @@ export function jobUserHome(user, { lookup = (u) => execFileSync('getent', ['pas
 }
 
 /** The command that runs `cmd args` once as the AI user (sign-in and usage checks). */
-export function asJobUser(user, cmd, args, { wrapper = WRAPPER } = {}) {
-  return ['sudo', ['-n', '-u', user, wrapper, 'run', '--cmd', cmd, '--', ...args]];
+export function asJobUser(user, cmd, args, { wrapper = WRAPPER, timeoutMs = 60000 } = {}) {
+  // The wrapper enforces the deadline as the AI user: hub can't signal that user's processes (AH-0241).
+  const secs = Math.min(600, Math.max(1, Math.ceil(timeoutMs / 1000)));
+  return ['sudo', ['-n', '-u', user, wrapper, 'run', '--cmd', cmd, '--timeout', String(secs), '--', ...args]];
 }
 
 /** The command that starts an AI job as the AI user. Its instructions file goes on standard input. */

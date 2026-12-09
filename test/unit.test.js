@@ -5526,7 +5526,10 @@ test('AH-0241 wrapper: jobs, sign-in and usage checks start as jobs.runAs throug
   const home = tmp('hub-runas-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = { jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock' } };
-  assert.deepEqual(asJobUser('hub-ai', 'codex', ['login', 'status']), ['sudo', ['-n', '-u', 'hub-ai', WRAPPER, 'run', '--cmd', 'codex', '--', 'login', 'status']]);
+  assert.deepEqual(asJobUser('hub-ai', 'codex', ['login', 'status']), ['sudo', ['-n', '-u', 'hub-ai', WRAPPER, 'run', '--cmd', 'codex', '--timeout', '60', '--', 'login', 'status']]);
+  // The deadline is enforced by the wrapper as the AI user, since hub can't signal that user's processes.
+  assert.deepEqual(asJobUser('hub-ai', 'codex', ['app-server'], { timeoutMs: 20000 })[1].slice(5, 9), ['--cmd', 'codex', '--timeout', '20']);
+  assert.equal(asJobUser('hub-ai', 'codex', [], { timeoutMs: 9e9 })[1][8], '600');
   assert.deepEqual(runnerCommand('codex', ['login', 'status'], {}), ['codex', ['login', 'status']]);
   assert.deepEqual(runnerCommand('codex', ['login', 'status'], config)[0], 'sudo');
   const s = startAsJobUser('hub-ai', { cmd: 'claude', runId: 'r1', promptFile: '/p.md', args: ['-p', 'x'], config, env: { HUB_GITHUB: 'defer' } });
