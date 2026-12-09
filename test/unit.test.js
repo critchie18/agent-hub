@@ -4318,6 +4318,7 @@ test('AH-0241 settings: person.operatorUid and jobs.runAs, safe defaults, valida
   const { wrapperProblem } = await import('../src/jobs.js');
   assert.match(runAsBlock({ jobs: { runAs: 'hub-ai' } }, { platform: 'linux', checkWrapper: () => null }), /jobs\.brokerSocket isn't set/);
   assert.match(runAsBlock(ready, { platform: 'darwin', checkWrapper: () => null }), /Linux only/);
+  assert.match(runAsBlock({ jobs: { ...ready.jobs, brokerSocket: '/srv/agent-hub/broker.sock' } }, { platform: 'linux', checkWrapper: () => null, checkShare: () => null }), /need a socket in \/run\/agent-hub/);
   assert.match(runAsBlock(ready, { platform: 'linux', checkShare: () => null, checkWrapper: () => wrapperProblem({ stat: () => { throw new Error('ENOENT'); } }) }), /isn't installed.*No job starts/);
   assert.match(wrapperProblem({ stat: () => ({ ...rootFile(), uid: 1000 }) }), /owned by root/);
   assert.match(wrapperProblem({ stat: () => ({ ...rootFile(), mode: 0o100775 }) }), /set it to 755/);

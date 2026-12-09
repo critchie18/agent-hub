@@ -1149,6 +1149,9 @@ export function runAsBlock(config, { platform = process.platform, checkWrapper =
     if (!user) return null;
     if (platform !== 'linux') return `jobs.runAs is "${user}", but running AI jobs as another user works on Linux only, so no job starts.`;
     if (!brokerSocketSetting(config)) return `jobs.runAs is "${user}", but jobs.brokerSocket isn't set, so its jobs couldn't reach the hub and none starts. Set it (for example "/run/agent-hub/broker.sock") and run hub broker.`;
+    // The wrapper (scripts/hub-job) only accepts a socket in /run/agent-hub; anything else would fail every job.
+    const sock = brokerSocketSetting(config);
+    if (!/^\/run\/agent-hub\/[A-Za-z0-9._-]+\.sock$/.test(sock)) return `jobs.runAs is "${user}", but jobs.brokerSocket is "${sock}": jobs run as another user need a socket in /run/agent-hub (for example "/run/agent-hub/broker.sock"), the only place the job wrapper accepts. No job starts until it is.`;
     share = shareDirSetting(config);
     if (!share) return `jobs.runAs is "${user}", but jobs.shareDir isn't set, so its reviews couldn't read their pull request copies and no job starts. Set it (for example "/srv/agent-hub/share", group ${user}, mode 2750).`;
   } catch (e) {
