@@ -9,6 +9,7 @@ Agent Hub already defines the process: use its tasks and phases, have a differen
 - All code is written by AI, and a different AI (from another vendor) must review every phase's work before it moves on. Never review or approve your own work.
 - Only the user merges pull requests. Never merge or approve a pull request on GitHub (you post as the user there), never turn on auto-merge, never push directly to the default branch, and never change branch protection or rulesets. Record reviews with hub task review.
 - Every deploy waits for the user's OK (hub task approve <id> deploy). Never deploy without it.
+- Each AI's subscription is a small flat-rate allowance that costs the user real money. Spend it only on work that earns it: no duplicate or speculative runs, one review per change plus a re-review after fixes, and spread work across the AIs by how much usage each has left.
 - Use only native vendor CLIs, with each user's own subscription sign-in in their own environment. Each computer signs in separately. Do not use API billing, API keys for subscription tools, SDKs, proxies or relays, copied or shared sign-ins or auth files, or subscription authentication in CI or the cloud. Do not turn on pay-as-you-go, overage or on-demand usage in any tool: when a tool is out of usage, hand off.`;
 
 const START = '<!-- agent-hub:start -->';
