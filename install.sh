@@ -710,6 +710,8 @@ put_root_file() {
   local dest="$1" mode="$2" tmp rc=0
   tmp="$(mktemp)" || return 1
   cat >"$tmp"
+  # Empty means whatever made the content failed: never install it (an empty unit file reads as masked).
+  [ -s "$tmp" ] || { rm -f "$tmp"; warn "Nothing to write to $dest (making its content failed)."; return 1; }
   if $SUDO test -f "$dest" && $SUDO cmp -s "$tmp" "$dest" &&
       [ "$($SUDO stat -c '%a %U:%G' "$dest")" = "$mode root:root" ]; then
     rm -f "$tmp"; return 0
@@ -862,7 +864,7 @@ server_unit() { # $1 = description, $2 = hub arguments, $3 = extra [Unit] lines,
 Description=$1
 After=network-online.target
 Wants=network-online.target
-$3
+${3:-}
 [Service]
 User=$OP_USER
 Group=$OP_GROUP
@@ -874,7 +876,7 @@ UMask=0077
 ExecStart=$OP_NODE $INSTALL_DIR/bin/hub.js $2
 Restart=on-failure
 RestartSec=10
-$4
+${4:-}
 [Install]
 WantedBy=multi-user.target
 UNIT
