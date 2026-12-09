@@ -5260,11 +5260,12 @@ test('AH-0241 broker: only job commands, always marked as a job, closed folder, 
   fs.writeFileSync(fake, `let input = '';
 process.stdin.on('data', (d) => (input += d));
 process.stdin.on('end', () => {
-  console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), run: process.env.HUB_RUN_ID, agent: process.env.HUB_AGENT, cred: process.env.HUB_CREDENTIALS ?? null, input }));
+  console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), run: process.env.HUB_RUN_ID, agent: process.env.HUB_AGENT, project: process.env.HUB_PROJECT, cred: process.env.HUB_CREDENTIALS ?? null, input }));
   console.error('to stderr');
   process.exit(process.argv.includes('fail') ? 3 : 0);
 });`);
-  const server = await startBroker({ socketPath: sock, hubCommand: [process.execPath, fake], env: { PATH: process.env.PATH }, log: () => {} });
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-broker-work-'));
+  const server = await startBroker({ socketPath: sock, hubCommand: [process.execPath, fake], env: { PATH: process.env.PATH }, log: () => {}, workDir: work });
   try {
     assert.equal(fs.statSync(sock).mode & 0o777, 0o660);
     const call = async (argv, env, stdin) => {
@@ -5277,7 +5278,10 @@ process.stdin.on('end', () => {
     assert.equal(r.code, 0);
     const seen = JSON.parse(r.out);
     assert.deepEqual(seen.argv, ['task', 'show', 'AH-1']);
-    assert.equal(seen.cwd, fs.realpathSync(dir));
+    // It runs in the broker's own folder, never the job's (an AI could plant git config there);
+    // the project is worked out on the job's side and passed along.
+    assert.equal(seen.cwd, fs.realpathSync(work));
+    assert.ok(seen.project);
     assert.equal(seen.run, 'brokered');
     assert.equal(seen.agent, 'grok');
     assert.equal(seen.cred, null);
@@ -5341,6 +5345,18 @@ process.stdin.on('end', () => {
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+  // As the operator (brokered), hub never runs git in a folder.
+  const { gitTop, resolveProject } = await import('../src/project.js');
+  const before = process.env.HUB_BROKERED;
+  process.env.HUB_BROKERED = '1';
+  try {
+    assert.equal(gitTop(process.cwd()), null);
+    assert.equal(resolveProject(undefined, '/x/Some-Repo'), 'some-repo');
+  } finally {
+    if (before === undefined) delete process.env.HUB_BROKERED;
+    else process.env.HUB_BROKERED = before;
   }
   // No broker: a clear message, not a hang.
   let err = '';

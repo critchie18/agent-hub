@@ -4,6 +4,9 @@ import { normalizeName } from './store.js';
 
 /** The top folder of the git repository `cwd` is in, or null. */
 export function gitTop(cwd = process.cwd()) {
+  // AH-0241: a brokered command runs as the operator; never run git in a folder an AI can change
+  // (a repository's own config can make git run any program, e.g. core.fsmonitor).
+  if (process.env.HUB_BROKERED === '1') return null;
   try {
     return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() || null;
   } catch {
@@ -19,6 +22,7 @@ export function resolveProject(flag, cwd = process.cwd()) {
   if (flag) return normalizeName(flag, 'project');
   if (process.env.HUB_PROJECT) return normalizeName(process.env.HUB_PROJECT, 'project');
   let dir = cwd;
+  if (process.env.HUB_BROKERED === '1') return normalizeName(path.basename(dir) || 'general', 'project');
   try {
     dir = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] })
       .toString()

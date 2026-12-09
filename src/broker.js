@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { HubError } from './errors.js';
@@ -105,7 +107,7 @@ const frame = (obj) => `${JSON.stringify(obj)}\n`;
  * Starts the broker. hubCommand is how to run hub as the operator: [file, ...args] (default: this node
  * and bin/hub.js). Resolves to the net.Server once listening.
  */
-export async function startBroker({ socketPath, hubCommand, env = process.env, log = (s) => console.error(s), checkFolder = true } = {}) {
+export async function startBroker({ socketPath, hubCommand, env = process.env, log = (s) => console.error(s), checkFolder = true, workDir = os.homedir() } = {}) {
   if (!socketPath || !path.isAbsolute(socketPath)) throw new HubError('The broker needs an absolute socket path (jobs.brokerSocket in ~/.agent-hub/config.json, e.g. /run/agent-hub/broker.sock).');
   if (process.platform === 'win32') throw new HubError('The job broker runs on Linux only (AH-0241).');
   if (checkFolder) {
@@ -119,8 +121,8 @@ export async function startBroker({ socketPath, hubCommand, env = process.env, l
     if (e instanceof HubError) throw e;
   }
   const { OPTIONS: options } = await import('./cli.js');
-  const [file, ...pre] = hubCommand || [process.execPath, new URL('../bin/hub.js', import.meta.url).pathname];
-  const server = net.createServer((sock) => handle(sock, { file, pre, env, log, options }));
+  const [file, ...pre] = hubCommand || [process.execPath, fileURLToPath(new URL('../bin/hub.js', import.meta.url))];
+  const server = net.createServer((sock) => handle(sock, { file, pre, env, log, options, workDir }));
   const oldMask = process.umask(0o117); // socket created 660
   try {
     await new Promise((resolve, reject) => {
@@ -135,7 +137,7 @@ export async function startBroker({ socketPath, hubCommand, env = process.env, l
   return server;
 }
 
-function handle(sock, { file, pre, env, log, options }) {
+function handle(sock, { file, pre, env, log, options, workDir }) {
   let buf = '';
   let child = null;
   let done = false;
@@ -169,13 +171,15 @@ function handle(sock, { file, pre, env, log, options }) {
       }
       const childEnv = jobEnv(env, msg.env || {});
       try {
-        child = spawn(file, [...pre, ...msg.argv], { cwd: msg.cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+        // Never in the job's folder: anything there (a repository's git config, a planted file) is
+        // the AI's to change, and this runs as the operator. The job names its project instead.
+        child = spawn(file, [...pre, ...msg.argv], { cwd: workDir, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
       } catch (e) {
         send({ t: 'e', d: Buffer.from(`hub broker: ${e.message}\n`).toString('base64') });
         return finish(1);
       }
       child.on('error', (e) => {
-        send({ t: 'e', d: Buffer.from(`hub broker: can't run hub in ${msg.cwd}: ${e.message}\n`).toString('base64') });
+        send({ t: 'e', d: Buffer.from(`hub broker: can't run hub: ${e.message}\n`).toString('base64') });
         finish(1);
       });
       child.stdout.on('data', (d) => send({ t: 'o', d: d.toString('base64') }));
@@ -225,16 +229,25 @@ function handle(sock, { file, pre, env, log, options }) {
  */
 export async function brokerClient(socketPath, argv, { cwd = process.cwd(), env = process.env, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr } = {}) {
   const { OPTIONS: options } = await import('./cli.js');
-  return brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, options });
+  let project = null;
+  try {
+    const { resolveProject } = await import('./project.js');
+    project = resolveProject(undefined, cwd);
+  } catch {
+    // no project here: commands that need one say so
+  }
+  return brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, options, project });
 }
 
-function brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, options }) {
+function brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, options, project }) {
   return new Promise((resolve) => {
     const sock = net.createConnection(socketPath);
     let buf = '';
     let code = null;
     const given = {};
     for (const k of CLIENT_ENV) if (typeof env[k] === 'string') given[k] = env[k];
+    // The broker doesn't look in the job's folder, so work out the project here, as the job's user.
+    if (!given.HUB_PROJECT && project) given.HUB_PROJECT = project;
     sock.on('connect', () => {
       sock.write(frame({ argv, cwd, env: given }));
       // hub mcp, the Claude hooks and Claude's status line read their input; other commands get none.

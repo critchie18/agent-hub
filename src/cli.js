@@ -365,6 +365,8 @@ export function usageAlert(u, { fiveHour = 90, week = 95 } = {}) {
 const resetTime = (epoch) => (epoch ? new Date(epoch * 1000) : null);
 
 function gitChanges(dir) {
+  // AH-0241: as the operator (brokered), never run git in an AI's folder; the handoff says "unknown".
+  if (process.env.HUB_BROKERED === '1') return null;
   try {
     const out = execFileSync('git', ['status', '--porcelain'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).toString();
     return out.split('\n').filter((l) => l.trim()).map((l) => l.slice(3));
