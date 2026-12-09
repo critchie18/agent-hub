@@ -494,7 +494,7 @@ jobs:
           AGENT_HUB_DIR: ${{ github.workspace }}
         # A strict umask must not leave root's files unreadable. A folder on your PATH (like ~/.grok/bin,
         # where Grok installs itself) must reach the services' PATH.
-        run: umask 077 && mkdir -p "$HOME/.vendor-cli/bin" && PATH="$HOME/.vendor-cli/bin:$PATH" bash install.sh --server
+        run: umask 077 && mkdir -p "$HOME/.vendor-cli/bin" && PATH="$HOME/.vendor-cli/bin:$PATH" CLOUDSDK_CONFIG="$HOME/.config/gcloud-ops" bash install.sh --server
       - name: The AI account, folders, wrapper, sudo rule and services are right
         shell: bash
         run: |
@@ -533,6 +533,7 @@ jobs:
           for u in agent-hub-broker agent-hub; do systemctl show -p Environment $u.service | grep -q "HUB_HOME=$HOME/.agent-hub" || fail "$u.service has no HUB_HOME"; done
           systemctl show -p Environment agent-hub.service | grep -q "PATH=[^ ]*$HOME/.vendor-cli/bin" || fail "agent-hub.service PATH lost a folder from your PATH"
           [ "$(systemctl show -p KillMode --value agent-hub.service)" = process ] || fail "agent-hub.service would stop running AI jobs on restart"
+          for u in agent-hub-broker agent-hub; do systemctl show -p Environment $u.service | grep -q "CLOUDSDK_CONFIG=$HOME/.config/gcloud-ops" || fail "$u.service lost your sign-in location (CLOUDSDK_CONFIG)"; done
           # The AI account's hub reaches the broker; the broker refuses what jobs may not do
           sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub help | head -3
           out="$(sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub config set jobs.runAs '' 2>&1)" && fail "broker ran hub config: $out"
@@ -548,7 +549,7 @@ jobs:
           set -euo pipefail
           files="/etc/sudoers.d/agent-hub /usr/local/libexec/hub-job /usr/local/bin/hub /etc/tmpfiles.d/agent-hub.conf /etc/systemd/system/agent-hub-broker.service /etc/systemd/system/agent-hub.service /opt/agent-hub/.hub-commit"
           before="$(sudo stat -c '%n %Y %a %U:%G' $files; systemctl show -p ActiveEnterTimestamp agent-hub-broker.service agent-hub.service)"
-          PATH="$HOME/.vendor-cli/bin:$PATH" bash install.sh # --server is remembered; same PATH as the first run
+          PATH="$HOME/.vendor-cli/bin:$PATH" CLOUDSDK_CONFIG="$HOME/.config/gcloud-ops" bash install.sh # --server is remembered; same environment as the first run
           after="$(sudo stat -c '%n %Y %a %U:%G' $files; systemctl show -p ActiveEnterTimestamp agent-hub-broker.service agent-hub.service)"
           diff <(echo "$before") <(echo "$after") || { echo "The second run changed something (above)"; exit 1; }
           echo "Second run changed nothing."

@@ -871,6 +871,7 @@ Group=$OP_GROUP
 Environment=HOME=$HOME
 Environment="HUB_HOME=$OP_HUB_DIR"
 Environment="PATH=$OP_PATH"
+${OP_ENV:-}
 WorkingDirectory=$HOME
 UMask=0077
 ExecStart=$OP_NODE $INSTALL_DIR/bin/hub.js $2
@@ -1120,6 +1121,22 @@ while IFS= read -r -u 9 TOOL_JSON; do
 done 9< <(jq -c '.[]' <<<"$TOOLS")
 
 # ---------- server setup (--server) ----------
+# Settings from your environment that say where hub and the AI CLIs find their sign-ins and config
+# (file and folder locations, project names; never secrets, since unit files are readable by anyone).
+# Each one that is set when the installer runs is passed to both services, so they use the same
+# database sign-in and config as your own hub commands.
+SERVER_ENV_VARS="HUB_CREDENTIALS HUB_PROJECT_ID HUB_DEFAULT_PROJECT GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT CLOUDSDK_CONFIG XDG_CONFIG_HOME GIT_CONFIG_GLOBAL CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME ANTIGRAVITY_HOME GROK_HOME"
+server_env() {
+  local n v out=""
+  for n in $SERVER_ENV_VARS; do
+    v="${!n:-}"
+    [ -n "$v" ] || continue
+    case "$v" in *$'\n'*) warn "$n has a line break, so it can't go in a service file; the services won't see it."; continue ;; esac
+    v="${v//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//%/%%}" # systemd quoting: \ " and % specifiers
+    out+="Environment=\"$n=$v\""$'\n'
+  done
+  printf '%s' "$out"
+}
 # PATH for the server services: Node, then every folder in your own PATH (including where the AI
 # CLIs installed themselves, such as ~/.local/bin and ~/.grok/bin, and the ones the installer just
 # added), then the system folders. The daemon finds each AI's command on this PATH.
@@ -1146,7 +1163,7 @@ run_server_step() { # $1 = name, $2 = function, $3 = steps it needs (comma-separ
 if [ "$SERVER" = 1 ]; then
   load_nvm; hash -r
   OP_USER="$(id -un)" OP_GROUP="$(id -gn)" OP_NODE="$(command -v node || true)"
-  OP_PATH="$(server_path)"
+  OP_PATH="$(server_path)" OP_ENV="$(server_env)"
   SRV_ROOT=/srv/agent-hub SHARE_DIR=/srv/agent-hub/share PROJECTS_DIR=/srv/agent-hub/projects SRV_CHANGED=""
   if [ -z "$OP_NODE" ] || [ ! -f "$INSTALL_DIR/bin/hub.js" ]; then
     for n in ai-account server-folders server-node server-hub server-services; do record "$n" skipped "needs node and hub (your own)"; done
