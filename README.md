@@ -4,6 +4,14 @@ A shared memory for all your AI tools (Claude, Google Antigravity, OpenAI Codex,
 
 They share one database (Google Firestore) through a small command called `hub`. No AI is "in charge": each one checks the hub when it starts and updates it before it stops, so any of them can carry on alone.
 
+## Why it exists
+
+Agent Hub gets several AI tools to build software together, on their own, using only the flat-rate monthly plans you already pay for (about $20 to $30 each). Each plan is a small allowance that costs real money, so the hub spreads work across all of them by how much usage each has left: no plan runs dry while another sits idle, and no run is wasted.
+
+You do three things: merge pull requests, approve deploys, and answer business questions. The AIs do the rest, and a different AI checks each one's work.
+
+The hub is being built with the hub: the AIs write and review Agent Hub's own code through it. Once it runs reliably on its own, the same setup is used to write other software.
+
 ## Goal
 
 Agent Hub aims to stay within the terms of every service it touches. It only automates how AIs call each other. Each computer you control runs the vendor's native CLI and signs in separately with your own subscription account.
