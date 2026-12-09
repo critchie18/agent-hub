@@ -538,6 +538,20 @@ export function readReservations(dir = jobsDir()) {
   return out;
 }
 
+/** Gives every file under `to` the owner and group its twin under `from` has. Throws if one can't be kept. */
+export function keepOwners(from, to, { lstat = fs.lstatSync, lchown = fs.lchownSync, readdir = fs.readdirSync } = {}) {
+  const a = lstat(from);
+  const b = lstat(to);
+  if (a.uid !== b.uid || a.gid !== b.gid) {
+    try {
+      lchown(to, a.uid, a.gid);
+    } catch (e) {
+      throw new Error(`${to}: ${e.code || e.message}`);
+    }
+  }
+  if (a.isDirectory()) for (const f of readdir(from)) keepOwners(path.join(from, f), path.join(to, f), { lstat, lchown, readdir });
+}
+
 /**
  * AH-0266: moves a project's working folder (for example into the shared projects folder) and
  * updates projectFolders. Refuses while a job for the project is reserved or running here, when the
@@ -563,8 +577,16 @@ export async function moveProjectFolder(name, dest, { read = readConfig, write =
       fs.renameSync(from, to);
     } catch (e) {
       if (e.code !== 'EXDEV') throw new HubError(`Couldn't move ${from} to ${to}: ${e.message}`);
-      // Another disk: copy everything (git files included), then remove the old folder.
+      // Another disk: copy everything (git files included), give every copy its original owner, and
+      // only then remove the old folder. If owners can't be kept (only root may give files away),
+      // the copy is removed and the old folder stays, so no AI account loses access to its files.
       fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      try {
+        keepOwners(from, to);
+      } catch (err) {
+        fs.rmSync(to, { recursive: true, force: true });
+        throw new HubError(`${from} and ${to} are on different disks, and the copy couldn't keep each file's owner (${err.message}). Nothing was moved. Run the move as a user that can (root), or choose a folder on the same disk.`);
+      }
       fs.rmSync(from, { recursive: true, force: true });
     }
     write({ ...config, projectFolders: { ...(config.projectFolders || {}), [project]: to } });

@@ -5660,6 +5660,9 @@ test('AH-0266 gitread: top folder, origin and status without letting a repositor
     const loop = path.join(root, 'loop.inc');
     fs.writeFileSync(loop, '[include]\n\tpath = loop.inc\n[a]\n\tb = c\n');
     assert.equal(readConfigWithIncludes(loop).length, 11, 'an include loop stops after 10 levels like git');
+    // Several origin URLs: the first one, like git remote get-url (Codex P2 on #332).
+    fs.appendFileSync(path.join(repo, '.git', 'remotes.inc'), '\turl = https://example.com/backup.git\n');
+    assert.equal(origin(repo, { userFiles: [] }), 'https://github.com/me/included.git');
     g('config', '--unset', 'include.path');
     g('remote', 'add', 'origin', 'https://github.com/me/proj.git');
   }
@@ -5710,6 +5713,17 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   // The dispatch lock is held for every attempt and always released.
   assert.equal(held.filter((h) => h === 'lock').length, held.filter((h) => h === 'unlock').length);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv2', 'shop'), { ...io, lock: async () => null }), /starting jobs on this computer/);
+  // Across disks, each copy gets its original owner back, or the move fails (Codex P2 on #332).
+  {
+    const { keepOwners } = await import('../src/cli.js');
+    const owners = { '/a': [7, 7], '/a/f': [7, 8], '/b': [0, 0], '/b/f': [0, 0] };
+    const st = (p) => ({ uid: owners[p][0], gid: owners[p][1], isDirectory: () => !p.endsWith('/f') });
+    const chowned = [];
+    keepOwners('/a', '/b', { lstat: st, readdir: () => ['f'], lchown: (p, u, g) => chowned.push([p, u, g]) });
+    assert.deepEqual(chowned, [['/b', 7, 7], ['/b/f', 7, 8]]);
+    const eperm = Object.assign(new Error('not permitted'), { code: 'EPERM' });
+    assert.throws(() => keepOwners('/a', '/b', { lstat: st, readdir: () => ['f'], lchown: () => { throw eperm; } }), /\/b: EPERM/);
+  }
   // Reservations: a file that vanishes mid-scan is skipped; one that can't be read refuses the move.
   const { readReservations } = await import('../src/cli.js');
   const jobs = path.join(root, 'jobs');

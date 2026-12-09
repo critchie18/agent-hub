@@ -158,7 +158,8 @@ export function readOriginUrl(dir = process.cwd(), { userFiles = userGitConfigFi
   if (!dirs) return null;
   const repoFiles = [...new Set([path.join(dirs.common, 'config'), path.join(dirs.gitDir, 'config.worktree')])];
   const all = [...userFiles, ...repoFiles].flatMap((f) => readConfigWithIncludes(f));
-  const url = all.filter((e) => e.section === 'remote' && e.subsection === 'origin' && e.key === 'url').pop();
+  // git remote get-url gives the first url when origin has several (the rest are push mirrors).
+  const url = all.find((e) => e.section === 'remote' && e.subsection === 'origin' && e.key === 'url');
   return url ? rewriteUrl(url.value, all) : null;
 }
 
