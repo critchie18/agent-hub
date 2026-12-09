@@ -130,3 +130,19 @@ When `true`, hub records per-task pilot metrics: start-to-merge time (`startedAt
 Person-only commands (`hub run <id>`, `hub task approve`, `hub review-reset`, and raising `agents.<ai>.maxParallel`) also refuse when they run inside an AI's hub job or a sandbox, found by walking the process tree and checking Linux user and PID namespaces (AH-0232). Without it, an AI that unsets `HUB_AGENT` could pass as a person.
 
 Set it to `false` only on a computer where hub runs in a container on purpose; `hub doctor` then shows it as something to fix. Edit `~/.agent-hub/config.json`: `{ "person": { "checkProcesses": true } }`. This check is a tripwire, not a boundary: an AI job running as the same user can still edit the config file. AH-0241 (a separate user for AI jobs) closes that.
+
+## `person.operatorUid`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `person.operatorUid` | A user ID (whole number, e.g. `1000`), or `null` | `null` (no uid check) | This computer: every person-only command run here |
+
+Once AI jobs run as their own OS user (AH-0241), person-only commands also require the operator's user ID. This is the primary check, because a job running as a different user can't fake its uid. It applies even when `person.checkProcesses` is off. Set it to the output of `id -u` for the operator's account, and only after `jobs.runAs` is in use. With `null`, nothing changes.
+
+## `jobs.runAs`
+
+| Key | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `jobs.runAs` | A Linux user name such as `"hub-ai"`, or `""` | `""` (jobs run as the user running hub) | This computer: every AI job hub starts here |
+
+The OS user that hub starts AI jobs as (AH-0241). Running jobs as another user isn't built yet, so any value other than `""` stops every job before launch (`hub doctor` shows why) instead of quietly running it as the current user. Leave it unset until the AH-0241 migration says to set it.

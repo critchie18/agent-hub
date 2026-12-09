@@ -20,7 +20,7 @@ import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
-import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings } from './jobs.js';
+import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { renderHelp } from './commands.js';
 import { hubVersion, ROOT } from './version.js';
@@ -467,8 +467,15 @@ export function setPersonProbeForTests(probe) {
 }
 function refuseInsideJob(what, ctx) {
   if (process.env.HUB_RUN_ID) throw new HubError(`${what} is for a person; this runs inside a hub job (HUB_RUN_ID is set).`);
-  if (!personSettings(readConfig()).checkProcesses) return;
+  const person = personSettings(readConfig());
   const probe = ctx.personProbe || defaultPersonProbe || { sandbox: () => inSandbox(), job: () => insideHubJob() };
+  // AH-0241: the operator's uid is the primary check once AI jobs run as their own user.
+  if (person.operatorUid !== null) {
+    const uid = probe.uid ? probe.uid() : process.getuid?.();
+    if (uid === undefined) throw new HubError(`${what} is for a person, and person.operatorUid is set, but this system has no user IDs to check. Remove person.operatorUid from ~/.agent-hub/config.json here.`);
+    if (uid !== person.operatorUid) throw new HubError(`${what} is for a person; this runs as user ID ${uid}, not the operator's (person.operatorUid ${person.operatorUid}).`);
+  }
+  if (!person.checkProcesses) return;
   const off = 'If that is wrong on this computer (for example hub runs in a container on purpose), set person.checkProcesses to false in ~/.agent-hub/config.json.';
   const sb = probe.sandbox();
   if (sb.sandbox) throw new HubError(`${what} is for a person; hub is running inside a sandbox (${sb.why}), so it can't tell whether this is an AI's job. ${off}`);
@@ -666,6 +673,21 @@ async function runCommand(argv, ctx, state = {}) {
           : { group: 'Jobs', status: 'fix', label: 'person.checkProcesses', detail: 'off, so an AI that unsets HUB_AGENT can use person-only commands (hub run <id>, task approve, review-reset, raising maxParallel)', fix: 'set person.checkProcesses to true in ~/.agent-hub/config.json, unless hub runs in a container on purpose' });
       } catch (e) {
         checks.push({ group: 'Jobs', status: 'fix', label: 'person.checkProcesses', detail: e.message, fix: 'set it to true or false' });
+      }
+      // AH-0241: separate OS user for AI jobs.
+      try {
+        const runAs = runAsSetting(readConfig());
+        const { operatorUid } = personSettings(readConfig());
+        if (runAs) checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs', detail: `"${runAs}", but running jobs as another user isn't built yet (AH-0241), so no AI job starts`, fix: 'remove jobs.runAs from ~/.agent-hub/config.json until AH-0241 is finished' });
+        else checks.push({ group: 'Jobs', status: 'info', label: 'AI jobs run as', detail: 'this user (jobs.runAs not set). AH-0241 will move them to a separate user.' });
+        const uid = process.getuid?.();
+        if (operatorUid !== null) {
+          checks.push(uid === operatorUid
+            ? { group: 'Jobs', status: 'ok', label: 'person.operatorUid', detail: `${operatorUid}: person-only commands also require this user ID` }
+            : { group: 'Jobs', status: 'info', label: 'person.operatorUid', detail: `${operatorUid}, but this is user ID ${uid}, so person-only commands are refused here` });
+        }
+      } catch (e) {
+        checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs / person.operatorUid', detail: e.message, fix: 'correct the value in ~/.agent-hub/config.json' });
       }
       const connected = checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail));
       const openTasks = connected ? withTimeout(hub().openTasks(), 25000) : Promise.resolve([]);

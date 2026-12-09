@@ -4137,8 +4137,8 @@ test('person-only commands: refused inside a hub job or a sandbox, whatever HUB_
   assert.match(insideHubJob({ list: () => { throw new Error('EACCES'); } }).problem, /couldn't list this computer's processes \(EACCES\)/);
   assert.equal(isSupervisor(['bun', sup], sup), false);
 
-  assert.deepEqual(personSettings(null), { checkProcesses: true });
-  assert.deepEqual(personSettings({ person: { checkProcesses: false } }), { checkProcesses: false });
+  assert.deepEqual(personSettings(null), { checkProcesses: true, operatorUid: null });
+  assert.deepEqual(personSettings({ person: { checkProcesses: false } }), { checkProcesses: false, operatorUid: null });
   assert.throws(() => personSettings({ person: { checkProcesses: 'no' } }), /person\.checkProcesses .* true or false \(default true\)/);
   assert.throws(() => personSettings({ person: 1 }), /"person" setting/);
 
@@ -4180,6 +4180,45 @@ test('person-only commands: refused inside a hub job or a sandbox, whatever HUB_
     assert.equal(calls.length, 3);
     config({ person: { checkProcesses: 'no' } });
     await assert.rejects(run(['run', 'AH-7'], ctx(null)), /person\.checkProcesses/);
+  });
+});
+
+test('AH-0241 settings: person.operatorUid and jobs.runAs, safe defaults, validated, fail closed', async (t) => {
+  const { personSettings, runAsSetting, runAsBlock } = await import('../src/jobs.js');
+  const { localRunnerBlock } = await import('../src/delegate.js');
+  // Defaults keep today's behaviour.
+  assert.deepEqual(personSettings({}), { checkProcesses: true, operatorUid: null });
+  assert.equal(runAsSetting({}), '');
+  assert.equal(runAsBlock({}), null);
+  assert.equal(personSettings({ person: { operatorUid: 1000 } }).operatorUid, 1000);
+  for (const bad of [-1, 1.5, '1000', true]) assert.throws(() => personSettings({ person: { operatorUid: bad } }), /person\.operatorUid .* must be a user ID/);
+  assert.equal(runAsSetting({ jobs: { runAs: 'hub-ai' } }), 'hub-ai');
+  for (const bad of ['Hub AI', 'root;id', 7, '../x']) assert.throws(() => runAsSetting({ jobs: { runAs: bad } }), /jobs\.runAs .* must be a Linux user name/);
+  // Until running as another user is built, setting it stops every job before launch instead of running as this user.
+  assert.match(runAsBlock({ jobs: { runAs: 'hub-ai' } }), /isn't built yet \(AH-0241\)/);
+  assert.match(localRunnerBlock('codex', { env: {}, config: { jobs: { runAs: 'hub-ai' } }, has: () => true }), /jobs\.runAs is "hub-ai"/);
+  assert.match(localRunnerBlock('codex', { env: {}, config: { jobs: { runAs: 'Bad Name' } }, has: () => true }), /must be a Linux user name/);
+  // jobSettings ignores the string setting.
+  assert.deepEqual(jobSettings({ jobs: { runAs: 'hub-ai' } }), jobSettings({}));
+
+  // Person-only commands require the operator's uid when person.operatorUid is set, even with the process check off.
+  const home = tmp('hub-operator-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = (c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
+  const clean = { sandbox: () => ({ sandbox: false, why: null }), job: () => ({ job: null, problem: null }) };
+  const calls = [];
+  const hub = { resetReviewBreaker: async (a) => { calls.push(a); } };
+  const tty = () => Object.assign(new PassThrough(), { isTTY: true });
+  const ctx = (uid) => ({ getHub: () => hub, print: () => {}, personProbe: { ...clean, uid: () => uid }, stdin: tty(), stderr: tty() });
+  await withEnvAsync({ HUB_HOME: home, HUB_AGENT: undefined, HUB_RUN_ID: undefined }, async () => {
+    config({ person: { operatorUid: 1000, checkProcesses: false } });
+    await assert.rejects(run(['review-reset', 'codex'], ctx(1001)), /runs as user ID 1001, not the operator's \(person\.operatorUid 1000\)/);
+    assert.equal(calls.length, 0);
+    await run(['review-reset', 'codex'], ctx(1000));
+    assert.equal(calls.length, 1);
+    config({});
+    await run(['review-reset', 'codex'], ctx(1001));
+    assert.equal(calls.length, 2, 'no uid check by default');
   });
 });
 

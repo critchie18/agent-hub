@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
-import { jobMatchers } from './jobs.js';
+import { jobMatchers, runAsBlock } from './jobs.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
@@ -420,7 +420,7 @@ export function localRunnerBlock(agent, { env = process.env, config = readConfig
 } = {}) {
   if (!Object.hasOwn(RUNNERS, agent) || !has(RUNNERS[agent].cmd)) return 'not installed';
   if (detectCiOrCloud(env).length) return 'subscription runners are disabled in CI or cloud';
-  return runnerConfigBlock(agent, { env, config });
+  return runAsBlock(config) || runnerConfigBlock(agent, { env, config });
 }
 
 export function canRun(agent, options) {

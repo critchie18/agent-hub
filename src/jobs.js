@@ -1049,7 +1049,7 @@ export function jobDoctorChecks(scan, settings, { caps = null } = {}) {
 
 // ---- AH-0232: is this hub process an AI's job? (for person-only commands) ----
 
-export const DEFAULT_PERSON = Object.freeze({ checkProcesses: true });
+export const DEFAULT_PERSON = Object.freeze({ checkProcesses: true, operatorUid: null });
 
 /** The "person" settings in config.json, checked. */
 export function personSettings(config) {
@@ -1059,7 +1059,35 @@ export function personSettings(config) {
   }
   const v = person?.checkProcesses ?? DEFAULT_PERSON.checkProcesses;
   if (typeof v !== 'boolean') throw new HubError(`person.checkProcesses in ~/.agent-hub/config.json must be true or false (default true), not ${JSON.stringify(v)}.`);
-  return { checkProcesses: v };
+  // AH-0241: once AI jobs run as their own OS user, person-only commands also require the operator's uid.
+  const uid = person?.operatorUid ?? DEFAULT_PERSON.operatorUid;
+  if (uid !== null && !(Number.isSafeInteger(uid) && uid >= 0)) {
+    throw new HubError(`person.operatorUid in ~/.agent-hub/config.json must be a user ID (a whole number, e.g. 1000) or null (default null, no uid check), not ${JSON.stringify(uid)}.`);
+  }
+  return { checkProcesses: v, operatorUid: uid };
+}
+
+// ---- AH-0241: run AI jobs as a separate OS user ----
+
+/** jobs.runAs: the OS user AI jobs run as. "" (default) means the user running hub, as today. */
+export function runAsSetting(config) {
+  const v = config?.jobs?.runAs ?? '';
+  if (typeof v !== 'string' || (v && !/^[a-z_][a-z0-9_-]{0,31}$/.test(v))) {
+    throw new HubError(`jobs.runAs in ~/.agent-hub/config.json must be a Linux user name such as "hub-ai", or "" (default: the user running hub), not ${JSON.stringify(v)}.`);
+  }
+  return v;
+}
+
+/** Why jobs can't start because of jobs.runAs, or null. Fails closed until running as another user is built. */
+export function runAsBlock(config) {
+  let user;
+  try {
+    user = runAsSetting(config);
+  } catch (e) {
+    return e.message;
+  }
+  if (!user) return null;
+  return `jobs.runAs is "${user}", but starting AI jobs as another user isn't built yet (AH-0241), so no job starts rather than running as this user. Remove jobs.runAs from ~/.agent-hub/config.json to run jobs as before.`;
 }
 
 /**
