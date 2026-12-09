@@ -102,7 +102,8 @@ class PacketError extends Error {}
  */
 export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, settings, allowedRepos, exists = fs.existsSync, shared = false }) {
   // AH-0241: in jobs.shareDir the AI user reads the copy through the folder's group; nobody else can.
-  const [dirMode, fileMode] = shared ? [0o750, 0o640] : [0o700, 0o600];
+  // Shared folders keep setgid (2750), so everything inside keeps the folder's group, not the operator's.
+  const [dirMode, fileMode] = shared ? [0o2750, 0o640] : [0o700, 0o600];
   const makeDir = (d) => {
     fs.mkdirSync(d, { recursive: true, mode: dirMode });
     if (shared) fs.chmodSync(d, dirMode); // the umask may have taken the group's bits

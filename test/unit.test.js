@@ -3832,6 +3832,9 @@ test('review packet: in jobs.shareDir the copy is readable by the folder group, 
   assert.equal(fs.statSync(path.join(p.dir, 'files', 'src')).mode & 0o777, 0o750, 'folders inside the copy too');
   assert.equal(fs.statSync(path.join(p.dir, 'pr.md')).mode & 0o777, 0o640);
   assert.equal(fs.statSync(path.join(p.dir, 'files', 'src', 'a.js')).mode & 0o777, 0o640);
+  if (process.platform === 'linux') {
+    for (const d of [p.dir, path.join(p.dir, 'files', 'src')]) assert.ok(fs.statSync(d).mode & 0o2000, `${d} keeps setgid, so its files get the AI user's group`);
+  }
 });
 
 test('review packet: fails closed when the head moves, no repository is allowed, or GitHub refuses; tokens never leak (AH-0190)', async () => {
