@@ -1,0 +1,22 @@
+# AH-0241 · Run AI jobs as a separate OS user
+
+## Goal
+
+Close the gap that keeps the automated loop off: AI jobs run as the operator's own account (srvadmin on pvm-ai), which also holds the hub's database key, the GitHub sign-in and the config. A job that leaves its process tree (double fork plus `setsid`) can pass the AH-0232 person check, and any job can edit the config or write approval fields straight to the database. Only OS-level separation closes this.
+
+## Decision
+
+Casey approved this plan on 2026-12-07 (7:31 AM CT) after Claude's review of Grocky's proposal, accepting that all AIs share one account and can read each other's sign-in files. Per-AI Linux accounts stay rejected (Casey, 2026-12-06). Casey lifted the pause to build it on 2026-12-09.
+
+## Steps
+
+1. **Settings, with defaults that keep today's behaviour** (this PR): `jobs.runAs` (`""` = the user running hub) and `person.operatorUid` (`null` = no uid check). A non-empty `jobs.runAs` stops every job before launch until step 4 lands, so a half-finished setup fails closed. `person.operatorUid` makes person-only commands require the operator's uid, ahead of the AH-0232 process check.
+2. **Broker:** a small server that runs as srvadmin (part of the hub service) on a local Unix socket that only the AI user's group can open. It identifies callers by peer uid (`SO_PEERCRED`), refuses person-only actions for the AI user, and is the only way jobs reach the database. The AI user holds no Firestore credential. The `hub` command and hub MCP inside jobs use the socket.
+3. **Config:** jobs read srvadmin's config through the broker and never write their own.
+4. **Wrapper:** one root-owned `/usr/local/libexec/hub-job` with fixed `start`, `stop` and `usage` subcommands. The only sudo rule lets srvadmin run it as the AI user, with no password and a reset environment. The AI user has no sudo.
+5. **Machine setup (Casey approves; done on pvm-ai with the loop off):** create the AI user (e.g. `hub-ai`), in no admin group (sudo, docker, lxd, adm). srvadmin's home is 700 or 750 without the AI user in its group. Working folders use a shared group with setgid folders so git doesn't refuse them. Check that no job-matching code needs `/proc/<pid>/environ` of another user.
+6. **Sign-ins:** Casey signs each AI CLI in once under the AI user. No copied sign-in files (vendor terms).
+7. **GitHub:** a fine-grained token for the AI user, limited to agent-hub contents and pull requests (write), with no workflows, admin or maintain rights, and no bypass on the main ruleset. Test that pushes under `.github/workflows` are refused.
+8. **Proof, then loop on:** one test job per AI with `hub run <id>`, including attempts from inside the job to approve a task and to change config (both must fail). Then set `jobs.runAs` and `person.operatorUid`, and Casey turns the loop on. Rollback: set `jobs.runAs` back to `""`.
+
+Each step is its own PR, reviewed by an AI from a different vendor than its author. Steps 5 to 8 change pvm-ai and wait for Casey's go-ahead.
