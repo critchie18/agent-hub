@@ -868,7 +868,7 @@ User=$OP_USER
 Group=$OP_GROUP
 Environment=HOME=$HOME
 Environment="HUB_HOME=$OP_HUB_DIR"
-Environment=PATH=$OP_PATH
+Environment="PATH=$OP_PATH"
 WorkingDirectory=$HOME
 UMask=0077
 ExecStart=$OP_NODE $INSTALL_DIR/bin/hub.js $2
@@ -1117,6 +1117,20 @@ while IFS= read -r -u 9 TOOL_JSON; do
 done 9< <(jq -c '.[]' <<<"$TOOLS")
 
 # ---------- server setup (--server) ----------
+# PATH for the server services: Node, then every folder in your own PATH (including where the AI
+# CLIs installed themselves, such as ~/.local/bin and ~/.grok/bin, and the ones the installer just
+# added), then the system folders. The daemon finds each AI's command on this PATH.
+server_path() {
+  local out d
+  out="$(dirname "${OP_NODE:-/usr/local/bin/node}")"
+  local IFS=:
+  for d in $PATH "$HOME/.local/bin" /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+    case "$d" in /*) ;; *) continue ;; esac
+    [ -d "$d" ] || continue
+    case ":$out:" in *":$d:"*) ;; *) out="$out:$d" ;; esac
+  done
+  printf '%s' "$out"
+}
 SRV_DONE=","
 run_server_step() { # $1 = name, $2 = function, $3 = steps it needs (comma-separated)
   local n before="$FAILED"
@@ -1129,7 +1143,7 @@ run_server_step() { # $1 = name, $2 = function, $3 = steps it needs (comma-separ
 if [ "$SERVER" = 1 ]; then
   load_nvm; hash -r
   OP_USER="$(id -un)" OP_GROUP="$(id -gn)" OP_NODE="$(command -v node || true)"
-  OP_PATH="$(dirname "${OP_NODE:-/usr/local/bin/node}"):$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  OP_PATH="$(server_path)"
   SRV_ROOT=/srv/agent-hub SHARE_DIR=/srv/agent-hub/share PROJECTS_DIR=/srv/agent-hub/projects SRV_CHANGED=""
   if [ -z "$OP_NODE" ] || [ ! -f "$INSTALL_DIR/bin/hub.js" ]; then
     for n in ai-account server-folders server-node server-hub server-services; do record "$n" skipped "needs node and hub (your own)"; done
