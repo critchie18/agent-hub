@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { which, launch } from './doctor.js';
 import { hubDir, readConfig } from './config.js';
 import { relTime } from './time.js';
+import { asJobUser, jobUser } from './runas.js';
 import { nextWeeklyReset, usageWindowSettings } from './usage-windows.js';
 
 /**
@@ -172,9 +173,11 @@ export function killTree(child, platform = process.platform) {
 }
 
 function startChild(cmd, args, stdio) {
-  const exe = which(cmd);
+  // AH-0241: with jobs.runAs set, each AI's usage is that user's: ask through the wrapper.
+  const user = jobUser(readConfig());
+  const exe = user ? 'sudo' : which(cmd);
   if (!exe) return { missing: true };
-  const [file, fileArgs, extra] = launch(exe, args);
+  const [file, fileArgs, extra] = user ? [...asJobUser(user, cmd, args), {}] : launch(exe, args);
   try {
     // detached on Linux/macOS: a group of its own, so a deadline can stop everything it started
     const child = spawn(file, fileArgs, { ...extra, windowsHide: true, detached: process.platform !== 'win32', stdio, env: { ...process.env, NO_COLOR: '1' } });

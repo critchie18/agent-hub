@@ -21,7 +21,7 @@ import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
-import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting, brokerSocketSetting } from './jobs.js';
+import { jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting, brokerSocketSetting, runAsBlock, JOB_WRAPPER } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { renderHelp } from './commands.js';
 import { hubVersion, ROOT } from './version.js';
@@ -685,7 +685,9 @@ async function runCommand(argv, ctx, state = {}) {
       try {
         const runAs = runAsSetting(readConfig());
         const { operatorUid } = personSettings(readConfig());
-        if (runAs) checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs', detail: `"${runAs}", but running jobs as another user isn't built yet (AH-0241), so no AI job starts`, fix: 'remove jobs.runAs from ~/.agent-hub/config.json until AH-0241 is finished' });
+        const runAsWhy = runAs ? runAsBlock(readConfig()) : null;
+        if (runAsWhy) checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs', detail: runAsWhy, fix: 'finish the AH-0241 setup (docs/plans/AH-0241-separate-ai-user.md), or remove jobs.runAs from ~/.agent-hub/config.json to run jobs as this user' });
+        else if (runAs) checks.push({ group: 'Jobs', status: 'ok', label: 'AI jobs run as', detail: `${runAs}, through ${JOB_WRAPPER} (jobs.runAs)` });
         else checks.push({ group: 'Jobs', status: 'info', label: 'AI jobs run as', detail: 'this user (jobs.runAs not set). AH-0241 will move them to a separate user.' });
         const sock = brokerSocketSetting(readConfig());
         if (sock) checks.push({ group: 'Jobs', status: 'info', label: 'Job broker', detail: `jobs.brokerSocket ${sock} (hub broker serves it)` });

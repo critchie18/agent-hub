@@ -145,7 +145,7 @@ Once AI jobs run as their own OS user (AH-0241), person-only commands also requi
 | --- | --- | --- | --- |
 | `jobs.runAs` | A Linux user name such as `"hub-ai"`, or `""` | `""` (jobs run as the user running hub) | This computer: every AI job hub starts here |
 
-The OS user that hub starts AI jobs as (AH-0241). Running jobs as another user isn't built yet, so any value other than `""` stops every job before launch (`hub doctor` shows why) instead of quietly running it as the current user. Leave it unset until the AH-0241 migration says to set it.
+The OS user that hub starts AI jobs as (AH-0241), through the root-owned wrapper `/usr/local/libexec/hub-job` (`scripts/hub-job`) and sudo. Each AI's sign-in and usage checks run as that user too. Until everything is in place (Linux, the wrapper installed root-owned, `jobs.brokerSocket` set) no job starts, and `hub doctor` says what's missing; a job never falls back to the current user. Leave it unset until the AH-0241 migration says to set it.
 
 ## `jobs.brokerSocket`
 

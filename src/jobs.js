@@ -1087,16 +1087,39 @@ export function brokerSocketSetting(config) {
   return v;
 }
 
-/** Why jobs can't start because of jobs.runAs, or null. Fails closed until running as another user is built. */
-export function runAsBlock(config) {
+/** AH-0241 step 4: where the root-owned wrapper (scripts/hub-job) that starts jobs as jobs.runAs is installed. */
+export const JOB_WRAPPER = '/usr/local/libexec/hub-job';
+
+/** Why the installed wrapper can't be trusted, or null. It must be a root-owned file no one else can change. */
+export function wrapperProblem({ file = JOB_WRAPPER, stat = fs.statSync } = {}) {
+  let st;
+  try {
+    st = stat(file);
+  } catch {
+    return `${file} isn't installed. Copy scripts/hub-job there, owned by root, mode 755 (see docs/plans/AH-0241-separate-ai-user.md).`;
+  }
+  if (!st.isFile()) return `${file} isn't a file.`;
+  if (st.uid !== 0) return `${file} must be owned by root.`;
+  if (st.mode & 0o022) return `${file} can be changed by users other than root (mode ${(st.mode & 0o777).toString(8)}); set it to 755.`;
+  return null;
+}
+
+/**
+ * Why jobs can't start because of jobs.runAs, or null (also null when it isn't set). With it set,
+ * everything needed to run jobs as that user must be in place, or no job starts (fails closed).
+ */
+export function runAsBlock(config, { platform = process.platform, checkWrapper = wrapperProblem } = {}) {
   let user;
   try {
     user = runAsSetting(config);
+    if (!user) return null;
+    if (platform !== 'linux') return `jobs.runAs is "${user}", but running AI jobs as another user works on Linux only, so no job starts.`;
+    if (!brokerSocketSetting(config)) return `jobs.runAs is "${user}", but jobs.brokerSocket isn't set, so its jobs couldn't reach the hub and none starts. Set it (for example "/run/agent-hub/broker.sock") and run hub broker.`;
   } catch (e) {
     return e.message;
   }
-  if (!user) return null;
-  return `jobs.runAs is "${user}", but starting AI jobs as another user isn't built yet (AH-0241), so no job starts rather than running as this user. Remove jobs.runAs from ~/.agent-hub/config.json to run jobs as before.`;
+  const why = checkWrapper();
+  return why ? `jobs.runAs is "${user}", but ${why} No job starts until it is.` : null;
 }
 
 /**

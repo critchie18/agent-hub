@@ -4194,8 +4194,17 @@ test('AH-0241 settings: person.operatorUid and jobs.runAs, safe defaults, valida
   for (const bad of [-1, 1.5, '1000', true]) assert.throws(() => personSettings({ person: { operatorUid: bad } }), /person\.operatorUid .* must be a user ID/);
   assert.equal(runAsSetting({ jobs: { runAs: 'hub-ai' } }), 'hub-ai');
   for (const bad of ['Hub AI', 'root;id', 7, '../x']) assert.throws(() => runAsSetting({ jobs: { runAs: bad } }), /jobs\.runAs .* must be a Linux user name/);
-  // Until running as another user is built, setting it stops every job before launch instead of running as this user.
-  assert.match(runAsBlock({ jobs: { runAs: 'hub-ai' } }), /isn't built yet \(AH-0241\)/);
+  // With it set, every job stops before launch until the whole setup is in place (fails closed).
+  const ready = { jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock' } };
+  const rootFile = () => ({ isFile: () => true, uid: 0, mode: 0o100755 });
+  const { wrapperProblem } = await import('../src/jobs.js');
+  assert.match(runAsBlock({ jobs: { runAs: 'hub-ai' } }, { platform: 'linux', checkWrapper: () => null }), /jobs\.brokerSocket isn't set/);
+  assert.match(runAsBlock(ready, { platform: 'darwin', checkWrapper: () => null }), /Linux only/);
+  assert.match(runAsBlock(ready, { platform: 'linux', checkWrapper: () => wrapperProblem({ stat: () => { throw new Error('ENOENT'); } }) }), /isn't installed.*No job starts/);
+  assert.match(wrapperProblem({ stat: () => ({ ...rootFile(), uid: 1000 }) }), /owned by root/);
+  assert.match(wrapperProblem({ stat: () => ({ ...rootFile(), mode: 0o100775 }) }), /set it to 755/);
+  assert.equal(wrapperProblem({ stat: rootFile }), null);
+  assert.equal(runAsBlock(ready, { platform: 'linux', checkWrapper: () => null }), null);
   assert.match(localRunnerBlock('codex', { env: {}, config: { jobs: { runAs: 'hub-ai' } }, has: () => true }), /jobs\.runAs is "hub-ai"/);
   assert.match(localRunnerBlock('codex', { env: {}, config: { jobs: { runAs: 'Bad Name' } }, has: () => true }), /must be a Linux user name/);
   // jobSettings ignores the string setting.
@@ -5390,4 +5399,49 @@ process.stdin.on('end', () => {
   let err = '';
   assert.equal(await brokerClient(path.join(os.tmpdir(), 'no-such-hub-broker.sock'), ['start'], { stdout: { write() {} }, stderr: { write: (d) => (err += d) } }), 1);
   assert.match(err, /can't reach the hub job broker/);
+});
+
+test('AH-0241 wrapper: jobs, sign-in and usage checks start as jobs.runAs through hub-job', { skip: process.platform === 'win32' }, async (t) => {
+  const { startJob, runnerCommand } = await import('../src/delegate.js');
+  const { asJobUser, startAsJobUser, WRAPPER } = await import('../src/runas.js');
+  const home = tmp('hub-runas-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = { jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock' } };
+  assert.deepEqual(asJobUser('hub-ai', 'codex', ['login', 'status']), ['sudo', ['-n', '-u', 'hub-ai', WRAPPER, 'run', '--cmd', 'codex', '--', 'login', 'status']]);
+  assert.deepEqual(runnerCommand('codex', ['login', 'status'], {}), ['codex', ['login', 'status']]);
+  assert.deepEqual(runnerCommand('codex', ['login', 'status'], config)[0], 'sudo');
+  const s = startAsJobUser('hub-ai', { cmd: 'claude', runId: 'r1', promptFile: '/p.md', args: ['-p', 'x'], config, env: { HUB_GITHUB: 'defer' } });
+  assert.deepEqual(s[1].slice(0, 13), ['-n', '-u', 'hub-ai', WRAPPER, 'start', '--cmd', 'claude', '--run', 'r1', '--prompt-file', '/p.md', '--broker', '/run/agent-hub/broker.sock']);
+  assert.deepEqual(s[1].slice(13), ['--github', 'defer', '--', '-p', 'x']);
+  await withEnvAsync({ HUB_HOME: home }, async () => {
+    const calls = [];
+    const spawnFn = (file, args, opts) => {
+      calls.push({ file, args, opts, input: typeof opts.stdio[0] === 'number' ? 'fd' : opts.stdio[0] });
+      return { pid: 4242, on() {}, unref() {} };
+    };
+    const task = { id: 'AH-9', title: 't', phase: 'dev' };
+    const job = startJob({ agent: 'codex', task, dir: home, spawnFn, env: { PATH: '/usr/bin' }, config, runId: 'run-1', runAsCheck: () => null });
+    assert.equal(job.pid, 4242);
+    assert.equal(calls[0].file, 'sudo');
+    assert.deepEqual(calls[0].args.slice(0, 9), ['-n', '-u', 'hub-ai', WRAPPER, 'start', '--cmd', 'codex', '--run', 'run-1']);
+    assert.ok(calls[0].args.includes(job.file), 'the wrapper is told which path to replace');
+    assert.equal(calls[0].input, 'fd', 'instructions go on standard input');
+    assert.match(fs.readFileSync(job.log, 'utf8'), /as hub-ai/);
+    // Not ready: no job starts, and never as this user.
+    assert.throws(() => startJob({ agent: 'codex', task, dir: home, spawnFn, env: { PATH: '/usr/bin' }, config, runId: 'run-2', runAsCheck: () => 'not ready' }), /not ready/);
+    assert.equal(calls.length, 1);
+  });
+  // The wrapper script itself: valid bash, and it never runs anything as root.
+  const script = new URL('../scripts/hub-job', import.meta.url).pathname;
+  const { spawnSync } = await import('node:child_process');
+  assert.equal(spawnSync('bash', ['-n', script]).status, 0);
+  if (process.getuid?.() === 0) {
+    const r = spawnSync('bash', [script, 'run', '--cmd', 'codex', '--', 'x'], { encoding: 'utf8' });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /refusing to run as root/);
+  } else {
+    const r = spawnSync('bash', [script, 'run', '--cmd', 'sh', '--', '-c', 'id'], { encoding: 'utf8' });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /--cmd must be one of/);
+  }
 });

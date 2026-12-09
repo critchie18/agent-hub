@@ -6,6 +6,7 @@ import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
+import { asJobUser, jobUser, startAsJobUser } from './runas.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
@@ -418,7 +419,9 @@ export function phasePrompt({ agent, task, dir, kind = 'work' }) {
 export function localRunnerBlock(agent, { env = process.env, config = readConfig(),
   has = (cmd) => Boolean(which(cmd, env)),
 } = {}) {
-  if (!Object.hasOwn(RUNNERS, agent) || !has(RUNNERS[agent].cmd)) return 'not installed';
+  if (!Object.hasOwn(RUNNERS, agent)) return 'not installed';
+  // As jobs.runAs (AH-0241) the AI is installed for that user, not this one: its sign-in check finds out.
+  if (!jobUser(config) && !has(RUNNERS[agent].cmd)) return 'not installed';
   if (detectCiOrCloud(env).length) return 'subscription runners are disabled in CI or cloud';
   return runAsBlock(config) || runnerConfigBlock(agent, { env, config });
 }
@@ -429,9 +432,15 @@ export function canRun(agent, options) {
 
 const localSignInChecks = new WeakMap();
 
+/** cmd and args, or (with jobs.runAs set) the same run as the AI user through the wrapper. */
+export function runnerCommand(cmd, args, config = readConfig()) {
+  const user = jobUser(config);
+  return user ? asJobUser(user, cmd, args) : [cmd, args];
+}
+
 export function localSignInCheck(env) {
   if (!localSignInChecks.has(env)) {
-    localSignInChecks.set(env, createSignInCheck((cmd, args) => runCmd(cmd, args, { env }), { env }));
+    localSignInChecks.set(env, createSignInCheck((cmd, args) => runCmd(...runnerCommand(cmd, args), { env }), { env }));
   }
   return localSignInChecks.get(env);
 }
@@ -497,27 +506,37 @@ export function jobFiles(task, agent, kind, stamp) {
  * The full instructions go in a file; the command line only says where it is, so it stays short
  * (Windows' command-line limit) whatever the task's details are.
  */
-export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null }) {
+export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null, runAsCheck = runAsBlock }) {
   if (spawnFn === spawn && !watch) throw new Error('Use dispatch to start a runner.');
   const r = RUNNERS[agent];
   const { file, log } = jobFiles(task, agent, kind, runId || now.toISOString().replace(/[:.]/g, '-'));
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind, config, packet })}\n`, { mode: 0o600 });
   const prompt = pointer(file, task);
-  const exe = which(r.cmd, env) || r.cmd;
+  // Never fall back to this user when jobs.runAs is set but not ready (AH-0241).
+  const blocked = runAsCheck(config);
+  if (blocked) throw new Error(blocked);
+  const user = jobUser(config);
+  const exe = user ? r.cmd : (which(r.cmd, env) || r.cmd);
   const args = r.args({ prompt, file, dir, kind, config, packet });
-  const [f, a, extra] = launch(exe, args);
+  // AH-0241: as jobs.runAs, through the root-owned wrapper, with the instructions on standard input
+  // (this user's files are closed to the AI user).
+  const [f, a, extra] = user
+    ? [...startAsJobUser(user, { cmd: r.cmd, runId: runId || path.basename(file, '.md'), promptFile: file, args, config, env }), {}]
+    : launch(exe, args);
   const out = fs.openSync(log, 'a', 0o600);
   // The exact command, with the prompt shown as its file.
-  fs.writeSync(out, `# ${agent} ${kind} on ${task.id} in ${dir}, started ${now.toISOString()}\n# command: ${[exe, ...args.map((x) => (x === prompt ? `<instructions in ${file}>` : x))].join(' ')}\n`);
+  fs.writeSync(out, `# ${agent} ${kind} on ${task.id} in ${dir}, started ${now.toISOString()}${user ? ` as ${user}` : ''}\n# command: ${[exe, ...args.map((x) => (x === prompt ? `<instructions in ${file}>` : x))].join(' ')}\n`);
   // The job's own hub commands keep the loop going, so dispatch is never switched off for it.
   // A runner whose file tools reach only its working folder runs a review inside the PR copy.
   const cwd = kind === 'review' && packet?.dir && r.readScope === 'cwd-only' ? packet.dir : dir;
   let child;
+  const input = user ? fs.openSync(file, 'r') : 'ignore';
   try {
-    child = spawnFn(f, a, { cwd, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: runnerEnv(agent, env, runId), ...extra });
+    child = spawnFn(f, a, { cwd, detached: true, stdio: [input, out, out], windowsHide: true, env: runnerEnv(agent, env, runId), ...extra });
   } finally {
     fs.closeSync(out);
+    if (user) fs.closeSync(input);
   }
   child.on?.('error', (e) => {
     try {
