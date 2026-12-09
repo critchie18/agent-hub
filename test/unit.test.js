@@ -5260,7 +5260,7 @@ test('AH-0241 broker: only job commands, always marked as a job, closed folder, 
   fs.writeFileSync(fake, `let input = '';
 process.stdin.on('data', (d) => (input += d));
 process.stdin.on('end', () => {
-  console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), run: process.env.HUB_RUN_ID, agent: process.env.HUB_AGENT, project: process.env.HUB_PROJECT, cred: process.env.HUB_CREDENTIALS ?? null, input }));
+  console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), run: process.env.HUB_RUN_ID, agent: process.env.HUB_AGENT, project: process.env.HUB_DEFAULT_PROJECT, cred: process.env.HUB_CREDENTIALS ?? null, input }));
   console.error('to stderr');
   process.exit(process.argv.includes('fail') ? 3 : 0);
 });`);
@@ -5354,6 +5354,11 @@ process.stdin.on('end', () => {
   try {
     assert.equal(gitTop(process.cwd()), null);
     assert.equal(resolveProject(undefined, '/x/Some-Repo'), 'some-repo');
+    // The job's project is the default; a folder named by an MCP call still wins.
+    process.env.HUB_DEFAULT_PROJECT = 'job-proj';
+    assert.equal(resolveProject(undefined, process.cwd()), 'job-proj');
+    assert.equal(resolveProject(undefined, '/x/other-repo'), 'other-repo');
+    delete process.env.HUB_DEFAULT_PROJECT;
   } finally {
     if (before === undefined) delete process.env.HUB_BROKERED;
     else process.env.HUB_BROKERED = before;

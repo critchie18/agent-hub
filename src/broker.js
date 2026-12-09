@@ -32,7 +32,7 @@ export const JOB_COMMANDS = Object.freeze([
 ]);
 
 /** Environment a job may pass through. Everything else comes from the broker's own environment. */
-export const JOB_ENV = Object.freeze(['HUB_AGENT', 'HUB_RUN_ID', 'HUB_PROJECT', 'HUB_NO_DISPATCH', 'NO_COLOR']);
+export const JOB_ENV = Object.freeze(['HUB_AGENT', 'HUB_RUN_ID', 'HUB_PROJECT', 'HUB_DEFAULT_PROJECT', 'HUB_NO_DISPATCH', 'NO_COLOR']);
 
 /** Passed through only to make GitHub sync stricter (see jobEnv). */
 const CLIENT_ENV = Object.freeze([...JOB_ENV, 'HUB_GITHUB']);
@@ -246,8 +246,9 @@ function brokerSession(socketPath, argv, { cwd, env, stdin, stdout, stderr, opti
     let code = null;
     const given = {};
     for (const k of CLIENT_ENV) if (typeof env[k] === 'string') given[k] = env[k];
-    // The broker doesn't look in the job's folder, so work out the project here, as the job's user.
-    if (!given.HUB_PROJECT && project) given.HUB_PROJECT = project;
+    // The broker doesn't look in the job's folder, so work out its project here, as the job's user.
+    // A default only: an MCP call that names its own folder still gets that folder's project.
+    if (project) given.HUB_DEFAULT_PROJECT = project;
     sock.on('connect', () => {
       sock.write(frame({ argv, cwd, env: given }));
       // hub mcp, the Claude hooks and Claude's status line read their input; other commands get none.
