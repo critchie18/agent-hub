@@ -486,6 +486,52 @@ export class Hub {
     });
   }
 
+  /**
+   * A job ended because its AI hit its plan's usage limit: a pause, not a failure. The AI is marked
+   * out until `until` (never shortened if it is already out for longer), the run and any claim it
+   * left are released so another AI can take the task, and no failed run is counted, so the task is
+   * never parked for it and the AI's review breaker doesn't move.
+   */
+  async runPaused(taskId, run, { why = '', until = null } = {}, stillFailed = () => true) {
+    const ref = this.col('tasks').doc(taskId);
+    const now = this.now();
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return false;
+      const task = fromDoc(snap);
+      if (!sameRun(task.run, run) || !stillFailed(task.run)) return false;
+      const pausedRun = task.run;
+      const agentRef = this.col('agents').doc(pausedRun.agent);
+      const agent = (await tx.get(agentRef)).data();
+      const current = agent?.status === 'out' ? (agent.until ? toDate(agent.until) : 'open') : null;
+      const keep = current === 'open' || (current && until && current > until);
+      if (!keep) {
+        tx.set(agentRef, {
+          name: pausedRun.agent, status: 'out', until: until || null,
+          note: `usage limit reached (noticed by the hub on ${taskId})`, updatedAt: now,
+        }, { merge: true });
+      }
+      const expectedId = run?.id || null;
+      const resetAsk = Boolean(expectedId && task.askRun?.runId === expectedId && task.run?.pid == null);
+      const update = {
+        run: null,
+        // The count stays where it was: a limit is not the task's failure. Remembering the AI sends
+        // the retry to another one even after its hold ends.
+        runFailures: { count: task.runFailures?.count || 0, lastAgent: pausedRun.agent, at: now, why: 'usage limit reached' },
+        ...(resetAsk ? { askRun: { ...task.askRun, runId: null } } : {}),
+        updatedAt: now,
+      };
+      if (task.status === 'claimed' && task.claimedBy === pausedRun.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
+      tx.update(ref, update);
+      const back = until ? ` until ${until.toISOString()}` : '';
+      this.logEvent(ref, {
+        agent: 'hub', role: null, action: 'note',
+        note: `${pausedRun.agent} hit its usage limit during its ${pausedRun.kind || 'work'} job, so it is out${back}; the task goes to another AI (not counted as a failed run)${why ? `. Its last words: ${String(why).slice(0, 200)}` : ''}`,
+      }, tx);
+      return true;
+    });
+  }
+
   async reviewBreakers() {
     const agents = await this.agents();
     return new Map(agents.filter((agent) => agent.reviewBreaker?.open)

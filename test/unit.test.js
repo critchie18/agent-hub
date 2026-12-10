@@ -6019,3 +6019,56 @@ test('AH-0266 Codex MCP entry passes on the job variables hub needs (env_vars); 
   assert.equal(moved[1].result, 'added');
   assert.deepEqual(calls, ['add']);
 });
+
+test('usage-limit messages are recognised with their reset time; ordinary failures are not', async () => {
+  const { detectUsageLimit, resetFromUsage, limitHoldUntil, readLogTail, DEFAULT_HOLD_MINUTES } = await import('../src/usage-limit.js');
+  const now = new Date(2026, 11, 10, 9, 0, 0);
+  const codex = detectUsageLimit('working...\nERROR: You\'ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes.\n', now);
+  assert.equal(codex.until.getTime(), now.getTime() + (125 * 60_000));
+  assert.match(codex.message, /hit your usage limit/);
+  const dated = detectUsageLimit("You've hit your usage limit. Try again at Dec 11th, 2026 4:20 PM.", now);
+  assert.equal(dated.until.getTime(), new Date(2026, 11, 11, 16, 20).getTime());
+  const claude = detectUsageLimit("5-hour limit reached ∙ resets 3pm", now);
+  assert.equal(claude.until.getTime(), new Date(2026, 11, 10, 15, 0).getTime());
+  const epoch = detectUsageLimit(`Claude AI usage limit reached|${Math.floor(now.getTime() / 1000) + 3600}`, now);
+  assert.equal(epoch.until.getTime(), now.getTime() + 3_600_000);
+  const agy = detectUsageLimit('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota)."}}\nYour quota will reset after 2h30m.', now);
+  assert.equal(agy.until.getTime(), now.getTime() + 150 * 60_000);
+  const grok = detectUsageLimit('Error: Rate limit exceeded. Retry after 60s', now);
+  assert.equal(grok.until.getTime(), now.getTime() + 60_000);
+  assert.equal(detectUsageLimit('Muse: weekly limit reached. Try again later.', now).until, null);
+  for (const ordinary of ['API rate limit exceeded for user ID 1. (https://docs.github.com/rest)', 'gh: API rate limit exceeded (HTTP 403)',
+    'Error: 8 RESOURCE_EXHAUSTED: Quota exceeded.', 'hub: Firestore quota exceeded', 'Error: not signed in', 'fatal: could not read from remote', 'TypeError: x is undefined', '', 'All done, tests pass.']) {
+    assert.equal(detectUsageLimit(ordinary, now), null, ordinary);
+  }
+  // A limit mentioned earlier, followed by a different failure, is that failure (Codex review on PR 342).
+  assert.equal(detectUsageLimit('Review note: add handling for usage limit reached.\nContinuing with the task...\nTypeError: cannot read properties of undefined\n', now), null);
+  assert.equal(detectUsageLimit(`usage limit reached\n${'step\n'.repeat(6)}`, now), null, 'not among the closing lines');
+  // A reset more than 8 days out, or in the past, is not trusted.
+  assert.equal(detectUsageLimit('usage limit reached, resets in 30 days', now).until, null);
+
+  const rows = [{ agent: 'codex', windows: [
+    { name: '5-hour', usedPercent: 100, resetsAt: new Date(now.getTime() + 3_600_000) },
+    { name: 'weekly', usedPercent: 100, resetsAt: new Date(now.getTime() + 7_200_000) },
+    { name: 'other', usedPercent: 40, resetsAt: new Date(now.getTime() + 9_000_000) },
+  ] }, { agent: 'grok', reason: 'unavailable', windows: [] }];
+  assert.equal(resetFromUsage(rows, 'codex', now).getTime(), now.getTime() + 7_200_000);
+  assert.equal(resetFromUsage(rows, 'grok', now), null);
+
+  const noReset = { message: 'usage limit reached', until: null };
+  assert.equal((await limitHoldUntil(noReset, 'codex', { now, readUsage: async () => rows })).source, 'usage');
+  const fallback = await limitHoldUntil(noReset, 'grok', { now, readUsage: async () => { throw new Error('no'); } });
+  assert.equal(fallback.source, 'default');
+  assert.equal(fallback.until.getTime(), now.getTime() + DEFAULT_HOLD_MINUTES * 60_000);
+
+  // Only the end of the log is read, so earlier talk about limits doesn't count.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-limit-'));
+  try {
+    const log = path.join(dir, 'job.log');
+    fs.writeFileSync(log, `Discussing: usage limit reached handling\n${'x'.repeat(5000)}\nDone.\n`);
+    assert.equal(detectUsageLimit(readLogTail(log), now), null);
+    assert.equal(readLogTail(path.join(dir, 'missing.log')), '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
