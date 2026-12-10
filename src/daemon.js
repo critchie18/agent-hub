@@ -51,13 +51,23 @@ export function formatHeartbeat(heartbeat) {
 
 /** One local pass, using the same sync, dispatch and lease rules as interactive commands. */
 export async function tick({ getHub, getGitHub, projects = [], github = true, allowDispatch = true, env = process.env,
-  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch } = {}) {
+  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch, liveViews = false } = {}) {
   const notes = [];
   const synced = [];
   let result = { started: [], reaped: [] };
   let ok = true;
   try {
     const hub = getHub();
+    // The daemon keeps live views of open tasks, projects and agents between passes, so an idle
+    // pass costs a few database reads instead of one per open task (see Hub.startLiveViews).
+    // If the views aren't ready, this pass reads the database directly, as a one-off hub tick does.
+    if (liveViews && hub.startLiveViews) {
+      try {
+        await hub.startLiveViews();
+      } catch (e) {
+        notes.push(`Couldn't start the live views; reading the database directly: ${e.message}`);
+      }
+    }
     if (github) {
       const config = readConfig();
       const localProjects = Object.keys(config?.projectFolders || {});

@@ -322,7 +322,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       settings = read();
       const folders = settings.projectFolders || {};
       const capSettings = parallelCapSettings(settings);
-      const tasks = await hub.openTasks();
+      // The first round reuses the read above unless reaping changed tasks since. Later rounds follow
+      // this call's own writes, so they read the database itself, never a live view that may lag.
+      const tasks = round === 0 && !reaped.length ? initialTasks : await hub.openTasks(undefined, { fresh: true });
       const scan = occupancy(tasks, settings);
       if (round === 0) {
         notes.push(...capSettings.errors, ...scan.problems.map((problem) => `Job count: ${problem}.`));
@@ -431,7 +433,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
           launch = await launchSupervisor(reservation, { ...args, limits });
         }
         if (launch.status === 'unknown') {
-          const currentTasks = await hub.openTasks();
+          const currentTasks = await hub.openTasks(undefined, { fresh: true });
           const refreshed = snapshot(currentTasks, read(), { computer, live, jobs, alive, spawnFn });
           const current = refreshed.jobs.find((entry) => entry.runId === runId);
           const run = currentTasks.find((row) => row.id === task.id)?.run;
@@ -448,7 +450,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       } catch (e) {
         if (!unlock) unlock = await dispatchLock(hub, computer, Date.now() + 1500);
         if (unlock) {
-          const current = occupancy(await hub.openTasks(), read()).jobs.find((entry) => entry.runId === runId);
+          const current = occupancy(await hub.openTasks(undefined, { fresh: true }), read()).jobs.find((entry) => entry.runId === runId);
           if (!current || current.state === 'reserved') {
             await hub.runFailed(task.id, leased.run, `couldn't start: ${e.message}`, undefined, limits, { preSpawn: true });
             removeReservation(agent, runId);

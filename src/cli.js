@@ -1258,7 +1258,7 @@ async function runCommand(argv, ctx, state = {}) {
       const pass = async () => {
         const projects = cmd === 'tick' || values.project || process.env.HUB_PROJECT ? [project()] : [];
         const result = await tick({ getHub: hub, getGitHub: gh, projects, now: clock, interval,
-          github: !githubMode, env: githubDispatchEnv(githubMode), allowDispatch: ctx.dispatch !== false });
+          github: !githubMode, env: githubDispatchEnv(githubMode), allowDispatch: ctx.dispatch !== false, liveViews: cmd === 'daemon' });
         return emit(result, [
           `Tick finished. Synced ${result.synced.length} project(s), reaped ${result.reaped.length} run(s), started ${result.started.length} job(s).`,
           ...(result.paused ? ['Dispatch is paused on this computer.'] : []),
