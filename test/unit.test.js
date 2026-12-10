@@ -4456,7 +4456,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 27); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 4 GH-349 shared workflow settings
+    assert.equal((await cli()).settings.length, 29); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -5053,6 +5053,8 @@ test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub 
   const prUrl = 'https://github.com/org/app/pull/12';
   const linked = await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
   assert.equal(linked.metrics.prLink, prUrl);
+  // GH-350: the automatic tests passed (workflows.requireCi is on by default).
+  await h.recordCi({ taskId: task.id, ci: { pr: prUrl, sha: 'abc', state: 'passing', failing: [], pending: [], total: 3 } });
   await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'PR ready' });
 
   // 3. Same-vendor GitHub PR review does NOT let the task reach done under gates=true
@@ -5098,7 +5100,7 @@ test('AH-0252: Hub store end-to-end handles size phases, builder vendor, GitHub 
   // 6. With pilot.metrics off, no metrics object is created
   const offHub = new Hub(fakeDb, { now: () => clock, config: { pilot: { metrics: false } }, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
   const plainTask = await offHub.addTask({ title: 'No metrics', project: 'app' });
-  assert.equal(plainTask.phase, 'planning');
+  assert.equal(plainTask.phase, 'triage'); // GH-350: the standard workflow starts with triage
   assert.equal(plainTask.metrics, undefined);
 });
 
@@ -5286,6 +5288,7 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
   let clock = new Date('2026-12-08T10:00:00Z');
   const cfg = {
     review: { crossVendor: true, acceptGithubReview: true },
+    workflows: { default: 'none' }, // GH-350: this test is about GitHub reviews, not workflow steps
   };
   const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
   await h.setGates('app', true);
@@ -5303,6 +5306,7 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
     builderVendor: 'anthropic',
   });
   await h.linkTask({ taskId: task.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+  await h.recordCi({ taskId: task.id, ci: { pr: prUrl, sha: 'abc', state: 'passing', total: 1 } }); // GH-350
 
   // 1. Valid approval of current head shaA is saved and satisfies the dev gate.
   const approvedA = await h.recordGithubPrReview({
@@ -5398,6 +5402,9 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
   const storedAfterDev = await h.getTask(task.id);
   assert.equal(storedAfterDev.githubReview, undefined);
   assert.equal(githubReviewSatisfiesGate(storedAfterDev, cfg), false);
+  assert.equal(storedAfterDev.ci, undefined, 'GH-350: back to code, the tests are checked again');
+  await assert.rejects(h.done({ taskId: task.id, agent: 'claude-cloud', summary: 'x' }), /haven't been checked yet/);
+  await h.recordCi({ taskId: task.id, ci: { pr: prUrl, sha: 'shaC', state: 'passing', total: 1 } });
 
   // Moving back to review and trying to finish without a fresh review of the new head is blocked by the gate.
   await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'pushed shaC' });
@@ -6218,7 +6225,9 @@ test('GH-349: workflow steps are checked, and a task\'s steps decide where a mov
   assert.throws(() => w.validateSteps(['code', 'plan', 'review']), /in the hub's order/);
   assert.throws(() => w.validateSteps(['code', 'code', 'review']), /lists code twice/);
   assert.throws(() => w.validateSteps(['spec?']), /only runbook\? and deploy\?/);
-  assert.throws(() => w.validateSteps(['test']), /unknown step/);
+  assert.throws(() => w.validateSteps(['bogus']), /unknown step/);
+  assert.throws(() => w.validateSteps(['test']), /test but no code/);
+  assert.deepEqual(w.validateSteps('triage,code,testing,review'), ['triage', 'dev', 'test', 'review']);
   assert.throws(() => w.validateWorkflowList({ 'Bad Name': ['code', 'review'] }), /workflow names/);
   assert.deepEqual(Object.keys(w.validateWorkflowList({ hotfix: ['code', 'review'] })), ['hotfix']);
 
@@ -6311,4 +6320,116 @@ test('GH-349: settings help describes every setting, and loosening a shared prot
   assert.throws(() => s.checkSharedSetting('workflows.list', { hotfix: ['code', 'review'] }, { ...ai, config: {} }), /would remove standard, the default workflow/);
   assert.throws(() => s.setConfigSetting('workflows.default', 'standard', { dir: os.tmpdir() }), /kept in the hub database/);
   assert.throws(() => s.setConfigSetting('pilot.metrics', 'true', { dir: os.tmpdir(), env: { HUB_CLOUD: '1' } }), /belongs to one computer/);
+});
+
+test('GH-350: triage and test steps, the CI check, step done checks as a setting, and the prompts that use them', async () => {
+  const w = await import('../src/task-workflows.js');
+  const { gateFor } = await import('../src/store.js');
+  const { phasePrompt, reviewPrompt } = await import('../src/delegate.js');
+  const s = await import('../src/settings.js');
+
+  // The built-in workflows: triage first (not fast-track), test after code.
+  assert.deepEqual([...w.BUILTIN_WORKFLOWS.standard.steps], ['triage', 'planning', 'spec', 'dev', 'test', 'review', 'runbook?', 'deploy?']);
+  assert.deepEqual([...w.BUILTIN_WORKFLOWS['fast-track'].steps], ['dev', 'test', 'review', 'runbook?', 'deploy?']);
+  assert.equal(w.stepLabel('test'), 'test');
+
+  // CI state from GitHub's check runs and commit statuses (the newest status per context counts).
+  assert.deepEqual(w.ciState([], []), { state: 'none', failing: [], pending: [], total: 0 });
+  assert.equal(w.ciState([{ name: 'a', status: 'completed', conclusion: 'success' }, { name: 'bugbot', status: 'completed', conclusion: 'neutral' }]).state, 'passing');
+  assert.deepEqual(w.ciState([{ name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'in_progress' }]).failing, ['a']);
+  assert.equal(w.ciState([{ name: 'b', status: 'queued' }]).state, 'pending');
+  assert.equal(w.ciState([{ name: 'x', status: 'completed', conclusion: 'cancelled' }]).state, 'failing');
+  assert.equal(w.ciState([], [{ context: 'ci', state: 'success' }, { context: 'ci', state: 'failure' }]).state, 'passing');
+  assert.match(w.ciSummary({ pr: 'u', sha: 'abcdef123', state: 'passing', total: 2 }), /CI passing \(2 checks\) on u at abcdef1/);
+
+  // Where CI is checked: leaving test, or moving past review.
+  assert.equal(w.ciCheckPoint('dev', 'test'), false);
+  assert.equal(w.ciCheckPoint('test', 'review'), true);
+  assert.equal(w.ciCheckPoint('test', 'dev'), false);
+  assert.equal(w.ciCheckPoint('dev', 'review'), false);
+  assert.equal(w.ciCheckPoint('review', 'runbook'), true);
+  assert.equal(w.ciCheckPoint('dev', 'done'), true);
+  assert.equal(w.ciCheckPoint('review', 'cancelled'), false);
+  const on = { requireCi: true };
+  const url = 'https://github.com/o/r/pull/1';
+  const coded = { id: 'T-1', steps: ['dev', 'test', 'review'], links: { pr: url } };
+  assert.match(w.ciRefusal({ ...coded, links: {} }, 'test', 'review', on), /no pull request linked/);
+  assert.equal(w.ciRefusal({ id: 'T-2', links: {} }, 'review', 'done', on), null, 'no code: nothing to check');
+  assert.match(w.ciRefusal(coded, 'test', 'review', on), /haven't been checked yet/);
+  assert.match(w.ciRefusal({ ...coded, ci: { pr: url, state: 'failing', failing: ['unit'] } }, 'test', 'review', on), /failed \(unit\)/);
+  assert.match(w.ciRefusal({ ...coded, ci: { pr: 'https://github.com/o/r/pull/2', state: 'passing' } }, 'test', 'review', on), /haven't been checked yet/, 'a result for another pull request');
+  assert.match(w.ciRefusal({ ...coded, ci: { pr: url, state: 'none', failing: [] } }, 'test', 'review', on), /no automatic tests/);
+  assert.equal(w.ciRefusal({ ...coded, ci: { pr: url, state: 'passing' } }, 'test', 'review', on), null);
+  assert.equal(w.ciRefusal(coded, 'test', 'review', { requireCi: false }), null);
+  assert.equal(w.safeWorkflowSettings({ workflows: { requireCi: 'garbage' } }).requireCi, true, 'a broken value keeps the protection on');
+
+  // Review gates: triage is reviewed; code, test and review move among themselves freely;
+  // leaving test past review needs the code review.
+  assert.equal(gateFor({ phase: 'triage' }, 'planning'), 'triage');
+  assert.equal(gateFor({ phase: 'dev' }, 'test'), null);
+  assert.equal(gateFor({ phase: 'test' }, 'review'), null);
+  assert.equal(gateFor({ phase: 'test' }, 'done'), 'dev');
+  assert.equal(gateFor({ phase: 'test', reviews: { dev: { verdict: 'pass' } } }, 'done'), null);
+
+  // Step texts: the setting over the built-in text; bad values are refused.
+  assert.match(w.stepText('test').doneWhen, /CI\) on the pull request are green/);
+  const custom = { workflows: { steps: { test: { doneWhen: 'Tried by hand too.' } } } };
+  assert.equal(w.stepText('test', custom).doneWhen, 'Tried by hand too.');
+  assert.match(w.stepText('test', custom).does, /spec's checks/);
+  assert.deepEqual(w.validateStepText({ code: { does: 'x' } }), { dev: { does: 'x' } });
+  assert.throws(() => w.validateStepText({ test: { when: 'x' } }), /unknown field "when"/);
+  assert.throws(() => w.validateStepText({ bogus: { does: 'x' } }), /unknown step/);
+  assert.throws(() => w.validateStepText({ test: { does: '' } }), /1 to 600 characters/);
+
+  // requireCi: turning it off is the person's; turning it on is anyone's.
+  const ai = { ctx: { viaMcp: true }, values: { agent: 'claude' }, env: {} };
+  assert.throws(() => s.checkSharedSetting('workflows.requireCi', 'false', { ...ai, config: {} }), /loosens a protection .*waits for the person/s);
+  assert.equal(s.checkSharedSetting('workflows.requireCi', 'false', { ctx: { stdin: { isTTY: true } }, values: {}, env: {}, config: {} }), false);
+  assert.equal(s.checkSharedSetting('workflows.requireCi', 'true', { ...ai, config: { workflows: { requireCi: false } } }), true);
+  assert.deepEqual(s.checkSharedSetting('workflows.steps', '{"plan": {"doneWhen": "Go or no-go."}}', { ...ai, config: {} }), { planning: { doneWhen: 'Go or no-go.' } });
+
+  // Prompts: the step's done check, triage and test work, and no pull request for either.
+  const base = { id: 'AH-1', title: 'x', workflow: 'standard', steps: [...w.BUILTIN_WORKFLOWS.standard.steps], goesLive: false };
+  const triage = phasePrompt({ agent: 'muse', task: { ...base, phase: 'triage' }, dir: '/w', config: {} });
+  assert.match(triage, /Triage it\./);
+  assert.match(triage, /hub task workflow AH-1 <name>/);
+  assert.match(triage, /The triage step is done when: The task has a workflow and a priority/);
+  assert.doesNotMatch(triage, /open or update a pull request/);
+  assert.match(triage, /hub task phase AH-1 planning/);
+  const test = phasePrompt({ agent: 'grok', task: { ...base, phase: 'test' }, dir: '/w', config: custom });
+  assert.match(test, /hub task ci AH-1/);
+  assert.match(test, /The test step is done when: Tried by hand too\./);
+  assert.match(test, /hub task phase AH-1 review/);
+  assert.doesNotMatch(test, /open or update a pull request/);
+  const code = phasePrompt({ agent: 'claude', task: { ...base, phase: 'dev' }, dir: '/w', config: {} });
+  assert.match(code, /open or update a pull request/);
+  assert.match(code, /hub task phase AH-1 test/);
+  const review = reviewPrompt({ agent: 'codex', task: { ...base, phase: 'review' }, dir: '/w', config: {} });
+  assert.match(review, /The code step is done when: The pull request builds/);
+  assert.match(review, /Read the test report/);
+  assert.match(review, /must pass \(workflows\.requireCi\)/);
+  const triageReview = reviewPrompt({ agent: 'claude', task: { ...base, phase: 'triage', review: { phase: 'triage', author: 'muse', next: 'planning' } }, dir: '/w', config: {} });
+  assert.match(triageReview, /The triage step is done when/);
+  assert.doesNotMatch(triageReview, /workflows\.requireCi/);
+});
+
+test('GH-350: checkTaskCi reads the pull request\'s head commit checks from GitHub and records them', async () => {
+  const { checkTaskCi } = await import('../src/sync.js');
+  const recorded = [];
+  const hub = { recordCi: async (x) => { recorded.push(x); return { ci: x.ci }; } };
+  const calls = [];
+  const gh = {
+    pullRequest: async (repo, n) => { calls.push(`pr ${repo}#${n}`); return { head: { sha: 'sha1' } }; },
+    commitCheckRuns: async (repo, sha) => { calls.push(`runs ${sha}`); return { total_count: 2, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }, { name: 'lint', status: 'completed', conclusion: 'success' }] }; },
+    commitStatus: async () => ({ statuses: [] }),
+  };
+  const task = { id: 'AH-9', links: { pr: 'https://github.com/o/r/pull/5' } };
+  await checkTaskCi(hub, gh, task);
+  assert.deepEqual(calls, ['pr o/r#5', 'runs sha1']);
+  assert.deepEqual(recorded[0], { taskId: 'AH-9', ci: { pr: 'https://github.com/o/r/pull/5', sha: 'sha1', state: 'passing', failing: [], pending: [], total: 2 } });
+  // More check runs than GitHub returned in one page: not counted as passing.
+  gh.commitCheckRuns = async () => ({ total_count: 150, check_runs: [{ name: 'a', status: 'completed', conclusion: 'success' }] });
+  await checkTaskCi(hub, gh, task);
+  assert.equal(recorded[1].ci.state, 'pending');
+  assert.equal(await checkTaskCi(hub, gh, { id: 'AH-10', links: {} }), null);
 });

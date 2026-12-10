@@ -24,6 +24,8 @@ import {
 import {
   BUILTIN_WORKFLOWS,
   DEFAULT_FORCED_TOPICS,
+  DEFAULT_REQUIRE_CI,
+  DEFAULT_STEP_TEXT,
   DEFAULT_GOES_LIVE,
   DEFAULT_WORKFLOW,
   FORCED_WORKFLOW,
@@ -178,13 +180,13 @@ const SERVER_SCHEMA = [
 const SHARED_WORKFLOW_SCHEMA = [
   {
     key: 'workflows.list', path: ['workflows', 'list'], type: 'workflows', default: BUILTIN_WORKFLOWS,
-    range: Object.freeze({ steps: Object.freeze(['plan', 'spec', 'design', 'code', 'review', 'runbook?', 'deploy?']) }),
+    range: Object.freeze({ steps: Object.freeze(['triage', 'plan', 'spec', 'design', 'code', 'test', 'review', 'runbook?', 'deploy?']) }),
     authorization: 'any',
     description: 'The workflows a task can follow: each has a name, a description and its steps.',
-    help: 'Each workflow is a list of steps in the hub\'s order: plan, spec, design, code, review, runbook, deploy. "runbook?" and "deploy?" run only when the task\'s change goes live. '
-      + 'A workflow with code always has review (a different company\'s AI reviews all code; that is fixed). A task keeps the steps it started with, so a change here only affects new tasks. '
+    help: 'Each workflow is a list of steps in the hub\'s order: triage, plan, spec, design, code, test, review, runbook, deploy (what each does: workflows.steps). "runbook?" and "deploy?" run only when the task\'s change goes live. '
+      + 'Test needs code. A workflow with code always has review (a different company\'s AI reviews all code; that is fixed). A task keeps the steps it started with, so a change here only affects new tasks. '
       + `Built in: ${Object.entries(BUILTIN_WORKFLOWS).map(([n, w]) => `${n} (${formatSteps(w.steps)})`).join('; ')}.`,
-    example: 'hub workflow set hotfix code,review --description "Urgent one-line fixes"   (or the whole list: hub config set workflows.list \'{"hotfix":{"steps":["code","review"]}}\')',
+    example: 'hub workflow set hotfix code,test,review --description "Urgent one-line fixes"   (or the whole list: hub config set workflows.list \'{"hotfix":{"steps":["code","review"]}}\')',
     docAnchor: 'workflowslist',
   },
   {
@@ -214,6 +216,26 @@ const SHARED_WORKFLOW_SCHEMA = [
     help: 'Per task: --goes-live or --no-goes-live on hub task new, or hub task live <id> on|off. Every deploy still waits for the person\'s OK (fixed).',
     example: 'hub config set workflows.goesLiveByDefault false',
     docAnchor: 'workflowsgoeslivebydefault',
+  },
+  {
+    key: 'workflows.requireCi', path: ['workflows', 'requireCi'], type: 'boolean', default: DEFAULT_REQUIRE_CI,
+    range: Object.freeze({ values: Object.freeze([true, false]) }),
+    authorization: 'person-to-turn-off',
+    description: 'Whether the automatic tests (CI) on a task\'s pull request must pass before it leaves the test step or moves past review.',
+    help: 'The hub reads the tests from GitHub (hub task ci <id>; hub task phase and hub done check them first by themselves, and hub github sync for tasks in test). '
+      + 'A task with code needs a linked pull request whose checks all passed. It is a protection: turning it off needs the person; only the person can also force one move past it.',
+    example: 'hub config set workflows.requireCi true',
+    docAnchor: 'workflowsrequireci',
+  },
+  {
+    key: 'workflows.steps', path: ['workflows', 'steps'], type: 'steps', default: DEFAULT_STEP_TEXT,
+    range: Object.freeze({ values: 'an object of steps (triage, plan, spec, design, code, test, review, runbook, deploy), each with any of does, produces and doneWhen (text)' }),
+    authorization: 'any',
+    description: 'What each step does, what it produces, and its done check (doneWhen), which the AI doing the step and its reviewer work to.',
+    help: 'Includes plan versus spec: the plan answers "should we, and can we?" and the spec "exactly what will it do, and how do we prove it?". '
+      + 'Set only what you change; the rest keeps the built-in text (hub workflow steps shows them all). The fixed rules (a different company reviews code, the person merges and approves deploys) don\'t depend on this text.',
+    example: 'hub config set workflows.steps \'{"test": {"doneWhen": "Every spec check passes, CI is green, and the change was tried by hand once."}}\'',
+    docAnchor: 'workflowssteps',
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
@@ -418,7 +440,9 @@ function pathSettingValue(schema, config) {
     const w = safeWorkflowSettings(config);
     const diagnostic = w.diagnostics.find((d) => d.key === schema.key);
     const custom = section?.[name] !== undefined && section?.[name] !== null && !diagnostic;
-    const value = name === 'list' ? w.list : name === 'default' ? w.default : name === 'forced' ? w.forced : w.goesLiveByDefault;
+    const value = name === 'list' ? w.list : name === 'default' ? w.default : name === 'forced' ? w.forced
+      : name === 'requireCi' ? w.requireCi : name === 'steps' ? Object.fromEntries(Object.keys(DEFAULT_STEP_TEXT).map((p) => [p, { ...DEFAULT_STEP_TEXT[p], ...(w.steps[p] || {}) }]))
+        : w.goesLiveByDefault;
     return { value, source: custom ? 'custom' : 'default', ...(diagnostic && { diagnostic }) };
   }
   if (schema.key === 'phases.bySize') {
@@ -915,6 +939,13 @@ export function checkSharedSetting(key, rawValue, { ctx = {}, values = {}, env =
   if (nextForced.length && !Object.hasOwn(nextList, FORCED_WORKFLOW)) {
     throw new HubError(`The topics in workflows.forced use the "${FORCED_WORKFLOW}" workflow, so it can't be removed while there are any.`);
   }
+  if (name === 'requireCi' && current.requireCi && next === false) {
+    const what = `hub config set ${schema.key} false`;
+    if (!isInteractivePerson(ctx, values, env)) {
+      throw new HubError(`Turning ${schema.key} off loosens a protection (the automatic tests must pass), so it waits for the person. Ask them to confirm by running, in a terminal: ${what} (record it as a question: hub note "..." --type question).`);
+    }
+    ctx?.personCheck?.(what);
+  }
   if (schema.authorization === 'person-to-narrow') {
     const removed = current.forced.filter((t) => !nextForced.includes(t));
     if (removed.length) {
@@ -939,6 +970,7 @@ const AUTHORIZATION_TEXT = {
 };
 
 function allowedText(schema) {
+  if (schema.type === 'steps') return schema.range.values;
   if (schema.type === 'workflows') return `an object of workflows, each {"description": "...", "steps": [...]}; steps: ${schema.range.steps.join(', ')}`;
   if (schema.type === 'kinds') return `a list of job kinds: ${schema.range.values.join(', ')}`;
   if (schema.type === 'boolean') return 'true or false';

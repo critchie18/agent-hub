@@ -49,6 +49,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep] [--force]` | Move a task to a phase, subject to review gates. Only the person can use --force (in a terminal, without --agent). Also available as `hub task move`. |
 | `hub task workflow <id> [<workflow>] [--agent <name>] [--note "..."]` | Show a task's workflow, or move it to another. Any AI can move a task up to a bigger workflow; it goes back to the first step it missed. Moving to a lighter one is for the person (in a terminal, without --agent). |
 | `hub task skip <id> <step> [--agent <name>] --note "why"` | Leave a step still ahead out of a task. An AI must say why (the next reviewer checks it). Review of code can never be skipped. |
+| `hub task ci <id>` | Read the automatic tests (CI) on the task's pull request from GitHub and record them. With workflows.requireCi on, a task leaves test, or moves past review, only once they pass; hub task phase and hub done check them first by themselves. |
 | `hub task live <id> on\|off [--agent <name>]` | Whether the task's change goes live, which decides if its runbook and deploy steps run. Every deploy still waits for the person's OK. |
 | `hub task note <id> "what happened" --agent <name> [--role <role>]` | Add a note to a task's history. |
 | `hub task link <id> <kind> <url-or-path> [--builder <ai>]` | Attach a related link, such as a PR, spec, runbook, or deploy. |
@@ -88,6 +89,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub config history [<key>]` | Recent changes to shared settings: who, who asked, old and new value. |
 | `hub workflow list` | The workflow table: each workflow and its steps, the default, and the topics that always use full. Also available as `hub workflow`. |
 | `hub workflow show <name>` | One workflow and its steps. |
+| `hub workflow steps` | What each step does, what it produces and its done check (the workflows.steps setting), and whether CI must pass (workflows.requireCi). |
 | `hub workflow set <name> <steps> [--description "..."]` | Add or change a workflow, e.g. hub workflow set hotfix code,review. Steps: plan, spec, design, code, review, runbook?, deploy?. A workflow with code always has review. |
 | `hub workflow remove <name>` | Remove a workflow (not the default, and not full while topics force it). |
 | `hub workflow default <name>` | The workflow a task follows when nobody picked one. |

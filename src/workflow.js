@@ -87,7 +87,7 @@ export function parsePrUrl(url) {
 
 // ---------- 1. phases.bySize ----------
 
-export const WORKFLOW_PHASES = Object.freeze(['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy']);
+export const WORKFLOW_PHASES = Object.freeze(['triage', 'planning', 'spec', 'design', 'dev', 'test', 'review', 'runbook', 'deploy']);
 export const DEFAULT_PHASES_BY_SIZE = Object.freeze({});
 
 /** Validates a phases.bySize map. Throws HubError on invalid entries. */

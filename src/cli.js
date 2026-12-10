@@ -25,7 +25,7 @@ import { localPathChecks, localPathReport, localPathSettings } from './local-pat
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting, isInteractivePerson, isSharedSetting, checkSharedSetting,
   settingsHelp, formatSettingsHelp } from './settings.js';
-import { formatSteps, effectiveSteps, safeWorkflowSettings, stepLabel, validateSteps } from './task-workflows.js';
+import { ciCheckPoint, ciSummary, formatSteps, effectiveSteps, safeWorkflowSettings, stepLabel, stepText, validateSteps } from './task-workflows.js';
 import { jobsDir, jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting, brokerSocketSetting, runAsBlock, JOB_WRAPPER } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { renderHelp } from './commands.js';
@@ -41,7 +41,8 @@ import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
 import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { labelRecalled } from './guard.js';
-import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
+import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub, checkTaskCi } from './sync.js';
+import { prLinks } from './workflow.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
 
 export const HELP = renderHelp();
@@ -787,6 +788,19 @@ async function runCommand(argv, ctx, state = {}) {
     ? await ctx.jobGitHubMode(project()) : null;
   const githubMode = strictestGitHubMode(jobMode, envMode);
   state.githubMode = githubMode;
+  // GH-350: before a move that needs passing CI (workflows.requireCi), read the pull request's
+  // automatic tests from GitHub, so the hub decides on the latest result. Never fails the command.
+  const refreshCi = async (taskId, to) => {
+    if (process.env.HUB_CLOUD === '1' || githubMode === 'off' || !taskId) return [];
+    try {
+      const task = await hub().getTask(taskId);
+      if (!ciCheckPoint(phaseOf(task), String(to || '').trim().toLowerCase()) || !prLinks(task).length) return [];
+      await checkTaskCi(hub(), gh(), task);
+      return [];
+    } catch (e) {
+      return [`Couldn't read the automatic tests (CI) from GitHub: ${e.message}`];
+    }
+  };
   // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
   const toGitHub = async (ids) => {
     if (githubMode === 'off') return [];
@@ -898,9 +912,21 @@ async function runCommand(argv, ctx, state = {}) {
           ...Object.entries(w.list).map(([n, d]) => row(n, d)),
           '',
           `Always full for: ${w.forced.join(', ') || 'nothing'} (workflows.forced)`,
+          'What each step does and its done check: hub workflow steps',
           `Runbook and deploy run when a task goes live; new tasks go live by default: ${w.goesLiveByDefault ? 'yes' : 'no'} (workflows.goesLiveByDefault)`,
           'Fixed, in every workflow: a different company\'s AI reviews all code; only the person merges and approves deploys.',
           'Change: hub workflow set <name> <steps> [--description "..."] | remove <name> | default <name>   (hub config help workflows.list)',
+        ].join('\n'));
+      }
+      if (sub === 'steps') {
+        // GH-350: what each step does and its done check (the workflows.steps setting over the built-in text).
+        const order = ['triage', 'planning', 'spec', 'design', 'dev', 'test', 'review', 'runbook', 'deploy'];
+        const steps = Object.fromEntries(order.map((p) => [stepLabel(p), stepText(p, config)]));
+        return emit({ steps, requireCi: w.requireCi }, [
+          ...Object.entries(steps).flatMap(([name, t]) => [`${name}: ${t.does}`, `    Produces: ${t.produces}`, `    Done when: ${t.doneWhen}`]),
+          '',
+          `The automatic tests (CI) must pass to leave test or move past review: ${w.requireCi ? 'yes' : 'no'} (workflows.requireCi)`,
+          'Change the text: hub config set workflows.steps \'{"test": {"doneWhen": "..."}}\'   (hub config help workflows.steps)',
         ].join('\n'));
       }
       if (sub === 'show') {
@@ -1651,17 +1677,29 @@ async function runCommand(argv, ctx, state = {}) {
         const t = await hub().setGoesLive({ taskId: id, on: on === 'on', agent: values.agent || process.env.HUB_AGENT || 'user', note: values.note || '' });
         return emitTask(t, `${t.id} ${t.goesLive ? 'goes live: it runs its runbook and deploy steps (the deploy still waits for the person\'s OK)' : 'does not go live: no runbook or deploy steps'}.`, t.id);
       }
+      if (sub === 'ci') {
+        const id = needArg(rest[0], 'hub task ci AH-0042');
+        const task = await hub().getTask(id);
+        if (!prLinks(task).length) throw new HubError(`${task.id} has no pull request linked. Link it: hub task link ${task.id} pr <url>`);
+        if (process.env.HUB_CLOUD === '1') {
+          if (!task.ci) throw new HubError(`The online hub can't read GitHub. Run hub task ci ${task.id} on a computer signed in to GitHub.`);
+          return emitTask(task, `${ciSummary(task.ci)} (checked ${relTime(task.ci.at, now)}).`, task.id);
+        }
+        const t = await checkTaskCi(hub(), gh(), task);
+        return emitTask(t, `${ciSummary(t.ci)}.`, t.id);
+      }
       if (sub === 'phase' || sub === 'move') {
         const agent = forceAgent(values, ctx, 'hub task phase');
         const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
         const phase = needArg(rest[1], `hub task phase ${id} review --agent ${agent}   (phases: ${PHASES.join(', ')})`);
+        const ciNotes = await refreshCi(id, phase);
         const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep, force: values.force });
         if (t.waitingReview) {
           return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
             `It moves to ${t.review.next} by itself once the review passes. It's back in the queue for a reviewer; you can take other work.`, t.id);
         }
         const lines = [`${t.id}: ${t.from} -> ${t.phase}${t.status === 'claimed' ? ` (still yours, as ${t.claimedRole})` : t.status === 'todo' ? ' (back in the queue for whoever takes the next step)' : ''}`];
-        for (const w of t.warnings) lines.push(`Note: ${w}`);
+        for (const w of [...ciNotes, ...t.warnings]) lines.push(`Note: ${w}`);
         return emitTask(t, lines.join('\n'), t.id);
       }
       if (sub === 'note') {
@@ -1705,7 +1743,7 @@ async function runCommand(argv, ctx, state = {}) {
         }
         const on = await hub().setGates(p, want === 'on', { by: want === 'off' ? 'user' : null });
         return emit({ project: p, gates: on }, on
-          ? `Review gates ON for "${p}": every phase's work (planning, spec, design, dev, runbook, deploy) must pass a review by a different AI before the task moves on.`
+          ? `Review gates ON for "${p}": every phase's work (triage, planning, spec, design, dev, runbook, deploy) must pass a review by a different AI before the task moves on.`
           : `Review gates OFF for "${p}": moving on without a review gives a warning only.`);
       }
       if (sub === 'reviewers') {
@@ -1742,7 +1780,7 @@ async function runCommand(argv, ctx, state = {}) {
         if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
         return emit(groups, lines.join('\n'));
       }
-      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | priority | phase | workflow | skip | live | review | gates | reviewers | note | link`);
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | priority | phase | ci | workflow | skip | live | review | gates | reviewers | note | link`);
     }
 
     case 'tasks': {
@@ -1779,13 +1817,14 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'done': {
       const agent = forceAgent(values, ctx, 'hub done');
+      const ciNotes = await refreshCi(args[0], 'done');
       const t = await hub().done({ taskId: args[0], agent, summary: values.summary, force: values.force });
       if (t.waitingReview) {
         return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
           'It is done by itself once the review passes, with your summary kept. It\'s back in the queue for a reviewer; you can take other work.', t.id);
       }
       const lines = [`Done: ${t.id}  ${t.title}`];
-      for (const w of t.warnings || []) lines.push(`Note: ${w}`);
+      for (const w of [...ciNotes, ...(t.warnings || [])]) lines.push(`Note: ${w}`);
       return emitTask(t, lines.join('\n'), t.id);
     }
 

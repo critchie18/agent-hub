@@ -436,7 +436,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         }
       }
       try {
-        const args = { agent, task: leased, dir: folder, kind, now, env, config: settings, packet: jobPacket, runId };
+        // GH-350: the prompt quotes the step's done check from the shared workflows.steps setting.
+        const jobConfig = hub.configWithShared ? await hub.configWithShared(settings) : settings;
+        const args = { agent, task: leased, dir: folder, kind, now, env, config: jobConfig, packet: jobPacket, runId };
         let launch;
         if (spawnFn) {
           const r = startJob({ ...args, spawnFn });

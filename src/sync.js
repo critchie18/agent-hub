@@ -4,6 +4,7 @@ import { toDate } from './time.js';
 import { phaseOf, PHASES, approvalReason } from './store.js';
 import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIATIONS } from './github.js';
 import { prLinks, safePilotSettings, safeReviewSettings } from './workflow.js';
+import { ciState, safeWorkflowSettings } from './task-workflows.js';
 
 /**
  * Keeps a project's tasks and its GitHub issues in step.
@@ -334,6 +335,32 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
 }
 
 /**
+ * GH-350: reads the automatic tests (CI) on a task's linked pull request (its head commit's check
+ * runs and commit statuses) and records them on the task (hub.recordCi). Returns the task with ci,
+ * or null when it links no pull request.
+ */
+export async function checkTaskCi(hub, gh, task) {
+  const link = prLinks(task)[0];
+  if (!link) return null;
+  const pr = gh.pullRequest ? await gh.pullRequest(link.repo, link.number) : await gh.api('GET', `repos/${link.repo}/pulls/${link.number}`);
+  const sha = pr?.head?.sha;
+  if (!sha) throw new HubError(`GitHub didn't say which commit ${link.url} is at.`);
+  const cr = gh.commitCheckRuns
+    ? await gh.commitCheckRuns(link.repo, sha)
+    : await gh.api('GET', `repos/${link.repo}/commits/${sha}/check-runs?per_page=100`);
+  const st = gh.commitStatus
+    ? await gh.commitStatus(link.repo, sha)
+    : await gh.api('GET', `repos/${link.repo}/commits/${sha}/status`);
+  const state = ciState(cr?.check_runs || [], st?.statuses || []);
+  // Only the first 100 check runs come back; more than that still running or failing isn't "passing".
+  if (state.state === 'passing' && Number(cr?.total_count) > (cr?.check_runs || []).length) {
+    state.state = 'pending';
+    state.pending.push(`${cr.total_count - cr.check_runs.length} more checks the hub couldn't read`);
+  }
+  return hub.recordCi({ taskId: task.id, ci: { pr: link.url, sha, ...state } });
+}
+
+/**
  * Applies GitHub's side to the hub: new issues become tasks, closures/reopenings are applied,
  * people's comments are added to task history. Then pushes tasks that need it.
  * Returns a summary.
@@ -467,6 +494,20 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
         if (res?.accepted || res?.movedTo || res?.cleared) touched.add(t.id);
       } catch (e) {
         summary.warnings.push(`${t.id} PR review: ${e.message}`);
+      }
+    }
+  }
+
+  // GH-350: the automatic tests on the pull requests of tasks in the test step.
+  const shared = hub.configWithShared ? await hub.configWithShared(cfg) : cfg;
+  if (safeWorkflowSettings(shared).requireCi) {
+    for (const t of await hub.openTasks(project)) {
+      if (phaseOf(t) !== 'test' || !prLinks(t).length) continue;
+      try {
+        const res = await checkTaskCi(hub, gh, t);
+        if (res?.ciChanged) summary.ci = (summary.ci || 0) + 1;
+      } catch (e) {
+        summary.warnings.push(`${t.id} CI: ${e.message}`);
       }
     }
   }

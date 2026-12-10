@@ -12,6 +12,8 @@ import { guardFields, safeGuardSettings, scrubText } from './guard.js';
 import { SHARED_SETTINGS_DOC, mergeShared } from './shared-settings.js';
 import {
   FORCED_WORKFLOW,
+  ciRefusal,
+  ciSummary,
   forcedTopic,
   NO_WORKFLOW,
   effectiveSteps,
@@ -62,18 +64,23 @@ export const COLLECTIONS = {
 export const TASK_KINDS = ['triage', 'research'];
 
 /** A task's life cycle. Tasks can skip phases and go back; every move is logged. */
-export const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
+export const PHASES = ['triage', 'planning', 'spec', 'design', 'dev', 'test', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
 /** The role an AI plays while working on a task in each phase (can be overridden with --role). */
 export const PHASE_ROLES = {
-  planning: 'planner', spec: 'spec-writer', design: 'designer', dev: 'developer', review: 'reviewer',
+  triage: 'triager', planning: 'planner', spec: 'spec-writer', design: 'designer', dev: 'developer', test: 'tester', review: 'reviewer',
   runbook: 'runbook-writer', deploy: 'deployer', done: 'closer', cancelled: 'closer',
 };
 /** Review verdicts: pass; pass with changes (fix these, no second review needed); fail (redo, then review again). */
 export const VERDICTS = ['pass', 'changes', 'fail'];
 /** Phases whose work another AI reviews before the task moves on (dev is reviewed in the review phase). */
-/** Every phase's work is reviewed by a different AI (the review phase is the review of the dev work). */
-export const GATED = ['planning', 'spec', 'design', 'dev', 'runbook', 'deploy'];
+/**
+ * Every phase's work is reviewed by a different AI (the review phase is the review of the dev work).
+ * GH-350: test is checked by the automatic tests (CI) and by the code review that follows it.
+ */
+export const GATED = ['triage', 'planning', 'spec', 'design', 'dev', 'runbook', 'deploy'];
 const CLOSED_PHASES = ['done', 'cancelled'];
+/** Code, its tests and its review: moves among these never need a review first (GH-350). */
+const CODE_PHASES = ['dev', 'test', 'review'];
 
 /** The work a review in this phase looks at: in the review phase, that's the dev work. */
 export function reviewedPhase(phase) {
@@ -107,7 +114,8 @@ export function preferredReviewer({ work, author }, reviewers, out, kinds = null
 
 /**
  * The phase whose review is missing if the task moves to `to`, or null if the move is fine.
- * Going back, cancelling, or moving dev -> review never needs a review first.
+ * Going back, cancelling, or moving between dev, test and review never needs a review first: the
+ * review step is the review of the code (GH-350: test sits between them).
  * When review.acceptGithubReview is enabled in `config`, a qualifying cross-vendor review on the
  * task's linked GitHub PR (approved or merged) satisfies the dev review gate.
  */
@@ -118,9 +126,10 @@ export function gateFor(task, to, config = null) {
   if (TASK_KINDS.includes(task.kind) && from === 'planning' && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
   if (CLOSED_PHASES.includes(from) || to === 'cancelled' || to === from) return null;
   if (PHASES.indexOf(to) < PHASES.indexOf(from)) return null;
-  const work = reviewedPhase(from);
+  // Leaving test past review needs the code review, as leaving dev does.
+  const work = from === 'test' ? 'dev' : reviewedPhase(from);
   if (!GATED.includes(work)) return null;
-  if (work === 'dev' && from === 'dev' && to === 'review') return null;
+  if (CODE_PHASES.includes(from) && CODE_PHASES.includes(to)) return null;
   const r = task.reviews?.[work];
   if (r && (r.verdict === 'pass' || r.verdict === 'changes')) return null;
   if (work === 'dev' && githubReviewSatisfiesGate(task, config)) return null;
@@ -856,10 +865,18 @@ export class Hub {
       if (CLOSED_PHASES.includes(from)) throw new HubError(`Task ${task.id} is already ${from}.`);
       const steps = [...settings.list[name].steps];
       const up = isMoveUp(task, steps);
-      if (!up && !person) {
-        throw new HubError(`${task.id} would lose steps moving from ${task.workflow || 'its phases'} to ${name}. Only the person can move a task to a lighter workflow: hub task workflow ${task.id} ${name}, in a terminal, without --agent.`);
+      // GH-350: choosing the workflow is the triage step's job (its reviewer checks the choice), so
+      // during triage an AI may pick a lighter one, unless the person picked it or a topic forces full.
+      const topic = forcedTopic(task, settings.forced);
+      if (topic && name !== FORCED_WORKFLOW && !up && Object.hasOwn(settings.list, FORCED_WORKFLOW) && !person) {
+        throw new HubError(`${task.id} is about ${topic}, so it keeps the ${FORCED_WORKFLOW} workflow (workflows.forced). Only the person can change that.`);
       }
-      const update = { workflow: name, workflowBy: `${up ? 'moved up' : 'moved'} by ${agent}`, steps, skips: [], updatedAt: now };
+      // Only a workflow nobody picked on purpose (the default, or one triage chose) is triage's to change.
+      const triaging = from === 'triage' && (task.workflowBy === 'default' || /^(kind|triage by)\b/.test(task.workflowBy || ''));
+      if (!up && !person && !triaging) {
+        throw new HubError(`${task.id} would lose steps moving from ${task.workflow || 'its phases'} to ${name}. Only the person can move a task to a lighter workflow${from === 'triage' ? ' that someone picked on purpose' : ' once triage is over'}: hub task workflow ${task.id} ${name}, in a terminal, without --agent.`);
+      }
+      const update = { workflow: name, workflowBy: triaging && !up ? `triage by ${agent}` : `${up ? 'moved up' : 'moved'} by ${agent}`, steps, skips: [], updatedAt: now };
       if (typeof task.goesLive !== 'boolean') update.goesLive = settings.goesLiveByDefault;
       const next = { ...task, ...update };
       const reviewed = (p) => {
@@ -927,6 +944,20 @@ export class Hub {
    * GH-349: on a task with a workflow, where a forward move really goes (see stepDestination).
    * Refuses a move that jumps over a step still to do, unless forced by the person.
    */
+  /**
+   * GH-350: workflows.requireCi. Leaving test, or moving past review, needs the automatic tests
+   * (CI) on the task's pull request to have passed, as last recorded (hub task ci). Only the person
+   * can force it. A reviewer's verdict isn't undone by it: the move goes ahead with a warning, as the
+   * reviewer was told to pass only with green CI.
+   */
+  ciCheck(task, from, to, { force = false, byReviewer = false, warnings, settings }) {
+    if (force) return;
+    const why = ciRefusal(task, from, to, settings);
+    if (!why) return;
+    if (byReviewer) warnings.push(why);
+    else throw new HubError(why);
+  }
+
   stepMove(task, from, to, force, warnings, { lenient = false } = {}) {
     if (force) return to;
     const dest = stepDestination(task, from, to);
@@ -982,8 +1013,8 @@ export class Hub {
   gateMove(tx, ref, task, { to, agent, role, note, now, force, gatesOn, warnings, verb, summary, config = null }) {
     const from = phaseOf(task);
     const gate = gateFor(task, to, config);
-    // dev -> review needs no gate of its own, but a dev review already pending must survive it.
-    const pendingIntoReview = Boolean(task.review) && from === 'dev' && to === 'review';
+    // dev -> test -> review needs no gate of its own, but a dev review already pending must survive it.
+    const pendingIntoReview = Boolean(task.review) && ['dev', 'test'].includes(from) && ['test', 'review'].includes(to);
     if (!gate && !pendingIntoReview) return null;
     // A pending review stays as it is when the task is asked to move on again, also after review
     // gates are turned off (AH-0014).
@@ -1030,7 +1061,8 @@ export class Hub {
    * Returns the task plus from, warnings, and waitingReview when it's waiting.
    */
   async setPhase({ taskId, phase, agent, role = null, note = '', keep = false, force = false, byReviewer = false, keepReview = false, config = undefined, [GITHUB_ISSUE_STATE]: issueState }) {
-    const cfg = this.effectiveConfig(config);
+    const cfg = await this.configWithShared(config);
+    const flowSettings = safeWorkflowSettings(cfg);
     agent = normalizeName(agent, 'agent name');
     phase = checkPhase(phase);
     ({ note } = this.guardText([{ key: 'note', where: 'The note', text: note }]).values);
@@ -1048,7 +1080,10 @@ export class Hub {
       const gatesOn = gatesEnabled(proj.exists ? proj.data() : null);
       const warnings = [];
       // GH-349: a task with a workflow goes to its next step; jumping over one needs a skip.
-      if (!githubClose && !githubReopen) phase = this.stepMove(task, from, phase, force, warnings, { lenient: byReviewer });
+      if (!githubClose && !githubReopen) {
+        phase = this.stepMove(task, from, phase, force, warnings, { lenient: byReviewer });
+        this.ciCheck(task, from, phase, { force, byReviewer, warnings, settings: flowSettings });
+      }
       const held = this.gateMove(tx, ref, task, { to: phase, agent, role: role || PHASE_ROLES[from] || null, note: String(note || ''), now, force, gatesOn, warnings, verb: 'move', config: cfg });
       if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };
@@ -1065,10 +1100,13 @@ export class Hub {
       const closed = CLOSED_PHASES.includes(phase);
       const clearAsk = Boolean(task.askRun && (from !== phase || closed));
       const clearGithubReview = Boolean(task.githubReview && from !== phase && phase === 'dev');
+      // GH-350: back to code means new commits, so the automatic tests are checked again.
+      const clearCi = Boolean(task.ci && from !== phase && phase === 'dev');
       const update = {
         phase, workedBy, ...builderPatch, updatedAt: now, review: null, ...END_RUN,
         ...(clearAsk ? { askRun: FieldValue.delete() } : {}),
         ...(clearGithubReview ? { githubReview: FieldValue.delete() } : {}),
+        ...(clearCi ? { ci: FieldValue.delete() } : {}),
       };
       const metrics = recordTaskMetrics({ ...task, ...builderPatch }, { phase, ...builderPatch }, { config: cfg, now });
       if (metrics) update.metrics = metrics;
@@ -1082,7 +1120,7 @@ export class Hub {
       else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: role || (byReviewer ? 'reviewer' : PHASE_ROLES[from]) || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
-      const { [`reviews.${phase}`]: _r, askRun: _a, githubReview: _g, ...plain } = update;
+      const { [`reviews.${phase}`]: _r, askRun: _a, githubReview: _g, ci: _c, ...plain } = update;
       const reviews = { ...(task.reviews || {}) };
       if (`reviews.${phase}` in update) delete reviews[phase];
       const baseTask = { ...task };
@@ -1194,6 +1232,30 @@ export class Hub {
     }
     const t = await this.getTask(task.id);
     return { ...t, verdict, reviewed: work, movedTo: moved ? moved.phase : null, warnings: [...warnings, ...(moved?.warnings || [])] };
+  }
+
+  /**
+   * GH-350: records the automatic tests (CI) on a task's pull request, as read from GitHub on a
+   * computer signed in to it (hub task ci, hub github sync): { pr, sha, state, failing, pending, total }.
+   * workflows.requireCi reads it when the task leaves test or moves past review.
+   */
+  async recordCi({ taskId, ci }) {
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    const now = this.now();
+    const value = {
+      pr: String(ci.pr), sha: String(ci.sha || ''), state: ci.state,
+      failing: (ci.failing || []).map(String).slice(0, 20), pending: (ci.pending || []).map(String).slice(0, 20),
+      total: Number(ci.total) || 0, at: now,
+    };
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      const changed = task.ci?.state !== value.state || task.ci?.sha !== value.sha || task.ci?.pr !== value.pr;
+      tx.update(ref, { ci: value, ...(changed ? { updatedAt: now } : {}) });
+      if (changed) this.logEvent(ref, { agent: 'github', role: 'tests', action: 'ci', note: ciSummary(value) }, tx);
+      return { ...task, ci: value, ciChanged: changed };
+    });
   }
 
   /**
@@ -1629,7 +1691,7 @@ export class Hub {
    * plus warnings, and waitingReview when it's waiting.
    */
   async done({ taskId, agent, summary = '', force = false, config = undefined }) {
-    const cfg = this.effectiveConfig(config);
+    const cfg = await this.configWithShared(config);
     agent = normalizeName(agent, 'agent name');
     ({ summary } = this.guardText([{ key: 'summary', where: 'The summary', text: summary }]).values);
     if (!taskId) throw new HubError('Which task? e.g. hub done t-abc12 --agent claude --summary "..."');
@@ -1648,6 +1710,7 @@ export class Hub {
       const warnings = [];
       // GH-349: a task with a workflow can't finish with steps still to do (unless the person forces it).
       if (this.stepMove(task, from, 'done', force, warnings) !== 'done') throw new HubError(`${task.id} can't finish yet.`);
+      this.ciCheck(task, from, 'done', { force, warnings, settings: safeWorkflowSettings(cfg) });
       const held = this.gateMove(tx, ref, task, { to: 'done', agent, role: task.claimedRole || PHASE_ROLES[from] || null, note: summary, now, force, gatesOn, warnings, verb: 'finish', summary, config: cfg });
       if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };
