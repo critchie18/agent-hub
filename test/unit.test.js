@@ -6441,5 +6441,18 @@ test('GH-350: checkTaskCi reads the pull request\'s head commit checks from GitH
   gh.commitCheckRuns = async () => ({ total_count: 150, check_runs: [{ name: 'a', status: 'completed', conclusion: 'success' }] });
   await checkTaskCi(hub, gh, task);
   assert.equal(recorded[1].ci.state, 'pending');
+  // Codex review of PR 358: commit statuses past the first page count too, through GitHub's combined state.
+  gh.commitCheckRuns = async () => ({ total_count: 1, check_runs: [{ name: 'a', status: 'completed', conclusion: 'success' }] });
+  gh.commitStatus = async () => ({ state: 'failure', total_count: 120, statuses: [{ context: 'ok', state: 'success' }] });
+  await checkTaskCi(hub, gh, task);
+  assert.equal(recorded[2].ci.state, 'failing');
+  assert.match(recorded[2].ci.failing.join(' '), /couldn't read/);
+  gh.commitStatus = async () => ({ state: 'pending', total_count: 120, statuses: [{ context: 'ok', state: 'success' }] });
+  await checkTaskCi(hub, gh, task);
+  assert.equal(recorded[3].ci.state, 'pending');
+  assert.match(recorded[3].ci.pending.join(' '), /119 more commit statuses/);
+  gh.commitStatus = async () => ({ state: 'success', total_count: 1, statuses: [{ context: 'ok', state: 'success' }] });
+  await checkTaskCi(hub, gh, task);
+  assert.equal(recorded[4].ci.state, 'passing');
   assert.equal(await checkTaskCi(hub, gh, { id: 'AH-10', links: {} }), null);
 });

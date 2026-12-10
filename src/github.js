@@ -201,7 +201,7 @@ export class GitHub {
   }
 
   commitStatus(repo, sha) {
-    return this.api('GET', `repos/${repo}/commits/${sha}/status`);
+    return this.api('GET', `repos/${repo}/commits/${sha}/status?per_page=100`);
   }
 
   async repoExists(repo) {

@@ -3104,6 +3104,24 @@ test('GH-350: triage chooses the workflow; its work is reviewed; triage jobs go 
   const finished = await h.getTask(t.id);
   assert.equal(finished.phase, 'done');
   assert.equal(finished.ciHold, undefined);
+
+  // Codex review of PR 358: when the person turns the CI check off, passed reviews waiting for it move on.
+  const t3 = await h.addTask({ title: 'Another colour', project: 'tri', workflow: 'fast-track' });
+  const pr3 = 'https://github.com/x/tri/pull/4';
+  await h.linkTask({ taskId: t3.id, kind: 'pr', url: pr3, agent: 'claude' });
+  await h.setPhase({ taskId: t3.id, phase: 'test', agent: 'claude' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f1', state: 'passing', total: 1 } });
+  await h.setPhase({ taskId: t3.id, phase: 'review', agent: 'grok' });
+  await h.done({ taskId: t3.id, agent: 'claude', summary: 'done' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f2', state: 'pending', pending: ['CI'], total: 1 } });
+  assert.equal((await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass', note: 'ok' })).ciHold.next, 'done');
+  assert.deepEqual((await h.releaseCiHold({ taskId: t3.id })).ciHold.next, 'done', 'still held while the check is on');
+  const off = await h.setSharedSetting({ key: 'workflows.requireCi', value: false, by: 'user' });
+  assert.deepEqual(off.released, [t3.id]);
+  const t3done = await h.getTask(t3.id);
+  assert.equal(t3done.phase, 'done');
+  assert.equal(t3done.ciHold, undefined);
+  await h.setSharedSetting({ key: 'workflows.requireCi', value: undefined, by: 'user' });
 });
 
 test('GH-349: settings API: shared settings through hub config and the MCP tools, with help, history and the person-only loosening', { skip }, async () => {

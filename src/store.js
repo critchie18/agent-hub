@@ -834,6 +834,16 @@ export class Hub {
         key, previous, value: value === undefined ? null : value, action: value === undefined ? 'unset' : 'set', ...change, ...(note ? { note: String(note) } : {}),
       });
       return { key, previous, value: value === undefined ? null : value, ...change };
+    }).then(async (result) => {
+      // Codex review of PR 358: with the CI check turned off, passed reviews waiting for it move on.
+      if (key !== 'workflows.requireCi' || value !== false) return result;
+      const released = [];
+      for (const d of (await this.col('tasks').where('status', 'in', OPEN).get()).docs) {
+        if (!d.data().ciHold) continue;
+        const moved = await this.releaseCiHold({ taskId: d.id });
+        if (moved?.movedTo) released.push(d.id);
+      }
+      return released.length ? { ...result, released } : result;
     });
   }
 
@@ -1270,7 +1280,9 @@ export class Hub {
     }).then(async (task) => {
       // A passed review waiting for the tests (ciHold) moves on once they pass, or back to code.
       const hold = task.ciHold;
-      if (!hold || !['passing', 'failing'].includes(value.state)) return task;
+      if (!hold) return task;
+      if (!safeWorkflowSettings(await this.configWithShared()).requireCi) return { ...(await this.releaseCiHold({ taskId: task.id })), ciChanged: task.ciChanged };
+      if (!['passing', 'failing'].includes(value.state)) return task;
       const passed = value.state === 'passing';
       try {
         const moved = await this.setPhase({
@@ -1283,6 +1295,26 @@ export class Hub {
         return { ...task, warnings: [`${task.id} couldn't move on after the tests: ${e.message}`] };
       }
     });
+  }
+
+  /**
+   * Codex review of PR 358: once workflows.requireCi is off, a passed review that was waiting for
+   * the tests (task.ciHold) moves on to where it was going. Does nothing while the check is on.
+   */
+  async releaseCiHold({ taskId }) {
+    const task = await this.getTask(taskId);
+    if (!task.ciHold) return task;
+    if (safeWorkflowSettings(await this.configWithShared()).requireCi) return task;
+    try {
+      const moved = await this.setPhase({
+        taskId: task.id, phase: task.ciHold.next, agent: task.ciHold.by, role: 'reviewer', byReviewer: true,
+        note: 'workflows.requireCi was turned off, so the passed review moves it on',
+      });
+      return { ...moved, movedTo: moved.ciHeld || moved.waitingReview ? null : moved.phase };
+    } catch (e) {
+      if (!(e instanceof HubError)) throw e;
+      return { ...task, warnings: [`${task.id} couldn't move on: ${e.message}`] };
+    }
   }
 
   /**
