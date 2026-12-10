@@ -232,9 +232,14 @@ export function forcedTopic(task, topics) {
  */
 export function resolveWorkflow(task, settings) {
   const warnings = [];
-  const asked = task.workflow ? String(task.workflow).trim().toLowerCase() : workflowLabel(task.labels);
+  let asked = task.workflow ? String(task.workflow).trim().toLowerCase() : workflowLabel(task.labels);
   if (asked && !Object.hasOwn(settings.list, asked)) {
-    throw new HubError(`There's no workflow "${asked}". Workflows: ${Object.keys(settings.list).join(', ')} (hub workflow list).`);
+    const known = `Workflows: ${Object.keys(settings.list).join(', ')} (hub workflow list).`;
+    if (task.workflow) throw new HubError(`There's no workflow "${asked}". ${known}`);
+    // A label (often from a GitHub issue) naming a workflow that doesn't exist is only a warning, so
+    // one stale or misspelled label can't stop issues from being imported.
+    warnings.push(`The label workflow:${asked} names no workflow, so it was ignored. ${known}`);
+    asked = null;
   }
   const topic = forcedTopic(task, settings.forced);
   if (topic && Object.hasOwn(settings.list, FORCED_WORKFLOW)) {

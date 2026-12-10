@@ -749,7 +749,8 @@ export class Hub {
    */
   chooseWorkflow({ workflow, labels, title, details, kind, size, skip, skipWhy, goesLive, by }, cfg) {
     const settings = safeWorkflowSettings(cfg);
-    const asked = workflow || workflowLabel(labels);
+    const label = workflowLabel(labels);
+    const asked = workflow || (label && Object.hasOwn(settings.list, label) ? label : null);
     const skips = (Array.isArray(skip) ? skip : String(skip || '').split(',')).map((x) => String(x).trim()).filter(Boolean);
     // A forced topic (sign-in, billing, ...) always gets the full workflow, even for a size listed in
     // the older phases.bySize setting, so that setting can't quietly turn the protection off.

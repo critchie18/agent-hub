@@ -6275,6 +6275,14 @@ test('GH-349: workflow steps are checked, and a task\'s steps decide where a mov
   assert.deepEqual(pick({ title: 'Fix a typo', size: 'small', labels: [] }, sized).fields, {});
   assert.equal(pick({ title: 'Fix the sign-in page', size: 'small', labels: [] }, sized).fields.workflow, 'full');
   assert.equal(pick({ title: 'Small tweak', size: 'small', labels: ['billing'] }, sized).fields.workflow, 'full');
+
+  // Codex review of PR 354: an unknown workflow label (say from a GitHub issue) warns and is ignored;
+  // only an unknown --workflow is refused.
+  const stale = w.resolveWorkflow({ title: 'Anything', labels: ['workflow:deleted'] }, settings);
+  assert.equal(stale.name, 'standard');
+  assert.match(stale.warnings[0], /workflow:deleted names no workflow/);
+  assert.throws(() => w.resolveWorkflow({ title: 'Anything', workflow: 'deleted' }, settings), /no workflow "deleted"/);
+  assert.deepEqual(pick({ title: 'Fix a typo', size: 'small', labels: ['workflow:deleted'] }, sized).fields, {}, 'a stale label keeps the older size behavior');
 });
 
 test('GH-349: settings help describes every setting, and loosening a shared protection needs the person', async () => {
