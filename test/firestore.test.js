@@ -2900,6 +2900,13 @@ test('AH-0191: Muse is offered and can claim only triage and research; it is nev
     assert.equal((await h.claim({ agent: taker, project: 'muse' })).id, left.id, `${field} muse`);
   }
   await assert.rejects(run(['task', 'reviewers', 'dev=muse', '--project', 'muse'], ctx), /muse takes only triage and research jobs .*so it can't be the dev reviewer/);
+  // hub start tells an AI with limited kinds what it does, so the setting is the one place to change it.
+  const out = [];
+  await run(['start', '--agent', 'muse', '--project', 'muse'], { ...ctx, print: (x) => out.push(x) });
+  assert.match(out.join('\n'), /The hub gives muse only triage and research work here \(agents\.muse\.kinds\)\. Given anything else, hand it off: hub handoff --agent muse/);
+  out.length = 0;
+  await run(['start', '--agent', 'codex', '--project', 'muse'], { ...ctx, print: (x) => out.push(x) });
+  assert.doesNotMatch(out.join('\n'), /agents\.codex\.kinds/);
   await run(['task', 'reviewers', 'dev=grok', '--project', 'muse'], ctx);
   assert.deepEqual((await h.getProject('muse')).reviewers, { dev: 'grok' });
 });
