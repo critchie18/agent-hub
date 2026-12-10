@@ -5398,6 +5398,7 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
   assert.equal(approvedB.movedTo, null);
   assert.equal(approvedB.task.phase, 'review');
   assert.equal(approvedB.task.ciHold.next, 'runbook');
+  assert.equal(approvedB.task.ciHold.sha, shaB, 'the hold is for the approved commit');
   assert.equal(approvedB.task.githubReview.commit, shaB);
   const ciPassed = await h.recordCi({ taskId: task.id, ci: { pr: prUrl, sha: shaB, state: 'passing', total: 1 } });
   assert.equal(ciPassed.movedTo, 'runbook');

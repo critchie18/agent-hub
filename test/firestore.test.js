@@ -3114,7 +3114,22 @@ test('GH-350: triage chooses the workflow; its work is reviewed; triage jobs go 
   await h.setPhase({ taskId: t3.id, phase: 'review', agent: 'grok' });
   await h.done({ taskId: t3.id, agent: 'claude', summary: 'done' });
   await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f2', state: 'pending', pending: ['CI'], total: 1 } });
-  assert.equal((await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass', note: 'ok' })).ciHold.next, 'done');
+  const firstHold = (await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass', note: 'ok' })).ciHold;
+  assert.equal(firstHold.next, 'done');
+  assert.equal(firstHold.sha, 'f2', 'the hold is for the commit that was reviewed');
+  // A newer commit that passes doesn't ride on the old review: back to code, to be reviewed again.
+  const newer = await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f3', state: 'passing', total: 1 } });
+  assert.equal(newer.movedTo, 'dev');
+  const t3dev = await h.getTask(t3.id);
+  assert.equal(t3dev.reviews?.dev, undefined);
+  assert.equal(t3dev.ciHold, undefined);
+  assert.match((await h.taskEvents(t3.id)).at(-1).note, /new commits \(f3\) since the review passed at f2/);
+  await h.setPhase({ taskId: t3.id, phase: 'test', agent: 'claude' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f3', state: 'passing', total: 1 } });
+  await h.setPhase({ taskId: t3.id, phase: 'review', agent: 'grok' });
+  await h.done({ taskId: t3.id, agent: 'claude', summary: 'done' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f4', state: 'pending', pending: ['CI'], total: 1 } });
+  assert.equal((await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass', note: 'ok' })).ciHold.sha, 'f4');
   assert.deepEqual((await h.releaseCiHold({ taskId: t3.id })).ciHold.next, 'done', 'still held while the check is on');
   const off = await h.setSharedSetting({ key: 'workflows.requireCi', value: false, by: 'user' });
   assert.deepEqual(off.released, [t3.id]);
