@@ -5915,6 +5915,9 @@ test('usage-limit messages are recognised with their reset time; ordinary failur
     'Error: 8 RESOURCE_EXHAUSTED: Quota exceeded.', 'hub: Firestore quota exceeded', 'Error: not signed in', 'fatal: could not read from remote', 'TypeError: x is undefined', '', 'All done, tests pass.']) {
     assert.equal(detectUsageLimit(ordinary, now), null, ordinary);
   }
+  // A limit mentioned earlier, followed by a different failure, is that failure (Codex review on PR 342).
+  assert.equal(detectUsageLimit('Review note: add handling for usage limit reached.\nContinuing with the task...\nTypeError: cannot read properties of undefined\n', now), null);
+  assert.equal(detectUsageLimit(`usage limit reached\n${'step\n'.repeat(6)}`, now), null, 'not among the closing lines');
   // A reset more than 8 days out, or in the past, is not trusted.
   assert.equal(detectUsageLimit('usage limit reached, resets in 30 days', now).until, null);
 

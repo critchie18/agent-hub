@@ -42,6 +42,11 @@ const LIMIT_PATTERNS = [
  */
 const NOT_AI_LIMIT = /github|\bgh\b|firestore|\b8 RESOURCE_EXHAUSTED\b|\bhub(?: [a-z-]+)?:/i;
 
+/** How many closing lines of a job's output may hold its limit message (the message, its reset line, a stack line or two). */
+const TERMINAL_LINES = 5;
+/** A line that reports some other failure. One after the limit message means the job ended for that reason. */
+const OTHER_ERROR = /\b(?:\w*Error|Exception|Traceback|fatal|panic(?:ked)?|failed|ENOENT|EACCES|segmentation fault)\b/i;
+
 /** The end of a job's log, or '' when there is none on this computer. */
 export function readLogTail(file, bytes = LOG_TAIL_BYTES) {
   if (!file) return '';
@@ -127,8 +132,15 @@ export function resetFromMessage(text, now = new Date()) {
  */
 export function detectUsageLimit(text, now = new Date()) {
   const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (NOT_AI_LIMIT.test(lines[i]) || !LIMIT_PATTERNS.some((re) => re.test(lines[i]))) continue;
+  // Only the job's closing lines count, and only if no other error comes after the limit message:
+  // a job that mentions limits and then crashes for another reason is an ordinary failure.
+  const first = Math.max(0, lines.length - TERMINAL_LINES);
+  for (let i = lines.length - 1; i >= first; i -= 1) {
+    const isLimit = !NOT_AI_LIMIT.test(lines[i]) && LIMIT_PATTERNS.some((re) => re.test(lines[i]));
+    if (!isLimit) {
+      if (OTHER_ERROR.test(lines[i])) return null;
+      continue;
+    }
     // The reset time can be on the same line or the next one or two.
     const near = lines.slice(i, i + 3).join('\n');
     const at = resetFromMessage(near, now);
