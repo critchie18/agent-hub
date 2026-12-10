@@ -662,16 +662,26 @@ v_github_signin() { gh api user --jq .login 2>/dev/null; }
 ai_signin_kind() { # $1 = agent; prints subscription, signed-out, api-key, unknown, skipped or not-installed
   (cd / && HUB_NO_DISPATCH=1 HUB_GITHUB=off hub signin "$1" --json 2>/dev/null) | jq -r '.[0].kind // "unknown"' 2>/dev/null || echo unknown
 }
-ask_on_screen() { # $1 = question; 0 = go ahead, 1 = skip
+ask_on_screen() { # $1 = question; 0 = go ahead, 1 = skip (also on Ctrl+C)
   local ans=""
   printf '%s  %s [Enter = yes, s = skip] %s' "$B" "$1" "$N" >&3
   read -r ans </dev/tty || ans=s
   case "$ans" in s | S | skip | n | N | no) return 1 ;; *) return 0 ;; esac
 }
+# Sign-ins are never offered (or checked) in CI or the cloud, nor with AGENT_HUB_SKIP_LOGIN=1.
+signin_not_here() { # $1 = step name; 0 = skipped here
+  if [ -n "${AGENT_HUB_CI_OR_CLOUD:-}" ]; then
+    note "Skipped: subscription sign-ins aren't allowed in CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)."
+    record "$1" skipped "CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)"; return 0
+  fi
+  if [ "$SKIP_LOGIN" = 1 ]; then note "Skipped: sign-ins are off (AGENT_HUB_SKIP_LOGIN=1)."; record "$1" skipped "AGENT_HUB_SKIP_LOGIN=1"; return 0; fi
+  return 1
+}
 ai_signin() { # $1 = agent, $2 = name, $3... = the sign-in command
   local agent="$1" name="$2" kind
   shift 2
   section "sign in: $name"
+  signin_not_here "signin-$agent" && return
   kind="$(ai_signin_kind "$agent")"
   case "$kind" in
     subscription) printf '%s  OK signed in (subscription)%s\n' "$G" "$N"; record "signin-$agent" OK "signed in as $(id -un)"; return ;;
@@ -679,11 +689,6 @@ ai_signin() { # $1 = agent, $2 = name, $3... = the sign-in command
     skipped) note "Skipped: not checked here (CI or the cloud)."; record "signin-$agent" skipped "not checked here (CI or the cloud)"; return ;;
     api-key) warn "$name is signed in with an API key. Hub jobs use your subscription only, so sign in again with your subscription." ;;
   esac
-  if [ -n "${AGENT_HUB_CI_OR_CLOUD:-}" ]; then
-    note "Not signed in, and subscription sign-ins aren't allowed in CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)."
-    record "signin-$agent" skipped "CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)"; return
-  fi
-  if [ "$SKIP_LOGIN" = 1 ]; then note "Not signed in; sign-ins are skipped (AGENT_HUB_SKIP_LOGIN=1)."; record "signin-$agent" skipped "AGENT_HUB_SKIP_LOGIN=1"; return; fi
   if [ "$HAVE_TTY" != 1 ]; then
     warn "Not signed in, and there's no terminal here to sign in from. Run the installer from a terminal."
     record "signin-$agent" FAILED "not signed in (needs a terminal)"; FAILED=$((FAILED + 1)); return
@@ -691,8 +696,9 @@ ai_signin() { # $1 = agent, $2 = name, $3... = the sign-in command
   note "Not signed in as $(id -un). Sign in with YOUR OWN $name subscription (the same account you use yourself)."
   case "$agent" in
     codex) note "Codex: first turn on 'Device code login' in ChatGPT (Settings > Security), or the code will be refused." ;;
-    antigravity) note "Antigravity opens: sign in when it asks, then leave it (type /quit, or press Ctrl+C)." ;;
+    antigravity) note "Antigravity opens: sign in when it asks, then leave it by typing /quit." ;;
   esac
+  note "(Ctrl+C skips this sign-in; the installer carries on.)"
   if ! ask_on_screen "Sign in to $name as $(id -un) now?"; then
     record "signin-$agent" skipped "you chose to skip it (run the installer again to sign in)"; return
   fi
@@ -706,29 +712,52 @@ ai_signin() { # $1 = agent, $2 = name, $3... = the sign-in command
     record "signin-$agent" FAILED "still $kind; run the installer again to retry"; FAILED=$((FAILED + 1))
   fi
 }
-# GitHub for the AI account: a fine-grained token limited to the hub's repositories, never your full
+# GitHub for the AI account: one fine-grained token limited to the hub's repositories, never a full
 # GitHub sign-in (which could also change GitHub Actions workflows and every other repository).
-gh_full_signin() { # 0 = signed in with an OAuth or classic token (it has scopes)
-  gh api -i user 2>/dev/null | tr -d '\r' | grep -qiE '^x-oauth-scopes: *[^ ]'
+# Prints one line: none | ok <login> | bad <why>. Fails closed: anything it can't confirm is bad.
+# Reads no token: gh auth status shows only the token's kind (its first characters, the rest masked).
+gh_accounts() { # the github.com accounts gh auth status lists, working or not
+  sed -n -E 's/.*(Logged in to|Failed to log in to) github\.com account ([^ ]+).*/\2/p'
+}
+gh_token_state() {
+  local status accounts n login
+  status="$(gh auth status --hostname github.com 2>&1)" || true
+  accounts="$(gh_accounts <<<"$status")"
+  n="$(grep -c . <<<"$accounts")"
+  if [ "$n" -eq 0 ]; then
+    if grep -qiE 'not logged in|no accounts|You are not logged' <<<"$status"; then echo none; else echo "bad gh auth status gave no account it could confirm"; fi
+    return
+  fi
+  [ "$n" -eq 1 ] || { echo "bad more than one GitHub account is signed in ($(tr '\n' ' ' <<<"$accounts"))"; return; }
+  if grep -q 'Failed to log in' <<<"$status"; then echo "bad GitHub didn't accept the token (it may have expired)"; return; fi
+  grep -qE '^[[:space:]]*- Token: github_pat_' <<<"$status" || { echo "bad not a fine-grained token (they start with github_pat_)"; return; }
+  local headers
+  headers="$(gh api -i user 2>/dev/null | tr -d '\r')" || { echo "bad GitHub didn't accept the token (it may have expired)"; return; }
+  grep -qE '^HTTP/[0-9.]+ 200' <<<"$headers" || { echo "bad GitHub didn't accept the token (it may have expired)"; return; }
+  if grep -qiE '^x-oauth-scopes: *[^ ]' <<<"$headers"; then echo "bad the token has OAuth scopes, so it isn't a fine-grained token"; return; fi
+  login="$(gh api user --jq .login 2>/dev/null)" && [ -n "$login" ] || { echo "bad couldn't read the token's GitHub login"; return; }
+  echo "ok $login"
+}
+gh_logout_all() { # every github.com account in this account's gh, so only the new token remains
+  local a
+  for a in $(gh auth status --hostname github.com 2>&1 | gh_accounts); do
+    gh auth logout --hostname github.com --user "$a" >/dev/null 2>&1 || true
+  done
 }
 ai_github_signin() {
   section "sign in: GitHub (for pushing branches and opening pull requests)"
+  signin_not_here signin-github && return
   have gh || { record signin-github FAILED "the GitHub CLI (gh) isn't installed"; FAILED=$((FAILED + 1)); return; }
-  if gh auth status --hostname github.com >/dev/null 2>&1; then
-    if gh_full_signin; then
-      warn "$(id -un) is signed in to GitHub with a full sign-in (it has OAuth scopes), not a fine-grained token."
-    else
+  local state
+  state="$(gh_token_state)"
+  case "$state" in
+    ok\ *)
       gh auth setup-git >/dev/null 2>&1 || true
       git_identity
-      printf '%s  OK %s%s\n' "$G" "$(gh api user --jq .login 2>/dev/null)" "$N"
-      record signin-github OK "fine-grained token for $(gh api user --jq .login 2>/dev/null)"; return
-    fi
-  fi
-  if [ -n "${AGENT_HUB_CI_OR_CLOUD:-}" ]; then
-    note "Not signed in, and sign-ins aren't added in CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)."
-    record signin-github skipped "CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)"; return
-  fi
-  if [ "$SKIP_LOGIN" = 1 ]; then note "Not signed in; sign-ins are skipped (AGENT_HUB_SKIP_LOGIN=1)."; record signin-github skipped "AGENT_HUB_SKIP_LOGIN=1"; return; fi
+      printf '%s  OK %s%s\n' "$G" "${state#ok }" "$N"
+      record signin-github OK "fine-grained token for ${state#ok }"; return ;;
+    bad\ *) warn "$(id -un)'s GitHub sign-in can't be used for AI jobs: ${state#bad }. Add a fine-grained token to replace it." ;;
+  esac
   if [ "$HAVE_TTY" != 1 ]; then record signin-github FAILED "needs a terminal"; FAILED=$((FAILED + 1)); return; fi
   note "The AI account needs its own GitHub token, limited to the hub's repositories. Make one now:"
   note "  1. Open https://github.com/settings/personal-access-tokens/new (Fine-grained token)."
@@ -738,6 +767,7 @@ ai_github_signin() {
   note "  4. Repository permissions: Contents = Read and write, Pull requests = Read and write."
   note "     Nothing else (Metadata = Read-only is added for you). Never Workflows or Administration."
   note "  5. Generate it and copy it. Paste it below: it isn't shown, and it's never saved in the log."
+  note "(Ctrl+C skips this step; the installer carries on.)"
   if ! ask_on_screen "Add the token for $(id -un) now?"; then
     record signin-github skipped "you chose to skip it (run the installer again to add it)"; return
   fi
@@ -747,31 +777,36 @@ ai_github_signin() {
   printf '\n' >&3
   case "$token" in
     github_pat_*) ;;
-    *) token=""; warn "That isn't a fine-grained token (they start with github_pat_). Nothing was saved."
+    *) token=""; warn "That isn't a fine-grained token (they start with github_pat_). Nothing was changed."
       record signin-github FAILED "not a fine-grained token"; FAILED=$((FAILED + 1)); return ;;
   esac
+  [ "$state" = none ] || { note "Signing out the GitHub sign-in $(id -un) had, so only the new token remains."; gh_logout_all; }
   if ! printf '%s\n' "$token" | gh auth login --hostname github.com --git-protocol https --with-token >/dev/null 2>&1; then
     token=""; warn "GitHub didn't accept that token."
     record signin-github FAILED "GitHub refused the token"; FAILED=$((FAILED + 1)); return
   fi
   token=""
-  if gh_full_signin; then
-    warn "That token has OAuth scopes, so it isn't a fine-grained token. Signing it out again."
-    gh auth logout --hostname github.com >/dev/null 2>&1 || true
-    record signin-github FAILED "not a fine-grained token"; FAILED=$((FAILED + 1)); return
-  fi
+  state="$(gh_token_state)"
+  case "$state" in
+    ok\ *) ;;
+    *) warn "The token was saved, but it can't be used for AI jobs: ${state#bad }. Signing it out again."
+      gh_logout_all
+      record signin-github FAILED "${state#bad }"; FAILED=$((FAILED + 1)); return ;;
+  esac
   gh auth setup-git >/dev/null 2>&1 || true
   git_identity
-  printf '%s  OK %s%s\n' "$G" "$(gh api user --jq .login 2>/dev/null)" "$N"
-  record signin-github OK "fine-grained token for $(gh api user --jq .login 2>/dev/null)"
+  printf '%s  OK %s%s\n' "$G" "${state#ok }" "$N"
+  record signin-github OK "fine-grained token for ${state#ok }"
 }
 ai_account_signins() {
+  trap ':' INT # Ctrl+C ends only the sign-in that's running (or skips a question); see ai_signin
   ai_signin claude "Claude Code" claude auth login --claudeai
   ai_signin codex "OpenAI Codex" codex login --device-auth
   ai_signin grok "Grok Build" grok login --device-auth
   ai_signin antigravity "Google Antigravity" agy
   ai_signin muse "Meta Muse Code" muse login
   ai_github_signin
+  trap - INT
 }
 
 t_signin() {
@@ -1189,7 +1224,11 @@ s_system_hub() {
     { rm -f "$tmp"; warn "Couldn't install the job wrapper (scripts/hub-job)."; return 1; }
   # sudo uses the LAST rule that matches, and reads /etc/sudoers.d in name order: zz- puts this rule
   # after any broader rule for you there (such as "you ALL=(ALL) ALL", which would ask for a password).
-  printf '%s ALL=(%s) NOPASSWD: /usr/local/libexec/hub-job\n' "$OP_USER" "$AI_USER" >"$tmp"
+  # Anything run as the AI account from a terminal (this installer's own AI-account run, sudo -iu) gets
+  # a terminal of its own, so a program in the AI account's home can't type into yours (TIOCSTI) or
+  # keep reading it after it ends. Some sudo versions don't do this by default.
+  { printf 'Defaults>%s use_pty\n' "$AI_USER"
+    printf '%s ALL=(%s) NOPASSWD: /usr/local/libexec/hub-job\n' "$OP_USER" "$AI_USER"; } >"$tmp"
   if ! $SUDO visudo -cqf "$tmp" >/dev/null; then rm -f "$tmp"; warn "The sudo rule didn't pass visudo's check."; return 1; fi
   put_root_file /etc/sudoers.d/zz-agent-hub 440 <"$tmp" || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
@@ -1226,10 +1265,15 @@ s_ai_tools() {
   ci_cloud="$("$OP_NODE" --input-type=module -e 'const m = await import(process.argv[1]); console.log(m.detectCiOrCloud(process.env).join(","));' "$INSTALL_DIR/src/signin-guard.js")" ||
     { warn "Couldn't check whether this is CI or the cloud (src/signin-guard.js)."; return 1; }
   note "Installing the AIs for $AI_USER, as $AI_USER (in $aihome), then asking for each sign-in it's missing."
+  # Ctrl+C during a sign-in skips that sign-in; it doesn't stop this installer.
+  local rc=0
+  trap ':' INT
   (cd / && $SUDO sudo -n -u "$AI_USER" -H -- env -i HOME="$aihome" USER="$AI_USER" LOGNAME="$AI_USER" SHELL=/bin/bash \
-    PATH="$aihome/.local/bin:$aihome/.npm-global/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-dumb}" \
+    PATH="$aihome/.local/bin:$aihome/.npm-global/bin:$aihome/.bun/bin:$aihome/.grok/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-dumb}" \
     AGENT_HUB_SKIP_LOGIN="$SKIP_LOGIN" AGENT_HUB_SKIP="${AGENT_HUB_SKIP:-}" AGENT_HUB_CI_OR_CLOUD="$ci_cloud" \
-    bash /opt/agent-hub/install.sh --ai-account) || { warn "Some of $AI_USER's steps failed: see its summary above."; return 1; }
+    bash /opt/agent-hub/install.sh --ai-account) || rc=$?
+  trap - INT
+  [ "$rc" = 0 ] || { warn "Some of $AI_USER's steps failed: see its summary above."; return 1; }
 }
 
 # Stage 7: AI jobs switch to the AI account (jobs.runAs) only once hub itself, through the job wrapper
@@ -1244,22 +1288,24 @@ s_switch_jobs() {
     { warn "Couldn't check the AI sign-ins as $AI_USER (hub signin --user $AI_USER)."; return 1; }
   jq -r '.[] | "    \(.agent): \(if .signedIn then "signed in" else .kind end)\(if .detail then " (\(.detail))" else "" end)"' <<<"$rows"
   signed="$(jq '[.[] | select(.signedIn)] | length' <<<"$rows")"
-  if [ "$runas" = "$AI_USER" ]; then
-    note "AI jobs already run as $AI_USER."
-    [ "$signed" -gt 0 ] || { warn "No AI is signed in as $AI_USER, so no AI job can start. Run this again to sign in."; return 1; }
-    return 0
-  fi
-  if [ "$SKIP_LOGIN" = 1 ] && [ "$signed" -eq 0 ]; then
+  # The AI account's GitHub token, checked every run (it can expire or be replaced), the same way as
+  # its own run checks it (gh_token_state, run as the AI account).
+  local ghstate
+  ghstate="$(as_ai bash -c "$(declare -f gh_accounts gh_token_state); gh_token_state" 2>/dev/null)" || ghstate="bad couldn't check it"
+  case "$ghstate" in ok\ *) note "    GitHub: fine-grained token for ${ghstate#ok }" ;; *) note "    GitHub: ${ghstate#bad }" ;; esac
+  if [ "$SKIP_LOGIN" = 1 ] && [ "$signed" -eq 0 ] && [ "$runas" != "$AI_USER" ]; then
     note "Not switching AI jobs to $AI_USER: sign-ins were skipped (AGENT_HUB_SKIP_LOGIN=1)."
     return 0
   fi
-  [ "$signed" -gt 0 ] || { warn "Not switching AI jobs to $AI_USER yet: no AI is signed in as $AI_USER. Run this again to sign in."; return 1; }
-  if ! as_ai gh auth status --hostname github.com >/dev/null 2>&1; then
-    warn "Not switching AI jobs to $AI_USER yet: it has no GitHub token, so its jobs couldn't push their work. Run this again to add it."; return 1
+  local gaps=""
+  [ "$signed" -gt 0 ] || gaps="no AI is signed in as $AI_USER"
+  case "$ghstate" in ok\ *) ;; none) gaps="${gaps:+$gaps; }$AI_USER has no GitHub token, so its jobs couldn't push their work" ;; *) gaps="${gaps:+$gaps; }$AI_USER's GitHub sign-in can't be used (${ghstate#bad })" ;; esac
+  if [ "$runas" = "$AI_USER" ]; then
+    [ -z "$gaps" ] || { warn "AI jobs run as $AI_USER, but $gaps. Run this again to fix it."; return 1; }
+    note "AI jobs run as $AI_USER."
+    return 0
   fi
-  if as_ai gh api -i user 2>/dev/null | tr -d '\r' | grep -qiE '^x-oauth-scopes: *[^ ]'; then
-    warn "Not switching AI jobs to $AI_USER yet: its GitHub sign-in isn't a fine-grained token. Run this again to replace it."; return 1
-  fi
+  [ -z "$gaps" ] || { warn "Not switching AI jobs to $AI_USER yet: $gaps. Run this again to sign in."; return 1; }
   set_op_setting jobs.runAs "$AI_USER" || return 1
   note "AI jobs now run as $AI_USER ($signed AI(s) signed in). The loop is unchanged (hub loop status)."
   note "To go back to running them as you:  hub config set jobs.runAs \"\""
@@ -1419,15 +1465,16 @@ else
 fi
 jq -e '.tools | length > 0' >/dev/null 2>&1 <<<"$CATALOG" || { echo "Couldn't download the tool list ($CATALOG_URL). Check your internet connection and try again." >&2; exit 1; }
 
-# Your choices: convert the older "installer-skip" file the first time
-mkdir -p "$INST_HOME"
-if [ ! -f "$USER_FILE" ] && [ -f "$INST_HOME/installer-skip" ]; then
+# Your choices: convert the older "installer-skip" file the first time. The AI account's run has no
+# choices of its own: what it installs is fixed (AI_ACCOUNT_TOOLS), never read from a file in its home.
+[ "$AI_ACCOUNT" = 1 ] || mkdir -p "$INST_HOME"
+if [ "$AI_ACCOUNT" = 0 ] && [ ! -f "$USER_FILE" ] && [ -f "$INST_HOME/installer-skip" ]; then
   jq -n --argjson on "$(grep '^+' "$INST_HOME/installer-skip" | sed 's/^+//' | jq -R . | jq -cs .)" \
         --argjson off "$(grep -v '^+' "$INST_HOME/installer-skip" | grep . | jq -R . | jq -cs .)" \
         '{on: $on, off: $off, tools: []}' >"$USER_FILE" && mv "$INST_HOME/installer-skip" "$INST_HOME/installer-skip.migrated"
 fi
 USER_JSON='{"on":[],"off":[],"tools":[]}'
-if [ -f "$USER_FILE" ]; then
+if [ "$AI_ACCOUNT" = 0 ] && [ -f "$USER_FILE" ]; then
   USER_JSON="$(cat "$USER_FILE")"
   jq -e . >/dev/null 2>&1 <<<"$USER_JSON" || { echo "Your tool settings file ($USER_FILE) isn't valid JSON. Fix it, or delete it to start over." >&2; exit 1; }
 fi
