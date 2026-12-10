@@ -210,13 +210,23 @@ export function workflowLabel(labels) {
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** A topic word without its plain ending, so other forms of it match: billing -> bill, merge -> merg. */
+function wordStem(word) {
+  let w = word.toLowerCase();
+  for (const end of ['ing', 'ed', 's']) {
+    if (w.endsWith(end) && w.length - end.length >= 3) { w = w.slice(0, -end.length); break; }
+  }
+  return w.length > 3 && w.endsWith('e') ? w.slice(0, -1) : w;
+}
+
 /** The forced topic a task is about (its title, details or a label), or null. */
 export function forcedTopic(task, topics) {
   const text = `${task.title || ''}\n${task.details || ''}`.toLowerCase();
   const labels = labelNames(task.labels);
   for (const topic of topics) {
-    // Each word may take a plain ending ("signs in", "billed"), and spaces or dashes between words.
-    const words = topic.split(/[\s-]+/).filter(Boolean).map((w) => `${escapeRe(w)}(?:s|es|ed|ing)?`).join('[\\s-]*');
+    // Each word matches its plain forms ("signs in", "billed" for billing, "credential" for
+    // credentials, "merged" for merge), with spaces or dashes between words.
+    const words = topic.split(/[\s-]+/).filter(Boolean).map((w) => `${escapeRe(wordStem(w))}(?:e|es|ed|ing|s|d)?`).join('[\\s-]*');
     if (!words) continue;
     if (new RegExp(`(^|[^a-z0-9])${words}($|[^a-z0-9])`).test(text)) return topic;
     if (labels.some((l) => l === topic.replace(/\s+/g, '-') || l === topic)) return topic;

@@ -6240,6 +6240,11 @@ test('GH-349: workflow steps are checked, and a task\'s steps decide where a mov
   assert.equal(w.forcedTopic({ title: 'Signs in twice', labels: [] }, settings.forced), 'sign-in');
   assert.equal(w.forcedTopic({ title: 'Assigning bug', labels: ['vendor-terms'] }, settings.forced), 'vendor terms');
   assert.equal(w.forcedTopic({ title: 'Design tweak' }, settings.forced), null);
+  // Codex review of PR 354: other forms of the topic words match too.
+  assert.equal(w.forcedTopic({ title: 'Change how users are billed' }, settings.forced), 'billing');
+  assert.equal(w.forcedTopic({ title: 'Rotate a credential' }, settings.forced), 'credentials');
+  assert.equal(w.forcedTopic({ title: 'Loosen the merging rule' }, settings.forced), 'merge rules');
+  assert.equal(w.forcedTopic({ title: 'Billboard layout' }, settings.forced), null);
 
   // Effective steps, skips, going live, and where a move goes.
   const task = { workflow: 'standard', steps: ['planning', 'spec', 'dev', 'review', 'runbook?', 'deploy?'], goesLive: false, skips: [] };
