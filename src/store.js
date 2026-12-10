@@ -9,6 +9,20 @@ import { readConfig, reviewLimits } from './config.js';
 import { agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
 import { checkLocalPaths, localPathSettings } from './local-paths.js';
 import { guardFields, safeGuardSettings, scrubText } from './guard.js';
+import { SHARED_SETTINGS_DOC, mergeShared } from './shared-settings.js';
+import {
+  NO_WORKFLOW,
+  effectiveSteps,
+  formatSteps,
+  isMoveUp,
+  normalizeStep,
+  resolveWorkflow,
+  safeWorkflowSettings,
+  skipRefusal,
+  stepDestination,
+  stepLabel,
+  workflowLabel,
+} from './task-workflows.js';
 import {
   builderOf,
   builderVendorOf,
@@ -24,6 +38,7 @@ import {
   recordTaskMetrics,
   safePilotSettings,
   safeReviewSettings,
+  safePhaseSettings,
   safeRouteSettings,
   startingPhaseForTask,
   taskSize,
@@ -38,6 +53,8 @@ export const COLLECTIONS = {
   projects: 'projects',
   projectKeys: 'projectKeys',
   meta: 'meta',
+  settings: 'settings',
+  settingChanges: 'settingChanges',
 };
 
 export const TASK_KINDS = ['triage', 'research'];
@@ -140,6 +157,11 @@ export function projectKey(project) {
   let key = words.length >= 2 ? words.map((w) => w[0]).join('').slice(0, 4) : (words[0] || 'P').slice(0, 3);
   if (!/^[A-Z]/.test(key)) key = `P${key}`;
   return key;
+}
+
+/** True when the older phases.bySize setting lists this task size. */
+function phasesBySizeHas(config, size) {
+  return Object.hasOwn(safePhaseSettings(config).bySize, String(size).toLowerCase());
 }
 
 export function phaseOf(task) {
@@ -614,8 +636,8 @@ export class Hub {
    * localPaths: the tasks.localPaths settings (default: read from config.json). mayRefuse false
    * (GitHub import) only ever warns. Warnings come back as localPathWarnings (AH-0203).
    */
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = undefined, assignee = null, askedBy = null, kind = null, askRun = false, size = null, labels = [], route = null, cloudBuild = null, builder = null, builderVendor = null, followUpOf = null, localPaths = undefined, mayRefuse = true, config = undefined }) {
-    const cfg = this.effectiveConfig(config);
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = undefined, assignee = null, askedBy = null, kind = null, askRun = false, size = null, labels = [], route = null, cloudBuild = null, builder = null, builderVendor = null, followUpOf = null, localPaths = undefined, mayRefuse = true, config = undefined, workflow = null, skip = [], skipWhy = '', goesLive = null }) {
+    const cfg = await this.configWithShared(config);
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
     // A GitHub import (mayRefuse false) is redacted and stripped instead of refused.
@@ -634,9 +656,12 @@ export class Hub {
       ? [...new Set(labels.map((l) => String(typeof l === 'string' ? l : l?.name || '').trim()).filter(Boolean))]
       : [];
     const resolvedSize = size ? normalizeName(size, 'task size') : taskSize({ labels: cleanLabels });
-    const resolvedPhase = startingPhaseForTask({ phase, size: resolvedSize, labels: cleanLabels }, cfg, 'planning');
-    phase = checkPhase(resolvedPhase);
     if (kind !== null && !TASK_KINDS.includes(kind)) throw new HubError(`Unknown task kind "${kind}". Choose: ${TASK_KINDS.join(', ')}.`);
+    const by0 = agent ? normalizeName(agent, 'agent name') : 'user';
+    // GH-349: the task's workflow, copied onto it so later edits to the workflow don't change it.
+    const flow = this.chooseWorkflow({ workflow, labels: cleanLabels, title, details, kind, size: resolvedSize, skip, skipWhy, goesLive, by: by0 }, cfg);
+    const resolvedPhase = startingPhaseForTask({ phase, size: resolvedSize, labels: cleanLabels, ...flow.fields }, cfg, 'planning');
+    phase = checkPhase(resolvedPhase);
     const normalizedAssignee = assignee ? normalizeName(assignee, 'agent name') : null;
     const normalizedBuilder = builder ? normalizeName(builder, 'builder name') : null;
     const cbInfo = cloudBuildInfo({ route, cloudBuild, labels: cleanLabels, builder: normalizedBuilder, assignee: normalizedAssignee }, cfg);
@@ -674,6 +699,7 @@ export class Hub {
       ...(finalBuilderVendor ? { builderVendor: finalBuilderVendor } : {}),
       ...(normalizedFollowUpOf ? { followUpOf: normalizedFollowUpOf } : {}),
       ...(askRun && !['done', 'cancelled', 'review'].includes(phase) ? { askRun: { phase, runId: null } } : {}),
+      ...flow.fields,
     };
     const initialMetrics = emptyTaskMetrics(data, { now, config: cfg });
     if (initialMetrics) data.metrics = initialMetrics;
@@ -701,6 +727,10 @@ export class Hub {
       if (isNewKey) tx.set(this.col('projectKeys').doc(key), { project });
       tx.create(taskRef, data);
       this.logEvent(taskRef, { agent: by, role: role || 'creator', action: 'created', to: phase, note: title }, tx);
+      if (flow.fields.workflow) {
+        this.logEvent(taskRef, { agent: by, role: role || 'creator', action: 'workflow', to: flow.fields.workflow, note: `${flow.fields.workflowBy}: ${formatSteps(flow.fields.steps)}` }, tx);
+        for (const s of flow.fields.skips || []) this.logEvent(taskRef, { agent: s.by, role: role || 'creator', action: 'skip', from: s.phase, note: s.why || '' }, tx);
+      }
       if (parentSnap?.exists && safePilotSettings(cfg).metrics) {
         const parentTask = fromDoc(parentSnap);
         const updatedMetrics = recordTaskMetrics(parentTask, { followUpTask: taskId }, { config: cfg, now });
@@ -708,7 +738,210 @@ export class Hub {
       }
       return taskId;
     });
-    return { id, ...data, ...(localPathWarnings.length ? { localPathWarnings } : {}), ...(guarded.notes.length ? { guardNotes: guarded.notes } : {}) };
+    return { id, ...data, ...(localPathWarnings.length ? { localPathWarnings } : {}), ...(guarded.notes.length ? { guardNotes: guarded.notes } : {}), ...(flow.warnings.length ? { workflowWarnings: flow.warnings } : {}) };
+  }
+
+  /**
+   * GH-349: the workflow fields for a new task ({ fields, warnings }). A task that names no workflow
+   * but has a size listed in the older phases.bySize setting keeps that behavior (no steps).
+   */
+  chooseWorkflow({ workflow, labels, title, details, kind, size, skip, skipWhy, goesLive, by }, cfg) {
+    const settings = safeWorkflowSettings(cfg);
+    const asked = workflow || workflowLabel(labels);
+    const skips = (Array.isArray(skip) ? skip : String(skip || '').split(',')).map((x) => String(x).trim()).filter(Boolean);
+    if (!asked && size && phasesBySizeHas(cfg, size)) {
+      if (skips.length) throw new HubError('--skip works with workflows; this task uses the older phases.bySize sizes. Give it a workflow with --workflow.');
+      return { fields: {}, warnings: [] };
+    }
+    const chosen = resolveWorkflow({ workflow, labels, title, details, kind }, settings);
+    if (chosen.name === NO_WORKFLOW) {
+      if (skips.length) throw new HubError('--skip works with workflows, and this task has none (workflows.default is none). Give it one with --workflow.');
+      return { fields: {}, warnings: chosen.warnings };
+    }
+    const steps = [...settings.list[chosen.name].steps];
+    const live = goesLive === null || goesLive === undefined ? settings.goesLiveByDefault : Boolean(goesLive);
+    const fields = { workflow: chosen.name, workflowBy: chosen.chosenBy, steps, goesLive: live, skips: [] };
+    const at = this.now();
+    for (const raw of skips) {
+      const phase = normalizeStep(raw, '--skip').replace(/\?$/, '');
+      const why = String(skipWhy || '').trim();
+      if (by !== 'user' && !why) throw new HubError(`Say why ${stepLabel(phase)} can be skipped (--skip-why "..."); the next reviewer checks it.`);
+      const refusal = skipRefusal(fields, phase);
+      if (refusal) throw new HubError(`Can't skip ${stepLabel(phase)}: ${refusal}`);
+      if (!fields.skips.some((s) => s.phase === phase)) fields.skips.push({ phase, by, why, at });
+    }
+    return { fields, warnings: chosen.warnings };
+  }
+
+  /** GH-349: shared settings (settings/shared in the database), as { "<key>": value }. */
+  async sharedValues() {
+    const snap = await this.col('settings').doc(SHARED_SETTINGS_DOC).get();
+    return snap.exists ? (snap.data().values || {}) : {};
+  }
+
+  /** Who last changed each shared setting: { "<key>": { by, askedBy, at, viaMcp } }. */
+  async sharedChanges() {
+    const snap = await this.col('settings').doc(SHARED_SETTINGS_DOC).get();
+    const changed = snap.exists ? (snap.data().changed || {}) : {};
+    return Object.fromEntries(Object.entries(changed).map(([k, v]) => [k, { ...v, at: toDate(v.at) }]));
+  }
+
+  /**
+   * The config with shared settings laid over it. A config passed in that already has a workflows
+   * section (tests, or a caller that read them itself) is used as it is.
+   */
+  async configWithShared(config) {
+    const base = this.effectiveConfig(config);
+    if (config !== undefined && config?.workflows) return base;
+    if (!this.db) return base;
+    return mergeShared(base, await this.sharedValues());
+  }
+
+  /**
+   * Sets (or with value undefined, clears) one shared setting. The caller has already checked the
+   * value and who may change it (src/settings.js). Records who, who asked and the old value.
+   */
+  async setSharedSetting({ key, value, by = 'user', askedBy = null, viaMcp = false, note = '' }) {
+    const ref = this.col('settings').doc(SHARED_SETTINGS_DOC);
+    const now = this.now();
+    by = normalizeName(by, 'name');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = snap.exists ? snap.data() : {};
+      const values = { ...(data.values || {}) };
+      const previous = Object.hasOwn(values, key) ? values[key] : null;
+      if (value === undefined) delete values[key];
+      else values[key] = value;
+      const change = { by, at: now, viaMcp: Boolean(viaMcp), ...(askedBy ? { askedBy: String(askedBy) } : {}) };
+      tx.set(ref, { values, changed: { ...(data.changed || {}), [key]: change }, updatedAt: now });
+      tx.create(this.col('settingChanges').doc(), {
+        key, previous, value: value === undefined ? null : value, action: value === undefined ? 'unset' : 'set', ...change, ...(note ? { note: String(note) } : {}),
+      });
+      return { key, previous, value: value === undefined ? null : value, ...change };
+    });
+  }
+
+  /** The latest changes to shared settings, newest first. */
+  async settingHistory({ key = null, limit = 20 } = {}) {
+    let q = this.col('settingChanges');
+    if (key) q = q.where('key', '==', key);
+    const snap = await q.orderBy('at', 'desc').limit(limit).get();
+    return snap.docs.map((d) => ({ id: d.id, ...d.data(), at: toDate(d.data().at) }));
+  }
+
+  /**
+   * GH-349: moves a task to another workflow. Moving up (the new workflow keeps every step of the
+   * old one) is open to any AI; anything else needs the person (person: true, checked by the
+   * command). Skips are cleared, and the task goes back to the first step it missed.
+   */
+  async setWorkflow({ taskId, workflow, agent = 'user', note = '', person = false, config = undefined }) {
+    const cfg = await this.configWithShared(config);
+    const settings = safeWorkflowSettings(cfg);
+    const name = String(workflow || '').trim().toLowerCase();
+    if (!Object.hasOwn(settings.list, name)) throw new HubError(`There's no workflow "${workflow}". Workflows: ${Object.keys(settings.list).join(', ')} (hub workflow list).`);
+    agent = normalizeName(agent, 'agent name');
+    ({ note } = this.guardText([{ key: 'note', where: 'The note', text: note }]).values);
+    const now = this.now();
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      const from = phaseOf(task);
+      if (CLOSED_PHASES.includes(from)) throw new HubError(`Task ${task.id} is already ${from}.`);
+      const steps = [...settings.list[name].steps];
+      const up = isMoveUp(task, steps);
+      if (!up && !person) {
+        throw new HubError(`${task.id} would lose steps moving from ${task.workflow || 'its phases'} to ${name}. Only the person can move a task to a lighter workflow: hub task workflow ${task.id} ${name}, in a terminal, without --agent.`);
+      }
+      const update = { workflow: name, workflowBy: `${up ? 'moved up' : 'moved'} by ${agent}`, steps, skips: [], updatedAt: now };
+      if (typeof task.goesLive !== 'boolean') update.goesLive = settings.goesLiveByDefault;
+      const next = { ...task, ...update };
+      const reviewed = (p) => {
+        const r = task.reviews?.[p === 'review' ? 'dev' : p];
+        return Boolean(r && (r.verdict === 'pass' || r.verdict === 'changes'));
+      };
+      const order = (p) => PHASES.indexOf(p);
+      const missed = effectiveSteps(next).find((p) => order(p) < order(from) && !reviewed(p));
+      if (missed) Object.assign(update, { phase: missed, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, review: null, ...END_RUN });
+      tx.update(ref, update);
+      this.logEvent(ref, { agent, role: 'workflow', action: 'workflow', from: task.workflow || null, to: name, note: note || formatSteps(steps) }, tx);
+      if (missed) this.logEvent(ref, { agent, role: 'workflow', action: 'phase', from, to: missed, note: `back to ${stepLabel(missed)}, a step the ${task.workflow || 'old'} workflow didn't have` }, tx);
+      return { ...task, ...update, from, movedUp: up, backTo: missed || null };
+    });
+  }
+
+  /**
+   * GH-349: leaves one step of a task out. An AI must say why (the next reviewer checks it); the
+   * person needn't. Review of code can never be skipped. Only steps still ahead can be skipped.
+   */
+  async skipStep({ taskId, step, agent = 'user', why = '', person = false }) {
+    const phase = normalizeStep(step, 'The step').replace(/\?$/, '');
+    agent = normalizeName(agent, 'agent name');
+    ({ note: why } = this.guardText([{ key: 'note', where: 'The reason', text: why }]).values);
+    why = String(why || '').trim();
+    if (!person && !why) throw new HubError(`Say why ${stepLabel(phase)} can be skipped: --note "..." (the next reviewer checks it).`);
+    const now = this.now();
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      if (!effectiveSteps(task)) throw new HubError(`${task.id} has no workflow, so it has no steps to skip. Give it one: hub task workflow ${task.id} <name>.`);
+      const from = phaseOf(task);
+      if (PHASES.indexOf(phase) <= PHASES.indexOf(from)) throw new HubError(`${task.id} is already at ${stepLabel(from)}; only steps still ahead can be skipped.`);
+      const refusal = skipRefusal(task, phase);
+      if (refusal) throw new HubError(`Can't skip ${stepLabel(phase)}: ${refusal}`);
+      if ((task.skips || []).some((s) => s.phase === phase)) return { ...task, unchanged: true };
+      const skips = [...(task.skips || []), { phase, by: agent, why, at: now }];
+      tx.update(ref, { skips, updatedAt: now });
+      this.logEvent(ref, { agent, role: 'workflow', action: 'skip', from: phase, note: why }, tx);
+      return { ...task, skips };
+    });
+  }
+
+  /** GH-349: whether the task's change goes live (runs its runbook? and deploy? steps). */
+  async setGoesLive({ taskId, on, agent = 'user', note = '' }) {
+    agent = normalizeName(agent, 'agent name');
+    ({ note } = this.guardText([{ key: 'note', where: 'The note', text: note }]).values);
+    const now = this.now();
+    const ref = this.col('tasks').doc(String(taskId || '').trim() || '_');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HubError(`There's no task "${taskId}". Run hub tasks to see the list.`);
+      const task = fromDoc(snap);
+      if (CLOSED_PHASES.includes(phaseOf(task))) throw new HubError(`Task ${task.id} is already ${phaseOf(task)}.`);
+      const goesLive = Boolean(on);
+      tx.update(ref, { goesLive, updatedAt: now });
+      this.logEvent(ref, { agent, role: 'workflow', action: 'goes-live', to: goesLive ? 'on' : 'off', note }, tx);
+      return { ...task, goesLive };
+    });
+  }
+
+  /**
+   * GH-349: on a task with a workflow, where a forward move really goes (see stepDestination).
+   * Refuses a move that jumps over a step still to do, unless forced by the person.
+   */
+  stepMove(task, from, to, force, warnings, { lenient = false } = {}) {
+    if (force) return to;
+    const dest = stepDestination(task, from, to);
+    // A step already reviewed (done before, then the task went back) isn't jumped. Review itself is
+    // the review gate on the code, which gateMove enforces (a GitHub review may stand in for it).
+    // Runbook? and deploy? are for a change that goes live: finishing without them means it doesn't.
+    const ifLive = new Set((task.steps || []).filter((x) => x.endsWith('?')).map((x) => x.slice(0, -1)));
+    const jumped = dest.skipped.filter((p) => p !== 'review' && !ifLive.has(p) && !['pass', 'changes'].includes(task.reviews?.[p]?.verdict));
+    if (jumped.length && lenient) {
+      // A reviewer's verdict is already saved: send the task to the step it would have jumped.
+      warnings.push(`${task.id} follows the ${task.workflow} workflow, so it goes to ${stepLabel(jumped[0])}, not ${stepLabel(to)}.`);
+      return jumped[0];
+    }
+    if (jumped.length) {
+      const nextUp = jumped[0];
+      throw new HubError(`${task.id} follows the ${task.workflow} workflow (${formatSteps(task.steps)}), so ${stepLabel(nextUp)} comes next. ` +
+        `Move it there: hub task phase ${task.id} ${nextUp}. To leave a step out, say why: hub task skip ${task.id} ${stepLabel(nextUp)} --note "...".`);
+    }
+    if (dest.redirected) warnings.push(`The ${task.workflow} workflow has no ${stepLabel(to)} step, so ${task.id} goes to ${stepLabel(dest.to)}.`);
+    return dest.to;
   }
 
   /** The history of a task, oldest first. */
@@ -809,6 +1042,8 @@ export class Hub {
       const proj = await tx.get(this.col('projects').doc(task.project));
       const gatesOn = gatesEnabled(proj.exists ? proj.data() : null);
       const warnings = [];
+      // GH-349: a task with a workflow goes to its next step; jumping over one needs a skip.
+      if (!githubClose && !githubReopen) phase = this.stepMove(task, from, phase, force, warnings, { lenient: byReviewer });
       const held = this.gateMove(tx, ref, task, { to: phase, agent, role: role || PHASE_ROLES[from] || null, note: String(note || ''), now, force, gatesOn, warnings, verb: 'move', config: cfg });
       if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };
@@ -1406,6 +1641,8 @@ export class Hub {
       const gatesOn = gatesEnabled(proj.exists ? proj.data() : null);
       const from = phaseOf(task);
       const warnings = [];
+      // GH-349: a task with a workflow can't finish with steps still to do (unless the person forces it).
+      if (this.stepMove(task, from, 'done', force, warnings) !== 'done') throw new HubError(`${task.id} can't finish yet.`);
       const held = this.gateMove(tx, ref, task, { to: 'done', agent, role: task.claimedRole || PHASE_ROLES[from] || null, note: summary, now, force, gatesOn, warnings, verb: 'finish', summary, config: cfg });
       if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };

@@ -1,6 +1,22 @@
-# Local settings
+# Settings
 
-Agent Hub reads settings from `~/.agent-hub/config.json`. Use `hub config list` to show the settings managed by the CLI and whether their values are default or custom.
+Agent Hub has two kinds of settings:
+
+- **This computer's settings** live in `~/.agent-hub/config.json` (for example how many jobs an AI may run here at once).
+- **Shared settings** (GH-349) live in the hub database, so every computer and every AI sees the same value: the `workflows.*` settings below.
+
+Every setting can be read and changed the same way from the `hub` command and from the hub's API (the MCP tools every AI and the online hub use):
+
+| What | Command | API tool |
+| --- | --- | --- |
+| What each setting does: allowed values, default, current value, where it is kept, who may change it, an example | `hub config help [key]` | `hub_settings_help` |
+| Every setting and its value | `hub config list` | `hub_settings_list` |
+| One setting (shared ones also say who changed it last) | `hub config get <key>` | `hub_settings_get` |
+| Change one | `hub config set <key> <value> [--asked-by "..."] [--note "..."]` | `hub_settings_set` |
+| Put one back to its default | `hub config unset <key>` | `hub_settings_unset` |
+| Recent changes to shared settings: who, who asked, old and new value | `hub config history [key]` | |
+
+Any AI can change an everyday setting when the person asks. Loosening a protection (`hub config help` marks them) needs the person, in an interactive terminal: through the API it is refused with the command for the person to run (Casey's decision, 2026-12-10). This computer's settings can't be changed on the online hub. Three rules are not settings at all: a different company's AI reviews all code, only the person merges, and only the person approves deploys.
 
 ## `agents.<ai>.maxParallel`
 
@@ -184,3 +200,60 @@ Where hub puts files that AI jobs running as `jobs.runAs` must read (AH-0241): e
 | `jobs.brokerSocket` | An absolute path of up to 100 characters, such as `"/run/agent-hub/broker.sock"`, or `""` | `""` (no broker) | This computer: `hub broker` |
 
 Where `hub broker` listens (AH-0241). Once AI jobs run as their own user, that user has no database key, so each `hub` command a job runs is sent to the broker (the job's `HUB_BROKER` points at this socket), and the broker runs it as the operator. The broker treats every caller as an AI job: it always sets `HUB_RUN_ID`, so person-only commands refuse, and it only runs the commands a job needs (`start`, `task`, `note`, `handoff`, `done`, `mcp` and similar). Brokered commands run in the operator's home folder, not the job's, never run git there, and can't change the config. It won't start unless the socket's folder is closed to other users (mode 750, group = the AI user's group). Leave it unset until the AH-0241 migration says to set it.
+
+## Workflows (shared)
+
+A workflow is the list of steps a task goes through. Each task copies its workflow's steps when it is created (`hub task show <id>` shows them), so editing a workflow only affects new tasks. Steps, in the hub's order: `plan` (planning), `spec`, `design`, `code` (dev), `review`, `runbook`, `deploy`. `runbook?` and `deploy?` run only when the task's change goes live. A workflow with code always has review. See the [plan](plans/GH-349-workflows.md).
+
+| Workflow (built in) | Steps |
+| --- | --- |
+| `full` | plan, spec, design, code, review, runbook?, deploy? |
+| `standard` (default) | plan, spec, code, review, runbook?, deploy? |
+| `quick-fix` | spec (three lines), code, review, runbook?, deploy? |
+| `fast-track` | code, review, runbook?, deploy? |
+| `research` | plan (research only, no code) |
+
+Who picks a task's workflow, first match wins: a topic in `workflows.forced` (always `full`); the workflow asked for (`hub task new --workflow <name>`, or a `workflow:<name>` label on the GitHub issue); triage and research tasks (`research`); otherwise `workflows.default`. A task whose size is listed in the older `phases.bySize` setting and that names no workflow keeps using that list.
+
+On a task with a workflow, `hub task phase` moves it to its next step: a phase the workflow leaves out goes on to the next step, and jumping over a step still to do is refused. To leave a step out, say why: `hub task skip <id> <step> --note "..."` (an AI must give a reason, and the next reviewer checks it; review of code can never be skipped). Any AI can move a task up to a bigger workflow (`hub task workflow <id> full`); it goes back to the first step it missed. Moving to a lighter workflow is for the person. Finishing a task after review without its runbook and deploy steps means its change doesn't go live.
+
+```sh
+hub workflow list
+hub workflow set hotfix code,review --description "Urgent one-line fixes"
+hub workflow remove hotfix
+hub workflow default standard
+hub task new "Fix the typo on the help page" --workflow fast-track
+hub task new "Tidy the README" --skip plan --skip-why "one paragraph"
+```
+
+## `workflows.list`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `workflows.list` | Object of workflows: `{"<name>": {"description": "...", "steps": [...]}}`; names use letters, digits and dashes | The five built-in workflows | Shared | Anyone (a workflow with code must have review) |
+
+`hub workflow set|remove` change one entry. The default workflow, and `full` while `workflows.forced` lists topics, can't be removed.
+
+## `workflows.default`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `workflows.default` | A workflow name from `workflows.list`, or `none` | `standard` | Shared | Anyone |
+
+`none`: a task nobody gave a workflow moves between phases freely, as before workflows (forced topics and `--workflow` still apply).
+
+## `workflows.forced`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `workflows.forced` | A list of topics (words or short phrases), comma-separated or a JSON array | `sign-in, billing, subscription, vendor terms, credentials, security, merge rules, deploy rules` | Shared | Adding: anyone. Removing: the person, in a terminal (a protection) |
+
+A task whose title, details or labels mention one of these topics uses the `full` workflow, whatever was picked. Each word may take a plain ending ("signs in" matches sign-in).
+
+## `workflows.goesLiveByDefault`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `workflows.goesLiveByDefault` | `true` or `false` | `true` | Shared | Anyone |
+
+Whether a new task runs its `runbook?` and `deploy?` steps after review. Per task: `hub task new --goes-live|--no-goes-live`, or `hub task live <id> on|off`. Every deploy still waits for the person's OK.

@@ -4456,7 +4456,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 23); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings
+    assert.equal((await cli()).settings.length, 27); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 4 GH-349 shared workflow settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -6206,4 +6206,82 @@ test('AH-0191 and AH-0167: widening job kinds and accepting GitHub reviews are f
     if (prev === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prev;
     if (oldAgent === undefined) delete process.env.HUB_AGENT; else process.env.HUB_AGENT = oldAgent;
   }
+});
+
+test('GH-349: workflow steps are checked, and a task\'s steps decide where a move goes', async () => {
+  const w = await import('../src/task-workflows.js');
+  // Steps: aliases, order, repeats, live-only steps, and the fixed rule that code has review.
+  assert.deepEqual(w.validateSteps(['plan', 'code', 'review', 'deploy?']), ['planning', 'dev', 'review', 'deploy?']);
+  assert.deepEqual(w.validateSteps('code,review'), ['dev', 'review']);
+  assert.throws(() => w.validateSteps(['code']), /has code but no review/);
+  assert.throws(() => w.validateSteps(['review']), /review but no code/);
+  assert.throws(() => w.validateSteps(['code', 'plan', 'review']), /in the hub's order/);
+  assert.throws(() => w.validateSteps(['code', 'code', 'review']), /lists code twice/);
+  assert.throws(() => w.validateSteps(['spec?']), /only runbook\? and deploy\?/);
+  assert.throws(() => w.validateSteps(['test']), /unknown step/);
+  assert.throws(() => w.validateWorkflowList({ 'Bad Name': ['code', 'review'] }), /workflow names/);
+  assert.deepEqual(Object.keys(w.validateWorkflowList({ hotfix: ['code', 'review'] })), ['hotfix']);
+
+  // Settings fall back part by part; "none" turns workflows off for tasks nobody gave one.
+  const safe = w.safeWorkflowSettings({ workflows: { default: 'gone', list: { only: { steps: ['code', 'review'] } } } });
+  assert.equal(safe.default, 'only');
+  assert.ok(safe.list.full, 'full is kept for the forced topics');
+  assert.equal(w.safeWorkflowSettings({ workflows: { default: 'none' } }).default, 'none');
+  assert.equal(w.parseWorkflowSetting('default', 'none', {}), 'none');
+  assert.throws(() => w.parseWorkflowSetting('default', 'nope', {}), /must name a workflow/);
+
+  // Who picks: forced topic, then asked or label, then kind, then default.
+  const settings = w.safeWorkflowSettings({});
+  assert.equal(w.resolveWorkflow({ title: 'Rotate the credentials', workflow: 'fast-track' }, settings).name, 'full');
+  assert.equal(w.resolveWorkflow({ title: 'Typo', labels: [{ name: 'workflow: fast-track' }] }, settings).name, 'fast-track');
+  assert.equal(w.resolveWorkflow({ title: 'Look into it', kind: 'triage' }, settings).name, 'research');
+  assert.equal(w.resolveWorkflow({ title: 'Anything' }, settings).name, 'standard');
+  assert.equal(w.resolveWorkflow({ title: 'Anything' }, { ...settings, default: 'none' }).name, 'none');
+  assert.equal(w.forcedTopic({ title: 'Signs in twice', labels: [] }, settings.forced), 'sign-in');
+  assert.equal(w.forcedTopic({ title: 'Assigning bug', labels: ['vendor-terms'] }, settings.forced), 'vendor terms');
+  assert.equal(w.forcedTopic({ title: 'Design tweak' }, settings.forced), null);
+
+  // Effective steps, skips, going live, and where a move goes.
+  const task = { workflow: 'standard', steps: ['planning', 'spec', 'dev', 'review', 'runbook?', 'deploy?'], goesLive: false, skips: [] };
+  assert.deepEqual(w.effectiveSteps(task), ['planning', 'spec', 'dev', 'review']);
+  assert.deepEqual(w.stepDestination(task, 'planning', 'dev'), { to: 'dev', redirected: false, skipped: ['spec'] });
+  assert.deepEqual(w.stepDestination(task, 'spec', 'design'), { to: 'dev', redirected: true, skipped: [] });
+  assert.deepEqual(w.stepDestination(task, 'review', 'runbook'), { to: 'done', redirected: true, skipped: [] });
+  assert.deepEqual(w.stepDestination(task, 'dev', 'planning'), { to: 'planning', redirected: false, skipped: [] });
+  assert.equal(w.nextStep(task, 'review'), 'done');
+  assert.equal(w.nextStep({ ...task, goesLive: true }, 'review'), 'runbook');
+  assert.equal(w.nextStep({ ...task, skips: [{ phase: 'spec' }] }, 'planning'), 'dev');
+  assert.match(w.skipRefusal(task, 'review'), /never be skipped/);
+  assert.match(w.skipRefusal(task, 'design'), /isn't a step/);
+  assert.equal(w.skipRefusal(task, 'spec'), null);
+  assert.equal(w.isMoveUp(task, w.BUILTIN_WORKFLOWS.full.steps), true);
+  assert.equal(w.isMoveUp(task, w.BUILTIN_WORKFLOWS['fast-track'].steps), false);
+
+  // #320 (AH-0263): the phase helpers follow a task's own steps.
+  const { nextPhaseForTask, startingPhaseForTask } = await import('../src/workflow.js');
+  assert.equal(startingPhaseForTask({ steps: ['dev', 'review'] }, {}), 'dev');
+  assert.equal(nextPhaseForTask({ steps: ['planning', 'dev', 'review'] }, 'planning', {}), 'dev');
+});
+
+test('GH-349: settings help describes every setting, and loosening a shared protection needs the person', async () => {
+  const s = await import('../src/settings.js');
+  const rows = s.listConfigSettings({}).settings;
+  const help = s.settingsHelp(rows);
+  assert.equal(help.length, s.SETTINGS_SCHEMA.length);
+  for (const entry of help) {
+    assert.ok(entry.description && entry.allowed && entry.whoCanChange && entry.example && entry.kept, `${entry.key} has full help`);
+  }
+  const one = s.formatSettingsHelp(s.settingsHelp(rows, { key: 'agents.muse.kinds' }), { full: true });
+  assert.match(one, /Who can change it: Narrowing it is open to anyone; giving an AI more kinds of job needs the person/);
+  assert.match(one, /Kept: this computer/);
+  assert.throws(() => s.settingsHelp(rows, { key: 'nope' }), /Unknown setting/);
+
+  // Shared settings: checked against the current values, written only through the hub database.
+  const ai = { ctx: { viaMcp: true }, values: { agent: 'claude' }, env: {} };
+  assert.equal(s.checkSharedSetting('workflows.default', 'fast-track', { ...ai, config: {} }), 'fast-track');
+  assert.throws(() => s.checkSharedSetting('workflows.forced', 'security', { ...ai, config: {} }), /loosens a protection, so it waits for the person/);
+  assert.deepEqual(s.checkSharedSetting('workflows.forced', 'security', { ctx: { stdin: { isTTY: true } }, values: {}, env: {}, config: {} }), ['security']);
+  assert.throws(() => s.checkSharedSetting('workflows.list', { hotfix: ['code', 'review'] }, { ...ai, config: {} }), /would remove standard, the default workflow/);
+  assert.throws(() => s.setConfigSetting('workflows.default', 'standard', { dir: os.tmpdir() }), /kept in the hub database/);
+  assert.throws(() => s.setConfigSetting('pilot.metrics', 'true', { dir: os.tmpdir(), env: { HUB_CLOUD: '1' } }), /belongs to one computer/);
 });

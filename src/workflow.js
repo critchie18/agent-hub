@@ -11,6 +11,7 @@
 import { HubError } from './errors.js';
 import { DEFAULT_GUARD, scrubText } from './guard.js';
 import { toDate } from './time.js';
+import { effectiveSteps, nextStep } from './task-workflows.js';
 
 const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const TRUSTED_REVIEW_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
@@ -173,6 +174,9 @@ export function phasesForTask(task, config) {
 /** Starting phase when creating a task: explicit phase wins, else first phase for its size, else fallback ('planning'). */
 export function startingPhaseForTask(task, config, fallback = 'planning') {
   if (task?.phase && String(task.phase).trim()) return String(task.phase).trim().toLowerCase();
+  // GH-349: a task with its own steps (a workflow) starts at its first step.
+  const own = effectiveSteps(task);
+  if (own) return own[0] || 'done';
   const list = phasesForTask(task, config);
   return list?.length ? list[0] : fallback;
 }
@@ -183,6 +187,8 @@ export function startingPhaseForTask(task, config, fallback = 'planning') {
  * after the final phase. Otherwise keeps today's default behavior (review -> runbook/deploy).
  */
 export function nextPhaseForTask(task, currentPhase, config, { skipRunbook = false } = {}) {
+  // GH-349: a task with its own steps (a workflow) follows them; settings changed since don't apply.
+  if (effectiveSteps(task)) return nextStep(task, currentPhase);
   const list = phasesForTask(task, config);
   if (!list) {
     return currentPhase === 'review' ? (skipRunbook ? 'deploy' : 'runbook') : null;

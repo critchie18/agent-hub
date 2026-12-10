@@ -246,7 +246,7 @@ When the user says "ask muse to create a web page" (or codex, antigravity, grok,
 The knowledge base has an entry for each AI tool: how it's installed and signed in, where it reads the hub, how to get a review from it, and the user's plan for it. \`hub_search\` "AI agent" finds them; \`hub_agents\` shows which are available or out of usage, with their plans.
 
 ## Phases and reviews
-- When your phase's work is done: \`hub_task_phase\` to the next phase, with a note. Tasks can skip phases or go back.
+- When your phase's work is done: \`hub_task_phase\` to the task's next step (its workflow: \`hub_task_workflow\`), with a note. To leave a step out, say why with \`hub_task_skip\`. Tasks can go back.
 - Every phase's work (planning, spec, design, dev, runbook, deploy) is reviewed by a different AI: \`hub_task_review\` with pass, changes (pass once these changes are made) or fail (redo, then review again). You can't review your own work.
 - Finished: \`hub_done\` with a summary. After a deploy that you checked is working: \`hub_deployed\`.
 - Automated loop (opt-in per project with \`hub loop on\`; off by default): when on, after each change the hub starts the next AI on the next step (a review, rework, the next phase). \`hub_run\` starts it now and says why tasks are waiting.
