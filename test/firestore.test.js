@@ -803,6 +803,11 @@ test('reviews: gates are on for a new project and for an old "off" that no perso
   assert.equal((await h.done({ taskId: triage.id, agent: 'muse' })).phase, 'done');
   const triageDev = await h.addTask({ title: 'Sort issues in code', project: 'newapp', phase: 'dev', kind: 'triage' });
   assert.equal((await h.done({ taskId: triageDev.id, agent: 'claude' })).waitingReview, true);
+  // Only planning is exempt: research taken on to spec or design is reviewed like any phase's work.
+  for (const phase of ['spec', 'design']) {
+    const later = await h.addTask({ title: `Research write-up in ${phase}`, project: 'newapp', phase, kind: 'research' });
+    assert.equal((await h.done({ taskId: later.id, agent: 'claude' })).waitingReview, true, phase);
+  }
 });
 
 test('GitHub markers: only trusted authors bind a task; the bind waits for approval; only maintainers close or reopen', { skip }, async () => {
@@ -2888,6 +2893,12 @@ test('AH-0191: Muse is offered and can claim only triage and research; it is nev
   assert.equal((await h.claim({ agent: 'muse', project: 'muse' })).id, research.id, 'the dev task is never offered');
   await assert.rejects(h.claim({ agent: 'muse', project: 'muse', taskId: code.id }), /muse takes only triage and research jobs \(agents\.muse\.kinds\), not work, so it can't take MUS-0001\. Hand it off: hub handoff --agent muse/);
   assert.equal((await h.claim({ agent: 'codex', project: 'muse' })).id, code.id);
+  // Work assigned or sent back to Muse that it may not take isn't held for it: any AI picks it up.
+  for (const [field, taker] of [['assignee', 'grok'], ['returnedTo', 'antigravity']]) {
+    const left = await h.addTask({ title: `Build part ${field}`, project: 'muse', phase: 'dev' });
+    await h.col('tasks').doc(left.id).update({ [field]: 'muse' });
+    assert.equal((await h.claim({ agent: taker, project: 'muse' })).id, left.id, `${field} muse`);
+  }
   await assert.rejects(run(['task', 'reviewers', 'dev=muse', '--project', 'muse'], ctx), /muse takes only triage and research jobs .*so it can't be the dev reviewer/);
   await run(['task', 'reviewers', 'dev=grok', '--project', 'muse'], ctx);
   assert.deepEqual((await h.getProject('muse')).reviewers, { dev: 'grok' });

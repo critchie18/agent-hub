@@ -41,7 +41,6 @@ export const COLLECTIONS = {
 };
 
 export const TASK_KINDS = ['triage', 'research'];
-const CODE_PHASES = ['dev', 'review', 'runbook', 'deploy'];
 
 /** A task's life cycle. Tasks can skip phases and go back; every move is logged. */
 export const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
@@ -95,9 +94,9 @@ export function preferredReviewer({ work, author }, reviewers, out, kinds = null
  */
 export function gateFor(task, to, config = null) {
   const from = phaseOf(task);
-  // Triage and research make notes, not code: no review gate, unless the task has reached code,
-  // runbook or deploy work (AH-0167: all code is reviewed by another AI).
-  if (TASK_KINDS.includes(task.kind) && !CODE_PHASES.includes(from) && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
+  // Triage and research in planning make notes, not code: no review gate there. Every later
+  // phase's work is reviewed like any other (AH-0167).
+  if (TASK_KINDS.includes(task.kind) && from === 'planning' && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
   if (CLOSED_PHASES.includes(from) || to === 'cancelled' || to === from) return null;
   if (PHASES.indexOf(to) < PHASES.indexOf(from)) return null;
   const work = reviewedPhase(from);
@@ -1288,10 +1287,12 @@ export class Hub {
     // Whose work it is: the AI a review sent it back to, else the AI the job was sent to.
     const workerOf = (t) => t.returnedTo || t.assignee || null;
     // Work for a particular AI is only for it (unless it's out of usage).
+    // ...nor if that AI's agents.<ai>.kinds doesn't let it take the job (AH-0191): then anyone may.
     const forOthers = (t) => {
       if (needsReviewer(t)) return false;
       const who = workerOf(t);
-      return Boolean(who && who !== agent && !out.has(who));
+      return Boolean(who && who !== agent && !out.has(who)
+        && !kindRefusal(who, jobKindOf(t, t.returnedTo === who ? 'rework' : 'work'), kinds));
     };
     const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !needsReviewer(t) && workerOf(t) === agent).sort(compareTasks);
     if (assigned.length) return assigned[0];
