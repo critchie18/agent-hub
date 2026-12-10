@@ -487,6 +487,15 @@ test('real command: hub init rejects something that is not a project ID', () => 
   assert.match(r.stderr, /doesn't look like a Firebase project ID/);
 });
 
+test('AH-0266 AI CLI settings name /usr/local/bin/node, not the versioned Node.js folder an update removes', async () => {
+  const { stableNode } = await import('../src/agents.js');
+  const execPath = '/opt/node-v24.1.0/bin/node';
+  assert.equal(stableNode({ execPath, realpath: () => execPath }), '/usr/local/bin/node');
+  assert.equal(stableNode({ execPath, realpath: () => '/opt/node-v26.0.0/bin/node' }), execPath);
+  assert.equal(stableNode({ execPath, realpath: () => { throw new Error('ENOENT'); } }), execPath);
+  assert.equal(stableNode({ execPath: '/home/op/.nvm/versions/node/v24/bin/node', realpath: () => assert.fail('not asked') }), '/home/op/.nvm/versions/node/v24/bin/node');
+});
+
 // ---- hub setup-agents: global rules + Codex network access ----
 import { enableCodexNetwork, setupAgents, globalProtocolText, newestCodexModel, setCodexModel } from '../src/agents.js';
 

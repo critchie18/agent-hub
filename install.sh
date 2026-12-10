@@ -73,7 +73,7 @@ for arg in "$@"; do
 done
 [ "$want_ai_user" = 0 ] || { echo "--ai-user needs a name (--ai-user hub-ai)." >&2; exit 2; }
 REPO_URL="https://github.com/critchie18/agent-hub.git"
-INSTALL_DIR="${AGENT_HUB_DIR:-$HOME/agent-hub}"
+INSTALL_DIR="$(realpath -m "${AGENT_HUB_DIR:-$HOME/agent-hub}")" # without links, so what's checked is what runs
 SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = no Google sign-in (automated tests)
 STRICT="${AGENT_HUB_STRICT:-0}"         # 1 = exit with an error if anything failed (tests)
 NVM_VERSION="v0.40.3"
@@ -782,6 +782,9 @@ ai_account_ok() {
   if [ -n "$members$others" ]; then
     warn "Other accounts share the group '$AI_USER' (${members}${members:+${others:+,}}${others}). The AI account's group must be its own. Choose a new name with --ai-user."; return 1
   fi
+  if [ "$(id -G "$AI_USER")" != "$gid" ]; then
+    warn "'$AI_USER' is also in other groups ($(id -nG "$AI_USER")). The AI account must be in its own group only. Choose a new name with --ai-user."; return 1
+  fi
   case "$home" in "$base"/?*) ;; *)
     warn "'$AI_USER' has its home folder at '$home', not under $base. Choose a new name with --ai-user."; return 1 ;;
   esac
@@ -792,25 +795,31 @@ ai_account_ok() {
 # account is made from it. So neither it, anything in it, nor any folder above it may be changeable by
 # the AI account. Checked before the installer runs anything from it.
 install_dir_safe() {
-  local real p owner
-  real="$(realpath -e "$INSTALL_DIR")" || { warn "Agent Hub's folder $INSTALL_DIR is missing."; return 1; }
+  local real="$INSTALL_DIR" p owner
   case "$real/" in "$(realpath -m "$SRV_ROOT")"/*)
     warn "Agent Hub's own folder ($real) is inside $SRV_ROOT, where the AI account can change files. Keep it in your home folder (the default, ~/agent-hub)."; return 1 ;;
   esac
   p="$real"
   while :; do
-    owner="$(stat -c %U "$p")" || return 1
-    if [ "$owner" != root ] && [ "$owner" != "$OP_USER" ]; then
-      warn "$p (above or in Agent Hub's folder) belongs to $owner, who could replace Agent Hub. Keep Agent Hub in your home folder."; return 1
-    fi
-    if as_ai test -w "$p" 2>/dev/null; then
-      warn "The AI account can change $p (above or in Agent Hub's folder), so it could replace Agent Hub. Keep Agent Hub in your home folder, closed to other accounts (chmod 700 \"$HOME\")."; return 1
+    if [ -e "$p" ]; then # (not made yet on a first run: the folders above it still count)
+      owner="$(stat -c %U "$p")" || return 1
+      if [ "$owner" != root ] && [ "$owner" != "$OP_USER" ]; then
+        warn "$p (above or in Agent Hub's folder) belongs to $owner, who could replace Agent Hub. Keep Agent Hub in your home folder."; return 1
+      fi
+      if as_ai test -w "$p" 2>/dev/null; then
+        warn "The AI account can change $p (above or in Agent Hub's folder), so it could replace Agent Hub. Keep Agent Hub in your home folder, closed to other accounts (chmod 700 \"$HOME\")."; return 1
+      fi
     fi
     [ "$p" = / ] && break
     p="$(dirname "$p")"
   done
-  if [ -n "$(as_ai find "$real" -writable -print -quit 2>/dev/null)" ]; then
-    warn "The AI account can change files in Agent Hub's folder ($real). Close it to other accounts."; return 1
+  [ -d "$real" ] || return 0
+  # Inside it, looked at by root (so a folder the AI account can't list hides nothing): everything is
+  # yours or root's, nothing is writable by every account, and nothing has extra entries (ACLs).
+  # The AI account is in no group but its own (ai_account_ok), so your group's write bits don't reach it.
+  if [ -n "$($SUDO find "$real" ! -type l \( \( ! -user "$OP_USER" ! -user root \) -o -perm -0002 \) -print -quit 2>/dev/null)" ] ||
+      [ -n "$($SUDO getfacl -R -s -p "$real" 2>/dev/null | head -1)" ]; then
+    warn "Something in Agent Hub's folder ($real) belongs to another account, can be changed by every account, or has extra permissions (ACLs). Agent Hub must be only yours."; return 1
   fi
 }
 s_ai_account() {
@@ -823,7 +832,8 @@ s_ai_account() {
   fi
   # hub starts jobs as jobs.runAs. Changing the AI account here (--ai-user) while hub still names
   # another would move the folders and the sudo rule away from the account hub uses: refuse first.
-  runas="$(hub_op config get jobs.runAs --json 2>/dev/null | jq -r '.value // empty')"
+  runas="$(hub_op config get jobs.runAs --json)" && runas="$(jq -r '.value // empty' <<<"$runas")" ||
+    { warn "Couldn't read jobs.runAs with your hub (hub config get jobs.runAs)."; return 1; }
   if [ -n "$runas" ] && [ "$runas" != "$AI_USER" ]; then
     warn "hub runs AI jobs as '$runas' (jobs.runAs), not '$AI_USER'. Run this with --ai-user $runas, or first clear it yourself (hub config unset jobs.runAs) to switch to '$AI_USER'."
     return 1
@@ -872,9 +882,11 @@ s_folders() {
   # Root sets this on the folder itself only, never on what's inside it: the AI account can change
   # what's inside (and could leave links there that point elsewhere). The inherited (default) entries
   # pass it on to everything made in it from now on; hub project move gives a moved folder the same.
-  if [ -n "$PREV_AI_USER" ] && [ "$PREV_AI_USER" != "$AI_USER" ] && getent group "$PREV_AI_USER" >/dev/null; then
-    note "The AI account changed from '$PREV_AI_USER' to '$AI_USER': taking '$PREV_AI_USER' off $PROJECTS_DIR."
-    for d in "$PROJECTS_DIR" "$SHARE_DIR"; do $SUDO setfacl -x "g:$PREV_AI_USER" "$d" 2>/dev/null; $SUDO setfacl -d -x "g:$PREV_AI_USER" "$d" 2>/dev/null; done
+  if [ -n "$PREV_AI_USER" ] && [ "$PREV_AI_USER" != "$AI_USER" ]; then
+    # All entries go, not just that group's: if its account was removed, its entry is only a number
+    # that a future account could get. The ones below are then set again.
+    note "The AI account changed from '$PREV_AI_USER' to '$AI_USER': taking '$PREV_AI_USER' off $PROJECTS_DIR and $SHARE_DIR."
+    for d in "$PROJECTS_DIR" "$SHARE_DIR"; do $SUDO setfacl -b "$d" || return 1; done
     note "Project folders already in it still let '$PREV_AI_USER' in; each folder's owner can remove that (setfacl -R -x g:$PREV_AI_USER <folder>)."
   fi
   $SUDO setfacl -m "$acl" "$PROJECTS_DIR" && $SUDO setfacl -d -m "$acl" "$PROJECTS_DIR" || return 1
@@ -1111,7 +1123,8 @@ s_services() {
   # The background service starts AI jobs once the loop is on. Until hub knows which account they
   # run as (jobs.runAs, set by a later step), they would run as you, with your files and the
   # database key: so it's installed, but only switched on once jobs.runAs is set.
-  runas="$(hub_op config get jobs.runAs --json 2>/dev/null | jq -r '.value // empty')"
+  runas="$(hub_op config get jobs.runAs --json)" && runas="$(jq -r '.value // empty' <<<"$runas")" ||
+    { warn "Couldn't read jobs.runAs with your hub (hub config get jobs.runAs)."; return 1; }
   local services=agent-hub-broker
   if [ -n "$runas" ]; then
     services="agent-hub-broker agent-hub"
@@ -1252,6 +1265,7 @@ if [ "$SERVER" = 1 ] || [ -n "$SERVER_ARG$AI_USER_ARG" ]; then
   if ! [[ "$AI_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || [ "$AI_USER" = "$(id -un)" ] || [ "$AI_USER" = root ]; then
     echo "--ai-user must be a new Linux user name such as hub-ai (not yours, not root), not '$AI_USER'." >&2; exit 2
   fi
+  if [ -n "$AI_USER_ARG" ] && [ "$SERVER" != 1 ]; then echo "--ai-user goes with --server." >&2; exit 2; fi
   if [ "$SERVER" = 1 ] && [ "$(uname -s)" != Linux ]; then echo "--server is for Linux computers." >&2; exit 2; fi
   if [ "$SERVER" = 1 ] && [ "$(id -u)" -eq 0 ]; then
     echo "Run --server as the account that runs the hub (the operator), not as root; it asks for your password when it needs it." >&2; exit 1
@@ -1261,7 +1275,8 @@ if [ "$SERVER" = 1 ] || [ -n "$SERVER_ARG$AI_USER_ARG" ]; then
     # A new --ai-user is remembered once the AI account step accepts it (s_ai_account).
     old="$(cat "$SERVER_FILE" 2>/dev/null || echo '{}')"
     jq -n --argjson s "$([ "$SERVER" = 1 ] && echo true || echo false)" --arg u "$AI_USER" --arg f "$PREV_AI_USER" --argjson old "$(jq -c . <<<"$old" 2>/dev/null || echo '{}')" \
-      '{comment: "Agent Hub installer: --server (this computer runs AI jobs as a separate AI account) and --ai-user. --no-server turns it off.", server: $s, aiUser: ($old.aiUser // $u)}
+      '{comment: "Agent Hub installer: --server (this computer runs AI jobs as a separate AI account) and --ai-user. --no-server turns it off.", server: $s}
+       + (if $old.aiUser then {aiUser: $old.aiUser} else {} end)
        + (if $old.installDir then {installDir: $old.installDir} else {} end)
        + (if $f != "" then {foldersFor: $f} else {} end)' >"$SERVER_FILE"
   fi
@@ -1312,6 +1327,17 @@ note "See and change your tools any time:  hub tools"
 if [ -n "$SUDO" ] && { [ "$PM" != none ] || [ "$SERVER" = 1 ]; }; then
   note "Some steps install system packages, so you'll be asked for your password."
   sudo -v || { echo "Can't continue without your password for the system packages." >&2; exit 1; }
+fi
+
+# --server: Agent Hub's folder is checked before anything runs from it (git, npm, hub), since an
+# existing AI account may already be running jobs.
+if [ "$SERVER" = 1 ]; then
+  OP_USER="$(id -un)" SRV_ROOT=/srv/agent-hub
+  if id "$AI_USER" >/dev/null 2>&1 && ! { ai_account_ok && ai_works && install_dir_safe; }; then
+    warn "Stopping before anything runs from Agent Hub's folder ($INSTALL_DIR). Fix what's above, then run this again."
+    finish_log
+    exit 1
+  fi
 fi
 
 # One step per tool, in the tool list's order. (fd 9, so sign-in prompts still read your keyboard.)
