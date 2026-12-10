@@ -564,6 +564,8 @@ jobs:
           [ -z "$(sudo find /home/hub-ai -user root -print -quit)" ] || fail "root left files in hub-ai's home"
           # Its output is in the operator's log
           grep -q "Summary for the AI account (hub-ai)" "$(ls -1t "$HOME"/.agent-hub/logs/install-*.log | head -1)" || fail "the AI account's run isn't in the log"
+          # Its clean environment doesn't hide that this is CI: no subscription sign-in is offered here
+          grep -qE "signin-codex +skipped +CI or the cloud" "$(ls -1t "$HOME"/.agent-hub/logs/install-*.log | head -1)" || fail "the AI account's run didn't know it was in CI"
           # Stage 6's check runs as hub-ai through the wrapper and sudo rule (CI variables removed, so it really runs)
           row="$(env -u CI -u GITHUB_ACTIONS bash -ic 'hub signin codex --user hub-ai --json')"
           echo "$row"

@@ -679,6 +679,10 @@ ai_signin() { # $1 = agent, $2 = name, $3... = the sign-in command
     skipped) note "Skipped: not checked here (CI or the cloud)."; record "signin-$agent" skipped "not checked here (CI or the cloud)"; return ;;
     api-key) warn "$name is signed in with an API key. Hub jobs use your subscription only, so sign in again with your subscription." ;;
   esac
+  if [ -n "${AGENT_HUB_CI_OR_CLOUD:-}" ]; then
+    note "Not signed in, and subscription sign-ins aren't allowed in CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)."
+    record "signin-$agent" skipped "CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)"; return
+  fi
   if [ "$SKIP_LOGIN" = 1 ]; then note "Not signed in; sign-ins are skipped (AGENT_HUB_SKIP_LOGIN=1)."; record "signin-$agent" skipped "AGENT_HUB_SKIP_LOGIN=1"; return; fi
   if [ "$HAVE_TTY" != 1 ]; then
     warn "Not signed in, and there's no terminal here to sign in from. Run the installer from a terminal."
@@ -719,6 +723,10 @@ ai_github_signin() {
       printf '%s  OK %s%s\n' "$G" "$(gh api user --jq .login 2>/dev/null)" "$N"
       record signin-github OK "fine-grained token for $(gh api user --jq .login 2>/dev/null)"; return
     fi
+  fi
+  if [ -n "${AGENT_HUB_CI_OR_CLOUD:-}" ]; then
+    note "Not signed in, and sign-ins aren't added in CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)."
+    record signin-github skipped "CI or the cloud ($AGENT_HUB_CI_OR_CLOUD)"; return
   fi
   if [ "$SKIP_LOGIN" = 1 ]; then note "Not signed in; sign-ins are skipped (AGENT_HUB_SKIP_LOGIN=1)."; record signin-github skipped "AGENT_HUB_SKIP_LOGIN=1"; return; fi
   if [ "$HAVE_TTY" != 1 ]; then record signin-github FAILED "needs a terminal"; FAILED=$((FAILED + 1)); return; fi
@@ -1212,10 +1220,15 @@ s_ai_tools() {
   aihome="$(getent passwd "$AI_USER" | cut -d: -f6)"
   [ -n "$aihome" ] || { warn "Can't find $AI_USER's home folder."; return 1; }
   $SUDO test -f /opt/agent-hub/install.sh || { warn "/opt/agent-hub/install.sh is missing (the server-hub step installs it)."; return 1; }
+  # Hub's rule: no subscription sign-ins in CI or the cloud. The clean environment below drops the
+  # variables that show it, so the answer (their names only) is passed on.
+  local ci_cloud
+  ci_cloud="$("$OP_NODE" --input-type=module -e 'const m = await import(process.argv[1]); console.log(m.detectCiOrCloud(process.env).join(","));' "$INSTALL_DIR/src/signin-guard.js")" ||
+    { warn "Couldn't check whether this is CI or the cloud (src/signin-guard.js)."; return 1; }
   note "Installing the AIs for $AI_USER, as $AI_USER (in $aihome), then asking for each sign-in it's missing."
   (cd / && $SUDO sudo -n -u "$AI_USER" -H -- env -i HOME="$aihome" USER="$AI_USER" LOGNAME="$AI_USER" SHELL=/bin/bash \
     PATH="$aihome/.local/bin:$aihome/.npm-global/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-dumb}" \
-    AGENT_HUB_SKIP_LOGIN="$SKIP_LOGIN" AGENT_HUB_SKIP="${AGENT_HUB_SKIP:-}" \
+    AGENT_HUB_SKIP_LOGIN="$SKIP_LOGIN" AGENT_HUB_SKIP="${AGENT_HUB_SKIP:-}" AGENT_HUB_CI_OR_CLOUD="$ci_cloud" \
     bash /opt/agent-hub/install.sh --ai-account) || { warn "Some of $AI_USER's steps failed: see its summary above."; return 1; }
 }
 
