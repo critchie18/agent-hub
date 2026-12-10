@@ -3066,6 +3066,44 @@ test('GH-350: triage chooses the workflow; its work is reviewed; triage jobs go 
   // Only the person can force it.
   const forced = await h.setPhase({ taskId: t.id, phase: 'review', agent: 'user', force: true });
   assert.equal(forced.phase, 'review');
+
+  // Codex review of PR 358: a passed code review is kept, but the task waits for the tests.
+  const { taskStopReason } = await import('../src/store.js');
+  const pr = 'https://github.com/x/tri/pull/3';
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e1', state: 'passing', total: 1 } });
+  assert.equal((await h.done({ taskId: t.id, agent: 'claude', summary: 'colour fixed' })).waitingReview, true);
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e2', state: 'pending', pending: ['CI'], total: 1 } });
+  const ciHeld = await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'looks right' });
+  assert.equal(ciHeld.movedTo, null);
+  assert.equal(ciHeld.phase, 'review');
+  assert.equal(ciHeld.ciHold.next, 'done');
+  assert.equal(ciHeld.reviews.dev.verdict, 'pass');
+  assert.match(ciHeld.warnings.join(' '), /still running.*moves on to done by itself once they pass/s);
+  assert.match(taskStopReason(ciHeld, {}), /its review passed; it moves on to done by itself once the automatic tests/);
+  assert.ok((await h.taskEvents(t.id)).some((e) => e.action === 'ci-hold' && e.to === 'done'));
+  // An AI can't push it past the tests; still running keeps it waiting.
+  await assert.rejects(h.setPhase({ taskId: t.id, phase: 'done', agent: 'claude' }), /still running/);
+  assert.equal((await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e2', state: 'pending', pending: ['CI'], total: 1 } })).movedTo, undefined);
+  // Failing tests send it back to code, with a fresh review and a fresh test run needed.
+  const failed = await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e2', state: 'failing', failing: ['unit tests'], total: 1 } });
+  assert.equal(failed.movedTo, 'dev');
+  const inDev = await h.getTask(t.id);
+  assert.equal(inDev.ciHold, undefined);
+  assert.equal(inDev.ci, undefined);
+  assert.equal(inDev.reviews?.dev, undefined);
+  assert.match((await h.taskEvents(t.id)).at(-1).note, /failed after the review passed: unit tests/);
+  // Fixed: tested, reviewed while the new run is going, then on by itself once it passes.
+  await h.setPhase({ taskId: t.id, phase: 'test', agent: 'claude' });
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e3', state: 'passing', total: 1 } });
+  await h.setPhase({ taskId: t.id, phase: 'review', agent: 'grok' });
+  assert.equal((await h.done({ taskId: t.id, agent: 'claude', summary: 'colour fixed again' })).waitingReview, true);
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e4', state: 'pending', pending: ['CI'], total: 1 } });
+  assert.equal((await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'good now' })).ciHold.next, 'done');
+  const passedCi = await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e4', state: 'passing', total: 1 } });
+  assert.equal(passedCi.movedTo, 'done');
+  const finished = await h.getTask(t.id);
+  assert.equal(finished.phase, 'done');
+  assert.equal(finished.ciHold, undefined);
 });
 
 test('GH-349: settings API: shared settings through hub config and the MCP tools, with help, history and the person-only loosening', { skip }, async () => {

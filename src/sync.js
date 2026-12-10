@@ -484,6 +484,24 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
     }
   }
 
+  // GH-350: the automatic tests on the pull requests of tasks in test or review, and of tasks
+  // whose passed review waits for them (ciHold). Read before the PR reviews below, so an accepted
+  // review moves the task on only once its tests are known to pass.
+  const shared = hub.configWithShared ? await hub.configWithShared(cfg) : cfg;
+  if (safeWorkflowSettings(shared).requireCi) {
+    for (const t of await hub.openTasks(project)) {
+      if (!(['test', 'review'].includes(phaseOf(t)) || t.ciHold) || !prLinks(t).length) continue;
+      try {
+        const res = await checkTaskCi(hub, gh, t);
+        if (res?.ciChanged) summary.ci = (summary.ci || 0) + 1;
+        if (res?.ciChanged || res?.movedTo) touched.add(t.id);
+        for (const w of res?.warnings || []) summary.warnings.push(w);
+      } catch (e) {
+        summary.warnings.push(`${t.id} CI: ${e.message}`);
+      }
+    }
+  }
+
   // AH-0252: check linked GitHub PR reviews and pilot metrics when either setting is enabled.
   const checkPrReviews = safeReviewSettings(cfg).acceptGithubReview || safePilotSettings(cfg).metrics;
   if (checkPrReviews) {
@@ -494,20 +512,6 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
         if (res?.accepted || res?.movedTo || res?.cleared) touched.add(t.id);
       } catch (e) {
         summary.warnings.push(`${t.id} PR review: ${e.message}`);
-      }
-    }
-  }
-
-  // GH-350: the automatic tests on the pull requests of tasks in the test step.
-  const shared = hub.configWithShared ? await hub.configWithShared(cfg) : cfg;
-  if (safeWorkflowSettings(shared).requireCi) {
-    for (const t of await hub.openTasks(project)) {
-      if (phaseOf(t) !== 'test' || !prLinks(t).length) continue;
-      try {
-        const res = await checkTaskCi(hub, gh, t);
-        if (res?.ciChanged) summary.ci = (summary.ci || 0) + 1;
-      } catch (e) {
-        summary.warnings.push(`${t.id} CI: ${e.message}`);
       }
     }
   }

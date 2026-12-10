@@ -5386,6 +5386,8 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
 
   // 5. Move to review, approve current head shaB (advances review -> runbook), then send task back to dev -> clears task.githubReview.
   await h.setPhase({ taskId: task.id, phase: 'review', agent: 'claude-cloud', note: 'ready for review' });
+  // Codex review of PR 358: an accepted GitHub review waits for the automatic tests, then moves on by itself.
+  await h.recordCi({ taskId: task.id, ci: { pr: prUrl, sha: shaB, state: 'pending', pending: ['CI'], total: 1 } });
   clock = new Date('2026-12-08T10:40:00Z');
   const approvedB = await h.recordGithubPrReview({
     taskId: task.id,
@@ -5393,8 +5395,16 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
     reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T10:40:00Z' }],
   });
   assert.equal(approvedB.accepted, true);
-  assert.equal(approvedB.movedTo, 'runbook');
+  assert.equal(approvedB.movedTo, null);
+  assert.equal(approvedB.task.phase, 'review');
+  assert.equal(approvedB.task.ciHold.next, 'runbook');
   assert.equal(approvedB.task.githubReview.commit, shaB);
+  const ciPassed = await h.recordCi({ taskId: task.id, ci: { pr: prUrl, sha: shaB, state: 'passing', total: 1 } });
+  assert.equal(ciPassed.movedTo, 'runbook');
+  const afterCi = await h.getTask(task.id);
+  assert.equal(afterCi.phase, 'runbook');
+  assert.equal(afterCi.ciHold, undefined);
+  assert.equal(afterCi.githubReview.commit, shaB);
 
   const returnedToDev = await h.setPhase({ taskId: task.id, phase: 'dev', agent: 'claude-cloud', note: 'rework needed' });
   assert.equal(returnedToDev.phase, 'dev');

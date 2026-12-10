@@ -147,6 +147,8 @@ export function fmtTask(t, now) {
     s += '  (ready to deploy, waiting for your OK)';
   } else if (t.assignee && t.status === 'todo') {
     s += `  (for ${t.assignee})`;
+  } else if (t.ciHold) {
+    s += `  (review passed; moves on to ${t.ciHold.next} once the automatic tests (CI) pass)`;
   } else if (t.review) {
     s += `  (waiting for a review of the ${t.review.phase} work by an AI other than ${t.review.author})`;
   } else if (t.returnedTo) {
@@ -1686,7 +1688,11 @@ async function runCommand(argv, ctx, state = {}) {
           return emitTask(task, `${ciSummary(task.ci)} (checked ${relTime(task.ci.at, now)}).`, task.id);
         }
         const t = await checkTaskCi(hub(), gh(), task);
-        return emitTask(t, `${ciSummary(t.ci)}.`, t.id);
+        const lines = [`${ciSummary(t.ci)}.`];
+        if (t.movedTo) lines.push(`Its review had passed, so it moved on to ${t.movedTo}.`);
+        else if (t.ciHold) lines.push(`Its review passed; it moves on to ${t.ciHold.next} once the tests pass.`);
+        for (const w of t.warnings || []) lines.push(`Note: ${w}`);
+        return emitTask(t, lines.join('\n'), t.id);
       }
       if (sub === 'phase' || sub === 'move') {
         const agent = forceAgent(values, ctx, 'hub task phase');
@@ -1717,12 +1723,15 @@ async function runCommand(argv, ctx, state = {}) {
         const agent = forceAgent(values, ctx, 'hub task review');
         const id = needArg(rest[0], 'hub task review AH-0042 pass --agent codex');
         const verdict = needArg(values.verdict || rest[1], `hub task review ${id} pass|changes|fail --agent ${agent} --note "..."`);
+        // GH-350: a passed code review moves the task on only once its tests pass: read them first.
+        const ciNotes = await refreshCi(id, 'done');
         const t = await hub().review({ taskId: id, agent, verdict, note: values.note ?? rest.slice(2).join(' '), then: values.then, force: values.force });
         const lines = [`Review of ${t.id}'s ${t.reviewed} work: ${t.verdict.toUpperCase()}.`];
         if (t.movedTo && t.verdict === 'pass') lines.push(`It moved on to ${t.movedTo}.`);
+        else if (t.ciHold && t.verdict === 'pass') lines.push(`It moves on to ${t.ciHold.next} by itself once the automatic tests (CI) on its pull request pass; if they fail, it goes back to code.`);
         else if (t.verdict === 'pass') lines.push(`Move it on when ready:  hub task phase ${t.id} <next phase> --agent ${agent}`);
         else lines.push(`It's back${t.movedTo ? ` in ${t.movedTo}` : ''} for ${t.returnedTo || 'its author'} to ${t.verdict === 'fail' ? 'redo, then another review' : 'make the changes, then move on (no second review needed)'}.`);
-        for (const w of t.warnings) lines.push(`Note: ${w}`);
+        for (const w of [...ciNotes, ...t.warnings]) lines.push(`Note: ${w}`);
         return emitTask(t, lines.join('\n'), t.id);
       }
       if (sub === 'gates') {

@@ -222,8 +222,8 @@ const SHARED_WORKFLOW_SCHEMA = [
     range: Object.freeze({ values: Object.freeze([true, false]) }),
     authorization: 'person-to-turn-off',
     description: 'Whether the automatic tests (CI) on a task\'s pull request must pass before it leaves the test step or moves past review.',
-    help: 'The hub reads the tests from GitHub (hub task ci <id>; hub task phase and hub done check them first by themselves, and hub github sync for tasks in test). '
-      + 'A task with code needs a linked pull request whose checks all passed. It is a protection: turning it off needs the person; only the person can also force one move past it.',
+    help: 'The hub reads the tests from GitHub (hub task ci <id>; hub task phase, hub task review and hub done check them first by themselves, and hub github sync for tasks in test or review). '
+      + 'A task with code needs a linked pull request whose checks all passed. A passed code review waits for them, then moves the task on by itself (or back to code if they fail). It is a protection: turning it off needs the person; only the person can also force one move past it.',
     example: 'hub config set workflows.requireCi true',
     docAnchor: 'workflowsrequireci',
   },

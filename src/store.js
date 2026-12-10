@@ -288,6 +288,8 @@ export function hasAskRunGrant(task) {
 
 const END_RUN = { run: null, runFailures: null };
 export function taskStopReason(task, limits) {
+  // GH-350: a passed code review waits for the automatic tests, then moves on by itself.
+  if (task.ciHold) return `its review passed; it moves on to ${task.ciHold.next} by itself once the automatic tests (CI) on its pull request pass (hub task ci ${task.id})`;
   const failed = task.runFailures;
   if ((failed?.count || 0) >= limits.failedRuns) {
     return `${failed.count} jobs in a row ended without moving it on (last: ${failed.lastAgent}${failed.why ? `, ${failed.why}` : ''}); it waits until someone touches it`;
@@ -947,15 +949,15 @@ export class Hub {
   /**
    * GH-350: workflows.requireCi. Leaving test, or moving past review, needs the automatic tests
    * (CI) on the task's pull request to have passed, as last recorded (hub task ci). Only the person
-   * can force it. A reviewer's verdict isn't undone by it: the move goes ahead with a warning, as the
-   * reviewer was told to pass only with green CI.
+   * can force it. A reviewer's move isn't refused: it returns the reason, and setPhase holds the
+   * task (task.ciHold) until the tests pass.
    */
-  ciCheck(task, from, to, { force = false, byReviewer = false, warnings, settings }) {
-    if (force) return;
+  ciCheck(task, from, to, { force = false, byReviewer = false, settings }) {
+    if (force) return null;
     const why = ciRefusal(task, from, to, settings);
-    if (!why) return;
-    if (byReviewer) warnings.push(why);
-    else throw new HubError(why);
+    if (!why) return null;
+    if (byReviewer) return why;
+    throw new HubError(why);
   }
 
   stepMove(task, from, to, force, warnings, { lenient = false } = {}) {
@@ -1082,7 +1084,16 @@ export class Hub {
       // GH-349: a task with a workflow goes to its next step; jumping over one needs a skip.
       if (!githubClose && !githubReopen) {
         phase = this.stepMove(task, from, phase, force, warnings, { lenient: byReviewer });
-        this.ciCheck(task, from, phase, { force, byReviewer, warnings, settings: flowSettings });
+        const ciWhy = this.ciCheck(task, from, phase, { force, byReviewer, settings: flowSettings });
+        if (ciWhy) {
+          // A reviewer's verdict stands, but the move waits for the tests: recordCi moves it on
+          // once they pass, or back to code if they fail.
+          const ciHold = { next: phase, by: agent, at: now };
+          const hold = { ciHold, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, updatedAt: now, ...END_RUN };
+          tx.update(ref, hold);
+          this.logEvent(ref, { agent, role: 'reviewer', action: 'ci-hold', from, to: phase, note: ciWhy }, tx);
+          return { ...task, ...hold, from, ciHeld: true, warnings: [...warnings, `${ciWhy} It moves on to ${phase} by itself once they pass.`] };
+        }
       }
       const held = this.gateMove(tx, ref, task, { to: phase, agent, role: role || PHASE_ROLES[from] || null, note: String(note || ''), now, force, gatesOn, warnings, verb: 'move', config: cfg });
       if (held) return held;
@@ -1107,6 +1118,7 @@ export class Hub {
         ...(clearAsk ? { askRun: FieldValue.delete() } : {}),
         ...(clearGithubReview ? { githubReview: FieldValue.delete() } : {}),
         ...(clearCi ? { ci: FieldValue.delete() } : {}),
+        ...(task.ciHold ? { ciHold: FieldValue.delete() } : {}),
       };
       const metrics = recordTaskMetrics({ ...task, ...builderPatch }, { phase, ...builderPatch }, { config: cfg, now });
       if (metrics) update.metrics = metrics;
@@ -1120,7 +1132,7 @@ export class Hub {
       else Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
       this.logEvent(ref, { agent, role: role || (byReviewer ? 'reviewer' : PHASE_ROLES[from]) || null, action: 'phase', from, to: phase, note: String(note || '') }, tx);
-      const { [`reviews.${phase}`]: _r, askRun: _a, githubReview: _g, ci: _c, ...plain } = update;
+      const { [`reviews.${phase}`]: _r, askRun: _a, githubReview: _g, ci: _c, ciHold: _h, ...plain } = update;
       const reviews = { ...(task.reviews || {}) };
       if (`reviews.${phase}` in update) delete reviews[phase];
       const baseTask = { ...task };
@@ -1231,7 +1243,7 @@ export class Hub {
       moved = await this.setPhase({ taskId: task.id, phase: work, agent, role: 'reviewer', note: `review: ${verdict}`, byReviewer: true, keepReview: verdict === 'changes', config: cfg });
     }
     const t = await this.getTask(task.id);
-    return { ...t, verdict, reviewed: work, movedTo: moved ? moved.phase : null, warnings: [...warnings, ...(moved?.warnings || [])] };
+    return { ...t, verdict, reviewed: work, movedTo: moved && !moved.ciHeld ? moved.phase : null, warnings: [...warnings, ...(moved?.warnings || [])] };
   }
 
   /**
@@ -1255,6 +1267,21 @@ export class Hub {
       tx.update(ref, { ci: value, ...(changed ? { updatedAt: now } : {}) });
       if (changed) this.logEvent(ref, { agent: 'github', role: 'tests', action: 'ci', note: ciSummary(value) }, tx);
       return { ...task, ci: value, ciChanged: changed };
+    }).then(async (task) => {
+      // A passed review waiting for the tests (ciHold) moves on once they pass, or back to code.
+      const hold = task.ciHold;
+      if (!hold || !['passing', 'failing'].includes(value.state)) return task;
+      const passed = value.state === 'passing';
+      try {
+        const moved = await this.setPhase({
+          taskId: task.id, phase: passed ? hold.next : 'dev', agent: hold.by, role: 'reviewer', byReviewer: true,
+          note: passed ? 'the automatic tests (CI) passed' : `the automatic tests (CI) failed after the review passed: ${value.failing.join(', ') || 'see the pull request'}`,
+        });
+        return { ...moved, ciChanged: task.ciChanged, movedTo: moved.ciHeld || moved.waitingReview ? null : moved.phase };
+      } catch (e) {
+        if (!(e instanceof HubError)) throw e;
+        return { ...task, warnings: [`${task.id} couldn't move on after the tests: ${e.message}`] };
+      }
     });
   }
 
@@ -1333,7 +1360,7 @@ export class Hub {
           byReviewer: true,
           config: cfg,
         });
-        movedTo = moved.phase;
+        movedTo = moved.ciHeld ? null : moved.phase;
       }
     }
     return { ...outcome.evaluation, task: await this.getTask(outcome.task.id), movedTo, cleared: outcome.clearedReview };
@@ -1710,7 +1737,7 @@ export class Hub {
       const warnings = [];
       // GH-349: a task with a workflow can't finish with steps still to do (unless the person forces it).
       if (this.stepMove(task, from, 'done', force, warnings) !== 'done') throw new HubError(`${task.id} can't finish yet.`);
-      this.ciCheck(task, from, 'done', { force, warnings, settings: safeWorkflowSettings(cfg) });
+      this.ciCheck(task, from, 'done', { force, settings: safeWorkflowSettings(cfg) });
       const held = this.gateMove(tx, ref, task, { to: 'done', agent, role: task.claimedRole || PHASE_ROLES[from] || null, note: summary, now, force, gatesOn, warnings, verb: 'finish', summary, config: cfg });
       if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };
