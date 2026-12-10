@@ -1072,7 +1072,7 @@ export class Hub {
    * moves on by itself once it passes (force skips the gate).
    * Returns the task plus from, warnings, and waitingReview when it's waiting.
    */
-  async setPhase({ taskId, phase, agent, role = null, note = '', keep = false, force = false, byReviewer = false, keepReview = false, reviewedSha = null, config = undefined, [GITHUB_ISSUE_STATE]: issueState }) {
+  async setPhase({ taskId, phase, agent, role = null, note = '', keep = false, force = false, byReviewer = false, keepReview = false, reviewedSha = null, reviewSource = null, config = undefined, [GITHUB_ISSUE_STATE]: issueState }) {
     const cfg = await this.configWithShared(config);
     const flowSettings = safeWorkflowSettings(cfg);
     agent = normalizeName(agent, 'agent name');
@@ -1100,7 +1100,7 @@ export class Hub {
           // once they pass, or back to code if they fail. The hold is for the commit that was
           // reviewed: a newer one needs its own review (recordCi sends the task back to code).
           const sha = reviewedSha || task.ci?.sha || null;
-          const ciHold = { next: phase, by: agent, at: now, ...(sha ? { sha: String(sha) } : {}) };
+          const ciHold = { next: phase, by: agent, at: now, ...(sha ? { sha: String(sha) } : {}), ...(reviewSource ? { source: reviewSource } : {}) };
           const hold = { ciHold, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, updatedAt: now, ...END_RUN };
           tx.update(ref, hold);
           this.logEvent(ref, { agent, role: 'reviewer', action: 'ci-hold', from, to: phase, note: ciWhy }, tx);
@@ -1292,6 +1292,9 @@ export class Hub {
       const newer = Boolean(hold.sha && heads.length && String(hold.sha).split(',').some((x) => !heads.includes(x)));
       if (!newer && !['passing', 'failing'].includes(value.state)) return task;
       const passed = !newer && value.state === 'passing';
+      // A GitHub approval can be dismissed without a new commit, so passing tests don't release its
+      // hold here: the next GitHub review check (hub github sync) moves it on with a fresh verdict.
+      if (passed && hold.source === 'github') return task;
       const why = newer
         ? `the pull request has new commits (${heads.map((x) => x.slice(0, 7)).join(', ')}) since the review passed at ${String(hold.sha).split(',').map((x) => x.slice(0, 7)).join(', ')}, so they need a review of their own`
         : passed ? 'the automatic tests (CI) passed' : `the automatic tests (CI) failed after the review passed: ${value.failing.join(', ') || 'see the pull request'}`;
@@ -1315,6 +1318,16 @@ export class Hub {
     const task = await this.getTask(taskId);
     if (!task.ciHold) return task;
     if (safeWorkflowSettings(await this.configWithShared()).requireCi) return task;
+    if (task.ciHold.source === 'github') {
+      // A GitHub approval is checked afresh before it moves anything: drop the hold, and the next
+      // GitHub review check (hub github sync) moves the task on if the approval still stands.
+      const ref = this.col('tasks').doc(task.id);
+      await this.db.runTransaction(async (tx) => {
+        tx.update(ref, { ciHold: FieldValue.delete(), updatedAt: this.now() });
+        this.logEvent(ref, { agent: 'hub', role: 'reviewer', action: 'note', note: 'workflows.requireCi was turned off; the GitHub approval is checked again before the task moves on' }, tx);
+      });
+      return { ...task, ciHold: undefined, movedTo: null };
+    }
     try {
       const moved = await this.setPhase({
         taskId: task.id, phase: task.ciHold.next, agent: task.ciHold.by, role: 'reviewer', byReviewer: true,
@@ -1362,6 +1375,9 @@ export class Hub {
       }, { config: cfg, now });
       if (metrics) update.metrics = metrics;
       const changedReview = evaluation.accepted && JSON.stringify(task.githubReview || null) !== JSON.stringify(evaluation.review);
+      // Codex review of PR 358: an approval that no longer stands no longer waits to move the task on.
+      const droppedHold = !evaluation.accepted && task.ciHold?.source === 'github';
+      if (droppedHold) update.ciHold = FieldValue.delete();
       if (Object.keys(update).length) {
         update.updatedAt = now;
         tx.update(ref, update);
@@ -1384,6 +1400,9 @@ export class Hub {
           note: `cleared saved GitHub PR review (${evaluation.reason})`,
         }, tx);
       }
+      if (droppedHold) {
+        this.logEvent(ref, { agent: 'github', role: 'reviewer', action: 'note', note: `the GitHub approval no longer stands (${evaluation.reason}), so the task no longer waits to move on to ${task.ciHold.next}` }, tx);
+      }
       return { task, evaluation, changedReview, clearedReview };
     });
     let movedTo = null;
@@ -1391,7 +1410,7 @@ export class Hub {
       const phase = phaseOf(outcome.task);
       const pending = outcome.task.review;
       const skipRunbook = phase === 'review' && !pending?.next ? Boolean((await this.getProject(outcome.task.project))?.skipRunbook) : false;
-      const to = pending?.phase === 'dev' ? pending.next : (phase === 'review' ? nextPhaseForTask(outcome.task, phase, cfg, { skipRunbook }) : null);
+      const to = outcome.task.ciHold?.next || (pending?.phase === 'dev' ? pending.next : (phase === 'review' ? nextPhaseForTask(outcome.task, phase, cfg, { skipRunbook }) : null));
       if (to && to !== phase) {
         const moved = await this.setPhase({
           taskId: outcome.task.id,
@@ -1401,6 +1420,7 @@ export class Hub {
           note: 'cross-vendor GitHub PR review accepted',
           byReviewer: true,
           reviewedSha: outcome.evaluation.review.commit || null,
+          reviewSource: 'github',
           config: cfg,
         });
         movedTo = moved.ciHeld ? null : moved.phase;

@@ -5400,8 +5400,26 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
   assert.equal(approvedB.task.ciHold.next, 'runbook');
   assert.equal(approvedB.task.ciHold.sha, shaB, 'the hold is for the approved commit');
   assert.equal(approvedB.task.githubReview.commit, shaB);
+  // Passing tests don't release a GitHub approval's hold by themselves: the approval is checked afresh.
   const ciPassed = await h.recordCi({ taskId: task.id, ci: { pr: prUrl, sha: shaB, state: 'passing', total: 1 } });
-  assert.equal(ciPassed.movedTo, 'runbook');
+  assert.ok(!ciPassed.movedTo);
+  assert.equal((await h.getTask(task.id)).ciHold.next, 'runbook');
+  // An approval dismissed meanwhile (same commit) no longer waits to move the task on.
+  const dismissedHeld = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaB, submitted_at: '2026-12-08T10:40:00Z' }],
+  });
+  assert.equal(dismissedHeld.accepted, false);
+  assert.equal(dismissedHeld.task.ciHold, undefined);
+  assert.equal(dismissedHeld.task.phase, 'review');
+  // Approved again, with the tests passing: it moves on.
+  const reapprovedB = await h.recordGithubPrReview({
+    taskId: task.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T10:42:00Z' }],
+  });
+  assert.equal(reapprovedB.movedTo, 'runbook');
   const afterCi = await h.getTask(task.id);
   assert.equal(afterCi.phase, 'runbook');
   assert.equal(afterCi.ciHold, undefined);
