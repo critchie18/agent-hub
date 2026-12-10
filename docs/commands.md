@@ -39,7 +39,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 
 | Command | Description |
 | --- | --- |
-| `hub task new "title" [--details "..."] [--priority 0\|1\|2\|3] [--phase <phase>] [--kind triage] [--size <size>] [--labels a,b] [--cloud-build] [--builder <ai>] [--follow-up-of <id>] [--role <role>]` | Create a task, starting in planning by default (or the first phase for its size when phases.bySize is set). Also available as `hub add`, `hub task add`. |
+| `hub task new "title" [--details "..."] [--priority 0\|1\|2\|3] [--phase <phase>] [--kind triage] [--workflow <name>] [--skip plan,spec] [--skip-why "..."] [--goes-live\|--no-goes-live] [--size <size>] [--labels a,b] [--cloud-build] [--builder <ai>] [--follow-up-of <id>] [--role <role>]` | Create a task. It follows a workflow (hub workflow list): the one asked for, else the default, and always full for the topics in workflows.forced. It starts at its first step. Also available as `hub add`, `hub task add`. |
 | `hub ask <ai> "job" [--details "..."] [--kind triage] [--priority 0\|1\|2\|3] [--phase <phase>] [--no-run]` | Assign a job to another AI and request a local start unless --no-run is set. |
 | `hub task board [--all]` | List tasks by phase. Also available as `hub task`, `hub task list`. |
 | `hub task show <id>` | Show a task's details, links, and history. |
@@ -47,6 +47,9 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub task approve <id> [deploy] [--note "..."]` | Approve a GitHub task for work or approve a task for deployment. **Person only, with interactive confirmation.** |
 | `hub task priority <id> 0\|1\|2\|3 [--agent <name>] [--role <role>] [--note "..."]` | Change the priority of a task. |
 | `hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep] [--force]` | Move a task to a phase, subject to review gates. Only the person can use --force (in a terminal, without --agent). Also available as `hub task move`. |
+| `hub task workflow <id> [<workflow>] [--agent <name>] [--note "..."]` | Show a task's workflow, or move it to another. Any AI can move a task up to a bigger workflow; it goes back to the first step it missed. Moving to a lighter one is for the person (in a terminal, without --agent). |
+| `hub task skip <id> <step> [--agent <name>] --note "why"` | Leave a step still ahead out of a task. An AI must say why (the next reviewer checks it). Review of code can never be skipped. |
+| `hub task live <id> on\|off [--agent <name>]` | Whether the task's change goes live, which decides if its runbook and deploy steps run. Every deploy still waits for the person's OK. |
 | `hub task note <id> "what happened" --agent <name> [--role <role>]` | Add a note to a task's history. |
 | `hub task link <id> <kind> <url-or-path> [--builder <ai>]` | Attach a related link, such as a PR, spec, runbook, or deploy. |
 | `hub tasks [--done] [--all] [--limit <n>]` | List open tasks, or finished tasks with --done. |
@@ -77,10 +80,17 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub daemon status` | Show local daemon status and the latest heartbeat. Also available as `hub daemon`. |
 | `hub daemon setup` | Print instructions for scheduling the daemon at login or startup. |
 | `hub daemon run [--interval <seconds>]` | Run the daemon in the foreground for a scheduler. |
-| `hub config list` | List supported local settings and their values. Also available as `hub config`. |
-| `hub config get <key>` | Read a supported local setting. |
-| `hub config set <key> <value>` | Set a supported local setting. **Person only in an interactive terminal when raising an AI's parallel cap to 2.** |
-| `hub config unset <key>` | Restore the default value of a supported local setting. |
+| `hub config list` | List every setting and its value: this computer's and the shared ones in the hub database. Also available as `hub config`. |
+| `hub config help [<key>]` | What each setting does, its allowed values, default, current value, where it is kept and who may change it. |
+| `hub config get <key>` | Read a setting. |
+| `hub config set <key> <value> [--asked-by "..."] [--note "..."]` | Change a setting (shared ones reach every computer). Changes are recorded with who made them. **Loosening a protection (hub config help shows which) needs the person, in an interactive terminal.** |
+| `hub config unset <key>` | Restore the default value of a setting. |
+| `hub config history [<key>]` | Recent changes to shared settings: who, who asked, old and new value. |
+| `hub workflow list` | The workflow table: each workflow and its steps, the default, and the topics that always use full. Also available as `hub workflow`. |
+| `hub workflow show <name>` | One workflow and its steps. |
+| `hub workflow set <name> <steps> [--description "..."]` | Add or change a workflow, e.g. hub workflow set hotfix code,review. Steps: plan, spec, design, code, review, runbook?, deploy?. A workflow with code always has review. |
+| `hub workflow remove <name>` | Remove a workflow (not the default, and not full while topics force it). |
+| `hub workflow default <name>` | The workflow a task follows when nobody picked one. |
 
 ## Knowledge base
 

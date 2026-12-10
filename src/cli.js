@@ -23,7 +23,9 @@ import { setupAgents, registerMcp, finishCodexMcp } from './agents.js';
 import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
-  requireInteractivePerson, setConfigSetting, unsetConfigSetting } from './settings.js';
+  requireInteractivePerson, setConfigSetting, unsetConfigSetting, isInteractivePerson, isSharedSetting, checkSharedSetting,
+  settingsHelp, formatSettingsHelp } from './settings.js';
+import { formatSteps, effectiveSteps, safeWorkflowSettings, stepLabel, validateSteps } from './task-workflows.js';
 import { jobsDir, jobDoctorChecks, jobSettings, jobSnapshot, jobStatusLines, inSandbox, insideHubJob, personSettings, runAsSetting, brokerSocketSetting, runAsBlock, JOB_WRAPPER } from './jobs.js';
 import { TOPICS, topicList } from './guides.js';
 import { renderHelp } from './commands.js';
@@ -109,6 +111,12 @@ export const OPTIONS = {
   builder: { type: 'string' },
   'follow-up-of': { type: 'string' },
   user: { type: 'string' },
+  workflow: { type: 'string' },
+  skip: { type: 'string' },
+  'skip-why': { type: 'string' },
+  'goes-live': { type: 'boolean' },
+  'no-goes-live': { type: 'boolean' },
+  'asked-by': { type: 'string' },
 };
 
 const list = (s) =>
@@ -154,6 +162,15 @@ function fmtEvent(e, now) {
   return `  ${relTime(e.at, now).padEnd(10)} ${String(e.agent || '').padEnd(12)} ${String(e.role || '').padEnd(15)} ${what}${e.note ? `: ${e.note}` : ''}`;
 }
 
+/** GH-349: a task's workflow, its steps and skips, for hub task show and hub task workflow. */
+function workflowLines(t) {
+  const left = effectiveSteps(t) || [];
+  const lines = [`Workflow: ${t.workflow} (${t.workflowBy || 'chosen'}): ${formatSteps(t.steps || [])}`,
+    `  Steps for this task: ${left.map(stepLabel).join(' -> ') || 'none'}${t.goesLive === false ? '   (not going live: no runbook or deploy)' : ''}`];
+  for (const s of t.skips || []) lines.push(`  Skipped: ${stepLabel(s.phase)} by ${s.by}${s.why ? `: ${s.why}` : ''}`);
+  return lines;
+}
+
 async function showTask(h, id, now) {
   const t = await h.getTask(id);
   const reviewing = t.review || phaseOf(t) === 'review';
@@ -170,6 +187,7 @@ async function showTask(h, id, now) {
     t.labels?.length && `Labels: ${t.labels.join(', ')}`,
   ].filter(Boolean);
   if (metaBits.length) lines.push(metaBits.join('   '));
+  if (t.workflow) lines.push(...workflowLines(t));
   const need = approvalReason(t);
   if (need && !['done', 'cancelled'].includes(phaseOf(t))) lines.push(`Approval: waiting for the user (${need}; run: hub task approve ${t.id})`);
   else if (t.approvedBy) lines.push(`Approved by: ${t.approvedBy}${t.approvedAt ? ` (${relTime(t.approvedAt, now)})` : ''}`);
@@ -494,6 +512,12 @@ function refuseInsideJob(what, ctx) {
  * review no AI may give (its own work, or out of turn). Only a person can do that, at a terminal,
  * not inside an AI's job and not under an AI's name; it's recorded as the user's.
  */
+/** GH-349: true when a person runs this in a terminal (not an AI, not inside a hub job). */
+function asPerson(values, ctx, what) {
+  if (!isInteractivePerson(ctx, values)) return false;
+  try { refuseInsideJob(what, ctx); return true; } catch { return false; }
+}
+
 function forceAgent(values, ctx, what) {
   if (!values.force) return requireAgent(values);
   if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
@@ -809,24 +833,97 @@ async function runCommand(argv, ctx, state = {}) {
     case 'config': {
       const [action = 'list', key, value] = args;
       const fmtVal = (v) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v));
+      const by = values.agent || process.env.HUB_AGENT || 'user';
+      // GH-349: shared settings live in the hub database; without a connection, list this computer's.
+      const loadConfig = async () => {
+        try {
+          const h = hub();
+          const [config, changes] = await Promise.all([h.configWithShared(), h.sharedChanges()]);
+          return { config, changes, note: null };
+        } catch (e) {
+          return { config: readConfig(), changes: {}, note: `Shared settings not read (${e.message}); showing defaults for them.` };
+        }
+      };
+      if (action === 'help') {
+        if (args.length > 2) throw new HubError('Use hub config help, or hub config help <key>.');
+        const { config, changes, note } = await loadConfig();
+        const entries = settingsHelp(listConfigSettings(config).settings, { key: key || null, changes });
+        return emit({ settings: entries, ...(note && { note }) }, [formatSettingsHelp(entries, { full: Boolean(key) }), ...(note ? [`Note: ${note}`] : [])].join('\n'));
+      }
+      if (action === 'history') {
+        const rows = await hub().settingHistory({ key: key || null });
+        return emit(rows, rows.length ? rows.map((r) => `${r.at.toISOString().slice(0, 16).replace('T', ' ')}  ${r.by}${r.askedBy ? ` (asked by ${r.askedBy})` : ''}  ${r.action} ${r.key}: ${fmtVal(r.previous)} -> ${fmtVal(r.value)}`).join('\n') : 'No changes to shared settings yet.');
+      }
       if (action === 'list' && args.length <= 1) {
-        const data = listConfigSettings(readConfig());
-        return emit(data, [
-          ...data.settings.map((setting) => `${setting.key} = ${fmtVal(setting.value)} (${setting.source})`),
+        const { config, note } = await loadConfig();
+        const data = listConfigSettings(config);
+        return emit({ ...data, ...(note && { note }) }, [
+          ...data.settings.map((setting) => `${setting.key} = ${fmtVal(setting.value)} (${setting.source}${setting.scope === 'shared' ? ', shared' : ''})`),
           ...data.warnings.map((warning) => `Warning: ${warning}`),
+          ...(note ? [`Note: ${note}`] : []),
+          'What each one does: hub config help [key]',
         ].join('\n'));
       }
       const writeOptions = { ctx: { ...ctx, personCheck: (what) => refuseInsideJob(what, ctx) }, values, now };
       let setting;
-      if (action === 'get' && args.length === 2) setting = getConfigSetting(key, readConfig());
+      if (key && isSharedSetting(key) && ['get', 'set', 'unset'].includes(action)) {
+        const { config, changes } = action === 'get' ? await loadConfig() : { config: await hub().configWithShared(), changes: {} };
+        if (action === 'get' && args.length === 2) setting = { ...getConfigSetting(key, config), ...(changes[key] && { lastChanged: changes[key] }) };
+        else if ((action === 'set' && args.length === 3) || (action === 'unset' && args.length === 2)) {
+          const next = checkSharedSetting(key, action === 'set' ? value : undefined, { ...writeOptions, config });
+          const saved = await hub().setSharedSetting({ key, value: next, by, askedBy: values['asked-by'] || null, viaMcp: Boolean(ctx.viaMcp), note: values.note || '' });
+          setting = { ...getConfigSetting(key, await hub().configWithShared()), previous: saved.previous, by: saved.by, ...(saved.askedBy && { askedBy: saved.askedBy }) };
+        } else throw new HubError('Use hub config get <key>, set <key> <value>, or unset <key>.');
+      } else if (action === 'get' && args.length === 2) setting = getConfigSetting(key, readConfig());
       else if (action === 'set' && args.length === 3) setting = setConfigSetting(key, value, writeOptions);
       else if (action === 'unset' && args.length === 2) setting = unsetConfigSetting(key, writeOptions);
-      else throw new HubError('Use hub config list, get <key>, set <key> <value>, or unset <key>.');
+      else throw new HubError('Use hub config list, help [key], get <key>, set <key> <value>, unset <key>, or history [key].');
       return emit(setting, [
-        `${setting.key} = ${fmtVal(setting.value)} (${setting.source})`,
+        `${setting.key} = ${fmtVal(setting.value)} (${setting.source}${setting.scope === 'shared' ? ', shared by every computer' : ''})`,
+        ...(setting.lastChanged ? [`Last changed by ${setting.lastChanged.by}${setting.lastChanged.askedBy ? ` (asked by ${setting.lastChanged.askedBy})` : ''}`] : []),
         ...(setting.warning ? [`Warning: ${setting.warning}`] : []),
         ...(setting.backup ? [`Backup: ${setting.backup}`] : []),
+        ...(action === 'set' || action === 'unset' ? ['What it does: hub config help ' + setting.key] : []),
       ].join('\n'));
+    }
+
+    case 'workflow': {
+      // GH-349: the workflow table, a friendlier view of the shared workflows.* settings.
+      const sub = (args[0] || 'list').toLowerCase();
+      const config = await hub().configWithShared();
+      const w = safeWorkflowSettings(config);
+      const row = (name, def) => `${name}${name === w.default ? ' (default)' : ''}: ${formatSteps(def.steps)}${def.description ? `\n    ${def.description}` : ''}`;
+      if (sub === 'list') {
+        return emit({ workflows: w.list, default: w.default, forced: w.forced, goesLiveByDefault: w.goesLiveByDefault }, [
+          ...Object.entries(w.list).map(([n, d]) => row(n, d)),
+          '',
+          `Always full for: ${w.forced.join(', ') || 'nothing'} (workflows.forced)`,
+          `Runbook and deploy run when a task goes live; new tasks go live by default: ${w.goesLiveByDefault ? 'yes' : 'no'} (workflows.goesLiveByDefault)`,
+          'Fixed, in every workflow: a different company\'s AI reviews all code; only the person merges and approves deploys.',
+          'Change: hub workflow set <name> <steps> [--description "..."] | remove <name> | default <name>   (hub config help workflows.list)',
+        ].join('\n'));
+      }
+      if (sub === 'show') {
+        const name = needArg(args[1], 'hub workflow show standard').toLowerCase();
+        if (!w.list[name]) throw new HubError(`There's no workflow "${name}". Workflows: ${Object.keys(w.list).join(', ')}.`);
+        return emit({ name, ...w.list[name] }, row(name, w.list[name]));
+      }
+      const setShared = (k, v) => run(['config', 'set', k, typeof v === 'string' ? v : JSON.stringify(v),
+        ...(values.agent ? ['--agent', values.agent] : []), ...(values['asked-by'] ? ['--asked-by', values['asked-by']] : []), ...(values.note ? ['--note', values.note] : []), ...(values.json ? ['--json'] : [])], ctx);
+      if (sub === 'set') {
+        const name = needArg(args[1], 'hub workflow set hotfix code,review --description "Urgent one-line fixes"').toLowerCase();
+        const steps = validateSteps(needArg(args.slice(2).join(','), `hub workflow set ${name} code,review`), `Workflow "${name}"`);
+        const description = values.description ?? w.list[name]?.description ?? '';
+        return setShared('workflows.list', { ...w.list, [name]: { description, steps } });
+      }
+      if (sub === 'remove') {
+        const name = needArg(args[1], 'hub workflow remove hotfix').toLowerCase();
+        if (!w.list[name]) throw new HubError(`There's no workflow "${name}".`);
+        const { [name]: _gone, ...restList } = w.list;
+        return setShared('workflows.list', restList);
+      }
+      if (sub === 'default') return setShared('workflows.default', needArg(args[1], 'hub workflow default standard'));
+      throw new HubError('Use hub workflow list | show <name> | set <name> <steps> [--description "..."] | remove <name> | default <name>.');
     }
 
     case 'doctor': {
@@ -1463,8 +1560,15 @@ async function runCommand(argv, ctx, state = {}) {
         cloudBuild: values['cloud-build'] || undefined,
         builder: values.builder,
         followUpOf: values['follow-up-of'],
+        workflow: values.workflow,
+        skip: list(values.skip),
+        skipWhy: values['skip-why'],
+        goesLive: values['no-goes-live'] ? false : values['goes-live'] ? true : null,
       });
-      return emitTask(t, `Added ${t.id} to ${t.project} (phase: ${t.phase}): ${t.title}`, t.id);
+      const lines = [`Added ${t.id} to ${t.project} (phase: ${t.phase}): ${t.title}`];
+      if (t.workflow) lines.push(`Workflow: ${t.workflow} (${t.workflowBy}): ${(effectiveSteps(t) || []).map(stepLabel).join(' -> ')}`);
+      for (const w of t.workflowWarnings || []) lines.push(`Note: ${w}`);
+      return emitTask(t, lines.join('\n'), t.id);
     }
 
     case 'task': {
@@ -1519,6 +1623,33 @@ async function runCommand(argv, ctx, state = {}) {
         const t = await hub().setPriority({ taskId: id, priority, agent, role: values.role, note: values.note });
         if (!t.changed) return emit(t, `${t.id} is already P${t.priority}.`);
         return emitTask(t, `Set ${t.id} to P${t.priority}.`, t.id);
+      }
+      if (sub === 'workflow') {
+        const id = needArg(rest[0], 'hub task workflow AH-0042 [full]');
+        if (!rest[1]) {
+          const t = await hub().getTask(id);
+          return emitTask(t, t.workflow ? workflowLines(t).join('\n') : `${t.id} has no workflow (it uses the phases as before). Give it one: hub task workflow ${t.id} <name>`, t.id);
+        }
+        const agent = values.agent || process.env.HUB_AGENT || 'user';
+        const person = !values.agent && !process.env.HUB_AGENT && asPerson(values, ctx, 'hub task workflow');
+        const t = await hub().setWorkflow({ taskId: id, workflow: rest[1], agent, note: values.note ?? rest.slice(2).join(' '), person });
+        return emitTask(t, [`${t.id} now follows the ${t.workflow} workflow: ${formatSteps(t.steps)}`,
+          ...(t.backTo ? [`It went back to ${stepLabel(t.backTo)}, a step it hadn't done.`] : [])].join('\n'), t.id);
+      }
+      if (sub === 'skip') {
+        const id = needArg(rest[0], 'hub task skip AH-0042 plan --note "why"');
+        const step = needArg(rest[1], `hub task skip ${id} plan --note "why"`);
+        const agent = values.agent || process.env.HUB_AGENT || 'user';
+        const person = !values.agent && !process.env.HUB_AGENT && asPerson(values, ctx, 'hub task skip');
+        const t = await hub().skipStep({ taskId: id, step, agent, why: values.note ?? rest.slice(2).join(' '), person });
+        return emitTask(t, t.unchanged ? `${t.id} already skips ${step}.` : `${t.id} skips ${step}. Steps left: ${(effectiveSteps(t) || []).map(stepLabel).join(' -> ')}`, t.id);
+      }
+      if (sub === 'live') {
+        const id = needArg(rest[0], 'hub task live AH-0042 on|off');
+        const on = needArg(rest[1], `hub task live ${id} on|off`).toLowerCase();
+        if (!['on', 'off'].includes(on)) throw new HubError(`Use hub task live ${id} on or off.`);
+        const t = await hub().setGoesLive({ taskId: id, on: on === 'on', agent: values.agent || process.env.HUB_AGENT || 'user', note: values.note || '' });
+        return emitTask(t, `${t.id} ${t.goesLive ? 'goes live: it runs its runbook and deploy steps (the deploy still waits for the person\'s OK)' : 'does not go live: no runbook or deploy steps'}.`, t.id);
       }
       if (sub === 'phase' || sub === 'move') {
         const agent = forceAgent(values, ctx, 'hub task phase');
@@ -1611,7 +1742,7 @@ async function runCommand(argv, ctx, state = {}) {
         if (lines.length === 1) lines.push('', 'No tasks yet. Add one: hub task new "title"');
         return emit(groups, lines.join('\n'));
       }
-      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | priority | phase | review | gates | reviewers | note | link`);
+      throw new HubError(`Unknown: hub task ${sub}. Use: hub task new | board | show | approve | priority | phase | workflow | skip | live | review | gates | reviewers | note | link`);
     }
 
     case 'tasks': {

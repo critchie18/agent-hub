@@ -61,6 +61,9 @@ beforeEach(async () => {
   clock = new Date('2026-11-28T10:00:00Z');
   const res = await fetch(`http://${HOST}/emulator/v1/projects/${PROJECT_ID}/databases/(default)/documents`, { method: 'DELETE' });
   assert.ok(res.ok, 'could not clear the emulator');
+  // GH-349: tests written before workflows move tasks between phases freely (workflows.default none,
+  // as a person can choose); the workflow tests set the settings they need.
+  await hub().setSharedSetting({ key: 'workflows.default', value: 'none', by: 'user' });
 });
 
 test('add, claim, done', { skip }, async () => {
@@ -2909,4 +2912,151 @@ test('AH-0191: Muse is offered and can claim only triage and research; it is nev
   assert.doesNotMatch(out.join('\n'), /agents\.codex\.kinds/);
   await run(['task', 'reviewers', 'dev=grok', '--project', 'muse'], ctx);
   assert.deepEqual((await h.getProject('muse')).reviewers, { dev: 'grok' });
+});
+
+test('GH-349: workflows choose a task\'s steps; moves follow them; skips, moving up and the person-only lighter move', { skip }, async () => {
+  const h = hub();
+  await gatesOff(h, 'wf');
+  await h.setSharedSetting({ key: 'workflows.default', value: undefined, by: 'user' }); // back to standard
+
+  // The default (standard), a forced topic (full, whatever was asked), a label, and research tasks.
+  const std = await h.addTask({ title: 'Add a dark mode', project: 'wf' });
+  assert.equal(std.workflow, 'standard');
+  assert.equal(std.workflowBy, 'default');
+  assert.deepEqual(std.steps, ['planning', 'spec', 'dev', 'review', 'runbook?', 'deploy?']);
+  assert.equal(std.goesLive, true);
+  const forced = await h.addTask({ title: 'Change how Codex signs in', project: 'wf', workflow: 'fast-track' });
+  assert.equal(forced.workflow, 'full');
+  assert.match(forced.workflowWarnings[0], /sign-in.*full workflow, not fast-track/);
+  const labelled = await h.addTask({ title: 'Fix a typo', project: 'wf', labels: ['workflow:fast-track'] });
+  assert.equal(labelled.workflow, 'fast-track');
+  assert.equal(labelled.phase, 'dev');
+  const research = await h.addTask({ title: 'Compare plans', project: 'wf', kind: 'research' });
+  assert.equal(research.workflow, 'research');
+  await assert.rejects(h.addTask({ title: 'X', project: 'wf', workflow: 'nope' }), /no workflow "nope"/);
+  // Codex review of PR 354: a computer's config.json (issue sync passes it in) can't override the shared settings.
+  await h.setSharedSetting({ key: 'workflows.default', value: 'quick-fix', by: 'user' });
+  const synced = await h.addTask({ title: 'Imported issue', project: 'wf', config: { workflows: { default: 'none' } } });
+  assert.equal(synced.workflow, 'quick-fix');
+  await h.setSharedSetting({ key: 'workflows.default', value: undefined, by: 'user' }); // back to standard
+  const stale = await h.addTask({ title: 'Imported with a stale label', project: 'wf', labels: ['workflow:deleted'] });
+  assert.equal(stale.workflow, 'standard');
+  assert.match(stale.workflowWarnings[0], /workflow:deleted names no workflow/);
+
+  // Skips when the task is made: an AI says why; review of code can never be skipped.
+  await assert.rejects(h.addTask({ title: 'Y', project: 'wf', agent: 'claude', skip: ['plan'] }), /Say why plan can be skipped/);
+  await assert.rejects(h.addTask({ title: 'Y', project: 'wf', skip: ['review'] }), /can never be skipped/);
+  const noPlan = await h.addTask({ title: 'Tidy the README', project: 'wf', agent: 'claude', skip: ['plan'], skipWhy: 'one paragraph' });
+  assert.equal(noPlan.phase, 'spec');
+  assert.equal(noPlan.skips[0].phase, 'planning');
+
+  // Moves follow the steps: jumping over spec is refused; a phase the workflow lacks goes on to the next step.
+  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'dev', agent: 'claude' }), /spec comes next.*hub task skip/s);
+  const toSpec = await h.setPhase({ taskId: std.id, phase: 'spec', agent: 'claude' });
+  assert.equal(toSpec.phase, 'spec');
+  const redirected = await h.setPhase({ taskId: std.id, phase: 'design', agent: 'claude' });
+  assert.equal(redirected.phase, 'dev');
+  assert.match(redirected.warnings.join(' '), /no design step, so .* goes to code/);
+  const reviewed = await h.setPhase({ taskId: std.id, phase: 'review', agent: 'claude' });
+  assert.equal(reviewed.phase, 'review');
+  // Runbook and deploy are only for a change that goes live: finishing after review is fine.
+  const finished = await h.done({ taskId: std.id, agent: 'codex', summary: 'code only' });
+  assert.equal(finished.phase, 'done');
+
+  // #320 (AH-0263): a custom workflow without spec; a move to spec goes on to code.
+  await h.setSharedSetting({ key: 'workflows.list', value: { ...(await import('../src/task-workflows.js')).BUILTIN_WORKFLOWS, lean: { description: '', steps: ['planning', 'dev', 'review'] } }, by: 'user' });
+  const lean = await h.addTask({ title: 'Lean one', project: 'wf', workflow: 'lean' });
+  const leanNext = await h.setPhase({ taskId: lean.id, phase: 'spec', agent: 'claude' });
+  assert.equal(leanNext.phase, 'dev');
+
+  // hub task skip: an AI must say why; then the move is allowed.
+  await assert.rejects(h.skipStep({ taskId: noPlan.id, step: 'spec', agent: 'claude', why: 'x' }), /already at spec/);
+  const t2 = await h.addTask({ title: 'Another change', project: 'wf' });
+  await assert.rejects(h.skipStep({ taskId: t2.id, step: 'spec', agent: 'claude' }), /Say why spec/);
+  await assert.rejects(h.skipStep({ taskId: t2.id, step: 'review', agent: 'claude', why: 'x' }), /never be skipped/);
+  await h.skipStep({ taskId: t2.id, step: 'spec', agent: 'claude', why: 'the plan says exactly what to change' });
+  assert.equal((await h.setPhase({ taskId: t2.id, phase: 'dev', agent: 'claude' })).phase, 'dev');
+
+  // Moving up: fast-track -> full goes back to plan, the first step it missed; skips are cleared.
+  const up = await h.setWorkflow({ taskId: labelled.id, workflow: 'full', agent: 'claude', note: 'touches sign-in after all' });
+  assert.equal(up.movedUp, true);
+  assert.equal(up.backTo, 'planning');
+  assert.equal((await h.getTask(labelled.id)).phase, 'planning');
+  // Moving to a lighter workflow is for the person only.
+  await assert.rejects(h.setWorkflow({ taskId: labelled.id, workflow: 'fast-track', agent: 'claude' }), /Only the person can move a task to a lighter workflow/);
+  const down = await h.setWorkflow({ taskId: labelled.id, workflow: 'fast-track', agent: 'user', person: true });
+  assert.equal(down.workflow, 'fast-track');
+  const events = await h.taskEvents(labelled.id);
+  assert.ok(events.some((e) => e.action === 'workflow' && e.to === 'full'));
+
+  // Editing a workflow changes new tasks only.
+  const before = await h.addTask({ title: 'Before the edit', project: 'wf', workflow: 'quick-fix' });
+  await h.setSharedSetting({ key: 'workflows.list', value: { ...(await import('../src/task-workflows.js')).BUILTIN_WORKFLOWS, 'quick-fix': { description: '', steps: ['dev', 'review'] } }, by: 'user' });
+  assert.deepEqual((await h.getTask(before.id)).steps, ['spec', 'dev', 'review', 'runbook?', 'deploy?']);
+  assert.deepEqual((await h.addTask({ title: 'After the edit', project: 'wf', workflow: 'quick-fix' })).steps, ['dev', 'review']);
+});
+
+test('GH-349: settings API: shared settings through hub config and the MCP tools, with help, history and the person-only loosening', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const personCtx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: { isTTY: true } };
+  const cli = (...args) => run([...args, '--project', 'cfg'], personCtx).then(() => out.at(-1));
+  const { callTool } = await import('../src/mcp.js');
+  const tool = (name, args = {}) => callTool({ name, args: { project: 'cfg', ...args }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'claude' });
+
+  // Help: every setting in short, one in full with who may change it.
+  const short = await tool('hub_settings_help');
+  assert.match(short.content[0].text, /workflows\.forced \[protection\] \[shared\]: Topics that always use the full workflow/);
+  const full = await tool('hub_settings_help', { key: 'workflows.forced' });
+  assert.match(full.content[0].text, /Who can change it: Adding to it is open to anyone; removing from it loosens a protection/);
+  assert.match(full.content[0].text, /Kept: shared by every computer/);
+
+  // An AI changes an everyday shared setting through the API; it is recorded with who asked.
+  advance(1);
+  const set = await tool('hub_settings_set', { key: 'workflows.default', value: 'fast-track', asked_by: 'Casey' });
+  assert.equal(set.isError, undefined, set.content[0].text);
+  assert.equal((await h.sharedValues())['workflows.default'], 'fast-track');
+  const got = await tool('hub_settings_get', { key: 'workflows.default' });
+  assert.match(got.content[0].text, /workflows\.default = fast-track \(custom, shared by every computer\)\nLast changed by claude \(asked by Casey\)/);
+  assert.equal((await h.addTask({ title: 'Uses the new default', project: 'cfg' })).workflow, 'fast-track');
+  const bad = await tool('hub_settings_set', { key: 'workflows.default', value: 'nope' });
+  assert.equal(bad.isError, true);
+
+  // Adding a forced topic is open to an AI; removing one is refused through the API: the person confirms.
+  const add = await tool('hub_settings_set', { key: 'workflows.forced', value: 'sign-in,billing,subscription,vendor terms,credentials,security,merge rules,deploy rules,firestore rules' });
+  assert.equal(add.isError, undefined, add.content[0].text);
+  const loosen = await tool('hub_settings_set', { key: 'workflows.forced', value: 'security' });
+  assert.equal(loosen.isError, true);
+  assert.match(loosen.content[0].text, /loosens a protection, so it waits for the person/);
+  assert.equal((await h.sharedValues())['workflows.forced'].length, 9);
+  const unsetLoosens = await tool('hub_settings_unset', { key: 'workflows.forced' });
+  assert.equal(unsetLoosens.isError, true);
+  // The person, in a terminal, can.
+  assert.match(await cli('config', 'set', 'workflows.forced', 'security'), /workflows\.forced = \["security"\]/);
+
+  // Workflows through the API: a workflow with code always has review; the default can't be removed.
+  const wf = await tool('hub_workflow_set', { name: 'hotfix', steps: ['code', 'review'], description: 'Urgent one-line fixes' });
+  assert.equal(wf.isError, undefined, wf.content[0].text);
+  assert.match((await tool('hub_workflow_list')).content[0].text, /hotfix: code -> review\n {4}Urgent one-line fixes/);
+  const noReview = await tool('hub_workflow_set', { name: 'risky', steps: ['code'] });
+  assert.match(noReview.content[0].text, /has code but no review/);
+  const removeDefault = await tool('hub_workflow_remove', { name: 'fast-track' });
+  assert.match(removeDefault.content[0].text, /would remove fast-track, the default workflow/);
+
+  // History: who changed what, oldest value kept.
+  const history = await h.settingHistory({ key: 'workflows.default' });
+  assert.equal(history[0].previous, 'none');
+  assert.equal(history[0].value, 'fast-track');
+  assert.equal(history[0].askedBy, 'Casey');
+  assert.match(await cli('config', 'history', 'workflows.default'), /claude \(asked by Casey\) {2}set workflows\.default: none -> fast-track/);
+
+  // This computer's settings can't be changed on the online hub.
+  const prev = process.env.HUB_CLOUD;
+  process.env.HUB_CLOUD = '1';
+  try {
+    const local = await tool('hub_settings_set', { key: 'pilot.metrics', value: 'true' });
+    assert.match(local.content[0].text, /belongs to one computer, and this is the online hub/);
+  } finally {
+    if (prev === undefined) delete process.env.HUB_CLOUD; else process.env.HUB_CLOUD = prev;
+  }
 });

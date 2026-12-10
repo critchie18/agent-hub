@@ -21,6 +21,16 @@ import {
   routeSettings,
   validatePhasesBySize,
 } from './workflow.js';
+import {
+  BUILTIN_WORKFLOWS,
+  DEFAULT_FORCED_TOPICS,
+  DEFAULT_GOES_LIVE,
+  DEFAULT_WORKFLOW,
+  FORCED_WORKFLOW,
+  formatSteps,
+  parseWorkflowSetting,
+  safeWorkflowSettings,
+} from './task-workflows.js';
 
 /**
  * Canonical per-AI concurrency settings (AH-0164, AH-0222) and compatible settings registry hooks
@@ -164,7 +174,50 @@ const SERVER_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local', authorization: 'person' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA]);
+// GH-349: workflows. Shared settings: kept in the hub database, the same on every computer.
+const SHARED_WORKFLOW_SCHEMA = [
+  {
+    key: 'workflows.list', path: ['workflows', 'list'], type: 'workflows', default: BUILTIN_WORKFLOWS,
+    range: Object.freeze({ steps: Object.freeze(['plan', 'spec', 'design', 'code', 'review', 'runbook?', 'deploy?']) }),
+    authorization: 'any',
+    description: 'The workflows a task can follow: each has a name, a description and its steps.',
+    help: 'Each workflow is a list of steps in the hub\'s order: plan, spec, design, code, review, runbook, deploy. "runbook?" and "deploy?" run only when the task\'s change goes live. '
+      + 'A workflow with code always has review (a different company\'s AI reviews all code; that is fixed). A task keeps the steps it started with, so a change here only affects new tasks. '
+      + `Built in: ${Object.entries(BUILTIN_WORKFLOWS).map(([n, w]) => `${n} (${formatSteps(w.steps)})`).join('; ')}.`,
+    example: 'hub workflow set hotfix code,review --description "Urgent one-line fixes"   (or the whole list: hub config set workflows.list \'{"hotfix":{"steps":["code","review"]}}\')',
+    docAnchor: 'workflowslist',
+  },
+  {
+    key: 'workflows.default', path: ['workflows', 'default'], type: 'workflow-name', default: DEFAULT_WORKFLOW,
+    range: Object.freeze({ values: 'a workflow name from workflows.list, or none (a task nobody gave a workflow moves between phases freely, as before workflows)' }),
+    authorization: 'any',
+    description: `The workflow a task follows when nobody picked one (default ${DEFAULT_WORKFLOW}).`,
+    help: 'Who picks a task\'s workflow, first match wins: a topic in workflows.forced (always full); the person or AI that asked for the work (--workflow, or a workflow:<name> label on the GitHub issue); triage and research tasks (research); otherwise this default.',
+    example: 'hub config set workflows.default standard',
+    docAnchor: 'workflowsdefault',
+  },
+  {
+    key: 'workflows.forced', path: ['workflows', 'forced'], type: 'topics', default: DEFAULT_FORCED_TOPICS,
+    range: Object.freeze({ values: 'a list of topics (words or short phrases)' }),
+    authorization: 'person-to-narrow',
+    description: `Topics that always use the ${FORCED_WORKFLOW} workflow, whatever was picked.`,
+    help: `A task whose title, details or labels mention one of these topics uses the ${FORCED_WORKFLOW} workflow even if a lighter one was asked for, so a change to sign-ins, billing or the merge and deploy rules can't slip through a fast-track. `
+      + 'It is a protection: adding a topic is open to anyone; removing one needs the person.',
+    example: 'hub config set workflows.forced "sign-in,billing,subscription,vendor terms,credentials,security,merge rules,deploy rules,firestore rules"',
+    docAnchor: 'workflowsforced',
+  },
+  {
+    key: 'workflows.goesLiveByDefault', path: ['workflows', 'goesLiveByDefault'], type: 'boolean', default: DEFAULT_GOES_LIVE,
+    range: Object.freeze({ values: Object.freeze([true, false]) }),
+    authorization: 'any',
+    description: 'Whether a new task runs its "runbook?" and "deploy?" steps (its change goes live) unless told otherwise.',
+    help: 'Per task: --goes-live or --no-goes-live on hub task new, or hub task live <id> on|off. Every deploy still waits for the person\'s OK (fixed).',
+    example: 'hub config set workflows.goesLiveByDefault false',
+    docAnchor: 'workflowsgoeslivebydefault',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
+
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -361,6 +414,13 @@ function pathSettingValue(schema, config) {
       },
     };
   }
+  if (group === 'workflows') {
+    const w = safeWorkflowSettings(config);
+    const diagnostic = w.diagnostics.find((d) => d.key === schema.key);
+    const custom = section?.[name] !== undefined && section?.[name] !== null && !diagnostic;
+    const value = name === 'list' ? w.list : name === 'default' ? w.default : name === 'forced' ? w.forced : w.goesLiveByDefault;
+    return { value, source: custom ? 'custom' : 'default', ...(diagnostic && { diagnostic }) };
+  }
   if (schema.key === 'phases.bySize') {
     const raw = section?.bySize;
     if (raw === undefined || raw === null) return { value: {}, source: 'default' };
@@ -418,7 +478,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA];
+  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -703,6 +763,7 @@ function setPathSetting(schema, rawValue, options) {
 
 export function setConfigSetting(key, rawValue, { ctx = {}, values = {}, env = process.env, now = new Date(), dir = hubDir() } = {}) {
   const schema = resolveSchemaEntry(key);
+  refuseLocalWrite(schema, env);
   if (schema.path) return setPathSetting(schema, rawValue, { ctx, values, env, now, dir });
   const parsed = parseParallelCapInput(schema.key, rawValue);
   if (parsed > DEFAULT_MAX_PARALLEL) {
@@ -762,6 +823,7 @@ export function setConfigSetting(key, rawValue, { ctx = {}, values = {}, env = p
 
 export function unsetConfigSetting(key, { ctx = {}, values = {}, env = process.env, now = new Date(), dir = hubDir() } = {}) {
   const schema = resolveSchemaEntry(key);
+  refuseLocalWrite(schema, env);
   if (schema.type === 'kinds') return writeKindsSetting(schema, undefined, 'unset', { ctx, values, env, now, dir });
   if (schema.path) {
     checkServerWrite(schema, undefined, { ctx, values, env });
@@ -813,4 +875,132 @@ export function unsetConfigSetting(key, { ctx = {}, values = {}, env = process.e
     backup: backupPath,
     audit: auditPath,
   };
+}
+
+// ---------- GH-349: shared settings, and help for every setting ----------
+
+/** True for a setting kept in the hub database (the same on every computer). */
+export function isSharedSetting(key) {
+  return SETTINGS_BY_KEY.get(String(key || '').trim())?.scope === 'shared';
+}
+
+function refuseLocalWrite(schema, env) {
+  if (schema.scope === 'shared') {
+    throw new HubError(`${schema.key} is kept in the hub database, shared by every computer; change it with hub config set (connected to the hub) or the hub_settings_set tool.`);
+  }
+  if (env?.HUB_CLOUD) {
+    throw new HubError(`${schema.key} belongs to one computer, and this is the online hub. Change it on that computer: hub config set ${schema.key} <value>.`);
+  }
+}
+
+/**
+ * Checks a new value (or, with rawValue undefined, an unset) of a shared setting against the
+ * current settings (`config`, shared values included) and who may make the change. Returns the
+ * value to store (undefined for an unset). Loosening a protection needs the person in a terminal
+ * (Casey's decision, 2026-12-10): through the API an AI gets a refusal that says what to ask for.
+ */
+export function checkSharedSetting(key, rawValue, { ctx = {}, values = {}, env = process.env, config = {} } = {}) {
+  const schema = resolveSchemaEntry(key);
+  if (schema.scope !== 'shared') throw new HubError(`${schema.key} isn't a shared setting.`);
+  const [, name] = schema.path;
+  const current = safeWorkflowSettings(config);
+  const unset = rawValue === undefined;
+  const next = unset ? (Array.isArray(schema.default) ? [...schema.default] : structuredClone(schema.default)) : parseWorkflowSetting(name, rawValue, config);
+  const nextList = name === 'list' ? next : current.list;
+  const nextDefault = name === 'default' ? next : current.default;
+  const nextForced = name === 'forced' ? next : current.forced;
+  if (nextDefault !== 'none' && !Object.hasOwn(nextList, nextDefault)) {
+    throw new HubError(`That would remove ${nextDefault}, the default workflow (workflows.default). Choose another default first: hub config set workflows.default <name>.`);
+  }
+  if (nextForced.length && !Object.hasOwn(nextList, FORCED_WORKFLOW)) {
+    throw new HubError(`The topics in workflows.forced use the "${FORCED_WORKFLOW}" workflow, so it can't be removed while there are any.`);
+  }
+  if (schema.authorization === 'person-to-narrow') {
+    const removed = current.forced.filter((t) => !nextForced.includes(t));
+    if (removed.length) {
+      const what = `hub config ${unset ? 'unset' : 'set'} ${schema.key} (removes ${removed.join(', ')})`;
+      if (!isInteractivePerson(ctx, values, env)) {
+        throw new HubError(`Removing ${removed.join(', ')} from ${schema.key} loosens a protection, so it waits for the person. Ask them to confirm by running, in a terminal: hub config ${unset ? 'unset' : 'set'} ${schema.key}${unset ? '' : ` "${nextForced.join(',')}"`} (record it as a question: hub note "..." --type question).`);
+      }
+      ctx?.personCheck?.(what);
+    }
+  }
+  return unset ? undefined : next;
+}
+
+const AUTHORIZATION_TEXT = {
+  any: 'Any AI or person can change it.',
+  'person-above-default': 'Lowering it is open to anyone; raising it above the default needs the person, in a terminal.',
+  'person-to-widen': 'Narrowing it is open to anyone; giving an AI more kinds of job needs the person, in a terminal.',
+  'person-to-turn-off': 'Turning it on is open to anyone; turning it off loosens a protection and needs the person, in a terminal.',
+  'person-to-turn-on': 'Turning it off is open to anyone; turning it on loosens a protection and needs the person, in a terminal.',
+  'person-to-narrow': 'Adding to it is open to anyone; removing from it loosens a protection and needs the person, in a terminal.',
+  person: 'Only the person who runs the computer can change it, never an AI.',
+};
+
+function allowedText(schema) {
+  if (schema.type === 'workflows') return `an object of workflows, each {"description": "...", "steps": [...]}; steps: ${schema.range.steps.join(', ')}`;
+  if (schema.type === 'kinds') return `a list of job kinds: ${schema.range.values.join(', ')}`;
+  if (schema.type === 'boolean') return 'true or false';
+  if (schema.type === 'integer') return schema.range?.values ? schema.range.values.join(' or ') : 'a whole number';
+  if (schema.type === 'list') return 'a list of names, comma-separated or a JSON array';
+  if (schema.type === 'object') return `an object of task sizes to phase lists (phases: ${(schema.range?.phases || []).join(', ')})`;
+  if (Array.isArray(schema.range?.values)) return schema.range.values.map((v) => JSON.stringify(v)).join(', ');
+  if (typeof schema.range?.values === 'string') return schema.range.values;
+  if (schema.type === 'uid') return 'a user ID number, or null';
+  return 'text';
+}
+
+const fmtValue = (v) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : JSON.stringify(v));
+
+/**
+ * Help for every setting (or one): what it does, allowed values, default, current value, where it
+ * is kept, who may change it, and an example. `rows` is listConfigSettings(config).settings;
+ * `changes` is { key: { by, askedBy, at } } for shared settings.
+ */
+export function settingsHelp(rows, { key = null, changes = {} } = {}) {
+  const pick = key ? [resolveSchemaEntry(key).key] : SETTINGS_SCHEMA.map((s) => s.key);
+  return pick.map((k) => {
+    const schema = SETTINGS_BY_KEY.get(k);
+    const row = rows.find((r) => r.key === k) || {};
+    const changed = changes[k] || null;
+    return {
+      key: k,
+      description: schema.description,
+      ...(schema.help ? { help: schema.help } : {}),
+      allowed: allowedText(schema),
+      default: schema.default,
+      value: row.value,
+      source: row.source,
+      kept: schema.scope === 'shared' ? 'shared by every computer (hub database)' : 'this computer (~/.agent-hub/config.json)',
+      whoCanChange: AUTHORIZATION_TEXT[schema.authorization] || schema.authorization,
+      protection: schema.authorization !== 'any',
+      ...(schema.example ? { example: schema.example } : { example: `hub config set ${k} <value>` }),
+      ...(changed ? { lastChanged: changed } : {}),
+      ...(row.warning ? { warning: row.warning } : {}),
+      docs: `docs/settings.md#${schema.docAnchor}`,
+    };
+  });
+}
+
+/** settingsHelp as text. Short (one line per setting) for the whole list; full for one setting. */
+export function formatSettingsHelp(entries, { full = false } = {}) {
+  if (!full) {
+    return [
+      'Settings (hub config help <key> for one in full; hub config get|set|unset <key>; the same through the hub_settings_* tools):',
+      ...entries.map((e) => `  ${e.key}${e.protection ? ' [protection]' : ''}${e.kept.startsWith('shared') ? ' [shared]' : ''}: ${e.description}`),
+    ].join('\n');
+  }
+  return entries.map((e) => [
+    e.key,
+    `  What it does: ${e.description}${e.help ? ` ${e.help}` : ''}`,
+    `  Allowed: ${e.allowed}`,
+    `  Default: ${fmtValue(e.default)}`,
+    `  Now: ${fmtValue(e.value)} (${e.source || 'default'})${e.lastChanged ? `, last changed by ${e.lastChanged.by}${e.lastChanged.askedBy ? ` (asked by ${e.lastChanged.askedBy})` : ''}${e.lastChanged.at ? ` on ${new Date(e.lastChanged.at).toISOString().slice(0, 16).replace('T', ' ')} UTC` : ''}` : ''}`,
+    `  Kept: ${e.kept}`,
+    `  Who can change it: ${e.whoCanChange}`,
+    `  Example: ${e.example}`,
+    ...(e.warning ? [`  Warning: ${e.warning}`] : []),
+    `  More: ${e.docs}`,
+  ].join('\n')).join('\n\n');
 }

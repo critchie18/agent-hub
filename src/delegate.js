@@ -6,6 +6,7 @@ import { taskKindRefusal } from './agent-kinds.js';
 import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
+import { nextStep } from './task-workflows.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
 import { asJobUser, jobUser, jobUserHome, startAsJobUser } from './runas.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
@@ -321,8 +322,9 @@ export function jobPrompt({ agent, task, dir }) {
 
 /** What each phase's work produces, and where it goes next. */
 const PHASE_WORK = {
-  planning: ['Write the plan: the goal, what changes, what is out of scope, and how it will be tested. Keep it short. Save it in the repository (docs/plans/<task id>-<short name>.md), commit it and link it: hub task link <id> plan <path>.', 'spec'],
-  spec: ['Write the spec from the plan: the data, functions, commands and tests, precise enough to build from. Save it (docs/specs/<task id>-<short name>.md), commit it and link it: hub task link <id> spec <path>.', 'dev'],
+  // GH-349: plan and spec as Casey approved them on 2026-12-10.
+  planning: ['Write the plan, which answers "should we, and can we?": the goal, the scope and what is left out, rough steps, and risks. Research it first: read the docs, configs and vendor terms (docs/compliance/vendor-terms-log.md) that prove it is possible and allowed, and list what you checked. End with go or no-go. If something blocks it, record it as a question for the person (hub note "..." --type question --task <id>) and stop. Keep it short. Save it in the repository (docs/plans/<task id>-<short name>.md), commit it and link it: hub task link <id> plan <path>.', 'spec'],
+  spec: ['Write the spec from the plan, which answers "exactly what will it do, and how do we prove it?": the exact behavior, edge cases, error messages, and the list of checks (tests) that prove it works. Every behavior has a check. Save it (docs/specs/<task id>-<short name>.md), commit it and link it: hub task link <id> spec <path>.', 'dev'],
   design: ['Design what people will see or use (screens, commands, messages), from the spec. Save it in the repository, commit it and link it: hub task link <id> design <path>.', 'dev'],
   dev: ['Build it from the spec, with tests. Run the tests. Commit and push to the task branch in small steps.', 'review'],
   runbook: ['Write the runbook: how to deploy it, how to check it is working, and how to undo it. Save it (docs/runbooks/), commit it and link it: hub task link <id> runbook <path>.', 'deploy'],
@@ -360,6 +362,7 @@ function taskData(task, { review = false } = {}) {
     links: task.links,
     lastHandoff: task.lastHandoff,
     lastReview: task.lastReview,
+    ...(task.workflow ? { workflow: task.workflow, steps: task.steps, goesLive: task.goesLive, skipped: (task.skips || []).map((x) => ({ step: x.phase, by: x.by, why: x.why })) } : {}),
   }, null, 2).replace(/</g, '\\u003c');
   return [
     review ? `Full history is available from hub_task_show for ${task.id}.` : `Full history: hub task show ${task.id}`,
@@ -386,6 +389,7 @@ export function reviewPrompt({ agent, task, dir, config, packet = null }) {
     `1. Call the Agent Hub MCP tool hub_claim on ${task.id} with role reviewer and folder ${dir}.`,
     `2. Review the ${work} work using the changed files, linked documents and any CI or test evidence available through your read-only tools. State which checks you could verify in your verdict.`,
     ...packetLines(packet),
+    task.skips?.length ? `The task data lists steps of its ${task.workflow} workflow that were skipped, with the reason. Check each reason against the work: if a skipped step was needed, record changes or fail and name the step.` : null,
     agent === 'codex' ? `Use git log --grep ${task.id} to locate commits in this checkout.` : null,
     `3. Call the Agent Hub MCP tool hub_task_review on ${task.id} to record pass, changes or fail. Pass folder ${dir}. Include a note saying exactly what must change for changes or fail.`,
     'Review only: do not run hub done, do not edit files, commit or push.',
@@ -399,9 +403,12 @@ export function reviewPrompt({ agent, task, dir, config, packet = null }) {
 /** Work or rework in a task's phase: do that phase's work, then move the task to the next phase. */
 export function phasePrompt({ agent, task, dir, kind = 'work' }) {
   const phase = task.phase || 'planning';
-  const [what, next] = PHASE_WORK[phase] || PHASE_WORK.dev;
+  const [what, usual] = PHASE_WORK[phase] || PHASE_WORK.dev;
+  // GH-349 (and #320): a task with a workflow moves on to its own next step.
+  const next = nextStep(task, phase) || usual;
   const finish = next === 'done'
-    ? `When it is live and checked: hub done ${task.id} --agent ${agent} --summary "what went live"   (or hub_done).`
+    ? (phase === 'deploy' ? `When it is live and checked: hub done ${task.id} --agent ${agent} --summary "what went live"   (or hub_done).`
+      : `This is the last step of the task's ${task.workflow} workflow. When the ${phase} work is finished: hub done ${task.id} --agent ${agent} --summary "what you did"   (it then waits for another AI to review it).`)
     : `When the ${phase} work is finished: hub task phase ${task.id} ${next} --agent ${agent} --note "what you did"   (it then waits for another AI to review it).`;
   return [
     `You are ${agent}, working through Agent Hub (the shared task list for the user's AI tools). Your task is ${task.id}. It is in the ${phase} phase.`,

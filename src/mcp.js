@@ -68,6 +68,10 @@ export const TOOLS = [
       cloud_build: bool('Mark as a track-only cloud-build task when route.cloudBuild is enabled'),
       builder: str('Builder agent name (records builder vendor on the task)'),
       follow_up_of: str('Parent task ID if this is a follow-up task'),
+      workflow: str('Workflow to follow, e.g. fast-track (hub_workflow_list shows them; default from the workflows.default setting)'),
+      skip: list('Steps to leave out, e.g. ["plan"]. Say why in skip_why; review of code can never be skipped'),
+      skip_why: str('Why the skipped steps are not needed (the next reviewer checks it)'),
+      goes_live: bool('Whether the change goes live (runs runbook and deploy steps). Default from workflows.goesLiveByDefault'),
     },
     required: ['title'],
     cmd: (a) => argv(['add', a.title], {
@@ -80,7 +84,74 @@ export const TOOLS = [
       'cloud-build': a.cloud_build,
       builder: a.builder,
       'follow-up-of': a.follow_up_of,
+      workflow: a.workflow,
+      skip: a.skip,
+      'skip-why': a.skip_why,
+      'goes-live': a.goes_live === true,
+      'no-goes-live': a.goes_live === false,
     }),
+  },
+  {
+    name: 'hub_task_workflow',
+    description: "Show a task's workflow and steps, or move it to another workflow. Move a task up to a bigger workflow when it turns out bigger than it looked (it goes back to the first step it missed). Only the person can move a task to a lighter workflow.",
+    props: { id: str('Task ID'), workflow: str('Workflow to move it to (leave out to just show it)'), note: str('Why') },
+    required: ['id'],
+    cmd: (a) => argv(['task', 'workflow', a.id, a.workflow], { note: a.note }),
+  },
+  {
+    name: 'hub_task_skip',
+    description: 'Leave one step still ahead out of a task (e.g. spec for a one-line fix). Say why: the next reviewer checks it. Review of code can never be skipped.',
+    props: { id: str('Task ID'), step: str('The step: plan, spec, design, runbook or deploy'), note: str('Why it is not needed') },
+    required: ['id', 'step', 'note'],
+    cmd: (a) => argv(['task', 'skip', a.id, a.step], { note: a.note }),
+  },
+  {
+    name: 'hub_workflow_list',
+    description: 'The workflow table: each workflow and its steps, the default one, and the topics that always use the full workflow.',
+    props: {},
+    cmd: () => argv(['workflow', 'list']),
+  },
+  {
+    name: 'hub_workflow_set',
+    description: 'Add or change a workflow when the user asks. Steps in order from: plan, spec, design, code, review, runbook?, deploy? (? = only when the change goes live). A workflow with code must have review. Changes only affect new tasks.',
+    props: { name: str('Workflow name, e.g. hotfix'), steps: list('Steps, e.g. ["code", "review"]'), description: str('When to use it'), asked_by: str('Who asked for the change') },
+    required: ['name', 'steps'],
+    cmd: (a) => argv(['workflow', 'set', a.name, ...(a.steps || [])], { description: a.description, 'asked-by': a.asked_by }),
+  },
+  {
+    name: 'hub_workflow_remove',
+    description: 'Remove a workflow when the user asks (not the default one).',
+    props: { name: str('Workflow name'), asked_by: str('Who asked for the change') },
+    required: ['name'],
+    cmd: (a) => argv(['workflow', 'remove', a.name], { 'asked-by': a.asked_by }),
+  },
+  {
+    name: 'hub_settings_help',
+    description: 'What every hub setting does: allowed values, default, current value, where it is kept, who may change it, and an example. Give key for one setting in full.',
+    props: { key: str('One setting, e.g. workflows.default (leave out for all)') },
+    cmd: (a) => argv(['config', 'help', a.key]),
+  },
+  { name: 'hub_settings_list', description: 'Every hub setting and its current value.', props: {}, cmd: () => argv(['config', 'list']) },
+  {
+    name: 'hub_settings_get',
+    description: 'One hub setting: its value, and for shared settings who changed it last.',
+    props: { key: str('Setting key, e.g. workflows.default') },
+    required: ['key'],
+    cmd: (a) => argv(['config', 'get', a.key]),
+  },
+  {
+    name: 'hub_settings_set',
+    description: 'Change a hub setting when the user asks (hub_settings_help says what each does). Shared settings reach every computer. Loosening a protection is refused here: it waits for the person to confirm in a terminal, so record a question for them instead.',
+    props: { key: str('Setting key'), value: str('New value; JSON for lists and objects'), asked_by: str('Who asked for the change'), note: str('Why') },
+    required: ['key', 'value'],
+    cmd: (a) => argv(['config', 'set', a.key, a.value], { 'asked-by': a.asked_by, note: a.note }),
+  },
+  {
+    name: 'hub_settings_unset',
+    description: 'Put a hub setting back to its default when the user asks. Refused when that loosens a protection (the person confirms those).',
+    props: { key: str('Setting key'), asked_by: str('Who asked for the change'), note: str('Why') },
+    required: ['key'],
+    cmd: (a) => argv(['config', 'unset', a.key], { 'asked-by': a.asked_by, note: a.note }),
   },
   {
     name: 'hub_ask',
@@ -180,7 +251,8 @@ export function toolList() {
 }
 
 /** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
-const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer', 'hub_usage']);
+const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer', 'hub_usage',
+  'hub_task_workflow', 'hub_task_skip', 'hub_workflow_list', 'hub_workflow_set', 'hub_workflow_remove', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
 
 export async function callTool({ name, args = {}, run, ctx, agent, desktop = false }) {
   const tool = TOOLS.find((t) => t.name === name);
@@ -215,7 +287,8 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
  */
 /** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
 /** Tools that only read. Also the only extra tools a review job may be given (reviewTools in config.json). */
-export const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage']);
+export const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage',
+  'hub_workflow_list', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get']);
 /** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
 const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run', 'hub_usage']); // the online hub has no AI tools to start or ask
 
