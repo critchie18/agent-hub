@@ -6,6 +6,7 @@ import { hubDir, readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
 import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
+import { DEFAULT_AGENT_KINDS, agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
@@ -95,6 +96,8 @@ export function nextJob(tasks, c) {
   const order = c.order?.length ? c.order : DEFAULT_ORDER;
   const blocked = (a) => usageBlock(a, c.routing, c.usage);
   const guard = (a) => (c.guard ? c.guard(a) : null);
+  // AH-0191: an AI never gets a job of a kind its agents.<ai>.kinds setting leaves out (Muse: triage, research).
+  const kindBlock = (a, t, type) => kindRefusal(a, jobKindOf(t, type), c.kinds || DEFAULT_AGENT_KINDS);
   const rank = (agents, t, excluded) => c.routing
     ? rankAgents(agents, t, c.routing, c.usage, (a) => a !== excluded && Object.hasOwn(RUNNERS, a))
     : agents.map((agent) => ({ agent, reason: 'fallback order' }));
@@ -103,30 +106,31 @@ export function nextJob(tasks, c) {
     const window = c.usage?.get(agent);
     const reasons = [reason];
     if (window) reasons.push(`${window.name} is ${window.usedPercent}% used`);
-    for (const [name, why] of guardReasons(task, skipped)) reasons.push(`skipped ${name}: ${why}`);
-    for (const [name, why] of usageReasons(task, skipped)) reasons.push(`skipped ${name}: ${why}`);
+    for (const [name, why] of guardReasons(task, skipped, kind)) reasons.push(`skipped ${name}: ${why}`);
+    for (const [name, why] of usageReasons(task, skipped, kind)) reasons.push(`skipped ${name}: ${why}`);
     return { task, agent, kind, reason: reasons.join('; ') };
   };
-  const available = (a, t) => Boolean(a) && !c.out.has(a) && c.canRun(a) && !guard(a) && a !== t.runFailures?.lastAgent && !blocked(a);
-  const usable = (agent, task) => available(agent, task) && !atCap(agent);
+  const available = (a, t, type) => Boolean(a) && !c.out.has(a) && c.canRun(a) && !guard(a) && !kindBlock(a, t, type) && a !== t.runFailures?.lastAgent && !blocked(a);
+  const usable = (agent, task, type) => available(agent, task, type) && !atCap(agent);
   const explainCapacity = (task, agents, kind) => {
-    const agent = agents.find((name) => available(name, task) && atCap(name));
+    const agent = agents.find((name) => available(name, task, kind) && atCap(name));
     if (agent) capacity(task, agent, kind);
   };
-  const guardReasons = (task, agents) => [...new Set(agents)]
-    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && guard(agent))
-    .map((agent) => [agent, guard(agent)]);
-  const explainGuard = (task, agents) => {
+  const refusal = (agent, task, type) => guard(agent) || kindBlock(agent, task, type);
+  const guardReasons = (task, agents, type) => [...new Set(agents)]
+    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && refusal(agent, task, type))
+    .map((agent) => [agent, refusal(agent, task, type)]);
+  const explainGuard = (task, agents, type) => {
     if (!c.guardSkipped) return;
-    const reasons = guardReasons(task, agents);
+    const reasons = guardReasons(task, agents, type);
     if (reasons.length) c.guardSkipped.set(task.id, reasons.map(([agent, why]) => `${agent}: ${why}`).join('; '));
   };
-  const usageReasons = (task, agents) => [...new Set(agents)]
-    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !guard(agent))
+  const usageReasons = (task, agents, type) => [...new Set(agents)]
+    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !refusal(agent, task, type))
     .map((agent) => [agent, blocked(agent)]);
-  const explainUsage = (task, agents) => {
+  const explainUsage = (task, agents, type) => {
     if (!c.waiting) return;
-    const reasons = usageReasons(task, agents);
+    const reasons = usageReasons(task, agents, type);
     if (reasons.length) c.waiting.set(task.id, reasons.map(([agent, why]) => `${agent}: ${why}`).join('; '));
   };
   for (const t of [...tasks].sort(compareTasks)) {
@@ -149,8 +153,8 @@ export function nextJob(tasks, c) {
         reviewer: a,
         customMap: c.review?.githubReviewerVendors,
       }).sameVendor);
-      const excluded = (agent) => c.reviewBreakers?.has(agent) || sameVendor(agent);
-      const ok = (a) => !excluded(a) && usable(a, t) && a !== info.author;
+      const excluded = (agent) => c.reviewBreakers?.has(agent) || sameVendor(agent) || Boolean(kindBlock(agent, t, 'review'));
+      const ok = (a) => !excluded(a) && usable(a, t, 'review') && a !== info.author;
       const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       const chosen = excluded(configured) ? null : configured;
       const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author);
@@ -158,6 +162,7 @@ export function nextJob(tasks, c) {
       const interrupted = [...new Set([configured, ...order])]
         .filter((agent) => agent !== info.author && c.reviewBreakers?.has(agent))
         .map((agent) => reviewBreakerReason(agent, c.reviewBreakers.get(agent)));
+      if (configured && kindBlock(configured, t, 'review')) interrupted.push(`skipped the configured reviewer: ${kindBlock(configured, t, 'review')}`);
       if (interrupted.length) c.reviewSkipped?.set(t.id, interrupted.join('; '));
       let otherVendors = [];
       if (c.routing?.otherVendorReviewer === true) {
@@ -175,7 +180,7 @@ export function nextJob(tasks, c) {
       }
       // The chosen reviewer gets it; if it's busy, the review waits for it. Only if it can't do it
       // at all (out, not on this computer, did the work, guard-blocked, or just failed) does another AI.
-      if (chosen && c.canRun(chosen) && !guard(chosen) && chosen !== t.runFailures?.lastAgent && !blocked(chosen)) {
+      if (chosen && c.canRun(chosen) && !refusal(chosen, t, 'review') && chosen !== t.runFailures?.lastAgent && !blocked(chosen)) {
         if (ok(chosen)) {
           const job = result(t, chosen, 'review', 'configured phase reviewer', otherVendors.map(({ agent }) => agent));
           if (job) return job;
@@ -191,25 +196,26 @@ export function nextJob(tasks, c) {
         continue;
       }
       explainCapacity(t, considered.filter((agent) => agent !== info.author), 'review');
-      explainUsage(t, considered);
-      explainGuard(t, considered);
+      explainUsage(t, considered, 'review');
+      explainGuard(t, considered, 'review');
       continue;
     }
     const kind = t.returnedTo ? 'rework' : 'work';
     // Work for a particular AI (sent back to it by a review, or sent to it with hub ask) stays
     // with it, as in pickNext, unless it's out of usage or its last run here just failed.
+    // A worker that may not take this kind of job (AH-0191) doesn't hold it: another AI does it.
     const worker = t.returnedTo || t.assignee || null;
-    if (worker && !c.out.has(worker) && worker !== t.runFailures?.lastAgent && !blocked(worker)) {
-      if (available(worker, t)) {
+    if (worker && !c.out.has(worker) && worker !== t.runFailures?.lastAgent && !blocked(worker) && !kindBlock(worker, t, kind)) {
+      if (available(worker, t, kind)) {
         const job = result(t, worker, kind, t.returnedTo ? 'returned for rework' : 'assigned worker');
         if (job) return job;
       }
-      if (guard(worker)) explainGuard(t, [worker]);
+      if (guard(worker)) explainGuard(t, [worker], kind);
       continue;
     }
     const candidates = rank([c.devRunner, ...order], t);
     const considered = [worker, ...candidates.map(({ agent }) => agent)];
-    const index = candidates.findIndex(({ agent }) => usable(agent, t));
+    const index = candidates.findIndex(({ agent }) => usable(agent, t, kind));
     if (index >= 0) {
       const { agent, reason } = candidates[index];
       const selectedReason = reason === 'fallback order' && agent === c.devRunner
@@ -219,8 +225,8 @@ export function nextJob(tasks, c) {
       continue;
     }
     explainCapacity(t, considered, kind);
-    explainUsage(t, considered);
-    explainGuard(t, considered);
+    explainUsage(t, considered, kind);
+    explainGuard(t, considered, kind);
   }
   return null;
 }
@@ -359,7 +365,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const reviewBreakers = await hub.reviewBreakers?.();
       const route = safeRouteSettings(settings);
       const review = safeReviewSettings(settings);
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait };
+      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
@@ -554,6 +560,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
     maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
     routing: config.routing, route: safeRouteSettings(config), review: safeReviewSettings(config), limits: reviewLimits(config), reviewBreakers,
+    kinds: agentKindsSettings(config).kinds,
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
   const local = !detectCiOrCloud(env).length;

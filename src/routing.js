@@ -1,22 +1,9 @@
 import { normalizeUsage } from './usage.js';
 import { usageWindowSettings } from './usage-windows.js';
+import { taskKind } from './agent-kinds.js';
 export { KNOWN_VENDORS, vendorOf, differentVendor } from './workflow.js';
 
-const kinds = [
-  ['triage', /\b(triage|scan)\b/i],
-  ['security', /\bsecurity\b/i],
-  ['docs', /\b(docs|documentation)\b/i],
-  ['installer', /\b(installer|shell)\b/i],
-  ['refactor', /\brefactor\b/i],
-  ['tests', /\btests?\b/i],
-];
-
-export function taskKind(task) {
-  const kind = (typeof task.kind === 'string' && task.kind.toLowerCase()) || kinds.find(([, pattern]) => pattern.test(task.title))?.[0];
-  if (kind === 'scan') return 'triage';
-  if (kind === 'shell') return 'installer';
-  return kind || 'default';
-}
+export { taskKind };
 
 const percent = (n) => Number.isFinite(n) && n >= 0 && n <= 100;
 export const usesUsage = (routing) => percent(routing?.maxUsedPercent)
@@ -53,7 +40,7 @@ export function usageBlock(agent, routing, usage) {
 // Preferences are explicit priorities. Headroom orders the remaining candidates.
 export function rankAgents(agents, task, routing, usage, allowed) {
   const kind = taskKind(task);
-  const prefer = routing.prefer?.[kind] ?? (kind === 'triage' ? ['muse'] : routing.prefer?.default);
+  const prefer = routing.prefer?.[kind] ?? (kind === 'triage' || kind === 'research' ? ['muse'] : routing.prefer?.default);
   const preferred = Array.isArray(prefer) ? prefer.filter((agent) => allowed(agent)) : [];
   const fallback = agents.filter((agent) => !preferred.includes(agent));
   const headroom = (agent) => usage?.get(agent)?.usedPercent ?? Infinity;

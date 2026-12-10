@@ -20,6 +20,22 @@ Malformed entries use the default and appear in `hub agents`, `hub status`, and 
 
 See the [enforcement rule](rules.md) and [AH-0164 spec](specs/AH-0164-per-ai-parallel-cap.md).
 
+## `agents.<ai>.kinds`
+
+| Keys | Accepted values | Default | Scope |
+| --- | --- | --- | --- |
+| `agents.claude.kinds`, `agents.codex.kinds`, `agents.antigravity.kinds`, `agents.grok.kinds`, `agents.muse.kinds` | A list of job kinds: `triage`, `research`, `work`, `rework`, `review` | `triage, research` for Muse; every kind for the others | Per AI on this computer, across projects |
+
+```sh
+hub config get agents.muse.kinds
+hub config set agents.muse.kinds triage,research
+hub config unset agents.muse.kinds
+```
+
+The kinds of job the hub gives each AI (AH-0191). A `triage` or `research` job is a triage or research task (`--kind triage|research`, or the word in its title) in the planning phase; `work` is any other phase's work, including code, runbooks and deploys; `rework` is work a review sent back; `review` is reviewing another AI's work. The hub never starts, offers or accepts a job of another kind from that AI: dispatch and `hub run`, `hub start` and `hub claim`, `hub ask`, `hub task reviewers` and `hub task review` all check it, and `hub run` says when an AI was skipped because of it. Work left for an AI that may not take it (sent back to it, or assigned to it) goes to another AI.
+
+Narrowing an AI's kinds is open to anyone. Giving an AI a kind of job it doesn't have now, including unsetting back to a wider default, needs a person's local interactive terminal and is never allowed inside an AI's hub job. An invalid value uses the default. Changes save a backup and an audit entry like the other settings.
+
 ## `guard.secrets`
 
 | Key | Accepted values | Default | Scope |
@@ -103,6 +119,8 @@ Cross-vendor review stays required by default. Hub records `builder` and `builde
 | Key | Accepted values | Default | Scope |
 | --- | --- | --- | --- |
 | `review.acceptGithubReview` | `true`, `false` | `false` | Local |
+
+Turning it on needs a person's local interactive terminal (AH-0167): it lets a review on GitHub stand in for the hub's own review by another AI. Turning it off is open to anyone.
 
 When `true`, a cross-vendor review posted on a task's linked GitHub PR satisfies the hub review gate for `dev`, allowing cloud-built tasks to reach `done`. It counts only when the reviewer's vendor differs from the task's recorded builder vendor and the PR is merged or approved (and not requesting changes or dismissed). Optional `review.githubReviewerVendors` in `config.json` maps custom GitHub logins to vendor or agent names.
 

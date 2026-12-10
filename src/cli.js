@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason } from './store.js';
+import { agentKindsSettings, kindRefusal, taskKind, taskKindRefusal } from './agent-kinds.js';
+import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason, gatesEnabled } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
 import { parseUntil, relTime } from './time.js';
@@ -489,6 +490,21 @@ function refuseInsideJob(what, ctx) {
 }
 
 /**
+ * AH-0167: --force on hub task phase, hub done and hub task review skips a review gate or records a
+ * review no AI may give (its own work, or out of turn). Only a person can do that, at a terminal,
+ * not inside an AI's job and not under an AI's name; it's recorded as the user's.
+ */
+function forceAgent(values, ctx, what) {
+  if (!values.force) return requireAgent(values);
+  if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
+    throw new HubError(`${what} --force skips the review by another AI, so only the person can use it. An AI waits for the review instead (or hands the task off). The person runs it in a terminal, without --agent.`);
+  }
+  requireInteractivePerson(ctx, values, `${what} --force`);
+  refuseInsideJob(`${what} --force`, ctx);
+  return 'user';
+}
+
+/**
  * Runs one hub command; then, for a person's or an AI's real command (ctx.dispatch), notes which
  * folder this project is in and starts the next AI jobs if the command changed a task.
  * @param {string[]} argv
@@ -721,6 +737,11 @@ async function runCommand(argv, ctx, state = {}) {
   // AH-0241: run by the job broker (directly or from a hub mcp tool), only job commands.
   if (process.env.HUB_BROKERED === '1' && !JOB_COMMANDS.includes(cmd)) {
     throw new HubError(`hub ${cmd} isn't available inside an AI job (AH-0241). Ask the person to run it.`);
+  }
+  // AH-0167: inside a hub job, an AI can't act under another AI's name (for example to review its own work).
+  const jobAgent = String(process.env.HUB_AGENT || '').trim().toLowerCase();
+  if (process.env.HUB_RUN_ID && jobAgent && values.agent && String(values.agent).trim().toLowerCase() !== jobAgent) {
+    throw new HubError(`This hub job is ${jobAgent}'s, so it can't run hub as ${values.agent}. Use --agent ${jobAgent}.`);
   }
   if (values['dry-run'] && !(cmd === 'github' && args[0]?.toLowerCase() === 'link')) {
     throw new HubError('--dry-run is supported by hub github link.');
@@ -1375,9 +1396,18 @@ async function runCommand(argv, ctx, state = {}) {
       const job = needArg(args.slice(1).join(' ').trim(), `hub ask ${target} "what to do"`);
       const from = values.agent || process.env.HUB_AGENT || 'user';
       const immediate = !values['no-run'] && Object.hasOwn(RUNNERS, target);
+      // Triage and research are planning work; anything else starts in dev, as before.
+      const asked = { title: job, kind: values.kind };
+      const phase = values.phase || (['triage', 'research'].includes(taskKind(asked)) ? 'planning' : 'dev');
+      // AH-0191: a job of a kind the AI's agents.<ai>.kinds leaves out is refused, not queued for it.
+      const refused = taskKindRefusal(target, { ...asked, phase }, 'work', readConfig());
+      if (refused) {
+        throw new HubError(`${refused}. Ask another AI, or the person can change what ${target} takes: hub config set agents.${target}.kinds <kinds> (in a terminal).`);
+      }
       const t = await hub().addTask({
-        title: job, details: values.details, project: project(), priority: values.priority ?? 2, kind: values.kind,
-        agent: from, role: 'requester', phase: values.phase || 'dev', assignee: target, askedBy: from, askRun: immediate,
+        title: job, details: values.details, project: project(), priority: values.priority ?? 2,
+        kind: values.kind ?? (phase === 'planning' && ['triage', 'research'].includes(taskKind(asked)) ? taskKind(asked) : undefined),
+        agent: from, role: 'requester', phase, assignee: target, askedBy: from, askRun: immediate,
       });
       state.handledDispatch = true;
       const warnings = [...(t.guardNotes || []), ...(t.localPathWarnings || []), ...await toGitHub(t.id)];
@@ -1486,7 +1516,7 @@ async function runCommand(argv, ctx, state = {}) {
         return emitTask(t, `Set ${t.id} to P${t.priority}.`, t.id);
       }
       if (sub === 'phase' || sub === 'move') {
-        const agent = requireAgent(values);
+        const agent = forceAgent(values, ctx, 'hub task phase');
         const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
         const phase = needArg(rest[1], `hub task phase ${id} review --agent ${agent}   (phases: ${PHASES.join(', ')})`);
         const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep, force: values.force });
@@ -1510,7 +1540,7 @@ async function runCommand(argv, ctx, state = {}) {
         return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`, t.id);
       }
       if (sub === 'review') {
-        const agent = requireAgent(values);
+        const agent = forceAgent(values, ctx, 'hub task review');
         const id = needArg(rest[0], 'hub task review AH-0042 pass --agent codex');
         const verdict = needArg(values.verdict || rest[1], `hub task review ${id} pass|changes|fail --agent ${agent} --note "..."`);
         const t = await hub().review({ taskId: id, agent, verdict, note: values.note ?? rest.slice(2).join(' '), then: values.then, force: values.force });
@@ -1526,9 +1556,18 @@ async function runCommand(argv, ctx, state = {}) {
         const want = (rest[0] || '').toLowerCase();
         if (!['on', 'off'].includes(want)) {
           const pr = await hub().getProject(p);
-          return emit({ project: p, gates: Boolean(pr?.gates) }, `Review gates for "${p}" are ${pr?.gates ? 'ON: work must pass a review by another AI before the task moves on' : 'OFF: moving on without a review gives a warning'}.\nChange:  hub task gates on|off`);
+          const on = gatesEnabled(pr);
+          return emit({ project: p, gates: on, ...(!on && { offBy: pr.gatesOffBy }) }, `Review gates for "${p}" are ${on ? 'ON: work must pass a review by another AI before the task moves on' : `OFF (turned off by ${pr.gatesOffBy}): moving on without a review gives a warning`}.\nChange:  hub task gates on|off (off: only the person, in a terminal)`);
         }
-        const on = await hub().setGates(p, want === 'on');
+        // AH-0167: gates are on unless the person turns them off; no AI can.
+        if (want === 'off') {
+          if (ctx.viaMcp || values.agent || process.env.HUB_AGENT) {
+            throw new HubError('Only the person can turn review gates off: they run  hub task gates off  in a terminal, without --agent.');
+          }
+          requireInteractivePerson(ctx, values, 'hub task gates off');
+          refuseInsideJob('hub task gates off', ctx);
+        }
+        const on = await hub().setGates(p, want === 'on', { by: want === 'off' ? 'user' : null });
         return emit({ project: p, gates: on }, on
           ? `Review gates ON for "${p}": every phase's work (planning, spec, design, dev, runbook, deploy) must pass a review by a different AI before the task moves on.`
           : `Review gates OFF for "${p}": moving on without a review gives a warning only.`);
@@ -1547,6 +1586,10 @@ async function runCommand(argv, ctx, state = {}) {
           const m = pair.match(/^([a-z]+)=(.*)$/i);
           if (!m) throw new HubError(`Use phase=agent, e.g. hub task reviewers spec=antigravity (got "${pair}")`);
           map[m[1].toLowerCase()] = m[2];
+          // AH-0191: an AI whose agents.<ai>.kinds leaves out review can't be a phase's reviewer.
+          const who = String(m[2] || '').trim().toLowerCase();
+          const refused = who && kindRefusal(who, 'review', agentKindsSettings(readConfig()).kinds);
+          if (refused) throw new HubError(`${refused}, so it can't be the ${m[1].toLowerCase()} reviewer.`);
         }
         const r = await hub().setReviewers(p, map);
         return emit({ project: p, reviewers: r }, `Who reviews each phase's work in "${p}":\n${fmt(r)}\n` +
@@ -1599,7 +1642,7 @@ async function runCommand(argv, ctx, state = {}) {
     }
 
     case 'done': {
-      const agent = requireAgent(values);
+      const agent = forceAgent(values, ctx, 'hub done');
       const t = await hub().done({ taskId: args[0], agent, summary: values.summary, force: values.force });
       if (t.waitingReview) {
         return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +

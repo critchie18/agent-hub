@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { taskKindRefusal } from './agent-kinds.js';
 import { which, launch, runCmd } from './doctor.js';
 import { hubDir, readConfig, grokModelFor } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
@@ -509,6 +510,9 @@ export function jobFiles(task, agent, kind, stamp) {
  */
 export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null, runAsCheck = runAsBlock, jobHome = jobUserHome }) {
   if (spawnFn === spawn && !watch) throw new Error('Use dispatch to start a runner.');
+  // AH-0191: the last check before an AI is started on a job its agents.<ai>.kinds leaves out.
+  const refused = taskKindRefusal(agent, task, kind, config);
+  if (refused) throw new Error(refused);
   const r = RUNNERS[agent];
   const { file, log } = jobFiles(task, agent, kind, runId || now.toISOString().replace(/[:.]/g, '-'));
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
