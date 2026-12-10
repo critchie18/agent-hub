@@ -470,10 +470,30 @@ test('real command: hub init <project-id> before signing in explains the gcloud 
   assert.match(r.stderr, /cloud\.google\.com\/sdk\/docs\/install/);
 });
 
+test('real command: hub init keeps every other setting on this computer (the installer runs it on each update)', () => {
+  const home = tmp('hub-home-');
+  const gc = tmp('gcloud-');
+  fs.writeFileSync(path.join(gc, 'application_default_credentials.json'), JSON.stringify({ type: 'authorized_user', client_id: 'x', client_secret: 'y', refresh_token: 'z', quota_project_id: 'agent-hub-rsc' }));
+  const before = { auth: 'google-login', projectId: 'old-project-1', jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock' }, person: { operatorUid: 1000 }, projectFolders: { shop: '/srv/agent-hub/projects/shop' } };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(before));
+  const r = hubCmd(['init', 'agent-hub-rsc'], { HUB_HOME: home, CLOUDSDK_CONFIG: gc, GOOGLE_APPLICATION_CREDENTIALS: '' });
+  const after = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+  assert.deepEqual(after, { ...before, projectId: 'agent-hub-rsc' }, r.stderr);
+});
+
 test('real command: hub init rejects something that is not a project ID', () => {
   const r = hubCmd(['init', 'My Project!'], { HUB_HOME: tmp('hub-home-') });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /doesn't look like a Firebase project ID/);
+});
+
+test('AH-0266 AI CLI settings name /usr/local/bin/node, not the versioned Node.js folder an update removes', async () => {
+  const { stableNode } = await import('../src/agents.js');
+  const execPath = '/opt/node-v24.1.0/bin/node';
+  assert.equal(stableNode({ execPath, realpath: () => execPath }), '/usr/local/bin/node');
+  assert.equal(stableNode({ execPath, realpath: () => '/opt/node-v26.0.0/bin/node' }), execPath);
+  assert.equal(stableNode({ execPath, realpath: () => { throw new Error('ENOENT'); } }), execPath);
+  assert.equal(stableNode({ execPath: '/home/op/.nvm/versions/node/v24/bin/node', realpath: () => assert.fail('not asked') }), '/home/op/.nvm/versions/node/v24/bin/node');
 });
 
 // ---- hub setup-agents: global rules + Codex network access ----
@@ -4296,6 +4316,8 @@ test('AH-0241 settings: person.operatorUid and jobs.runAs, safe defaults, valida
   assert.deepEqual(personSettings({}), { checkProcesses: true, operatorUid: null });
   assert.equal(runAsSetting({}), '');
   assert.equal(runAsBlock({}), null);
+  // Inside a command the broker runs for an AI job, no jobs.runAs means no job at all (it would run as the operator).
+  assert.match(runAsBlock({}, { env: { HUB_BROKERED: '1' } }), /jobs\.runAs isn't set.*operator/);
   assert.equal(personSettings({ person: { operatorUid: 1000 } }).operatorUid, 1000);
   for (const bad of [-1, 1.5, '1000', true]) assert.throws(() => personSettings({ person: { operatorUid: bad } }), /person\.operatorUid .* must be a user ID/);
   assert.equal(runAsSetting({ jobs: { runAs: 'hub-ai' } }), 'hub-ai');
@@ -4379,7 +4401,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 14); // 5 maxParallel caps, 2 AH-0115 guard settings, and 7 AH-0252 workflow settings
+    assert.equal((await cli()).settings.length, 18); // 5 maxParallel caps, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -5694,8 +5716,11 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   fs.mkdirSync(path.join(root, 'srv'));
   let config = { projectFolders: { shop: from, other: '/x/other' } };
   const held = [];
-  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], inherited: () => '', installDir: null, lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
   await assert.rejects(moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
+  // Agent Hub's own running copy never moves (an AI account could then change the operator's hub).
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, hubRoot: from }), /runs hub on this computer.*clone a separate copy/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, installDir: from }), /runs hub on this computer/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);
@@ -5734,4 +5759,85 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   fs.writeFileSync(path.join(jobs, 'res-b.json'), '{broken');
   assert.throws(() => readReservations(jobs), /isn't valid JSON/);
   assert.deepEqual(readReservations(path.join(root, 'none')), []);
+});
+
+test('AH-0266 hub project move: a project moved into the shared folder gets the entries that folder passes on, before it moves', async () => {
+  const { moveProjectFolder, inheritedAcl, shareTree } = await import('../src/cli.js');
+  // getfacl -c -d output: only named entries count, x becomes X (search on folders only).
+  const facl = 'user::rwx\nuser:srvadmin:rwx\ngroup::r-x\ngroup:hub-ai:rw-\nmask::rwx\nother::---\n';
+  assert.equal(inheritedAcl('/srv/p', { run: () => facl, platform: 'linux' }), 'u:srvadmin:rwX,g:hub-ai:rw-');
+  assert.equal(inheritedAcl('/srv/p', { run: () => 'user::rwx\n', platform: 'linux' }), '');
+  assert.equal(inheritedAcl('/srv/p', { run: () => { throw new Error('no getfacl'); }, platform: 'linux' }), '');
+  assert.equal(inheritedAcl('/srv/p', { run: () => facl, platform: 'win32' }), '');
+  // The whole tree gets the entries; every real folder (never a link) gets them as inherited ones.
+  const tree = { '/p': 'dir', [path.join('/p', 'a')]: 'dir', [path.join('/p', 'f')]: 'file', [path.join('/p', 'l')]: 'link' };
+  const kids = { '/p': ['a', 'f', 'l'], [path.join('/p', 'a')]: [] };
+  const calls = [];
+  shareTree('/p', 'g:hub-ai:rwX', { run: (cmd, args) => calls.push([cmd, ...args]), lstat: (p) => ({ isDirectory: () => tree[p] === 'dir' }), readdir: (p) => kids[p] });
+  assert.deepEqual(calls, [['setfacl', '-R', '-P', '-m', 'g:hub-ai:rwX', '/p'], ['setfacl', '-P', '-d', '-m', 'g:hub-ai:rwX', '/p', path.join('/p', 'a')]]);
+  shareTree('/p', '', { run: () => assert.fail('nothing to give') });
+  // In the move: given to the old folder first; if that fails, nothing moves.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-move-acl-'));
+  const from = path.join(root, 'home', 'shop');
+  fs.mkdirSync(from, { recursive: true });
+  fs.mkdirSync(path.join(root, 'srv'));
+  let config = { projectFolders: { shop: from } };
+  const shared = [];
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], installDir: null, inherited: (d) => (d === path.join(root, 'srv') ? 'g:hub-ai:rwX' : '') };
+  const eperm = Object.assign(new Error('failed'), { stderr: 'setfacl: x: Operation not permitted' });
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, share: () => { throw eperm; } }), /Operation not permitted\. Nothing was moved/);
+  assert.ok(fs.existsSync(from));
+  await moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, share: (p, spec) => shared.push([p, spec, fs.existsSync(p)]) });
+  assert.deepEqual(shared, [[from, 'g:hub-ai:rwX', true]]);
+  assert.equal(config.projectFolders.shop, path.join(root, 'srv', 'shop'));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+// AH-0266: install.sh --server writes the AH-0241 server settings through hub config set.
+import { setConfigSetting as setSetting266, unsetConfigSetting as unsetSetting266, getConfigSetting as getSetting266 } from '../src/settings.js';
+
+test('AH-0266 server settings: set, validate, person-only, clearing needs a terminal', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah0266-'));
+  const checks = [];
+  const tty = { stdin: { isTTY: true }, personCheck: (what) => checks.push(what) };
+  const noTty = { stdin: { isTTY: false }, personCheck: (what) => checks.push(what) };
+  const env = {};
+  setSetting266('jobs.runAs', 'hub-ai', { ctx: noTty, env, dir });
+  setSetting266('jobs.brokerSocket', '/run/agent-hub/broker.sock', { ctx: noTty, env, dir });
+  setSetting266('jobs.shareDir', '/srv/agent-hub/share', { ctx: noTty, env, dir });
+  const myUid = process.getuid?.() ?? 1000;
+  setSetting266('person.operatorUid', String(myUid), { ctx: noTty, env, dir });
+  const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+  assert.deepEqual(cfg.jobs, { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock', shareDir: '/srv/agent-hub/share' });
+  assert.equal(cfg.person.operatorUid, myUid);
+  assert.equal(checks.length, 4);
+  assert.equal(getSetting266('person.operatorUid', cfg).value, myUid);
+  // Never from an AI, at a terminal or not (Antigravity review of #333).
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: tty, env, dir, values: { agent: 'claude' } }), /not an AI/);
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: tty, env: { HUB_AGENT: 'codex' }, dir }), /not an AI/);
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: { ...tty, viaMcp: true }, env, dir }), /not an AI/);
+  if (process.getuid) assert.throws(() => setSetting266('person.operatorUid', String(myUid + 1), { ctx: tty, env, dir }), /your own uid/);
+  assert.throws(() => setSetting266('jobs.runAs', 'Bad User', { ctx: tty, env, dir }), /Linux user name/);
+  assert.throws(() => setSetting266('person.operatorUid', '-1', { ctx: tty, env, dir }), /user ID/);
+  assert.throws(() => setSetting266('jobs.shareDir', '/', { ctx: tty, env, dir }), /absolute folder/);
+  // Clearing a protection needs a person at a terminal.
+  assert.throws(() => setSetting266('jobs.runAs', '', { ctx: noTty, env, dir }), /interactive terminal/);
+  assert.throws(() => unsetSetting266('person.operatorUid', { ctx: noTty, env, dir }), /interactive terminal/);
+  assert.throws(() => unsetSetting266('jobs.runAs', { ctx: tty, env: { HUB_AGENT: 'claude' }, dir }), /interactive terminal/);
+  unsetSetting266('jobs.runAs', { ctx: tty, env, dir });
+  // Inside an AI job, every write is refused by the person check.
+  const job = { stdin: { isTTY: true }, personCheck: () => { throw new HubError('inside an AI job'); } };
+  assert.throws(() => setSetting266('jobs.shareDir', '/srv/x', { ctx: job, env, dir }), /inside an AI job/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('AH-0266 install.sh --server: the services get every location setting AI jobs may be given', async () => {
+  const { RUNNER_ENV } = await import('../src/delegate.js');
+  const text = fs.readFileSync(new URL('../install.sh', import.meta.url), 'utf8');
+  const listed = new Set(/^SERVER_ENV_VARS="([^"]*)"/m.exec(text)[1].split(/\s+/));
+  // Set by systemd from the unit itself, Windows-only, or left out on purpose (see install.sh).
+  const notNeeded = new Set(['PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TMP', 'TEMP',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR']);
+  const missing = [...RUNNER_ENV].filter((v) => !listed.has(v) && !notNeeded.has(v));
+  assert.deepEqual(missing, [], 'add these to SERVER_ENV_VARS in install.sh, or say why not');
 });

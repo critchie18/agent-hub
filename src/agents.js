@@ -279,8 +279,22 @@ export const MCP_CLIENTS = [
 ];
 
 /** The command that starts hub's MCP server for one agent: node and hub's script by full path, so no shell or PATH is needed. */
-export function mcpCommand(agent, { node = process.execPath, script = path.join(ROOT, 'bin', 'hub.js'), desktop = false } = {}) {
+export function mcpCommand(agent, { node = stableNode(), script = path.join(ROOT, 'bin', 'hub.js'), desktop = false } = {}) {
   return [node, script, 'mcp', '--agent', agent, ...(desktop ? ['--desktop'] : [])];
+}
+
+/**
+ * The Node.js to name in AI CLIs' settings. A server's Node.js lives in a versioned folder
+ * (/opt/node-vX.Y.Z, install.sh --server) that an update replaces: when this one was started through
+ * /usr/local/bin/node, name that link instead, so the settings keep working after the update.
+ */
+export function stableNode({ execPath = process.execPath, link = '/usr/local/bin/node', realpath = fs.realpathSync } = {}) {
+  if (!execPath.startsWith('/opt/node-v')) return execPath;
+  try {
+    return realpath(link) === execPath ? link : execPath;
+  } catch {
+    return execPath;
+  }
 }
 
 /** Where hub keeps the Claude Desktop skill zip. */

@@ -553,11 +553,60 @@ export function keepOwners(from, to, { lstat = fs.lstatSync, lchown = fs.lchownS
 }
 
 /**
+ * AH-0266: the named entries a folder passes on to what's made in it (its default ACL), as a setfacl
+ * spec with X (search only on folders), e.g. "u:srvadmin:rwX,g:hub-ai:rwX". Empty when it has none,
+ * on systems without ACL tools, and off Linux.
+ */
+export function inheritedAcl(dir, { run = execFileSync, platform = process.platform } = {}) {
+  if (platform !== 'linux') return '';
+  let text;
+  try {
+    text = run('getfacl', ['-p', '-c', '-E', '-d', dir], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return '';
+  }
+  return String(text).split('\n')
+    .map((l) => /^(?:default:)?(user|group):([^:]+):([rwx-]{3})$/.exec(l.trim().split(/\s/)[0]))
+    .filter(Boolean)
+    .map(([, kind, who, perms]) => `${kind === 'user' ? 'u' : 'g'}:${who}:${perms.replace('x', 'X')}`)
+    .join(',');
+}
+
+/**
+ * Gives a folder tree the entries `spec` names, and its folders the same as inherited entries, so
+ * both the person and the AI account can change everything in a project moved into the shared
+ * projects folder (the installer sets these only on that folder itself). Runs as the person moving
+ * it, on files they own; links are never followed (-P, lstat).
+ */
+export function shareTree(top, spec, { run = execFileSync, lstat = fs.lstatSync, readdir = fs.readdirSync } = {}) {
+  if (!spec) return;
+  run('setfacl', ['-R', '-P', '-m', spec, top], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const dirs = [];
+  const walk = (p) => {
+    if (!lstat(p).isDirectory()) return;
+    dirs.push(p);
+    for (const f of readdir(p)) walk(path.join(p, f));
+  };
+  walk(top);
+  for (let i = 0; i < dirs.length; i += 200) run('setfacl', ['-P', '-d', '-m', spec, ...dirs.slice(i, i + 200)], { stdio: ['ignore', 'ignore', 'pipe'] });
+}
+
+/** The Agent Hub folder the server services run (install.sh --server records it), or null. */
+export function serverInstallDir(file = path.join(hubDir(), 'server.json')) {
+  try {
+    const dir = JSON.parse(fs.readFileSync(file, 'utf8')).installDir;
+    return typeof dir === 'string' && path.isAbsolute(dir) ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * AH-0266: moves a project's working folder (for example into the shared projects folder) and
  * updates projectFolders. Refuses while a job for the project is reserved or running here, when the
  * destination exists, or when the folder has a different name (the hub names a project after its folder).
  */
-export async function moveProjectFolder(name, dest, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {} } = {}) {
+export async function moveProjectFolder(name, dest, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {}, share = shareTree, inherited = inheritedAcl, hubRoot = ROOT, installDir = serverInstallDir() } = {}) {
   const project = normalizeName(name, 'project');
   // Hold the dispatch lock for the whole move, so no job can be started for the old folder meanwhile.
   const unlock = await lock();
@@ -567,12 +616,26 @@ export async function moveProjectFolder(name, dest, { read = readConfig, write =
     const from = config.projectFolders?.[project];
     if (!from) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json).`);
     const to = path.resolve(dest);
+    // The hub's own code (this checkout) runs the operator's hub and its services: an AI account must
+    // never be able to change it, so it never moves into a folder the AI account shares.
+    const same = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return path.resolve(a) === path.resolve(b); } };
+    if (same(from, hubRoot) || (installDir && same(from, installDir))) throw new HubError(`${from} is the copy of Agent Hub that runs hub on this computer, so it stays where it is. For AI work on the agent-hub project, clone a separate copy into ${path.dirname(to)} and use that.`);
     if (path.basename(to) !== path.basename(from)) throw new HubError(`Keep the folder's name: the hub names a project after its folder. Use .../${path.basename(from)}.`);
     if (fs.existsSync(to)) throw new HubError(`${to} already exists. Choose a new folder.`);
     if (!fs.existsSync(path.dirname(to))) throw new HubError(`${path.dirname(to)} doesn't exist. Create it first (the installer's --server step makes /srv/agent-hub/projects).`);
     if (hasLinkedWorktrees(from)) throw new HubError(`${from} is a git worktree or has linked worktrees (git worktree list); moving it would break them. Remove them first (git worktree remove), then move it.`);
     const busy = reservations().filter((r) => r?.project === project);
     if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
+    // A folder that passes entries on (the shared projects folder) gets them on the whole project
+    // first, while it's still in the old place: a rename keeps a folder's own permissions.
+    const spec = inherited(path.dirname(to));
+    if (spec) {
+      try {
+        share(from, spec);
+      } catch (e) {
+        throw new HubError(`Couldn't give ${from} the permissions ${path.dirname(to)} passes on (${spec}): ${String(e.stderr || e.message).trim()}. Nothing was moved. Files someone else owns in it can stop this; that owner (or root) can run: setfacl -R -m ${spec} ${from}`);
+      }
+    }
     try {
       fs.renameSync(from, to);
     } catch (e) {
@@ -983,7 +1046,9 @@ async function runCommand(argv, ctx, state = {}) {
         } catch {
           // Windows: permissions are handled differently
         }
-        writeConfig({ auth: 'key' });
+        // Only the sign-in changes: every other setting on this computer is kept (the installer runs this on every update).
+        const { projectId: _oldProject, ...kept } = readConfig() || {};
+        writeConfig({ ...kept, auth: 'key' });
         notes.push(`Key saved to ${target}. You can delete the downloaded copy.`);
       } else if (args[0]) {
         // Your own Google sign-in (no key file)
@@ -995,7 +1060,7 @@ async function runCommand(argv, ctx, state = {}) {
           );
         }
         if (!process.env.FIRESTORE_EMULATOR_HOST) checkGoogleLogin(projectId);
-        writeConfig({ auth: 'google-login', projectId });
+        writeConfig({ ...(readConfig() || {}), auth: 'google-login', projectId });
         notes.push('Signed in with your Google account (no key file needed).');
       }
       const plan = connectionPlan();

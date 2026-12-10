@@ -1,7 +1,7 @@
 #!/bin/bash
 # AH-0241: hub-job, the only way the hub service (the operator, e.g. srvadmin) starts anything as the
 # AI user (e.g. hub-ai). Install it owned by root, mode 755, as /usr/local/libexec/hub-job, and allow
-# only this with sudo (visudo -f /etc/sudoers.d/agent-hub):
+# only this with sudo (install.sh --server writes it as /etc/sudoers.d/zz-agent-hub):
 #   srvadmin ALL=(hub-ai) NOPASSWD: /usr/local/libexec/hub-job
 # sudo resets the environment; this script builds the AI user's own from fixed values.
 #

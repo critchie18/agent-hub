@@ -131,6 +131,10 @@ Person-only commands (`hub run <id>`, `hub task approve`, `hub review-reset`, an
 
 Set it to `false` only on a computer where hub runs in a container on purpose; `hub doctor` then shows it as something to fix. Edit `~/.agent-hub/config.json`: `{ "person": { "checkProcesses": true } }`. This check is a tripwire, not a boundary: an AI job running as the same user can still edit the config file. AH-0241 (a separate user for AI jobs) closes that.
 
+## Server settings (`jobs.*`, `person.operatorUid`)
+
+`install.sh --server` sets these with `hub config set` (AH-0266), so nobody edits `config.json` by hand: `jobs.brokerSocket` and `jobs.shareDir` now, and `jobs.runAs` and `person.operatorUid` in a later step, once the AI account has its tools and sign-ins. Until `jobs.runAs` is set, the installer leaves the background service (`agent-hub.service`) off, because its AI jobs would run as the operator. Every change is person-only: it's refused inside an AI's hub job, from an AI (`--agent`, `HUB_AGENT` or the MCP server), and `person.operatorUid` only takes your own uid. Clearing `jobs.runAs` or `person.operatorUid` (setting `""`/`null`, or `hub config unset`) turns a protection off, so it also needs a person at an interactive terminal.
+
 ## `person.operatorUid`
 
 | Key | Accepted values | Default | Scope |
