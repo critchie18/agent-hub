@@ -115,6 +115,7 @@ export const COMMAND_GROUPS = [
     ['agents', '', 'List agents, their usage availability, and local runner status.'],
     ['agents order', '[<ai> ...]', 'Show or set the order of agents that take over when one runs out of usage.'],
     ['agents unattended', '[<ai> on|off]', 'Show or set which tools the Hub may start unattended on this computer.'],
+    ['signin', '[<ai> ...] [--user <name>] [--json]', 'Check each AI\'s subscription sign-in, as you or as the AI account (--user).'],
     ['usage', '[<name> ...] [--json]', 'Show usage limits and reset times from supported sources for each AI.'],
   ]],
 ];

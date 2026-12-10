@@ -1,0 +1,89 @@
+import { RUNNER_ORDER, checkCliSignIn } from './signin-guard.js';
+import { runCmd, which } from './doctor.js';
+import { asJobUser } from './runas.js';
+import { runAsSetting } from './jobs.js';
+import { HubError } from './errors.js';
+
+/**
+ * AH-0266: `hub signin`, each AI's sign-in on this computer, using the same checks hub makes before
+ * it starts a job (checkCliSignIn). With a user (--user, or jobs.runAs in doctor), each check runs as
+ * that user through the job wrapper, the way jobs start (asJobUser), so it also proves the sudo rule
+ * and the wrapper work. It never reads a credential file.
+ */
+
+/** Each AI's command, and how to sign in to it (shown to the person). */
+export const SIGN_IN = {
+  claude: { cmd: 'claude', name: 'Claude Code', login: 'claude auth login --claudeai' },
+  codex: { cmd: 'codex', name: 'OpenAI Codex', login: 'codex login --device-auth' },
+  antigravity: { cmd: 'agy', name: 'Google Antigravity', login: 'agy   (sign in when it asks, then leave it)' },
+  grok: { cmd: 'grok', name: 'Grok Build', login: 'grok login --device-auth' },
+  muse: { cmd: 'muse', name: 'Meta Muse Code', login: 'muse login' },
+};
+
+const ALIASES = { agy: 'antigravity', gemini: 'antigravity', 'claude-code': 'claude', openai: 'codex', meta: 'muse' };
+
+/** The AIs named on the command line (all of them when none is), or an error naming the choices. */
+export function signInAgents(names = []) {
+  if (!names.length) return [...RUNNER_ORDER];
+  return names.map((n) => {
+    const raw = String(n).trim().toLowerCase();
+    const agent = ALIASES[raw] || raw;
+    if (!RUNNER_ORDER.includes(agent)) throw new HubError(`No AI called "${n}". Choose from ${RUNNER_ORDER.join(', ')}.`);
+    return agent;
+  });
+}
+
+const WRAPPER_NOT_INSTALLED = /^hub-job: \S+ isn't installed for /m;
+
+/**
+ * One row per AI: { agent, name, kind, signedIn, login, detail? }. kind is what checkCliSignIn
+ * says (subscription, signed-out, api-key, unknown, skipped), or not-installed, or unreachable
+ * (the wrapper or sudo refused, so nothing was checked).
+ */
+export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = process.env, run = runCmd } = {}) {
+  if (user) runAsSetting({ jobs: { runAs: user } }); // the same user-name rule as jobs.runAs
+  return Promise.all(agents.map(async (agent) => {
+    const info = SIGN_IN[agent];
+    const row = { agent, name: info.name, login: info.login };
+    if (!user && !which(info.cmd, env)) return { ...row, kind: 'not-installed', signedIn: false };
+    let refused = null;
+    const probe = async (cmd, args) => {
+      if (!user) return run(cmd, args, { env, timeout: 60000 });
+      const result = await run(...asJobUser(user, cmd, args, { timeoutMs: 60000 }), { env, timeout: 75000 });
+      const out = String(result?.out || '');
+      if (WRAPPER_NOT_INSTALLED.test(out)) refused = refused || 'not-installed';
+      else if (/^(sudo|hub-job): /m.test(out) && result?.code !== 0) refused = refused || out.split('\n').find((l) => /^(sudo|hub-job): /.test(l));
+      return result;
+    };
+    const status = await checkCliSignIn(agent, probe, { env });
+    if (refused === 'not-installed') return { ...row, kind: 'not-installed', signedIn: false };
+    if (refused) return { ...row, kind: 'unreachable', signedIn: false, detail: refused };
+    return { ...row, kind: status.kind, signedIn: status.kind === 'subscription' };
+  }));
+}
+
+const WORDS = {
+  subscription: 'signed in (subscription)',
+  'signed-out': 'not signed in',
+  'api-key': 'signed in with an API key: sign out, then in with your subscription',
+  unknown: "couldn't tell (the status check didn't show a subscription sign-in)",
+  skipped: 'not checked here (an API key is set, or this is CI or the cloud)',
+  'not-installed': 'not installed',
+  unreachable: "couldn't run the check as that user",
+};
+
+/** What a row's status means, in words. */
+export function signInDetail(r) {
+  return `${WORDS[r.kind] || r.kind}${r.detail ? ` (${r.detail})` : ''}`;
+}
+
+export function formatSignInStatus(rows, user = '') {
+  const lines = [`AI sign-ins${user ? ` as ${user} (through the job wrapper)` : ''}:`];
+  for (const r of rows) {
+    lines.push(`  ${r.agent.padEnd(12)} ${signInDetail(r)}`);
+    if (!r.signedIn && r.kind !== 'not-installed' && r.kind !== 'unreachable' && r.kind !== 'skipped') {
+      lines.push(`  ${''.padEnd(12)} sign in${user ? ` as ${user}` : ''}:  ${r.login}`);
+    }
+  }
+  return lines.join('\n');
+}

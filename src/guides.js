@@ -70,7 +70,10 @@ Check that everything is ready:   hub doctor`,
 
 Each AI app has its own account. Sign in to each once per computer; they stay
 signed in until the sign-in expires or you sign out. "hub doctor" shows which
-ones are signed in.
+ones are signed in, and "hub signin" checks each one the way hub does before a job.
+On a server that runs AI jobs as a separate AI account (install.sh --server), the
+installer asks you to sign in to each AI as that account; "hub signin --user hub-ai"
+checks them there.
 
   App              How to sign in                          Account it uses
   ---------------  --------------------------------------  ----------------------

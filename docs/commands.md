@@ -144,6 +144,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub agents` | List agents, their usage availability, and local runner status. |
 | `hub agents order [<ai> ...]` | Show or set the order of agents that take over when one runs out of usage. |
 | `hub agents unattended [<ai> on\|off]` | Show or set which tools the Hub may start unattended on this computer. |
+| `hub signin [<ai> ...] [--user <name>] [--json]` | Check each AI's subscription sign-in, as you or as the AI account (--user). |
 | `hub usage [<name> ...] [--json]` | Show usage limits and reset times from supported sources for each AI. |
 
 See [settings.md](settings.md) for local settings and the [README](../README.md#everyday-use) for workflow examples.

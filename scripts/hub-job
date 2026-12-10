@@ -47,7 +47,7 @@ home=$(getent passwd "$user" | cut -d: -f6)
 # A fixed environment: nothing from the operator's.
 env_args=(
   "HOME=$home" "USER=$user" "LOGNAME=$user" "SHELL=/bin/bash" "LANG=${LANG:-C.UTF-8}"
-  "PATH=$home/.local/bin:$home/.npm-global/bin:$home/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+  "PATH=$home/.local/bin:$home/.npm-global/bin:$home/.bun/bin:$home/.grok/bin:/usr/local/bin:/usr/bin:/bin"
   "NO_COLOR=1"
 )
 exe=$(env -i "${env_args[@]}" bash -c 'command -v "$1"' _ "$cmd") || die "$cmd isn't installed for $user"
