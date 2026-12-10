@@ -10,7 +10,7 @@ import { dispatch } from './dispatch.js';
 import { HubError } from './errors.js';
 import { pidAlive } from './runs.js';
 import { syncProject } from './sync.js';
-import { notifyOutages, recordGitHubOutage } from './outages.js';
+import { classifyGitHubError, notifyOutages, recordGitHubOutage } from './outages.js';
 
 export const DEFAULT_INTERVAL = 60;
 const heartbeatPath = () => path.join(hubDir(), 'heartbeat.json');
@@ -87,7 +87,10 @@ export async function tick({ getHub, getGitHub, projects = [], github = true, al
           synced.push(project);
           for (const warning of summary.warnings) notes.push(`GitHub (${project}): ${warning}`);
           if (summary.warnings.length) ok = false;
-          await outage(() => recordGitHubOutage(hub, { project, computer }));
+          // A sync that read GitHub can still fail to write to it (pushes, PR reviews): those failures
+          // are warnings, and one that says GitHub is out of reach keeps the outage open.
+          const unreachable = summary.warnings.find((warning) => classifyGitHubError(warning));
+          await outage(() => recordGitHubOutage(hub, { project, computer, error: unreachable ? new Error(unreachable) : null }));
         } catch (e) {
           ok = false;
           notes.push(`GitHub (${project}): ${e.message}`);

@@ -131,9 +131,10 @@ export async function clearOutage(hub, outage) {
     tx.delete(ref);
     return fromSnap(snap);
   });
-  if (ended?.notified && ended.notified !== 'pending') {
+  const noteId = ended?.notified ? await questionFor(hub, ended) : null;
+  if (noteId) {
     try {
-      await hub.editNote({ id: ended.notified, agent: 'hub', answer: `Fixed: the hub can use ${outageSubject(ended)} again (${hub.now().toISOString()}). Nothing to do.` });
+      await hub.editNote({ id: noteId, agent: 'hub', answer: `Fixed: the hub can use ${outageSubject(ended)} again (${hub.now().toISOString()}). Nothing to do.` });
     } catch {
       // The question was answered or removed already.
     }
@@ -160,32 +161,60 @@ export function outageQuestion(o) {
   return { title, body };
 }
 
+/** A marker that has said "sending" this long without a question ID is from a pass that didn't finish. */
+const PENDING_MS = 2 * 60e3;
+
+/** The stable key of an outage's question: the same outage (same start) never gets two. */
+const questionKey = (o) => `outage:${o.id}:${o.since.toISOString()}`;
+
+/** The ID of the question sent for an outage, from the outage or (if its ID wasn't saved) by its key. */
+async function questionFor(hub, o) {
+  if (o.notified && o.notified !== 'pending') return o.notified;
+  const snap = await hub.col('notes').where('key', '==', questionKey(o)).limit(1).get();
+  return snap.empty ? null : snap.docs[0].id;
+}
+
 /**
  * Tells the user, once, about each outage on this computer that has lasted NOTIFY_AFTER_MS. Returns
- * the questions it added. The outage is marked first, so two passes never send the same one twice.
+ * the questions it added. The outage is marked "pending" first, so two passes never send it twice,
+ * and the question carries a stable key, so a pass that stops before saving the question's ID on
+ * the outage is finished by a later one (which finds the question by its key) instead of sending again.
  */
 export async function notifyOutages(hub, { computer, now = hub.now() } = {}) {
   if (!canRecordOutages(hub)) return [];
   const sent = [];
   for (const o of await listOutages(hub)) {
-    if (o.computer !== computer || o.notified || now - o.since < NOTIFY_AFTER_MS) continue;
+    if (o.computer !== computer || now - o.since < NOTIFY_AFTER_MS) continue;
+    const pendingAt = toDate(o.pendingAt);
+    const unfinished = o.notified === 'pending' && (!pendingAt || now - pendingAt >= PENDING_MS);
+    if (o.notified && !unfinished) continue;
     const ref = hub.col('outages').doc(o.id);
+    if (unfinished) {
+      const found = await questionFor(hub, o);
+      if (found) {
+        await ref.update({ notified: found });
+        continue;
+      }
+    }
     const claimed = await hub.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      if (!snap.exists || snap.data().notified) return false;
-      tx.update(ref, { notified: 'pending' });
+      const cur = snap.exists ? snap.data() : null;
+      if (!cur || (cur.notified && !(unfinished && cur.notified === 'pending'))) return false;
+      tx.update(ref, { notified: 'pending', pendingAt: now });
       return true;
     });
     if (!claimed) continue;
+    const q = outageQuestion(o);
+    let note;
     try {
-      const q = outageQuestion(o);
-      const note = await hub.addNote({ ...q, type: 'question', project: o.project || null, agent: 'hub', tags: ['outage'] });
-      await ref.update({ notified: note.id }).catch(() => {});
-      sent.push({ outage: o.id, note: note.id, title: q.title });
+      note = await hub.addNote({ ...q, type: 'question', project: o.project || null, agent: 'hub', tags: ['outage'], key: questionKey(o) });
     } catch (e) {
       await ref.update({ notified: null }).catch(() => {});
       throw e;
     }
+    sent.push({ outage: o.id, note: note.id, title: q.title });
+    // If this fails, the outage stays "pending" and a later pass finds the question by its key.
+    await ref.update({ notified: note.id }).catch(() => {});
   }
   return sent;
 }

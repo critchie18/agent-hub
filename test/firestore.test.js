@@ -3180,8 +3180,16 @@ test('fail loudly: GitHub that cannot be read is shown and sent to the user once
     await pass(opts);
     assert.deepEqual(await listOutages(h), []);
     assert.equal((await questions())[0].status, 'answered');
+
+    // Reading works but writing to GitHub fails with a sign-in error: still an outage.
+    let warnings = ['APP-0001: HTTP 401: Bad credentials (https://api.github.com/repos/me/app/issues)'];
+    const writes = { ...opts, tick: { ...opts.tick, sync: async () => ({ warnings }) } };
+    await pass(writes);
     [o] = await listOutages(h);
-    assert.equal(o, undefined);
+    assert.equal(o.reason, "the GitHub CLI (gh) isn't signed in, or its sign-in expired");
+    warnings = ['APP-0002 PR review: the pull request has no head commit'];
+    await pass(writes);
+    assert.deepEqual(await listOutages(h), [], 'a warning that is not about reaching GitHub clears it');
   } finally {
     restore();
   }
@@ -3246,4 +3254,27 @@ test('fail loudly: a project folder that is gone is shown with the work it holds
   } finally {
     if (prevHome === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prevHome;
   }
+});
+
+test('fail loudly: a pass that stops after sending the question never sends it twice', { skip }, async () => {
+  const { reportOutage, notifyOutages, listOutages, clearOutage } = await import('../src/outages.js');
+  const h = hub();
+  const qs = async () => (await h.listNotes({ type: 'question', limit: 50 })).filter((n) => n.tags?.includes('outage'));
+  await reportOutage(h, { kind: 'ai', agent: 'codex', computer: 'pc1', reason: 'not signed in', source: 'signin' });
+  advance(0.1);
+  const [o] = await listOutages(h);
+  const sent = await notifyOutages(h, { computer: 'pc1' });
+  assert.equal(sent.length, 1);
+  // As if that pass added the question but stopped before saving its ID on the outage.
+  await h.col('outages').doc(o.id).update({ notified: 'pending', pendingAt: clock });
+  assert.deepEqual(await notifyOutages(h, { computer: 'pc1' }), [], 'still pending: another pass may be sending');
+  advance(0.1);
+  assert.deepEqual(await notifyOutages(h, { computer: 'pc1' }), [], 'found by its key, not sent again');
+  const [after] = await listOutages(h);
+  assert.equal(after.notified, sent[0].note);
+  assert.equal((await qs()).length, 1);
+  // Cleared while still pending: the question is found by its key and answered.
+  await h.col('outages').doc(o.id).update({ notified: 'pending' });
+  await clearOutage(h, after);
+  assert.equal((await qs())[0].status, 'answered');
 });
