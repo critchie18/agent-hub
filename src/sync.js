@@ -216,6 +216,39 @@ async function projectTasks(hub, project) {
   return (await hub.col('tasks').where('project', '==', project).get()).docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
+/**
+ * Only the project's tasks that these issues can match: those linked to one of the issues, and the
+ * unlinked ones an issue's task marker names. Reading every task in the project instead (done ones
+ * included) on each sync pass was most of the daemon's database reads.
+ */
+async function tasksForIssues(hub, project, repo, issues) {
+  const found = new Map();
+  const keep = (doc) => {
+    if (doc.exists && doc.data().project === project) found.set(doc.id, { id: doc.id, ...doc.data() });
+  };
+  const numbers = [...new Set(issues.map((issue) => issue.number))];
+  for (let i = 0; i < numbers.length; i += 30) { // Firestore's limit for an "in" query
+    const snap = await hub.col('tasks').where('github.issue', 'in', numbers.slice(i, i + 30)).get();
+    for (const doc of snap.docs) if (doc.data().github?.repo === repo) keep(doc);
+  }
+  const marked = new Set(issues.map((issue) => (issue.body || '').match(TASK_MARKER_RE)?.[1]).filter(Boolean));
+  for (const id of marked) if (!found.has(id)) keep(await hub.col('tasks').doc(id).get());
+  return [...found.values()];
+}
+
+/** The project's tasks the hub may have to send to GitHub: changed ones, unsent ones and open ones. */
+async function tasksToPush(hub, project, touched) {
+  const found = new Map();
+  const dirty = await hub.col('tasks').where('githubDirty', '==', true).get();
+  for (const doc of dirty.docs) if (doc.data().project === project) found.set(doc.id, { id: doc.id, ...doc.data() });
+  for (const t of await hub.openTasks(project)) if (!found.has(t.id)) found.set(t.id, t);
+  for (const id of touched) {
+    const doc = await hub.col('tasks').doc(id).get();
+    if (doc.exists) found.set(id, { id, ...doc.data() });
+  }
+  return [...found.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
 /** Did a trusted person (owner, member, collaborator, or the signed-in gh user) open this issue? */
 function trustedAuthor(issue, me) {
   if (TRUSTED_ASSOCIATIONS.has(String(issue.author_association || '').toUpperCase())) return true;
@@ -318,9 +351,9 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
   const summary = { repo, imported: [], closed: [], reopened: [], comments: 0, pushed: 0, warnings: [] };
   const touched = new Set();
 
-  const tasks = await projectTasks(hub, project);
-  const me = await gh.me();
-  const actions = issueActions(tasks, await gh.issuesSince(repo, since), repo, importIssues, me);
+  const issues = await gh.issuesSince(repo, since);
+  const me = issues.length ? await gh.me() : null;
+  const actions = issues.length ? issueActions(await tasksForIssues(hub, project, repo, issues), issues, repo, importIssues, me) : [];
   for (const { issue, task: existing, action } of actions) {
     let task = existing;
     const autoApproveImport = action === 'import' && trusted.has(associationOf(issue.author_association));
@@ -427,7 +460,7 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
   // AH-0252: check linked GitHub PR reviews and pilot metrics when either setting is enabled.
   const checkPrReviews = safeReviewSettings(cfg).acceptGithubReview || safePilotSettings(cfg).metrics;
   if (checkPrReviews) {
-    for (const t of await projectTasks(hub, project)) {
+    for (const t of await hub.openTasks(project)) {
       if (CLOSED.includes(phaseOf(t)) || !prLinks(t).length) continue;
       try {
         const res = await syncTaskGithubPrReview(hub, gh, t, cfg);
@@ -439,7 +472,7 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
   }
 
   // hub -> GitHub: tasks changed above, open tasks without an issue, and anything that failed to update before.
-  for (const t of await projectTasks(hub, project)) {
+  for (const t of await tasksToPush(hub, project, touched)) {
     const open = !CLOSED.includes(phaseOf(t));
     if (!(touched.has(t.id) || t.githubDirty || (open && !(t.github?.issue && t.github.repo === repo)))) continue;
     try {
