@@ -470,6 +470,17 @@ test('real command: hub init <project-id> before signing in explains the gcloud 
   assert.match(r.stderr, /cloud\.google\.com\/sdk\/docs\/install/);
 });
 
+test('real command: hub init keeps every other setting on this computer (the installer runs it on each update)', () => {
+  const home = tmp('hub-home-');
+  const gc = tmp('gcloud-');
+  fs.writeFileSync(path.join(gc, 'application_default_credentials.json'), JSON.stringify({ type: 'authorized_user', client_id: 'x', client_secret: 'y', refresh_token: 'z', quota_project_id: 'agent-hub-rsc' }));
+  const before = { auth: 'google-login', projectId: 'old-project-1', jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock' }, person: { operatorUid: 1000 }, projectFolders: { shop: '/srv/agent-hub/projects/shop' } };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(before));
+  const r = hubCmd(['init', 'agent-hub-rsc'], { HUB_HOME: home, CLOUDSDK_CONFIG: gc, GOOGLE_APPLICATION_CREDENTIALS: '' });
+  const after = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+  assert.deepEqual(after, { ...before, projectId: 'agent-hub-rsc' }, r.stderr);
+});
+
 test('real command: hub init rejects something that is not a project ID', () => {
   const r = hubCmd(['init', 'My Project!'], { HUB_HOME: tmp('hub-home-') });
   assert.equal(r.status, 1);
@@ -5696,10 +5707,11 @@ test('AH-0266 hub project move: moves the folder, keeps its name, updates projec
   fs.mkdirSync(path.join(root, 'srv'));
   let config = { projectFolders: { shop: from, other: '/x/other' } };
   const held = [];
-  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], inherited: () => '', lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], inherited: () => '', installDir: null, lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
   await assert.rejects(moveProjectFolder('nope', path.join(root, 'srv', 'nope'), io), /no folder for project "nope"/);
   // Agent Hub's own running copy never moves (an AI account could then change the operator's hub).
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, hubRoot: from }), /runs hub on this computer.*clone a separate copy/);
+  await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, installDir: from }), /runs hub on this computer/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'renamed'), io), /Keep the folder's name/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'missing', 'shop'), io), /doesn't exist/);
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, reservations: () => [{ project: 'shop', runId: 'r1' }] }), /running or starting here \(r1\)/);
@@ -5762,7 +5774,7 @@ test('AH-0266 hub project move: a project moved into the shared folder gets the 
   fs.mkdirSync(path.join(root, 'srv'));
   let config = { projectFolders: { shop: from } };
   const shared = [];
-  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], inherited: (d) => (d === path.join(root, 'srv') ? 'g:hub-ai:rwX' : '') };
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], installDir: null, inherited: (d) => (d === path.join(root, 'srv') ? 'g:hub-ai:rwX' : '') };
   const eperm = Object.assign(new Error('failed'), { stderr: 'setfacl: x: Operation not permitted' });
   await assert.rejects(moveProjectFolder('shop', path.join(root, 'srv', 'shop'), { ...io, share: () => { throw eperm; } }), /Operation not permitted\. Nothing was moved/);
   assert.ok(fs.existsSync(from));

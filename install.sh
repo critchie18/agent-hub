@@ -54,9 +54,11 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-NO=() WITH=() LIST_ONLY=0 SERVER_ARG="" AI_USER_ARG=""
+NO=() WITH=() LIST_ONLY=0 SERVER_ARG="" AI_USER_ARG="" want_ai_user=0
 for arg in "$@"; do
+  if [ "$want_ai_user" = 1 ]; then AI_USER_ARG="$arg"; want_ai_user=0; continue; fi
   case "$arg" in
+    --ai-user) want_ai_user=1 ;;
     --server) SERVER_ARG=1 ;;
     --no-server) SERVER_ARG=0 ;;
     --ai-user=*) AI_USER_ARG="${arg#--ai-user=}" ;;
@@ -69,6 +71,7 @@ for arg in "$@"; do
     *) PROJECT_ID="$arg" ;;
   esac
 done
+[ "$want_ai_user" = 0 ] || { echo "--ai-user needs a name (--ai-user hub-ai)." >&2; exit 2; }
 REPO_URL="https://github.com/critchie18/agent-hub.git"
 INSTALL_DIR="${AGENT_HUB_DIR:-$HOME/agent-hub}"
 SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = no Google sign-in (automated tests)
@@ -606,7 +609,7 @@ t_hub() {
 
 t_agent_setup() {
   have hub || { warn "Needs the hub command."; return 1; }
-  hub setup-agents
+  (cd / && hub setup-agents) # from /, so the folder you ran this in isn't recorded as a project
 }
 
 t_github_signin() { # sign in to GitHub once so the AIs can push your work; set git's name/email if missing
@@ -655,7 +658,7 @@ t_signin() {
   if ! grep -qs "\"quota_project_id\": *\"$PROJECT_ID\"" "$adc"; then
     gcloud auth application-default set-quota-project "$PROJECT_ID" || return 1
   fi
-  hub init "$PROJECT_ID"
+  (cd / && hub init "$PROJECT_ID")
 }
 
 # Installs a tool from its tool-list entry (apt/dnf packages, npm, uv, or an official script).
@@ -731,6 +734,9 @@ sd_quote() { local v="$1"; v="${v//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//%/%%}";
 sd_path() { printf '%s' "${1//%/%%}"; }
 sd_exec_arg() { local v; v="$(sd_quote "$1")"; printf '%s' "${v//\$/\$\$}"; } # ExecStart also reads $NAME
 
+# Something the services use changed: they restart. The record of the last good start goes at once,
+# so a run that stops before the restart still restarts them next time.
+srv_changed() { SRV_CHANGED="$SRV_CHANGED $1"; rm -f "$INST_HOME/server-services-commit"; }
 # Writes standard input to a root-owned file when it differs. $1 = file, $2 = mode (e.g. 644)
 put_root_file() {
   local dest="$1" mode="$2" tmp rc=0
@@ -744,7 +750,7 @@ put_root_file() {
   fi
   { $SUDO test -d "$(dirname "$dest")" || $SUDO install -d -m 755 "$(dirname "$dest")"; } && $SUDO install -m "$mode" -o root -g root "$tmp" "$dest" || rc=1
   rm -f "$tmp"
-  [ "$rc" = 0 ] && SRV_CHANGED="$SRV_CHANGED $dest"
+  [ "$rc" = 0 ] && srv_changed "$dest"
   return "$rc"
 }
 # A folder with this owner:group and mode (e.g. 2750), created if missing.
@@ -782,8 +788,39 @@ ai_account_ok() {
   [ "$(getent passwd | awk -F: -v h="$home" '$6 == h' | wc -l)" = 1 ] ||
     { warn "Another account shares the home folder $home. Choose a new name with --ai-user."; return 1; }
 }
+# Agent Hub's own folder: you run it, both services run it as you, and the root-owned copy for the AI
+# account is made from it. So neither it, anything in it, nor any folder above it may be changeable by
+# the AI account. Checked before the installer runs anything from it.
+install_dir_safe() {
+  local real p owner
+  real="$(realpath -e "$INSTALL_DIR")" || { warn "Agent Hub's folder $INSTALL_DIR is missing."; return 1; }
+  case "$real/" in "$(realpath -m "$SRV_ROOT")"/*)
+    warn "Agent Hub's own folder ($real) is inside $SRV_ROOT, where the AI account can change files. Keep it in your home folder (the default, ~/agent-hub)."; return 1 ;;
+  esac
+  p="$real"
+  while :; do
+    owner="$(stat -c %U "$p")" || return 1
+    if [ "$owner" != root ] && [ "$owner" != "$OP_USER" ]; then
+      warn "$p (above or in Agent Hub's folder) belongs to $owner, who could replace Agent Hub. Keep Agent Hub in your home folder."; return 1
+    fi
+    if as_ai test -w "$p" 2>/dev/null; then
+      warn "The AI account can change $p (above or in Agent Hub's folder), so it could replace Agent Hub. Keep Agent Hub in your home folder, closed to other accounts (chmod 700 \"$HOME\")."; return 1
+    fi
+    [ "$p" = / ] && break
+    p="$(dirname "$p")"
+  done
+  if [ -n "$(as_ai find "$real" -writable -print -quit 2>/dev/null)" ]; then
+    warn "The AI account can change files in Agent Hub's folder ($real). Close it to other accounts."; return 1
+  fi
+}
 s_ai_account() {
-  local g bad="" aihome runas
+  local g bad="" aihome runas existed=0
+  # An account that already exists could already be running AI jobs: Agent Hub's own folder must be
+  # out of its reach before the installer runs anything from there.
+  if id "$AI_USER" >/dev/null 2>&1; then
+    existed=1
+    ai_account_ok && ai_works && install_dir_safe || return 1
+  fi
   # hub starts jobs as jobs.runAs. Changing the AI account here (--ai-user) while hub still names
   # another would move the folders and the sudo rule away from the account hub uses: refuse first.
   runas="$(hub_op config get jobs.runAs --json 2>/dev/null | jq -r '.value // empty')"
@@ -791,11 +828,11 @@ s_ai_account() {
     warn "hub runs AI jobs as '$runas' (jobs.runAs), not '$AI_USER'. Run this with --ai-user $runas, or first clear it yourself (hub config unset jobs.runAs) to switch to '$AI_USER'."
     return 1
   fi
-  if ! id "$AI_USER" >/dev/null 2>&1; then
+  if [ "$existed" = 0 ]; then
     note "Creating the AI account '$AI_USER' (its own group, no password login)."
     $SUDO useradd --create-home --user-group --shell /bin/bash "$AI_USER" || return 1
+    ai_account_ok && ai_works && install_dir_safe || return 1
   fi
-  ai_account_ok || return 1
   $SUDO usermod -L "$AI_USER" >/dev/null 2>&1 || true # no password login; sudo -u still works
   aihome="$(getent passwd "$AI_USER" | cut -d: -f6)"
   [ -n "$aihome" ] && $SUDO test -d "$aihome" && ! $SUDO test -L "$aihome" || { warn "The AI account '$AI_USER' has no home folder."; return 1; }
@@ -812,6 +849,9 @@ s_ai_account() {
     warn "The AI account can get into your home folder ($HOME). Close it with:  chmod 700 \"$HOME\""
     return 1
   fi
+  # Remembered only now that it checked out, so a name that was refused isn't used by the next run.
+  jq --arg u "$AI_USER" --arg d "$(realpath -e "$INSTALL_DIR")" '.aiUser = $u | .installDir = $d' "$SERVER_FILE" >"$SERVER_FILE.tmp" &&
+    mv "$SERVER_FILE.tmp" "$SERVER_FILE" || return 1
   note "AI account '$AI_USER': home $aihome (only it can open it), no admin groups, can't open $HOME."
 }
 
@@ -820,13 +860,6 @@ s_folders() {
   local t ok=1 d gitv acl="u:$OP_USER:rwX,g:$AI_USER:rwX"
   have setfacl || { pm_update_once && pm_install acl; } || { warn "Needs the 'acl' package (setfacl)."; return 1; }
   ai_works || return 1
-  # The hub that runs as you (and that the root-owned copy is made from) must be out of the AI account's reach.
-  case "$(realpath -m "$INSTALL_DIR")/" in "$(realpath -m "$SRV_ROOT")"/*)
-    warn "Agent Hub's own folder ($INSTALL_DIR) is inside $SRV_ROOT, where the AI account can change files. Keep it in your home folder (the default, ~/agent-hub)."; return 1 ;;
-  esac
-  if as_ai test -w "$INSTALL_DIR" 2>/dev/null || as_ai test -w "$INSTALL_DIR/bin/hub.js" 2>/dev/null; then
-    warn "The AI account can change Agent Hub's own folder ($INSTALL_DIR). Keep it in your home folder, closed to other accounts."; return 1
-  fi
   printf 'd /run/agent-hub 2750 %s %s -\n' "$OP_USER" "$AI_USER" | put_root_file /etc/tmpfiles.d/agent-hub.conf 644 || return 1
   if have systemd-tmpfiles; then $SUDO systemd-tmpfiles --create /etc/tmpfiles.d/agent-hub.conf || return 1; fi
   ensure_dir /run/agent-hub 2750 "$OP_USER:$AI_USER" || return 1
@@ -930,7 +963,7 @@ s_system_node() {
   for c in node npm npx; do
     if [ "$($SUDO readlink "/usr/local/bin/$c" 2>/dev/null)" != "$dir/bin/$c" ]; then
       $SUDO ln -sfn "$dir/bin/$c" "/usr/local/bin/$c" || return 1
-      SRV_CHANGED="$SRV_CHANGED /usr/local/bin/$c" # the services restart onto the new Node
+      srv_changed "/usr/local/bin/$c" # the services restart onto the new Node
     fi
   done
   NODE_DIR="$dir" # older versions are removed once the services run on this one (old_node_cleanup)
@@ -951,7 +984,8 @@ old_node_cleanup() {
   [ -n "${NODE_DIR:-}" ] || return 0
   for d in /opt/node-v*; do
     [ "$d" = "$NODE_DIR" ] || [ ! -d "$d" ] || [ -L "$d" ] && continue
-    if $SUDO find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$d/*" 2>/dev/null | grep -q .; then
+    # Not a pipeline: find may also exit non-zero when a process ends while it looks (pipefail).
+    if [ -n "$($SUDO find /proc -mindepth 2 -maxdepth 2 -ignore_readdir_race -name exe -lname "$d/*" -print -quit 2>/dev/null)" ]; then
       note "Keeping $d for now: a running process still uses it. A later run of this installer removes it."
     else
       $SUDO rm -rf "$d"
@@ -1039,7 +1073,7 @@ set_op_setting() { # $1 = key, $2 = value; only writes when it differs (and then
   cur="$(hub_op config get "$1" --json 2>/dev/null | jq -r '.value // empty')"
   [ "$cur" = "$2" ] && return 0
   hub_op config set "$1" "$2" >/dev/null || { warn "Couldn't set $1 (hub config set $1 $2)."; return 1; }
-  SRV_CHANGED="$SRV_CHANGED $1"
+  srv_changed "$1"
 }
 s_services() {
   local svc restart commit runas state="$INST_HOME/server-services-commit" user_unit="$HOME/.config/systemd/user/agent-hub.service"
@@ -1124,7 +1158,7 @@ s_services() {
 # Project folders still outside $PROJECTS_DIR: listed with the command that moves each one.
 server_unmoved_projects() {
   hub_op project --json 2>/dev/null | jq -r --arg p "$PROJECTS_DIR/" \
-    --arg own "$INSTALL_DIR" '(.projectFolders // {}) | to_entries[] | select((.value | startswith($p) | not) and .value != $own) | "\(.key)\t\(.value)"' 2>/dev/null
+    '(.projectFolders // {}) | to_entries[] | select(.value | startswith($p) | not) | "\(.key)\t\(.value)"' 2>/dev/null
 }
 
 # ======================= the tool list and your choices =======================
@@ -1224,8 +1258,11 @@ if [ "$SERVER" = 1 ] || [ -n "$SERVER_ARG$AI_USER_ARG" ]; then
   fi
   if [ "$LIST_ONLY" != 1 ]; then
     mkdir -p "$INST_HOME"
-    jq -n --argjson s "$([ "$SERVER" = 1 ] && echo true || echo false)" --arg u "$AI_USER" --arg f "$PREV_AI_USER" \
-      '{comment: "Agent Hub installer: --server (this computer runs AI jobs as a separate AI account) and --ai-user. --no-server turns it off.", server: $s, aiUser: $u}
+    # A new --ai-user is remembered once the AI account step accepts it (s_ai_account).
+    old="$(cat "$SERVER_FILE" 2>/dev/null || echo '{}')"
+    jq -n --argjson s "$([ "$SERVER" = 1 ] && echo true || echo false)" --arg u "$AI_USER" --arg f "$PREV_AI_USER" --argjson old "$(jq -c . <<<"$old" 2>/dev/null || echo '{}')" \
+      '{comment: "Agent Hub installer: --server (this computer runs AI jobs as a separate AI account) and --ai-user. --no-server turns it off.", server: $s, aiUser: ($old.aiUser // $u)}
+       + (if $old.installDir then {installDir: $old.installDir} else {} end)
        + (if $f != "" then {foldersFor: $f} else {} end)' >"$SERVER_FILE"
   fi
 fi
@@ -1360,7 +1397,7 @@ if [ "$SERVER" = 1 ]; then
     run_server_step ai-account s_ai_account ""
     run_server_step server-folders s_folders ai-account
     run_server_step server-node s_system_node ""
-    run_server_step server-hub s_system_hub ai-account,server-node
+    run_server_step server-hub s_system_hub ai-account,server-folders,server-node
     run_server_step server-services s_services server-folders,server-hub
   fi
 fi
@@ -1371,7 +1408,14 @@ if [ "$SERVER" = 1 ] && [ -n "${OP_NODE:-}" ] && [ -n "${PROJECTS_DIR:-}" ]; the
   if [ -n "$unmoved" ]; then
     section "Project folders the AI account can't reach yet"
     note "AI jobs only work in folders under $PROJECTS_DIR. Move each one with the command shown (run it yourself):"
-    while IFS=$'\t' read -r p f; do printf '    %s (now %s):  hub project move %s %s/%s\n' "$p" "$f" "$p" "$PROJECTS_DIR" "$(basename "$f")"; done <<<"$unmoved"
+    own="$(realpath -m "$INSTALL_DIR")"
+    while IFS=$'\t' read -r p f; do
+      if [ "$(realpath -m "$f")" = "$own" ]; then
+        printf '    %s (now %s): that is the copy of Agent Hub that runs hub here, so it stays put. Clone a separate copy for AI work:  git clone <its GitHub address> %s/%s\n' "$p" "$f" "$PROJECTS_DIR" "$(basename "$f")"
+      else
+        printf '    %s (now %s):  hub project move %s %s/%s\n' "$p" "$f" "$p" "$PROJECTS_DIR" "$(basename "$f")"
+      fi
+    done <<<"$unmoved"
   fi
 fi
 section "Summary"
@@ -1388,7 +1432,7 @@ else
 fi
 if have hub; then
   section "What's left to do on this computer (hub doctor)"
-  hub doctor || true
+  (cd / && hub doctor) || true
   echo
 fi
 note "Open a NEW terminal so it finds all the new commands."
