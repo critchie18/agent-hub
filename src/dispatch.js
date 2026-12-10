@@ -4,6 +4,7 @@ import { phaseOf, reviewWork, preferredReviewer, compareTasks, taskStopReason, r
 import { canRun as canRunHere, RUNNERS, startJob, jobFiles, localSignInCheck } from './delegate.js';
 import { hubDir, readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
+import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
@@ -285,6 +286,16 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       if (!t.run || !shouldReap(t.run)) continue;
       const remote = t.run.computer && t.run.computer !== computer;
       const reason = remote || alive(t.run.pid) ? 'its run lease expired' : t.run.pid ? 'its process ended' : "it didn't start";
+      // A job that ended because its AI ran out of plan usage is a pause, not a failure.
+      const limit = !remote && t.run.pid && !alive(t.run.pid) ? detectUsageLimit(readLogTail(t.run.log), now) : null;
+      if (limit) {
+        const hold = await limitHoldUntil(limit, t.run.agent, { now, readUsage: (o) => readUsage({ ...o, clock: () => hub.now(), config: read() }) });
+        if (await hub.runPaused(t.id, t.run, { why: limit.message, until: hold.until }, shouldReap)) {
+          reaped.push(t.id);
+          notes.push(`${t.run.agent} hit its usage limit on ${t.id}; it is out until ${hold.until.toISOString()} and the task goes to another AI.`);
+        }
+        continue;
+      }
       if (await hub.runFailed(t.id, t.run, reason, shouldReap, limits)) {
         reaped.push(t.id);
         const parked = (t.runFailures?.count || 0) + 1 >= limits.failedRuns;
@@ -520,7 +531,9 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   const prospective = (task) => {
     if (!eligibleOnly || !task.run || live(task.run) || scan.activeTasks.has(task.id) || task.run.computer && task.run.computer !== computer) return task;
     reaping.add(task.id);
-    const runFailures = { count: (task.runFailures?.count || 0) + 1, lastAgent: task.run.agent };
+    // A usage-limit exit is reaped as a pause (runPaused), which doesn't count as a failed run.
+    const limited = task.run.pid && !alive(task.run.pid) && detectUsageLimit(readLogTail(task.run.log), now);
+    const runFailures = { count: (task.runFailures?.count || 0) + (limited ? 0 : 1), lastAgent: task.run.agent };
     const released = task.status === 'claimed' && task.claimedBy === task.run.agent ? { status: 'todo', claimedBy: null } : {};
     return { ...task, ...released, run: null, runFailures };
   };

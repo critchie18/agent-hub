@@ -416,7 +416,7 @@ Agent Hub also counts live legacy leases and jobs from the pre-upgrade register.
 The count is per computer. Until jobs are counted across computers (AH-0177), **run the loop on one computer only**: `hub status` warns when another computer is running the same AI.
 
 Set `maxRetries` in `~/.agent-hub/config.json` to a nonnegative integer. The default of
-`1` parks a task after two jobs end without moving it forward. A phase parks after
+`1` parks a task after two jobs end without moving it forward. A job that ends because its AI hit its usage limit doesn't count (see *Background jobs that hit a limit*). A phase parks after
 `maxRetries + 2` fail verdicts, allowing for another round of rework. The hub records
 the reason in the task history and sends it to the linked issue on the next GitHub sync.
 
@@ -640,6 +640,7 @@ reviewer from a different vendor when available.
 
 - **Near the limit:** hub's Claude Code status line shows your 5-hour and weekly usage. At 90% (95% weekly), Claude is told once to commit, push and hand off, and to tell you who's next.
 - **Cut off anyway:** when Claude Code stops because of the usage limit, the hub marks Claude out until the limit resets and records a handoff, including any files it hadn't committed yet.
+- **Background jobs that hit a limit (every AI):** when a job started by the hub ends with its AI's own usage-limit message (Codex, Antigravity, Grok, Muse or Claude), the hub treats it as a pause, not a failure. It marks that AI out until the limit resets (the time in the message, else the AI's own usage reading, else one hour), hands the task back to the queue for another AI, and doesn't count a failed run, so a task is never parked because an AI ran out of usage. The hub never retries around a limit: it waits for the reset or uses a different AI. The task's history says which AI hit its limit and until when.
 - **In the next AI**, just say **continue**: it takes over Claude's task with the handoff. (In apps without these hooks, such as a Claude Desktop chat, say "Claude ran out of usage, continue" and the AI marks it out first, or run `hub out claude` yourself.)
 
 ### Headless sign-in guard

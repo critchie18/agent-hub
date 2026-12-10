@@ -2643,3 +2643,58 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
     else process.env.HUB_HOME = savedHome;
   }
 });
+
+test('a job that ends at its AI usage limit pauses that AI instead of counting a failed run', { skip }, async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-usage-limit-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+
+  const task = await h.addTask({ title: 'Review search', project: 'app', phase: 'review' });
+  await h.setLoop('app', true);
+  // maxRetries 0: one counted failure would park the task.
+  const config = { projectFolders: { app: home }, maxRetries: 0 };
+  let pid = 100;
+  const opts = {
+    env: {}, config, computer: 'review-host', alive: () => false, runSignIn: signedInRunner,
+    canRun: (agent) => ['codex', 'claude'].includes(agent), spawnFn: () => ({ pid: ++pid }),
+    readUsage: async () => { throw new Error('no usage reading in tests'); },
+  };
+  const first = await dispatch(h, opts);
+  assert.equal(first.started.length, 1);
+  const firstAgent = first.started[0].agent;
+  const run = (await h.getTask(task.id)).run;
+  fs.appendFileSync(run.log, "Working on it...\nERROR: You've hit your usage limit. Try again in 3 hours.\n");
+
+  const second = await dispatch(h, opts);
+  assert.ok(second.notes.some((n) => n.includes(`${firstAgent} hit its usage limit on ${task.id}`)), second.notes.join('\n'));
+  const after = await h.getTask(task.id);
+  assert.equal(after.runFailures.count, 0, 'a usage limit is not a failed run');
+  assert.equal(after.runFailures.lastAgent, firstAgent);
+  const out = await h.outAgents(now());
+  assert.ok(out.has(firstAgent), 'the AI that hit its limit is out');
+  const agentDoc = (await h.agents()).find((a) => a.name === firstAgent);
+  assert.equal(toDateValue(agentDoc.until).getTime(), clock.getTime() + 3 * 3600e3);
+  // The task is not parked: another AI picks it up in the same pass.
+  assert.equal(second.started.length, 1);
+  assert.notEqual(second.started[0].agent, firstAgent);
+  assert.match((await h.taskEvents(task.id)).map((e) => e.note).join('\n'), /hit its usage limit .*not counted as a failed run/);
+
+  // A later limit message with an earlier reset doesn't shorten the hold.
+  const secondRun = (await h.getTask(task.id)).run;
+  fs.appendFileSync(secondRun.log, 'usage limit reached\n');
+  await dispatch(h, opts);
+  const doc = (await h.agents()).find((a) => a.name === firstAgent);
+  assert.equal(toDateValue(doc.until).getTime(), clock.getTime() + 3 * 3600e3);
+  assert.equal((await h.getTask(task.id)).runFailures.count, 0);
+});
+
+function toDateValue(v) {
+  return v instanceof Date ? v : typeof v?.toDate === 'function' ? v.toDate() : new Date(v);
+}
