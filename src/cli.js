@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { agentKindsSettings, kindRefusal, taskKind, taskKindRefusal } from './agent-kinds.js';
+import { JOB_KINDS, agentKindsSettings, kindRefusal, taskKind, taskKindRefusal } from './agent-kinds.js';
 import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason, gatesEnabled } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
@@ -1234,6 +1234,11 @@ async function runCommand(argv, ctx, state = {}) {
       if (ghLines.length) lines.push(...ghLines, '');
       const mem = fmtMemory(r.memory);
       if (mem) lines.push(mem, '');
+      // AH-0191: the setting is the one place that decides which work an AI does; show it when limited.
+      const myKinds = agentKindsSettings(readConfig()).kinds[r.agent];
+      if (myKinds && myKinds.length < JOB_KINDS.length) {
+        lines.push(`The hub gives ${r.agent} only ${myKinds.length ? myKinds.join(' and ') : 'no'} work here (agents.${r.agent}.kinds). Given anything else, hand it off: hub handoff --agent ${r.agent} --summary "..." --next "..." (say why).`, '');
+      }
       if (r.task) {
         const t = r.task;
         lines.push('='.repeat(60));
