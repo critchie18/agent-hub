@@ -18,7 +18,7 @@ import { DEFAULT_INTERVAL, SCHEDULER_INSTRUCTIONS, formatHeartbeat, readDaemon, 
 import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig, readConfig, reviewLimits } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
-import { setupAgents, registerMcp } from './agents.js';
+import { setupAgents, registerMcp, finishCodexMcp } from './agents.js';
 import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
@@ -35,7 +35,7 @@ import { restrictedGitHubMode, strictestGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
-import { formatSignInStatus, signInAgents, signInDetail, signInStatus } from './signin-status.js';
+import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { labelRecalled } from './guard.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
@@ -849,22 +849,17 @@ async function runCommand(argv, ctx, state = {}) {
       } catch (e) {
         checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs / brokerSocket / person.operatorUid', detail: e.message, fix: 'correct the value in ~/.agent-hub/config.json' });
       }
-      // AH-0266: each AI's sign-in as the AI account, checked the way jobs start (through the wrapper).
+      // AH-0266: each AI's sign-in as the AI account, checked the way jobs start (through the wrapper):
+      // as jobs.runAs once it's set, or (before the switch) as the account install.sh --server set up.
       try {
         const runAs = runAsSetting(readConfig());
-        if (runAs && !runAsBlock(readConfig())) {
-          const rows = await (ctx.signInStatus || signInStatus)({ user: runAs });
-          for (const r of rows) {
-            const absent = /^not-installed$/.test(r.kind);
-            checks.push(r.signedIn
-              ? { group: 'Server', status: 'ok', label: `${r.name} as ${runAs}`, detail: 'signed in (subscription)' }
-              : { group: 'Server', status: absent ? 'info' : 'fix', label: `${r.name} as ${runAs}`,
-                detail: signInDetail(r),
-                fix: absent ? 'run the installer with --server (it installs each AI for the AI account)' : `run the installer with --server (it asks for each missing sign-in), or:  sudo -iu ${runAs}  then  ${r.login}` });
-          }
+        const user = runAs || (ctx.serverAiUser || serverAiUser)();
+        if (user && !(runAs && runAsBlock(readConfig()))) {
+          const rows = await (ctx.signInStatus || signInStatus)({ user });
+          checks.push(...serverSignInChecks(rows, user, { switched: Boolean(runAs) }));
         }
       } catch (e) {
-        checks.push({ group: 'Server', status: 'fix', label: 'AI sign-ins as jobs.runAs', detail: `couldn't check: ${e.message}`, fix: 'run hub signin --user <AI account> to see why' });
+        checks.push({ group: 'Server', status: 'fix', label: 'AI sign-ins as the AI account', detail: `couldn't check: ${e.message}`, fix: 'run hub signin --user <AI account> to see why' });
       }
       const connected = checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail));
       const openTasks = connected ? withTimeout(hub().openTasks(), 25000) : Promise.resolve([]);
@@ -1026,6 +1021,7 @@ async function runCommand(argv, ctx, state = {}) {
 
     case 'setup-agents': {
       const results = [...setupAgents(), ...(ctx.registerMcp ? await ctx.registerMcp() : await registerMcp())];
+      if (!ctx.registerMcp && results.some((r) => r.what.startsWith('OpenAI Codex: hub tools') && ['added', 'updated', 'unchanged'].includes(r.result))) results.push(finishCodexMcp());
       const label = { created: 'created', updated: 'updated', added: 'added', unchanged: 'already set', 'not installed': 'skipped (not installed)' };
       const lines = results.map((r) =>
         r.result === 'manual'

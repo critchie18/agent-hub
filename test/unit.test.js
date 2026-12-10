@@ -5899,7 +5899,7 @@ test('AH-0266 hub signin: checks each AI as the AI account through the job wrapp
     return { code: 1, out: 'something else' };
   };
   const env = { PATH: '/usr/bin' };
-  const rows = await signInStatus({ user: 'hub-ai', env, run });
+  const rows = await signInStatus({ user: 'hub-ai', env, run, platform: 'linux', has: () => true });
   const by = Object.fromEntries(rows.map((r) => [r.agent, r]));
   assert.equal(by.codex.kind, 'subscription');
   assert.equal(by.codex.signedIn, true);
@@ -5915,11 +5915,18 @@ test('AH-0266 hub signin: checks each AI as the AI account through the job wrapp
   assert.match(text, /as hub-ai/);
   assert.match(text, /claude\s+not signed in\n\s+sign in as hub-ai:\s+claude auth login --claudeai/);
   await assert.rejects(signInStatus({ user: 'Not A User', env, run }), /Linux user name/);
+  // Only on Linux; without sudo nothing can run as the AI account, so nothing is probed.
+  await assert.rejects(signInStatus({ user: 'hub-ai', env, run, platform: 'darwin' }), /Linux only/);
+  const before = calls.length;
+  const noSudo = await signInStatus({ user: 'hub-ai', agents: ['codex'], env, run, platform: 'linux', has: () => false });
+  assert.equal(noSudo[0].kind, 'unreachable');
+  assert.match(noSudo[0].detail, /sudo is not installed/);
+  assert.equal(calls.length, before);
   assert.deepEqual(signInAgents(['agy', 'Codex']), ['antigravity', 'codex']);
   assert.throws(() => signInAgents(['cursor']), /No AI called "cursor"/);
   // As yourself: an AI that isn't on PATH isn't probed at all.
   const mine = [];
-  const direct = await signInStatus({ agents: ['codex'], env: { PATH: '' }, run: async (...a) => { mine.push(a); return { code: 0, out: '' }; } });
+  const direct = await signInStatus({ agents: ['codex'], env: { PATH: '' }, has: () => false, run: async (...a) => { mine.push(a); return { code: 0, out: '' }; } });
   assert.equal(direct[0].kind, 'not-installed');
   assert.equal(mine.length, 0);
 });
@@ -5935,6 +5942,82 @@ test('AH-0266 hub signin command: --user goes to the check; it needs no database
   assert.deepEqual(asked, { user: 'hub-ai', agents: ['antigravity'] });
   assert.equal(JSON.parse(out.join('\n'))[0].signedIn, true);
   await assert.rejects(run(['signin', '--user', ''], { print() {}, signInStatus: async () => [] }), /--user needs a name/);
+});
+
+test('AH-0266 doctor: with jobs.runAs, your own AIs are not probed; the Server group shows the AI account', async () => {
+  const home = tmp('doc-runas-');
+  const probed = [];
+  const run = async (cmd, args) => { probed.push([cmd, ...args].join(' ')); return { code: 0, out: '' }; };
+  const checks = await runDoctor({ run, has: () => true, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p', config: { jobs: { runAs: 'hub-ai' }, unattended: { grok: false } } });
+  const group = (g) => checks.filter((c) => c.group === g);
+  assert.ok(group('AI apps').every((c) => c.status === 'info' && /AI jobs run as hub-ai/.test(c.detail)));
+  assert.ok(group('Headless sign-in').filter((c) => c.label !== 'Environment').every((c) => c.status === 'info'));
+  assert.equal(group('Headless sign-in').find((c) => /grok/.test(c.label)).fix, 'hub agents unattended grok on');
+  assert.ok(!probed.some((p) => /^(claude auth status|codex login status|agy models|grok models|muse usage)/.test(p)), probed.join('\n'));
+  const { serverSignInChecks } = await import('../src/signin-status.js');
+  const rows = [
+    { agent: 'claude', name: 'Claude Code', login: 'claude auth login --claudeai', kind: 'subscription', signedIn: true },
+    { agent: 'codex', name: 'OpenAI Codex', login: 'codex login --device-auth', kind: 'signed-out', signedIn: false },
+    { agent: 'grok', name: 'Grok Build', login: 'grok login', kind: 'skipped', signedIn: false },
+    { agent: 'muse', name: 'Meta Muse Code', login: 'muse login', kind: 'unreachable', signedIn: false, detail: 'sudo: a password is required' },
+    { agent: 'antigravity', name: 'Google Antigravity', login: 'agy', kind: 'not-installed', signedIn: false },
+  ];
+  const s = serverSignInChecks(rows, 'hub-ai', { switched: false });
+  assert.deepEqual(s.map((c) => c.status), ['info', 'ok', 'fix', 'info', 'fix', 'info']);
+  assert.match(s[0].detail, /not hub-ai yet/);
+  assert.match(s[2].fix, /sudo -iu hub-ai {2}then {2}codex login --device-auth/);
+  assert.equal(s[3].fix, undefined);
+  assert.match(s[4].fix, /puts back the job wrapper and the sudo rule/);
+  assert.equal(serverSignInChecks(rows, 'hub-ai').length, rows.length);
+});
+
+test('AH-0266 serverAiUser: the AI account from server.json, only when --server is on', async () => {
+  const { serverAiUser } = await import('../src/signin-status.js');
+  const dir = tmp('srvjson-');
+  const f = path.join(dir, 'server.json');
+  assert.equal(serverAiUser(f), '');
+  fs.writeFileSync(f, JSON.stringify({ server: true, aiUser: 'hub-ai' }));
+  assert.equal(serverAiUser(f), 'hub-ai');
+  fs.writeFileSync(f, JSON.stringify({ server: false, aiUser: 'hub-ai' }));
+  assert.equal(serverAiUser(f), '');
+  fs.writeFileSync(f, JSON.stringify({ server: true, aiUser: 'Bad User' }));
+  assert.equal(serverAiUser(f), '');
+});
+
+test('AH-0266 Codex MCP entry passes on the job variables hub needs (env_vars); reruns leave it alone', async () => {
+  const { setCodexMcpEnvVars, finishCodexMcp, registerMcp, CODEX_MCP_ENV_VARS } = await import('../src/agents.js');
+  const line = `env_vars = [${CODEX_MCP_ENV_VARS.map((n) => `"${n}"`).join(', ')}]`;
+  const base = 'model = "x"\n\n[mcp_servers.agent-hub]\ncommand = "/n/node"\nargs = ["/h/bin/hub.js", "mcp", "--agent", "codex"]\n\n[mcp_servers.other]\ncommand = "o"\n';
+  const added = setCodexMcpEnvVars(base);
+  assert.equal(added.result, 'added');
+  assert.match(added.text, new RegExp(`\\[mcp_servers\\.agent-hub\\]\\n${line.replace(/[[\]]/g, '\\$&')}\\ncommand`));
+  assert.ok(added.text.endsWith('[mcp_servers.other]\ncommand = "o"\n'), 'other entries untouched');
+  assert.equal(setCodexMcpEnvVars(added.text).result, 'unchanged');
+  const old = base.replace('command = "/n/node"', 'env_vars = ["HUB_AGENT"]\ncommand = "/n/node"');
+  const up = setCodexMcpEnvVars(old);
+  assert.equal(up.result, 'updated');
+  assert.equal(up.text, added.text);
+  assert.equal(setCodexMcpEnvVars('model = "x"\n').result, 'not-found');
+  assert.equal(setCodexMcpEnvVars(base.replace('[mcp_servers.agent-hub]', '[mcp_servers.agent-hub]\nenv_vars = [\n  "A",\n]')).result, 'not-found', 'a multi-line list is left for the person');
+  const crlf = setCodexMcpEnvVars(base.replace(/\n/g, '\r\n'));
+  assert.ok(!/[^\r]\n/.test(crlf.text), 'keeps Windows line endings');
+  // On disk, then registerMcp sees it as hub's own entry: unchanged, nothing run.
+  const home = tmp('codex-envvars-');
+  fs.writeFileSync(path.join(home, 'config.toml'), base);
+  assert.equal(finishCodexMcp({ home, env: { CODEX_HOME: home } }).result, 'added');
+  const results = await registerMcp({ run: async () => assert.fail('nothing to change'), has: (c) => c === 'codex', home, env: { CODEX_HOME: home }, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[1].result, 'unchanged');
+  // An entry from before (no env_vars) is still hub's: no add is run for it, and the finishing step adds env_vars.
+  fs.writeFileSync(path.join(home, 'config.toml'), base);
+  const again = await registerMcp({ run: async () => assert.fail('nothing to add'), has: (c) => c === 'codex', home, env: { CODEX_HOME: home }, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(again[1].result, 'unchanged');
+  assert.equal(finishCodexMcp({ home, env: { CODEX_HOME: home } }).result, 'added');
+  // A new Node path: the entry is replaced (Codex's add replaces it), env_vars and all.
+  fs.writeFileSync(path.join(home, 'config.toml'), setCodexMcpEnvVars(base).text.replace('/n/node', '/old/node'));
+  const calls = [];
+  const moved = await registerMcp({ run: async (cmd, args) => { calls.push(args[1]); return { code: 0, out: '' }; }, has: (c) => c === 'codex', home, env: { CODEX_HOME: home }, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(moved[1].result, 'added');
+  assert.deepEqual(calls, ['add']);
 });
 
 test('usage-limit messages are recognised with their reset time; ordinary failures are not', async () => {
