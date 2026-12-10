@@ -30,7 +30,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | Command | Description |
 | --- | --- |
 | `hub start --agent <name>` | Check in, see the last handoff and project memory, and get a task. |
-| `hub done <id> --agent <name> [--summary "..."] [--force]` | Finish a task with a summary, subject to review gates. |
+| `hub done <id> --agent <name> [--summary "..."] [--force]` | Finish a task with a summary, subject to review gates. Only the person can use --force (in a terminal, without --agent). |
 | `hub handoff --agent <name> --summary "..." [--next "..."] [--task <id>] [--files a,b]` | Save progress and next steps, and return claimed work to the queue. |
 | `hub last [--all] [--limit <n>]` | Show recent handoffs for this project or all projects. |
 | `hub status` | Show project work, live jobs, usage pauses, and deploys. |
@@ -46,14 +46,14 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub show <task-or-note-id>` | Show a task or knowledge entry in full. |
 | `hub task approve <id> [deploy] [--note "..."]` | Approve a GitHub task for work or approve a task for deployment. **Person only, with interactive confirmation.** |
 | `hub task priority <id> 0\|1\|2\|3 [--agent <name>] [--role <role>] [--note "..."]` | Change the priority of a task. |
-| `hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep] [--force]` | Move a task to a phase, subject to review gates. Also available as `hub task move`. |
+| `hub task phase <id> <phase> --agent <name> [--role <role>] [--note "..."] [--keep] [--force]` | Move a task to a phase, subject to review gates. Only the person can use --force (in a terminal, without --agent). Also available as `hub task move`. |
 | `hub task note <id> "what happened" --agent <name> [--role <role>]` | Add a note to a task's history. |
 | `hub task link <id> <kind> <url-or-path> [--builder <ai>]` | Attach a related link, such as a PR, spec, runbook, or deploy. |
 | `hub tasks [--done] [--all] [--limit <n>]` | List open tasks, or finished tasks with --done. |
 | `hub claim [<id>] --agent <name> [--role <role>] [--force]` | Claim a specific task or the next available task. |
 | `hub release <id> --agent <name>` | Release a claimed task back to the queue. |
-| `hub task review <id> pass\|changes\|fail --agent <name> [--note "..."] [--then <phase>] [--force]` | Record a passing review, request changes, or return work for a redo and another review. |
-| `hub task gates [on\|off]` | Show or change whether work must pass review before moving on. |
+| `hub task review <id> pass\|changes\|fail --agent <name> [--note "..."] [--then <phase>] [--force]` | Record a passing review, request changes, or return work for a redo and another review. With --force (the person only, in a terminal, without --agent) the person records a verdict no AI may give. |
+| `hub task gates [on\|off]` | Show or change whether work must pass review before moving on. On unless the person turns them off (off: the person only, in a terminal). |
 | `hub task reviewers [phase=agent ...]` | Show or set the reviewer for each phase, or clear an assignment with phase=. |
 | `hub review-reset <ai>` | Clear an AI's review failure breaker. **Person only, from an interactive terminal.** |
 

@@ -1415,9 +1415,14 @@ test('review runners pass only the intended permissions to each fake CLI', async
     fs.writeFileSync(exe, '');
     await t.test(agent, () => withEnv({ HUB_HOME: home, PATH: home, PATHEXT: '.EXE' }, () => {
       let argv;
+      const reviewTask = { id: 'APP-0001', title: 'Review', phase: 'review' };
+      // AH-0191: Muse never starts a review unless the person widened agents.muse.kinds.
+      if (agent === 'muse') {
+        assert.throws(() => startJob({ agent, task: reviewTask, dir: home, kind: 'review', now: NOW, config: {}, spawnFn: () => assert.fail('started') }), /muse takes only triage and research jobs/);
+      }
       const job = startJob({
-        agent, task: { id: 'APP-0001', title: 'Review', phase: 'review' }, dir: home,
-        kind: 'review', now: NOW, config: {}, spawnFn: (command, args) => {
+        agent, task: reviewTask, dir: home,
+        kind: 'review', now: NOW, config: agent === 'muse' ? { agents: { muse: { kinds: ['review'] } } } : {}, spawnFn: (command, args) => {
           assert.equal(command, exe);
           argv = args;
           return { pid: 42 };
@@ -1512,7 +1517,8 @@ test('nextJob: who is started on what, within the limits', async () => {
 test('routing preferences, usage windows, reserves and cross-vendor reviews', async () => {
   const { nextJob } = await import('../src/dispatch.js');
   const { routingUsage } = await import('../src/routing.js');
-  const task = { id: 'P-0001', project: 'p', title: 'Scan open issues', phase: 'dev', status: 'todo' };
+  // Triage is planning work (AH-0191: Muse takes triage and research only, in planning).
+  const task = { id: 'P-0001', project: 'p', title: 'Scan open issues', phase: 'planning', status: 'todo' };
   const context = {
     out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
     loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
@@ -1551,13 +1557,17 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   const busy = { ...context, running: [{ agent: 'claude', project: 'q', kind: 'review' }] };
   assert.equal(nextJob([review], busy), null);
   assert.equal(nextJob([review], { ...busy, routing: {} }), null);
-  assert.equal(nextJob([review], { ...busy, routing: { otherVendorReviewer: true } }).agent, 'muse');
+  // Muse is preferred for triage but never reviews (AH-0191), so another vendor's AI does.
+  const fallback = nextJob([review], { ...busy, routing: { otherVendorReviewer: true } });
+  assert.equal(fallback.agent, 'grok');
+  assert.match(fallback.reason, /skipped muse: muse takes only triage and research jobs \(agents\.muse\.kinds\), not review/);
+  assert.equal(nextJob([review], { ...busy, routing: { otherVendorReviewer: true }, out: new Set(['grok']) }), null, 'even when Muse is the only AI left');
 
   for (const [author, sameVendor] of [['chatgpt', 'codex'], ['grok-bot', 'grok']]) {
     const aliasReview = { ...review, review: { ...review.review, author } };
     const reviewers = { p: { dev: sameVendor } };
     const aliasJob = nextJob([aliasReview], { ...context, reviewers, routing: { otherVendorReviewer: true } });
-    assert.equal(aliasJob.agent, 'muse');
+    assert.equal(aliasJob.agent, 'claude');
     assert.match(aliasJob.reason, new RegExp(`different vendor from ${author}`));
   }
 });
@@ -3329,7 +3339,8 @@ test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewe
     agentOrder: async () => order,
     outAgents: async () => new Set(),
   };
-  const config = { projectFolders: { demo: home } };
+  // Muse stands in as a plain runner here, so the person has widened its job kinds (AH-0191).
+  const config = { projectFolders: { demo: home }, agents: { muse: { kinds: ['triage', 'research', 'work', 'rework', 'review'] } } };
   for (const kind of ['subscription', ...cases.map(([, reason]) => reason)]) {
     const probe = fakeRun(Object.values(paid).map(([command, good]) => [
       command, { code: 0, out: cases.find(([, reason]) => reason === kind)?.[0] ?? good },
@@ -3966,7 +3977,8 @@ test('review jobs with a PR copy: the prompt names the copy and commit, and each
   try {
     const cwds = {};
     for (const agent of ['muse', 'codex']) {
-      startJob({ agent, task, dir: '/w', kind: 'review', config: {}, packet, spawnFn: (f, a, o) => { cwds[agent] = o.cwd; return { pid: 1, unref() {}, on() {} }; } });
+      // Muse reviews only where the person widened agents.muse.kinds (AH-0191).
+      startJob({ agent, task, dir: '/w', kind: 'review', config: agent === 'muse' ? { agents: { muse: { kinds: ['review'] } } } : {}, packet, spawnFn: (f, a, o) => { cwds[agent] = o.cwd; return { pid: 1, unref() {}, on() {} }; } });
     }
     assert.deepEqual(cwds, { muse: packet.dir, codex: '/w' }, 'Muse runs inside the copy; others in the project');
   } finally {
@@ -4444,7 +4456,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 18); // 5 maxParallel caps, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings
+    assert.equal((await cli()).settings.length, 23); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -4485,7 +4497,8 @@ test('AH-0164: reservations survive lease clearance and share the AI, folder and
   writeReservation({ runId: 'r-one', agent: 'muse', task: 'P-1', project: 'p', folder: p, reservedAt: now, fake: true }, { dir });
   const first = { id: 'P-1', project: 'p', run: { id: 'r-one', agent: 'muse', pid: null, startedAt: now } };
   assert.equal(jobSnapshot({ dir, settings, tasks: [first], liveLease: () => true }).jobs.length, 1, 'lease and pending reservation occupy one slot');
-  const second = { id: 'Q-1', project: 'q', assignee: 'muse', phase: 'dev', status: 'todo', askRun: { phase: 'dev', runId: null } };
+  // Triage in planning: a kind of job Muse takes (AH-0191).
+  const second = { id: 'Q-1', project: 'q', title: 'Triage open issues', assignee: 'muse', phase: 'planning', status: 'todo', askRun: { phase: 'planning', runId: null } };
   const reasons = new Map();
   const snapshot = jobSnapshot({ dir, settings });
   const context = {
@@ -6070,5 +6083,127 @@ test('usage-limit messages are recognised with their reset time; ordinary failur
     assert.equal(readLogTail(path.join(dir, 'missing.log')), '');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AH-0191: job kinds per AI: Muse takes triage and research only, and the setting is checked', async () => {
+  const { JOB_KINDS, DEFAULT_AGENT_KINDS, agentKindsSettings, jobKindOf, kindRefusal, parseKinds, taskKind } = await import('../src/agent-kinds.js');
+  assert.deepEqual(JOB_KINDS, ['triage', 'research', 'work', 'rework', 'review']);
+  assert.deepEqual(DEFAULT_AGENT_KINDS.muse, ['triage', 'research']);
+  assert.deepEqual(DEFAULT_AGENT_KINDS.claude, JOB_KINDS);
+  assert.deepEqual(parseKinds('k', 'Review, triage,review'), ['triage', 'review']);
+  assert.deepEqual(parseKinds('k', '["work"]'), ['work']);
+  assert.deepEqual(parseKinds('k', ''), []);
+  assert.throws(() => parseKinds('k', 'deploy'), /unknown job kind "deploy"/);
+  assert.throws(() => parseKinds('k', 5), /must be a list of job kinds/);
+
+  // An invalid value falls back to the default (Muse's narrow one), never to "everything".
+  const bad = agentKindsSettings({ agents: { muse: { kinds: ['work', 'build'] }, codex: { kinds: ['review'] } } });
+  assert.deepEqual(bad.kinds.muse, ['triage', 'research']);
+  assert.deepEqual([bad.sources.muse, bad.sources.codex, bad.kinds.codex], ['default', 'custom', ['review']]);
+  assert.match(bad.diagnostics[0].message, /agents\.muse\.kinds: unknown job kind "build"/);
+  assert.deepEqual(agentKindsSettings(null).kinds.muse, ['triage', 'research']);
+
+  // Triage and research count only in planning; anything else is work.
+  assert.equal(taskKind({ title: 'Research pricing' }), 'research');
+  assert.equal(jobKindOf({ title: 'Triage open issues', phase: 'planning' }), 'triage');
+  assert.equal(jobKindOf({ title: 'x', kind: 'research', phase: 'planning' }), 'research');
+  assert.equal(jobKindOf({ title: 'Triage open issues', phase: 'dev' }), 'work');
+  assert.equal(jobKindOf({ title: 'Triage open issues' }), 'work', 'no phase is dev');
+  assert.equal(jobKindOf({ title: 'Fix it', phase: 'dev' }, 'rework'), 'rework');
+  assert.equal(jobKindOf({ title: 'Triage', phase: 'planning' }, 'review'), 'review');
+  assert.match(kindRefusal('muse', 'work', DEFAULT_AGENT_KINDS), /muse takes only triage and research jobs \(agents\.muse\.kinds\), not work/);
+  assert.equal(kindRefusal('muse', 'research', DEFAULT_AGENT_KINDS), null);
+  assert.equal(kindRefusal('grok-bot', 'review', DEFAULT_AGENT_KINDS), null, 'only runnable AIs have the setting');
+  assert.match(kindRefusal('codex', 'work', { codex: [] }), /codex takes only no jobs/);
+});
+
+test('AH-0191: dispatch never gives Muse code, rework or reviews, even with every other AI out', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const base = {
+    out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+  };
+  const others = new Set(['claude', 'codex', 'antigravity', 'grok']);
+  const dev = { id: 'P-1', project: 'p', title: 'Build the page', phase: 'dev', status: 'todo' };
+  const triage = { id: 'P-2', project: 'p', title: 'Triage open issues', phase: 'planning', status: 'todo' };
+  const review = { id: 'P-3', project: 'p', title: 'Build it', phase: 'review', status: 'todo', builder: 'claude', review: { phase: 'dev', author: 'claude' } };
+  const returned = { ...dev, id: 'P-4', returnedTo: 'muse' };
+  const assigned = { ...dev, id: 'P-5', assignee: 'muse' };
+
+  for (const t of [dev, review, returned, assigned]) {
+    const guardSkipped = new Map();
+    assert.equal(nextJob([t], { ...base, out: others, guardSkipped }), null, `${t.id} never goes to Muse`);
+  }
+  const guardSkipped = new Map();
+  nextJob([dev], { ...base, out: others, guardSkipped });
+  assert.match(guardSkipped.get(dev.id), /muse: muse takes only triage and research jobs \(agents\.muse\.kinds\), not work/);
+  assert.equal(nextJob([triage], { ...base, out: others }).agent, 'muse');
+  assert.equal(nextJob([triage], { ...base, routing: {} }).agent, 'muse', 'triage still prefers Muse');
+  // Work left for Muse (sent back to it, or assigned) goes to another AI instead of waiting for it.
+  assert.equal(nextJob([returned], base).agent, 'codex');
+  assert.equal(nextJob([assigned], base).agent, 'codex');
+  // A configured reviewer that may not review is skipped; another AI reviews, and hub run says why.
+  const reviewSkipped = new Map();
+  const job = nextJob([review], { ...base, reviewers: { p: { dev: 'muse' } }, reviewSkipped });
+  assert.equal(job.agent, 'codex');
+  assert.match(reviewSkipped.get(review.id), /skipped the configured reviewer: muse takes only triage and research jobs/);
+  // The person can widen it in config; dispatch then follows the setting.
+  const widened = { ...base, out: others, kinds: { muse: ['triage', 'research', 'work'] } };
+  assert.equal(nextJob([dev], widened).agent, 'muse');
+  assert.equal(nextJob([review], widened), null);
+  // And can narrow any other AI the same way.
+  assert.equal(nextJob([dev], { ...base, kinds: { codex: ['review'], claude: ['review'] } }).agent, 'antigravity');
+});
+
+test('AH-0191 and AH-0167: widening job kinds and accepting GitHub reviews are for a person at a terminal', async () => {
+  const home = tmp('kinds-config-');
+  const file = path.join(home, 'config.json');
+  const prev = process.env.HUB_HOME;
+  const oldAgent = process.env.HUB_AGENT;
+  process.env.HUB_HOME = home;
+  delete process.env.HUB_AGENT;
+  fs.writeFileSync(file, JSON.stringify({ agents: { muse: { maxParallel: 1 } } }));
+  const output = [];
+  const ctx = { print: (line) => output.push(line), getHub: () => assert.fail('config is local'), stdin: { isTTY: true } };
+  const noTty = { ...ctx, stdin: { isTTY: false } };
+  const cli = async (args, c = ctx) => {
+    output.length = 0;
+    await run(['config', ...args, '--json'], c);
+    return JSON.parse(output[0]);
+  };
+  try {
+    const muse = await cli(['get', 'agents.muse.kinds']);
+    assert.deepEqual([muse.value, muse.source, muse.authorization], [['triage', 'research'], 'default', 'person-to-widen']);
+    assert.deepEqual((await cli(['get', 'agents.codex.kinds'])).value, ['triage', 'research', 'work', 'rework', 'review']);
+    // Widening: never an AI, never without a terminal.
+    await assert.rejects(cli(['set', 'agents.muse.kinds', 'triage,research,work', '--agent', 'muse']), /interactive terminal/);
+    await assert.rejects(cli(['set', 'agents.muse.kinds', 'triage,research,work'], noTty), /interactive terminal/);
+    await assert.rejects(cli(['set', 'agents.muse.kinds', 'triage,research,work'], { ...ctx, viaMcp: true }), /interactive terminal/);
+    await assert.rejects(cli(['set', 'agents.muse.kinds', 'deploy']), /unknown job kind "deploy"/);
+    // Narrowing: anyone, and the rest of the AI's settings stay.
+    assert.deepEqual((await cli(['set', 'agents.muse.kinds', 'triage', '--agent', 'codex'], noTty)).value, ['triage']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).agents.muse, { maxParallel: 1, kinds: ['triage'] });
+    // Unsetting back to a wider default is widening too.
+    await assert.rejects(cli(['unset', 'agents.muse.kinds'], noTty), /interactive terminal/);
+    const reset = await cli(['unset', 'agents.muse.kinds']);
+    assert.deepEqual([reset.value, reset.source], [['triage', 'research'], 'default']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).agents.muse, { maxParallel: 1 });
+    assert.deepEqual((await cli(['set', 'agents.claude.kinds', 'work,review', '--agent', 'codex'], noTty)).value, ['work', 'review']);
+    await assert.rejects(cli(['unset', 'agents.claude.kinds', '--agent', 'codex'], noTty), /interactive terminal/);
+    // A person widening it is recorded in the audit log.
+    await cli(['set', 'agents.muse.kinds', 'triage,research,work']);
+    const audit = fs.readFileSync(path.join(home, 'config-audit.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(audit.at(-1).value, ['triage', 'research', 'work']);
+    assert.equal(audit.at(-1).actor, 'user');
+
+    // review.acceptGithubReview lets a GitHub review stand in for the hub's own: turning it on is the person's.
+    await assert.rejects(cli(['set', 'review.acceptGithubReview', 'true', '--agent', 'codex'], noTty), /interactive terminal/);
+    await assert.rejects(cli(['set', 'review.acceptGithubReview', 'true'], noTty), /interactive terminal/);
+    assert.equal((await cli(['set', 'review.acceptGithubReview', 'true'])).value, true);
+    assert.equal((await cli(['set', 'review.acceptGithubReview', 'false', '--agent', 'codex'], noTty)).value, false);
+  } finally {
+    if (prev === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prev;
+    if (oldAgent === undefined) delete process.env.HUB_AGENT; else process.env.HUB_AGENT = oldAgent;
   }
 });

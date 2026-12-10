@@ -13,7 +13,7 @@ ${PROCESS_RULE}
 1. Create or claim a hub task. Follow its phase and role.
    Phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done.
 2. Record phase work in the hub. A different AI reviews it with hub task review
-   before it moves on when review gates are enabled.
+   before it moves on (review gates are on unless the user turned them off).
 3. Commit on a task branch with the task ID in the subject and the Agent trailer.
    Push the branch, open a PR, and link it with hub task link <id> pr <url>.
    Check that CI passes. Only the user merges.

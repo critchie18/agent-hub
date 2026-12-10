@@ -4,6 +4,7 @@ import path from 'node:path';
 import { hubDir, refuseBrokeredConfigWrite } from './config.js';
 import { HubError } from './errors.js';
 import { RUNNER_ORDER } from './signin-guard.js';
+import { DEFAULT_AGENT_KINDS, JOB_KINDS, agentKindsSettings, parseKinds } from './agent-kinds.js';
 import { DEFAULT_GUARD, GUARD_HIDDEN_MODES, GUARD_SECRET_MODES } from './guard.js';
 import { brokerSocketSetting, personSettings, runAsSetting, shareDirSetting } from './jobs.js';
 import {
@@ -45,6 +46,21 @@ const PARALLEL_SCHEMA = RUNNER_ORDER.map((agent) => Object.freeze({
   authorization: 'person-above-default',
   description: `Maximum concurrent Agent Hub runs for ${agent} on this computer (1 or 2; default 1).`,
   docAnchor: 'agents-ai-maxparallel',
+}));
+
+// AH-0191: the kinds of job each AI may take. Narrowing is open to anyone; giving an AI a kind of
+// job it doesn't have now (or unsetting back to a wider default) is for a person at a terminal.
+const KINDS_SCHEMA = RUNNER_ORDER.map((agent) => Object.freeze({
+  key: `agents.${agent}.kinds`,
+  path: Object.freeze(['agents', agent, 'kinds']),
+  agent,
+  type: 'kinds',
+  default: DEFAULT_AGENT_KINDS[agent],
+  range: Object.freeze({ values: JOB_KINDS }),
+  scope: 'local',
+  authorization: 'person-to-widen',
+  description: `The kinds of job the hub gives ${agent} (${JOB_KINDS.join(', ')}; default ${DEFAULT_AGENT_KINDS[agent].join(', ')}).`,
+  docAnchor: 'agents-ai-kinds',
 }));
 
 // AH-0115: the write-time guard for secrets and hidden text (src/guard.js). Turning a check off
@@ -104,7 +120,8 @@ const WORKFLOW_SCHEMA = [
   {
     key: 'review.acceptGithubReview', path: ['review', 'acceptGithubReview'], type: 'boolean', default: DEFAULT_REVIEW.acceptGithubReview,
     range: Object.freeze({ values: Object.freeze([false, true]) }),
-    authorization: 'any',
+    // AH-0167: turning it on lets a GitHub review stand in for the hub's own review by another AI.
+    authorization: 'person-to-turn-on',
     description: 'Allow a cross-vendor review on the linked GitHub PR to satisfy the review gate when merged or approved (default false).',
     docAnchor: 'reviewacceptgithubreview',
   },
@@ -147,7 +164,7 @@ const SERVER_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local', authorization: 'person' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA]);
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -169,6 +186,15 @@ export const RULES_REGISTER = Object.freeze([
     cli: 'hub config get|set|unset guard.secrets|guard.hiddenText',
     enforcedIn: ['src/guard.js', 'src/store.js', 'src/sync.js', 'src/github.js', 'src/cli.js', 'src/settings.js'],
     testRef: 'test/guard.test.js, test/firestore.test.js (AH-0115)',
+  }),
+  Object.freeze({
+    id: 'agent-job-kinds',
+    rule: 'Each AI gets only the kinds of job in agents.<ai>.kinds (triage, research, work, rework, review); Muse Code defaults to triage and research',
+    why: 'Casey\'s rule: Muse Code does issue triage and research only, and never writes, reviews or deploys code.',
+    settingKey: 'agents.<ai>.kinds',
+    cli: 'hub config get|set|unset agents.<ai>.kinds',
+    enforcedIn: ['src/agent-kinds.js', 'src/dispatch.js', 'src/delegate.js', 'src/store.js', 'src/cli.js', 'src/settings.js'],
+    testRef: 'test/unit.test.js, test/firestore.test.js (AH-0191)',
   }),
   Object.freeze({
     id: 'cross-vendor-review',
@@ -294,6 +320,11 @@ function resolveSchemaEntry(key) {
 
 /** The value of one path-based setting, its source, and a diagnostic when invalid (the default is used). */
 function pathSettingValue(schema, config) {
+  if (schema.type === 'kinds') {
+    const r = agentKindsSettings(config);
+    const diagnostic = r.diagnostics.find((d) => d.agent === schema.agent);
+    return { value: r.kinds[schema.agent], source: r.sources[schema.agent], ...(diagnostic && { diagnostic }) };
+  }
   const [group, name] = schema.path;
   const section = isPlainObject(config) ? config[group] : undefined;
   if (section !== undefined && section !== null && !isPlainObject(section)) {
@@ -387,7 +418,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA];
+  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -595,8 +626,51 @@ function parseServerInput(schema, rawValue) {
   return schema.parse(v);
 }
 
+/** AH-0191: agents.<ai>.kinds (set, or unset with value undefined). Widening needs a person. */
+function writeKindsSetting(schema, value, action, { ctx, values, env, now, dir }) {
+  const file = path.join(dir, 'config.json');
+  const { existed, raw, data } = readConfigForWrite(file);
+  const current = agentKindsSettings(data).kinds[schema.agent];
+  const next = value ?? [...schema.default];
+  const added = next.filter((k) => !current.includes(k));
+  if (added.length) {
+    const what = `hub config ${action} ${schema.key}${action === 'set' ? ` ${next.join(',')}` : ''} (adds ${added.join(', ')})`;
+    requireInteractivePerson(ctx, values, what, env);
+    ctx?.personCheck?.(what);
+  }
+  if (data.agents !== undefined && !isPlainObject(data.agents)) {
+    throw new HubError(`Cannot update ${schema.key}: "agents" in ${file} must be an object.`);
+  }
+  const agents = data.agents ? { ...data.agents } : {};
+  if (agents[schema.agent] !== undefined && !isPlainObject(agents[schema.agent])) {
+    throw new HubError(`Cannot update ${schema.key}: "agents.${schema.agent}" in ${file} must be an object.`);
+  }
+  const entry = agents[schema.agent] ? { ...agents[schema.agent] } : {};
+  const previous = Object.hasOwn(entry, 'kinds') ? entry.kinds : undefined;
+  if (value === undefined) delete entry.kinds;
+  else entry.kinds = value;
+  if (Object.keys(entry).length) agents[schema.agent] = entry;
+  else delete agents[schema.agent];
+  const nextData = { ...data };
+  if (Object.keys(agents).length) nextData.agents = agents;
+  else delete nextData.agents;
+  const { backupPath, auditPath } = writeBackupAndConfig({
+    dir, file, existed, raw, nextData,
+    auditEntry: {
+      at: now.toISOString(), actor: values?.agent || env?.HUB_AGENT || 'user', viaMcp: Boolean(ctx?.viaMcp),
+      action, key: schema.key, previous: previous === undefined ? null : previous, value: next, existed,
+    },
+  });
+  return {
+    key: schema.key, agent: schema.agent, value: next, default: schema.default,
+    previous: previous === undefined ? [...schema.default] : previous, source: value === undefined ? 'default' : 'custom',
+    backup: backupPath, audit: auditPath,
+  };
+}
+
 function setPathSetting(schema, rawValue, options) {
   let value;
+  if (schema.type === 'kinds') return writeKindsSetting(schema, parseKinds(schema.key, rawValue), 'set', options);
   if (schema.parse) {
     value = parseServerInput(schema, rawValue);
     checkServerWrite(schema, value, options);
@@ -612,6 +686,10 @@ function setPathSetting(schema, rawValue, options) {
     value = parseBooleanInput(schema.key, schema.default, rawValue);
     if (schema.authorization === 'person-to-turn-off' && value === false) {
       requireInteractivePerson(options.ctx, options.values, `hub config set ${schema.key} false`, options.env);
+    }
+    if (schema.authorization === 'person-to-turn-on' && value === true) {
+      requireInteractivePerson(options.ctx, options.values, `hub config set ${schema.key} true`, options.env);
+      options.ctx?.personCheck?.(`hub config set ${schema.key} true`);
     }
   } else if (schema.type === 'list') {
     value = parseListInput(schema.key, rawValue, schema.range);
@@ -684,6 +762,7 @@ export function setConfigSetting(key, rawValue, { ctx = {}, values = {}, env = p
 
 export function unsetConfigSetting(key, { ctx = {}, values = {}, env = process.env, now = new Date(), dir = hubDir() } = {}) {
   const schema = resolveSchemaEntry(key);
+  if (schema.type === 'kinds') return writeKindsSetting(schema, undefined, 'unset', { ctx, values, env, now, dir });
   if (schema.path) {
     checkServerWrite(schema, undefined, { ctx, values, env });
     return writePathSetting(schema, undefined, 'unset', { ctx, values, env, now, dir });

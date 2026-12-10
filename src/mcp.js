@@ -62,7 +62,7 @@ export const TOOLS = [
       details: str('What needs doing, in a few lines'),
       priority: { type: 'integer', enum: [0, 1, 2, 3], description: '0 critical, 1 high, 2 normal, 3 low' },
       phase: oneOf(PHASES, 'Starting phase (default from phases.bySize if configured, else planning)'),
-      kind: oneOf(TASK_KINDS, 'Mark triage-only work'),
+      kind: oneOf(TASK_KINDS, 'Mark triage or research work (notes, not code)'),
       size: str('Task size for phases.bySize, e.g. small or large'),
       labels: list('Labels, e.g. ["size:small", "cloud-build"]'),
       cloud_build: bool('Mark as a track-only cloud-build task when route.cloudBuild is enabled'),
@@ -89,7 +89,7 @@ export const TOOLS = [
       agent: oneOf(['claude', 'codex', 'antigravity', 'grok', 'muse', 'grok-bot', 'chatgpt'], 'Which AI should do it (grok = Grok Build on this computer, grok-bot = the Grok Bot app)'),
       job: str('What to do, in a sentence'), details: str('More detail: what done looks like, files, constraints'),
       priority: { type: 'integer', enum: [0, 1, 2, 3], description: '0 critical, 1 high, 2 normal, 3 low' }, run: bool('Start it now if possible (default true)'),
-      kind: oneOf(TASK_KINDS, 'Mark triage-only work'),
+      kind: oneOf(TASK_KINDS, 'Mark triage or research work (notes, not code)'),
     },
     required: ['agent', 'job'],
     cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, kind: a.kind, 'no-run': a.run === false }),
@@ -112,7 +112,7 @@ export const TOOLS = [
   },
   {
     name: 'hub_task_phase',
-    description: "Move a task to another phase when your phase's work is finished (it can skip phases or go back). If the project's review gates are on, it waits for a review by another AI first.",
+    description: "Move a task to another phase when your phase's work is finished (it can skip phases or go back). Unless the user turned the project's review gates off, it waits for a review by another AI first.",
     props: { id: str('Task ID'), phase: oneOf(PHASES, 'The phase to move it to'), note: str('What you did'), role: str('Your role, if not the usual one'), keep: bool('Keep it claimed by you for the next phase') },
     required: ['id', 'phase'],
     cmd: (a) => String(a.phase).trim().toLowerCase() === 'done'

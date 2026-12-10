@@ -6,6 +6,7 @@ import { toDate } from './time.js';
 import { isLive } from './runs.js';
 import { procStartOf } from './jobs.js';
 import { readConfig, reviewLimits } from './config.js';
+import { agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
 import { checkLocalPaths, localPathSettings } from './local-paths.js';
 import { guardFields, safeGuardSettings, scrubText } from './guard.js';
 import {
@@ -39,7 +40,8 @@ export const COLLECTIONS = {
   meta: 'meta',
 };
 
-export const TASK_KINDS = ['triage'];
+export const TASK_KINDS = ['triage', 'research'];
+const CODE_PHASES = ['dev', 'review', 'runbook', 'deploy'];
 
 /** A task's life cycle. Tasks can skip phases and go back; every move is logged. */
 export const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
@@ -69,8 +71,19 @@ export function reviewWork(task) {
   return { work, author, authorVendor };
 }
 
-export function preferredReviewer({ work, author }, reviewers, out) {
+/**
+ * Whether a project's review gates are on (AH-0167). They are on unless a person turned them off
+ * with hub task gates off, which records who did. An older "off" with no record of who turned it
+ * off (anyone could, before) counts as on.
+ */
+export function gatesEnabled(project) {
+  return !(project && project.gates === false && project.gatesOffBy);
+}
+
+export function preferredReviewer({ work, author }, reviewers, out, kinds = null) {
   const chosen = reviewers?.[work];
+  // AH-0191: an AI whose agents.<ai>.kinds leaves out review is never the chosen reviewer.
+  if (kinds && kindRefusal(chosen, 'review', kinds)) return null;
   return chosen && chosen !== author && !out.has(chosen) ? chosen : null;
 }
 
@@ -81,8 +94,10 @@ export function preferredReviewer({ work, author }, reviewers, out) {
  * task's linked GitHub PR (approved or merged) satisfies the dev review gate.
  */
 export function gateFor(task, to, config = null) {
-  if (task.kind === 'triage' && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
   const from = phaseOf(task);
+  // Triage and research make notes, not code: no review gate, unless the task has reached code,
+  // runbook or deploy work (AH-0167: all code is reviewed by another AI).
+  if (TASK_KINDS.includes(task.kind) && !CODE_PHASES.includes(from) && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
   if (CLOSED_PHASES.includes(from) || to === 'cancelled' || to === from) return null;
   if (PHASES.indexOf(to) < PHASES.indexOf(from)) return null;
   const work = reviewedPhase(from);
@@ -793,7 +808,7 @@ export class Hub {
       const githubReopen = issueState === 'open' && CLOSED_PHASES.includes(from) && !CLOSED_PHASES.includes(phase);
       if (phase !== 'cancelled' && !githubClose && !githubReopen) requireApprovals(task);
       const proj = await tx.get(this.col('projects').doc(task.project));
-      const gatesOn = Boolean(proj.exists && proj.data().gates);
+      const gatesOn = gatesEnabled(proj.exists ? proj.data() : null);
       const warnings = [];
       const held = this.gateMove(tx, ref, task, { to: phase, agent, role: role || PHASE_ROLES[from] || null, note: String(note || ''), now, force, gatesOn, warnings, verb: 'move', config: cfg });
       if (held) return held;
@@ -883,9 +898,10 @@ export class Hub {
       }
       const { work, author } = reviewWork(task);
       const reviewers = await this.reviewerMap(tx, task.project);
-      const restriction = this.reviewRestriction(task, agent, reviewers, out, now, reviewCfg);
+      const restriction = this.reviewRestriction(task, agent, reviewers, out, now, reviewCfg, agentKindsSettings(cfg).kinds);
       const warnings = [];
-      if (restriction && !force) throw new HubError(`${restriction}\nIf no other AI is available, add --force.`);
+      // --force is person-only (the command checks that): a person can record a verdict no AI may.
+      if (restriction && !force) throw new HubError(`${restriction}\nIf no other AI can review it, the person can record the verdict themselves: hub task review ${task.id} ${verdict} --force (in a terminal, without --agent).`);
       if (author === agent) {
         warnings.push(`${agent} reviewed its own ${work} work (--force).`);
       } else if (restriction) {
@@ -1022,7 +1038,6 @@ export class Hub {
     return { ...outcome.evaluation, task: await this.getTask(outcome.task.id), movedTo, cleared: outcome.clearedReview };
   }
 
-  /** Turns a project's review gates on or off. */
   /**
    * Which AI reviews which phase's work in a project, e.g. { planning: 'antigravity', spec: 'antigravity' }.
    * An empty name clears that phase (any other AI reviews it). Returns the project's reviewers.
@@ -1055,9 +1070,16 @@ export class Hub {
     return Object.fromEntries(snap.docs.map((d) => [d.id, d.data().reviewers || {}]));
   }
 
-  async setGates(project, on) {
+  /**
+   * Turns a project's review gates on, or off for `by`, the person who turned them off (AH-0167:
+   * hub task gates off is person-only; the command checks that before calling this).
+   */
+  async setGates(project, on, { by = null } = {}) {
     project = normalizeName(project, 'project');
-    await this.col('projects').doc(project).set({ name: project, gates: Boolean(on), updatedAt: this.now() }, { merge: true });
+    if (!on && !by) throw new HubError('Only a person can turn review gates off (hub task gates off, run by them in a terminal).');
+    const fields = on ? { gates: true, gatesOffBy: FieldValue.delete(), gatesOffAt: FieldValue.delete() }
+      : { gates: false, gatesOffBy: normalizeName(by, 'name'), gatesOffAt: this.now() };
+    await this.col('projects').doc(project).set({ name: project, ...fields, updatedAt: this.now() }, { merge: true });
     return Boolean(on);
   }
 
@@ -1192,11 +1214,14 @@ export class Hub {
     return tasks.slice(0, limit);
   }
 
-  reviewRestriction(task, agent, reviewers, out, now, reviewCfg = null) {
+  reviewRestriction(task, agent, reviewers, out, now, reviewCfg = null, kinds = null) {
     const info = reviewWork(task);
     if (info.author === agent) {
       return `${agent} did the ${info.work} work on ${task.id}, so a different AI should review it.`;
     }
+    kinds ||= agentKindsSettings(this.effectiveConfig()).kinds;
+    const notReviewer = kindRefusal(agent, 'review', kinds);
+    if (notReviewer) return `${notReviewer}, so it can't review ${task.id}.`;
     if (reviewCfg?.crossVendor !== false) {
       const check = crossVendorCheck({
         builder: info.author || (info.work === 'dev' ? builderOf(task) : null),
@@ -1208,7 +1233,7 @@ export class Hub {
         return `${agent} shares the ${check.reviewerVendor} vendor with ${info.author || builderOf(task) || 'the builder'} on ${task.id}, so a reviewer from a different vendor is required.`;
       }
     }
-    const chosen = preferredReviewer(info, reviewers[task.project], out);
+    const chosen = preferredReviewer(info, reviewers[task.project], out, kinds);
     if (!chosen || chosen === agent) return null;
     // Dispatch can assign a fallback when the chosen reviewer cannot run on this computer.
     const run = task.run;
@@ -1246,13 +1271,18 @@ export class Hub {
   }
 
   /** Picks what `agent` should work on next from a list of open tasks. */
-  pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}, role = null, { route = null, review = null } = {}) {
+  pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}, role = null, { route = null, review = null, kinds = null } = {}) {
     const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review' || role === 'reviewer';
+    kinds ||= agentKindsSettings(this.effectiveConfig()).kinds;
+    // AH-0191: never offered a job of a kind this AI's agents.<ai>.kinds leaves out.
+    const jobType = (t) => (needsReviewer(t) ? 'review' : t.returnedTo === agent ? 'rework' : 'work');
+    const mayTake = (t) => !kindRefusal(agent, jobKindOf(t, jobType(t)), kinds);
     // Not offered: an unapproved task from GitHub, a deploy waiting for the user's OK, another AI's live lease, cloud-build tasks, or one waiting on the user.
     const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
       .filter((t) => !(route && isCloudBuildTask(t, route)))
       .filter((t) => !needsApproval(t) && !needsDeployApproval(t) && !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)))
-      .filter((t) => !needsReviewer(t) || !this.reviewRestriction(t, agent, reviewers, out, now, review));
+      .filter(mayTake)
+      .filter((t) => !needsReviewer(t) || !this.reviewRestriction(t, agent, reviewers, out, now, review, kinds));
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
     // Whose work it is: the AI a review sent it back to, else the AI the job was sent to.
@@ -1284,6 +1314,7 @@ export class Hub {
   async claim({ agent, project, taskId, force = false, role = null, config = undefined }) {
     const cfg = this.effectiveConfig(config);
     const reviewCfg = safeReviewSettings(cfg);
+    const kinds = agentKindsSettings(cfg).kinds;
     const routeCfg = safeRouteSettings(cfg);
     agent = normalizeName(agent, 'agent name');
     const now = this.now();
@@ -1300,8 +1331,11 @@ export class Hub {
         requireApprovals(task, { allowDeployReview: true });
         if (task.review || phaseOf(task) === 'review' || role === 'reviewer') {
           const reviewers = await this.reviewerMap(tx, task.project);
-          const restriction = this.reviewRestriction(task, agent, reviewers, out, now, reviewCfg);
+          const restriction = this.reviewRestriction(task, agent, reviewers, out, now, reviewCfg, kinds);
           if (restriction) throw new HubError(restriction);
+        } else {
+          const refused = kindRefusal(agent, jobKindOf(task, task.returnedTo === agent ? 'rework' : 'work'), kinds);
+          if (refused) throw new HubError(`${refused}, so it can't take ${task.id}. Hand it off: hub handoff --agent ${agent} --summary "..." --next "..." (say why).`);
         }
         if (task.run && task.run.agent !== agent && this.liveRun(task.run, now) && !force) {
           throw new HubError(`The hub started ${task.run.agent} on ${task.id} (${task.run.kind || 'work'}) and it's still running. Pick another task, or add --force if you're sure it has stopped.`);
@@ -1315,7 +1349,7 @@ export class Hub {
       } else {
         const snap = await tx.get(this.col('tasks').where('status', 'in', OPEN));
         const reviewers = await this.reviewerMap(tx, project);
-        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out, reviewers, role, { route: routeCfg, review: reviewCfg });
+        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out, reviewers, role, { route: routeCfg, review: reviewCfg, kinds });
         if (!task) return null;
         ref = this.col('tasks').doc(task.id);
       }
@@ -1368,7 +1402,7 @@ export class Hub {
       if (task.status === 'done') throw new HubError(`Task ${task.id} was already marked done by ${task.doneBy}.`);
       requireApprovals(task);
       const proj = await tx.get(this.col('projects').doc(task.project));
-      const gatesOn = Boolean(proj.exists && proj.data().gates);
+      const gatesOn = gatesEnabled(proj.exists ? proj.data() : null);
       const from = phaseOf(task);
       const warnings = [];
       const held = this.gateMove(tx, ref, task, { to: 'done', agent, role: task.claimedRole || PHASE_ROLES[from] || null, note: summary, now, force, gatesOn, warnings, verb: 'finish', summary, config: cfg });
