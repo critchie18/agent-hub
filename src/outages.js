@@ -199,7 +199,10 @@ export async function notifyOutages(hub, { computer, now = hub.now() } = {}) {
     const claimed = await hub.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       const cur = snap.exists ? snap.data() : null;
-      if (!cur || (cur.notified && !(unfinished && cur.notified === 'pending'))) return false;
+      // Recomputed here: of two passes recovering the same unfinished send, only the first claims it.
+      const curPendingAt = toDate(cur?.pendingAt);
+      const expired = cur?.notified === 'pending' && (!curPendingAt || now - curPendingAt >= PENDING_MS);
+      if (!cur || (cur.notified && !expired)) return false;
       tx.update(ref, { notified: 'pending', pendingAt: now });
       return true;
     });

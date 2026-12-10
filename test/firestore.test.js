@@ -3256,6 +3256,8 @@ test('fail loudly: a project folder that is gone is shown with the work it holds
   }
 });
 
+const toMs = (v) => (v?.toDate ? v.toDate() : new Date(v)).getTime();
+
 test('fail loudly: a pass that stops after sending the question never sends it twice', { skip }, async () => {
   const { reportOutage, notifyOutages, listOutages, clearOutage } = await import('../src/outages.js');
   const h = hub();
@@ -3273,8 +3275,43 @@ test('fail loudly: a pass that stops after sending the question never sends it t
   const [after] = await listOutages(h);
   assert.equal(after.notified, sent[0].note);
   assert.equal((await qs()).length, 1);
+  // Two passes recovering a send that never made its question: only one claims it.
+  const { reportOutage: report2 } = await import('../src/outages.js');
+  await report2(h, { kind: 'github', project: 'app', computer: 'pc1', reason: "GitHub couldn't be reached" });
+  advance(0.1);
+  const [gh] = (await listOutages(h)).filter((x) => x.kind === 'github');
+  await h.col('outages').doc(gh.id).update({ notified: 'pending', pendingAt: new Date(clock.getTime() - 3 * 60e3) });
+  // Pass A claims the overdue send and is still writing the question when pass B, which listed the
+  // outages before A's claim, gets to it: B must see A's fresh claim and leave it alone.
+  const stale = await h.col('outages').get();
+  let finishA;
+  const holdA = new Promise((r) => { finishA = r; });
+  const hubA = hub();
+  const addA = hubA.addNote.bind(hubA);
+  hubA.addNote = async (...a) => { await holdA; return addA(...a); };
+  const passA = notifyOutages(hubA, { computer: 'pc1' });
+  for (let i = 0; i < 100 && toMs((await h.col('outages').doc(gh.id).get()).data().pendingAt) !== clock.getTime(); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const hubB = hub();
+  const colB = hubB.col.bind(hubB);
+  hubB.col = (name) => {
+    const c = colB(name);
+    if (name !== 'outages') return c;
+    return new Proxy(c, { get(target, prop) {
+      if (prop === 'get') return async () => stale;
+      const v = target[prop];
+      return typeof v === 'function' ? v.bind(target) : v;
+    } });
+  };
+  let bWrote = false;
+  hubB.addNote = async () => { bWrote = true; throw new Error('pass B must not send'); };
+  assert.deepEqual(await notifyOutages(hubB, { computer: 'pc1' }), []);
+  assert.equal(bWrote, false, 'one question, not two');
+  finishA();
+  assert.equal((await passA).length, 1);
   // Cleared while still pending: the question is found by its key and answered.
   await h.col('outages').doc(o.id).update({ notified: 'pending' });
   await clearOutage(h, after);
-  assert.equal((await qs())[0].status, 'answered');
+  assert.equal((await qs()).find((n) => n.id === sent[0].note).status, 'answered');
 });
