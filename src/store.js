@@ -793,12 +793,11 @@ export class Hub {
   }
 
   /**
-   * The config with shared settings laid over it. A config passed in that already has a workflows
-   * section (tests, or a caller that read them itself) is used as it is.
+   * The config with shared settings laid over it. Shared values always win over the same key in a
+   * computer's config.json (issue sync passes that file in), so every computer behaves the same.
    */
   async configWithShared(config) {
     const base = this.effectiveConfig(config);
-    if (config !== undefined && config?.workflows) return base;
     if (!this.db) return base;
     return mergeShared(base, await this.sharedValues());
   }

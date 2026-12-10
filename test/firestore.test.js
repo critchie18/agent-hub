@@ -2927,6 +2927,14 @@ test('GH-349: workflows choose a task\'s steps; moves follow them; skips, moving
   const research = await h.addTask({ title: 'Compare plans', project: 'wf', kind: 'research' });
   assert.equal(research.workflow, 'research');
   await assert.rejects(h.addTask({ title: 'X', project: 'wf', workflow: 'nope' }), /no workflow "nope"/);
+  // Codex review of PR 354: a computer's config.json (issue sync passes it in) can't override the shared settings.
+  await h.setSharedSetting({ key: 'workflows.default', value: 'quick-fix', by: 'user' });
+  const synced = await h.addTask({ title: 'Imported issue', project: 'wf', config: { workflows: { default: 'none' } } });
+  assert.equal(synced.workflow, 'quick-fix');
+  await h.setSharedSetting({ key: 'workflows.default', value: undefined, by: 'user' }); // back to standard
+  const stale = await h.addTask({ title: 'Imported with a stale label', project: 'wf', labels: ['workflow:deleted'] });
+  assert.equal(stale.workflow, 'standard');
+  assert.match(stale.workflowWarnings[0], /workflow:deleted names no workflow/);
 
   // Skips when the task is made: an AI says why; review of code can never be skipped.
   await assert.rejects(h.addTask({ title: 'Y', project: 'wf', agent: 'claude', skip: ['plan'] }), /Say why plan can be skipped/);
