@@ -795,10 +795,13 @@ ai_account_ok() {
 # account is made from it. So neither it, anything in it, nor any folder above it may be changeable by
 # the AI account. Checked before the installer runs anything from it.
 install_dir_safe() {
-  local real="$INSTALL_DIR" p owner
+  local real="$INSTALL_DIR" p owner u acls bad
+  have getfacl || { pm_update_once && pm_install acl; } || { warn "Needs the 'acl' package (getfacl)."; return 1; }
   case "$real/" in "$(realpath -m "$SRV_ROOT")"/*)
     warn "Agent Hub's own folder ($real) is inside $SRV_ROOT, where the AI account can change files. Keep it in your home folder (the default, ~/agent-hub)."; return 1 ;;
   esac
+  # Every folder above it (and it): yours or root's, not writable by other accounts (other, a group
+  # that isn't yours or root's, or extra entries), and not writable by any AI account here now.
   p="$real"
   while :; do
     if [ -e "$p" ]; then # (not made yet on a first run: the folders above it still count)
@@ -806,20 +809,39 @@ install_dir_safe() {
       if [ "$owner" != root ] && [ "$owner" != "$OP_USER" ]; then
         warn "$p (above or in Agent Hub's folder) belongs to $owner, who could replace Agent Hub. Keep Agent Hub in your home folder."; return 1
       fi
-      if as_ai test -w "$p" 2>/dev/null; then
-        warn "The AI account can change $p (above or in Agent Hub's folder), so it could replace Agent Hub. Keep Agent Hub in your home folder, closed to other accounts (chmod 700 \"$HOME\")."; return 1
+      if [ -n "$($SUDO find "$p" -maxdepth 0 \( -perm -0002 -o \( -perm -0020 ! -group "$OP_GROUP" ! -group root \) \) ! -perm -1000 -print 2>/dev/null)" ] ||
+          [ -n "$($SUDO getfacl -s -p "$p" 2>/dev/null)" ]; then
+        warn "Other accounts can change $p (above or in Agent Hub's folder), so they could replace Agent Hub. Keep Agent Hub in your home folder, closed to other accounts (chmod 700 \"$HOME\")."; return 1
       fi
+      for u in "$AI_USER" "${PREV_AI_USER:-}"; do
+        [ -n "$u" ] && id "$u" >/dev/null 2>&1 || continue
+        if (AI_USER="$u"; as_ai test -w "$p") 2>/dev/null; then
+          warn "The AI account '$u' can change $p (above or in Agent Hub's folder), so it could replace Agent Hub. Keep Agent Hub in your home folder, closed to other accounts (chmod 700 \"$HOME\")."; return 1
+        fi
+      done
     fi
     [ "$p" = / ] && break
     p="$(dirname "$p")"
   done
   [ -d "$real" ] || return 0
-  # Inside it, looked at by root (so a folder the AI account can't list hides nothing): everything is
-  # yours or root's, nothing is writable by every account, and nothing has extra entries (ACLs).
-  # The AI account is in no group but its own (ai_account_ok), so your group's write bits don't reach it.
-  if [ -n "$($SUDO find "$real" ! -type l \( \( ! -user "$OP_USER" ! -user root \) -o -perm -0002 \) -print -quit 2>/dev/null)" ] ||
-      [ -n "$($SUDO getfacl -R -s -p "$real" 2>/dev/null | head -1)" ]; then
-    warn "Something in Agent Hub's folder ($real) belongs to another account, can be changed by every account, or has extra permissions (ACLs). Agent Hub must be only yours."; return 1
+  # Inside it, looked at by root (so a folder the AI account can't list hides nothing): everything,
+  # links included, is yours or root's; nothing is writable by other accounts or has extra entries;
+  # and no link points outside it.
+  bad="$($SUDO find "$real" \( \( ! -user "$OP_USER" ! -user root \) -o \( ! -type l \( -perm -0002 -o \( -perm -0020 ! -group "$OP_GROUP" ! -group root \) \) \) \) -print -quit 2>/dev/null)" || return 1
+  acls="$($SUDO getfacl -R -P -s -p "$real" 2>/dev/null)" || { warn "Couldn't read the permissions in Agent Hub's folder ($real)."; return 1; }
+  if [ -z "$bad" ] && [ -z "$acls" ]; then
+    local to
+    while IFS= read -r -d '' p; do
+      to="$($SUDO readlink "$p")"; case "$to" in /*) ;; *) to="$(dirname "$p")/$to" ;; esac
+      case "$(realpath -m "$to")/" in "$real"/*) ;; *) bad="$p links to $to, outside it"; break ;; esac
+    done < <($SUDO find "$real" -type l -print0 2>/dev/null)
+  elif [ -n "$bad" ]; then
+    bad="$bad belongs to another account or other accounts can change it"
+  else
+    bad="something in it has extra permissions (ACLs)"
+  fi
+  if [ -n "$bad" ]; then
+    warn "Agent Hub's folder ($real) must be only yours, but $bad."; return 1
   fi
 }
 s_ai_account() {
@@ -828,8 +850,9 @@ s_ai_account() {
   # out of its reach before the installer runs anything from there.
   if id "$AI_USER" >/dev/null 2>&1; then
     existed=1
-    ai_account_ok && ai_works && install_dir_safe || return 1
+    ai_account_ok && ai_works || return 1
   fi
+  install_dir_safe || return 1
   # hub starts jobs as jobs.runAs. Changing the AI account here (--ai-user) while hub still names
   # another would move the folders and the sudo rule away from the account hub uses: refuse first.
   runas="$(hub_op config get jobs.runAs --json)" && runas="$(jq -r '.value // empty' <<<"$runas")" ||
@@ -1197,8 +1220,8 @@ if ! have jq || ! have curl; then
 fi
 if [ -n "${AGENT_HUB_CATALOG:-}" ]; then
   CATALOG="$(cat "$AGENT_HUB_CATALOG")"
-elif [ -n "${AGENT_HUB_DIR:-}" ] && [ -f "$AGENT_HUB_DIR/tools.json" ]; then
-  CATALOG="$(cat "$AGENT_HUB_DIR/tools.json")" # a specific Agent Hub folder (used by the automated tests)
+elif [ -n "${AGENT_HUB_DIR:-}" ] && [ -f "$INSTALL_DIR/tools.json" ]; then
+  CATALOG="$(cat "$INSTALL_DIR/tools.json")" # a specific Agent Hub folder (used by the automated tests)
 else
   CATALOG="$(curl -fsSL "$CATALOG_URL" 2>/dev/null)" || CATALOG="$(cat "$INSTALL_DIR/tools.json" 2>/dev/null)"
 fi
@@ -1332,8 +1355,8 @@ fi
 # --server: Agent Hub's folder is checked before anything runs from it (git, npm, hub), since an
 # existing AI account may already be running jobs.
 if [ "$SERVER" = 1 ]; then
-  OP_USER="$(id -un)" SRV_ROOT=/srv/agent-hub
-  if id "$AI_USER" >/dev/null 2>&1 && ! { ai_account_ok && ai_works && install_dir_safe; }; then
+  OP_USER="$(id -un)" OP_GROUP="$(id -gn)" SRV_ROOT=/srv/agent-hub
+  if ! { { ! id "$AI_USER" >/dev/null 2>&1 || { ai_account_ok && ai_works; }; } && install_dir_safe; }; then
     warn "Stopping before anything runs from Agent Hub's folder ($INSTALL_DIR). Fix what's above, then run this again."
     finish_log
     exit 1
@@ -1429,7 +1452,7 @@ if [ "$SERVER" = 1 ]; then
 fi
 
 # ---------- summary ----------
-if [ "$SERVER" = 1 ] && [ -n "${OP_NODE:-}" ] && [ -n "${PROJECTS_DIR:-}" ]; then
+if [ "$SERVER" = 1 ] && [ -n "${OP_NODE:-}" ] && [ -n "${PROJECTS_DIR:-}" ] && [[ "$SRV_DONE" == *,ai-account,* ]]; then
   unmoved="$(server_unmoved_projects)"
   if [ -n "$unmoved" ]; then
     section "Project folders the AI account can't reach yet"
@@ -1456,7 +1479,7 @@ if [ "$FAILED" -gt 0 ]; then
 else
   printf '%sAll done.%s\n' "$G$B" "$N"
 fi
-if have hub; then
+if have hub && { [ "$SERVER" != 1 ] || [[ "$SRV_DONE" == *,ai-account,* ]]; }; then
   section "What's left to do on this computer (hub doctor)"
   (cd / && hub doctor) || true
   echo
