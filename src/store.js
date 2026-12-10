@@ -11,6 +11,8 @@ import { checkLocalPaths, localPathSettings } from './local-paths.js';
 import { guardFields, safeGuardSettings, scrubText } from './guard.js';
 import { SHARED_SETTINGS_DOC, mergeShared } from './shared-settings.js';
 import {
+  FORCED_WORKFLOW,
+  forcedTopic,
   NO_WORKFLOW,
   effectiveSteps,
   formatSteps,
@@ -749,7 +751,10 @@ export class Hub {
     const settings = safeWorkflowSettings(cfg);
     const asked = workflow || workflowLabel(labels);
     const skips = (Array.isArray(skip) ? skip : String(skip || '').split(',')).map((x) => String(x).trim()).filter(Boolean);
-    if (!asked && size && phasesBySizeHas(cfg, size)) {
+    // A forced topic (sign-in, billing, ...) always gets the full workflow, even for a size listed in
+    // the older phases.bySize setting, so that setting can't quietly turn the protection off.
+    const forced = Object.hasOwn(settings.list, FORCED_WORKFLOW) && forcedTopic({ title, details, labels }, settings.forced);
+    if (!asked && !forced && size && phasesBySizeHas(cfg, size)) {
       if (skips.length) throw new HubError('--skip works with workflows; this task uses the older phases.bySize sizes. Give it a workflow with --workflow.');
       return { fields: {}, warnings: [] };
     }

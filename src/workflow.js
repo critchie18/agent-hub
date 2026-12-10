@@ -188,7 +188,12 @@ export function startingPhaseForTask(task, config, fallback = 'planning') {
  */
 export function nextPhaseForTask(task, currentPhase, config, { skipRunbook = false } = {}) {
   // GH-349: a task with its own steps (a workflow) follows them; settings changed since don't apply.
-  if (effectiveSteps(task)) return nextStep(task, currentPhase);
+  // The project's skipRunbook still leaves out a runbook the workflow only runs when the task goes live.
+  if (effectiveSteps(task)) {
+    const next = nextStep(task, currentPhase);
+    if (skipRunbook && next === 'runbook' && (task.steps || []).includes('runbook?')) return nextStep(task, 'runbook');
+    return next;
+  }
   const list = phasesForTask(task, config);
   if (!list) {
     return currentPhase === 'review' ? (skipRunbook ? 'deploy' : 'runbook') : null;

@@ -6261,6 +6261,20 @@ test('GH-349: workflow steps are checked, and a task\'s steps decide where a mov
   const { nextPhaseForTask, startingPhaseForTask } = await import('../src/workflow.js');
   assert.equal(startingPhaseForTask({ steps: ['dev', 'review'] }, {}), 'dev');
   assert.equal(nextPhaseForTask({ steps: ['planning', 'dev', 'review'] }, 'planning', {}), 'dev');
+
+  // Codex review of PR 354: the project's skipRunbook still leaves out a live-only runbook step.
+  const live = { steps: ['dev', 'review', 'runbook?', 'deploy?'], goesLive: true };
+  assert.equal(nextPhaseForTask(live, 'review', {}), 'runbook');
+  assert.equal(nextPhaseForTask(live, 'review', {}, { skipRunbook: true }), 'deploy');
+  assert.equal(nextPhaseForTask({ ...live, steps: ['dev', 'review', 'runbook?'] }, 'review', {}, { skipRunbook: true }), 'done');
+  assert.equal(nextPhaseForTask({ ...live, steps: ['dev', 'review', 'runbook', 'deploy?'] }, 'review', {}, { skipRunbook: true }), 'runbook', 'a runbook the workflow always runs stays');
+
+  // Codex review of PR 354: a forced topic beats a size listed in the older phases.bySize setting.
+  const pick = (task, cfg) => Hub.prototype.chooseWorkflow.call({ now: () => new Date() }, task, cfg);
+  const sized = { phases: { bySize: { small: ['dev', 'review'] } } };
+  assert.deepEqual(pick({ title: 'Fix a typo', size: 'small', labels: [] }, sized).fields, {});
+  assert.equal(pick({ title: 'Fix the sign-in page', size: 'small', labels: [] }, sized).fields.workflow, 'full');
+  assert.equal(pick({ title: 'Small tweak', size: 'small', labels: ['billing'] }, sized).fields.workflow, 'full');
 });
 
 test('GH-349: settings help describes every setting, and loosening a shared protection needs the person', async () => {
