@@ -2686,14 +2686,20 @@ test('a job that ends at its AI usage limit pauses that AI instead of counting a
   assert.notEqual(second.started[0].agent, firstAgent);
   assert.match((await h.taskEvents(task.id)).map((e) => e.note).join('\n'), /hit its usage limit .*not counted as a failed run/);
 
-  // A later limit message with an earlier reset doesn't shorten the hold.
-  const secondRun = (await h.getTask(task.id)).run;
-  fs.appendFileSync(secondRun.log, 'usage limit reached\n');
-  await dispatch(h, opts);
+  // A later limit with an earlier reset doesn't shorten a hold that's already set.
+  const third = await addAndTake(h, firstAgent);
+  assert.equal(await h.runPaused(third.id, third.run, { why: 'usage limit reached', until: new Date(clock.getTime() + 3600e3) }), true);
   const doc = (await h.agents()).find((a) => a.name === firstAgent);
   assert.equal(toDateValue(doc.until).getTime(), clock.getTime() + 3 * 3600e3);
-  assert.equal((await h.getTask(task.id)).runFailures.count, 0);
+  assert.equal((await h.getTask(third.id)).runFailures.count, 0);
+  assert.equal(await h.runPaused(third.id, third.run, { why: 'again' }), false, 'a run is paused once');
 });
+
+async function addAndTake(h, agent) {
+  const t = await h.addTask({ title: 'Pause twice', project: 'app', phase: 'review' });
+  const taken = await h.takeRun(t.id, { agent, kind: 'review', computer: 'review-host' });
+  return { id: t.id, run: taken.run };
+}
 
 function toDateValue(v) {
   return v instanceof Date ? v : typeof v?.toDate === 'function' ? v.toDate() : new Date(v);
