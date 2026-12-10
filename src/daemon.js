@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -9,6 +10,7 @@ import { dispatch } from './dispatch.js';
 import { HubError } from './errors.js';
 import { pidAlive } from './runs.js';
 import { syncProject } from './sync.js';
+import { notifyOutages, recordGitHubOutage } from './outages.js';
 
 export const DEFAULT_INTERVAL = 60;
 const heartbeatPath = () => path.join(hubDir(), 'heartbeat.json');
@@ -51,11 +53,18 @@ export function formatHeartbeat(heartbeat) {
 
 /** One local pass, using the same sync, dispatch and lease rules as interactive commands. */
 export async function tick({ getHub, getGitHub, projects = [], github = true, allowDispatch = true, env = process.env,
-  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch, liveViews = false } = {}) {
+  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch, liveViews = false, computer = os.hostname() } = {}) {
   const notes = [];
   const synced = [];
   let result = { started: [], reaped: [] };
   let ok = true;
+  const outage = async (fn) => {
+    try {
+      await fn();
+    } catch (e) {
+      notes.push(`Couldn't record what this computer can't reach: ${e.message}`);
+    }
+  };
   try {
     const hub = getHub();
     // The daemon keeps live views of open tasks, projects and agents between passes, so an idle
@@ -78,17 +87,24 @@ export async function tick({ getHub, getGitHub, projects = [], github = true, al
           synced.push(project);
           for (const warning of summary.warnings) notes.push(`GitHub (${project}): ${warning}`);
           if (summary.warnings.length) ok = false;
+          await outage(() => recordGitHubOutage(hub, { project, computer }));
         } catch (e) {
           ok = false;
           notes.push(`GitHub (${project}): ${e.message}`);
+          // GH-52: GitHub that can't be read is shown (hub status) and, if it lasts, sent to the user once.
+          await outage(() => recordGitHubOutage(hub, { project, computer, error: e }));
         }
       }
     }
     const dispatchEnv = allowDispatch ? env : { ...env, HUB_NO_DISPATCH: '1' };
-    const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env: dispatchEnv, maintenance: true });
+    const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env: dispatchEnv, maintenance: true, computer });
     result = jobs;
     notes.push(...dispatchNotes);
     if (jobs.failed) ok = false;
+    // GH-52: each outage on this computer that has lasted is sent to the user, once.
+    await outage(async () => {
+      for (const sent of await notifyOutages(hub, { computer, now: now() })) notes.push(`Told the user (${sent.note}): ${sent.title}`);
+    });
   } catch (e) {
     ok = false;
     notes.push(e.message);
