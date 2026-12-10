@@ -6455,5 +6455,23 @@ test('GH-350: checkTaskCi reads the pull request\'s head commit checks from GitH
   gh.commitStatus = async () => ({ state: 'success', total_count: 1, statuses: [{ context: 'ok', state: 'success' }] });
   await checkTaskCi(hub, gh, task);
   assert.equal(recorded[4].ci.state, 'passing');
+  // Codex review of PR 358: every linked pull request's tests count, not only the first one's.
+  const { ciRefusal } = await import('../src/task-workflows.js');
+  const two = { id: 'AH-11', steps: ['dev', 'test', 'review'], links: { pr: 'https://github.com/o/r/pull/5', 'pr-api': 'https://github.com/o/api/pull/8' } };
+  gh.pullRequest = async (repo, n) => ({ head: { sha: `sha-${n}` } });
+  gh.commitCheckRuns = async (repo, sha) => ({ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: sha === 'sha-8' ? 'failure' : 'success' }] });
+  gh.commitStatus = async () => ({ statuses: [] });
+  await checkTaskCi(hub, gh, two);
+  const both = recorded[5].ci;
+  assert.equal(both.state, 'failing');
+  assert.deepEqual(both.failing, ['#8 test']);
+  assert.equal(both.pr, 'https://github.com/o/r/pull/5 https://github.com/o/api/pull/8');
+  assert.equal(both.sha, 'sha-5,sha-8');
+  assert.equal(both.total, 2);
+  const settings = { requireCi: true };
+  assert.match(ciRefusal({ ...two, ci: both }, 'test', 'review', settings), /pull\/5, https:\/\/github.com\/o\/api\/pull\/8 failed \(#8 test\)/);
+  // A result for the first pull request only doesn't count for both.
+  assert.match(ciRefusal({ ...two, ci: { ...both, pr: 'https://github.com/o/r/pull/5', state: 'passing' } }, 'test', 'review', settings), /haven't been checked yet/);
+  assert.equal(ciRefusal({ ...two, ci: { ...both, state: 'passing', failing: [] } }, 'test', 'review', settings), null);
   assert.equal(await checkTaskCi(hub, gh, { id: 'AH-10', links: {} }), null);
 });

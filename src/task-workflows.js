@@ -461,9 +461,19 @@ export function ciState(checkRuns = [], statuses = []) {
   return { state, failing, pending, total };
 }
 
+/**
+ * The pull requests a CI result covers: every one linked to the task, as one key (their URLs, in
+ * link order). Codex review of PR 358: the tests on each linked pull request count, not the first only.
+ */
+export function ciPrKey(task) {
+  return prLinks(task).map((l) => l.url).join(' ');
+}
+
 /** One line for the task's history: "CI passing (12 checks) on <pr> at abc1234". */
 export function ciSummary(ci) {
-  const at = ci.sha ? ` at ${String(ci.sha).slice(0, 7)}` : '';
+  const shas = String(ci.sha || '').split(',').filter(Boolean);
+  const at = shas.length ? ` at ${shas.map((x) => x.slice(0, 7)).join(', ')}` : '';
+  ci = { ...ci, pr: String(ci.pr || '').split(' ').join(', ') };
   if (ci.state === 'failing') return `CI failing on ${ci.pr}${at}: ${ci.failing.join(', ')}`;
   if (ci.state === 'pending') return `CI still running on ${ci.pr}${at} (${ci.pending.length} of ${ci.total} checks)`;
   if (ci.state === 'none') return `No automatic tests (CI) on ${ci.pr}${at}`;
@@ -486,16 +496,17 @@ export function ciCheckPoint(from, to) {
  */
 export function ciRefusal(task, from, to, settings) {
   if (!settings?.requireCi || !ciCheckPoint(from, to)) return null;
-  const link = prLinks(task)[0];
+  const links = prLinks(task);
+  const link = links.length ? { url: links.map((l) => l.url).join(', ') } : null;
   const tail = ' (workflows.requireCi; only the person can turn it off or force the move.)';
   if (!link) {
     if (!(task.steps || []).map(phaseOfStep).includes('dev')) return null;
     return `${task.id} has no pull request linked, so the hub can't check its automatic tests (CI). Link it: hub task link ${task.id} pr <url>${tail}`;
   }
   const ci = task.ci;
-  if (!ci || ci.pr !== link.url) return `The automatic tests (CI) on ${link.url} haven't been checked yet. Check them: hub task ci ${task.id}${tail}`;
+  if (!ci || ci.pr !== ciPrKey(task)) return `The automatic tests (CI) on ${link.url} haven't been checked yet. Check them: hub task ci ${task.id}${tail}`;
   if (ci.state === 'passing') return null;
   if (ci.state === 'failing') return `The automatic tests (CI) on ${link.url} failed (${ci.failing.join(', ')}). Fix them in code: hub task phase ${task.id} dev${tail}`;
   if (ci.state === 'pending') return `The automatic tests (CI) on ${link.url} are still running. When they finish, check again: hub task ci ${task.id}${tail}`;
-  return `${link.url} has no automatic tests (CI) on GitHub, so nothing shows the code works. Add them, or ask the person${tail}`;
+  return `${ci.none?.length ? ci.none.join(', ') : link.url} has no automatic tests (CI) on GitHub, so nothing shows the code works. Add them, or ask the person${tail}`;
 }

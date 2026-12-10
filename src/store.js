@@ -1250,7 +1250,7 @@ export class Hub {
       const skipRunbook = phase === 'review' && !pending?.next && !then ? Boolean((await this.getProject(task.project))?.skipRunbook) : false;
       const to = pending?.next || then || nextPhaseForTask(task, phase, cfg, { skipRunbook });
       // The commit this review read (its review packet), so a CI hold is for that commit only.
-      const reviewedSha = task.run?.kind === 'review' && task.run.agent === agent ? task.run.packet?.prs?.[0]?.sha || null : null;
+      const reviewedSha = task.run?.kind === 'review' && task.run.agent === agent ? (task.run.packet?.prs || []).map((x) => x.sha).filter(Boolean).join(',') || null : null;
       if (to && to !== phase) moved = await this.setPhase({ taskId: task.id, phase: to, agent, role: 'reviewer', note: 'review passed', byReviewer: true, reviewedSha, config: cfg });
     } else if (phase !== work) {
       // e.g. a code review (review phase) that isn't a pass sends the task back to dev.
@@ -1272,6 +1272,7 @@ export class Hub {
       pr: String(ci.pr), sha: String(ci.sha || ''), state: ci.state,
       failing: (ci.failing || []).map(String).slice(0, 20), pending: (ci.pending || []).map(String).slice(0, 20),
       total: Number(ci.total) || 0, at: now,
+      ...(ci.none?.length ? { none: ci.none.map(String).slice(0, 10) } : {}),
     };
     return this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
@@ -1287,11 +1288,12 @@ export class Hub {
       if (!hold) return task;
       if (!safeWorkflowSettings(await this.configWithShared()).requireCi) return { ...(await this.releaseCiHold({ taskId: task.id })), ciChanged: task.ciChanged };
       // Codex review of PR 358: new commits since the review need a review of their own.
-      const newer = Boolean(hold.sha && value.sha && value.sha !== hold.sha);
+      const heads = value.sha.split(',').filter(Boolean);
+      const newer = Boolean(hold.sha && heads.length && String(hold.sha).split(',').some((x) => !heads.includes(x)));
       if (!newer && !['passing', 'failing'].includes(value.state)) return task;
       const passed = !newer && value.state === 'passing';
       const why = newer
-        ? `the pull request has new commits (${value.sha.slice(0, 7)}) since the review passed at ${hold.sha.slice(0, 7)}, so they need a review of their own`
+        ? `the pull request has new commits (${heads.map((x) => x.slice(0, 7)).join(', ')}) since the review passed at ${String(hold.sha).split(',').map((x) => x.slice(0, 7)).join(', ')}, so they need a review of their own`
         : passed ? 'the automatic tests (CI) passed' : `the automatic tests (CI) failed after the review passed: ${value.failing.join(', ') || 'see the pull request'}`;
       try {
         const moved = await this.setPhase({

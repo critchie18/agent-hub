@@ -340,8 +340,32 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
  * or null when it links no pull request.
  */
 export async function checkTaskCi(hub, gh, task) {
-  const link = prLinks(task)[0];
-  if (!link) return null;
+  const links = prLinks(task);
+  if (!links.length) return null;
+  // Codex review of PR 358: every linked pull request's tests count. One result covers them all:
+  // failing if any fails, else running if any runs, else none if one has no tests, else passing.
+  const results = [];
+  for (const link of links) results.push(await prCiState(gh, link));
+  const many = results.length > 1;
+  const named = (r, list) => list.map((x) => (many ? `#${r.link.number} ${x}` : x));
+  const rank = { failing: 3, pending: 2, none: 1, passing: 0 };
+  const worst = results.reduce((a, r) => (rank[r.state.state] > rank[a] ? r.state.state : a), 'passing');
+  return hub.recordCi({
+    taskId: task.id,
+    ci: {
+      pr: links.map((l) => l.url).join(' '),
+      sha: results.map((r) => r.sha).join(','),
+      state: worst,
+      failing: results.flatMap((r) => named(r, r.state.failing)),
+      pending: results.flatMap((r) => named(r, r.state.pending)),
+      total: results.reduce((n, r) => n + r.state.total, 0),
+      ...(many ? { none: results.filter((r) => r.state.state === 'none').map((r) => r.link.url) } : {}),
+    },
+  });
+}
+
+/** The automatic tests on one pull request's head commit: { link, sha, state }. */
+async function prCiState(gh, link) {
   const pr = gh.pullRequest ? await gh.pullRequest(link.repo, link.number) : await gh.api('GET', `repos/${link.repo}/pulls/${link.number}`);
   const sha = pr?.head?.sha;
   if (!sha) throw new HubError(`GitHub didn't say which commit ${link.url} is at.`);
@@ -369,7 +393,7 @@ export async function checkTaskCi(hub, gh, task) {
     for (const [n, what] of unread) state.pending.push(`${n} more ${what} the hub couldn't read`);
     if (!unread.length) state.pending.push('a commit status GitHub still shows as pending');
   }
-  return hub.recordCi({ taskId: task.id, ci: { pr: link.url, sha, ...state } });
+  return { link, sha, state };
 }
 
 /**
