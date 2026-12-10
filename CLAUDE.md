@@ -10,6 +10,7 @@ These rules are Casey's, for this repository, and apply to every AI that works h
 - **Deploys:** Casey approves every deploy (`hub task approve <id> deploy`). No AI deploys without it.
 - **Which work each AI does:** each AI does only the kinds of work the hub's `agents.<ai>.kinds` setting allows it (`hub start` shows yours when it's limited). That setting is the one place this is decided, and only Casey changes it. If you're given other work, hand it off (`hub handoff --agent claude`) and say why.
 - **Vendor terms:** stay strictly within every vendor's terms; no grey areas or loopholes. Before changing how any AI is run, signed in or billed, read `docs/compliance/vendor-terms-log.md`, and add a dated entry to its log afterwards. Unclear is never treated as permission.
+- **GitHub Actions (`@claude`):** this repository runs Anthropic's official `anthropics/claude-code-action` authenticated with Casey's subscription token (`claude setup-token` -> `CLAUDE_CODE_OAUTH_TOKEN`, explicitly permitted by Anthropic for Claude Pro; see `docs/compliance/vendor-terms-log.md`) **only** when Casey himself types `@claude` on an issue or pull request. No AI or bot may post `@claude`, and no other subscription authentication in CI or the cloud is allowed.
 - **Cursor:** Cursor reads this file. Keep Cursor on its included plan usage; don't turn on usage-based or on-demand pricing in Cursor's settings.
 
 <!-- agent-hub:start -->
