@@ -321,6 +321,66 @@ export class Hub {
     });
   }
 
+  // ---------- live views (for the daemon) ----------
+
+  /**
+   * The daemon runs a pass every minute. Reading every open task, project and agent on each pass
+   * costs about (open tasks + projects + agents) x 1,440 database reads a day, which passes
+   * Firestore's free 50,000 reads a day at around 18 open tasks. A long-running process calls this
+   * instead: Firestore then sends only the documents that change, one read each, and openTasks,
+   * getProject, agents, outAgents and agentOrder answer from these views. A view is used only after
+   * its first snapshot and while it has no error; otherwise those reads go to the database as
+   * before. Writes always go to the database, in transactions that re-check the document, so a
+   * view that is a moment behind can't start a job twice. Each view is started again every
+   * refreshMs, or at once after an error, so a view that stopped hearing changes can't linger.
+   * Waits up to timeoutMs for the first snapshots; returns true if every view is ready.
+   */
+  async startLiveViews({ timeoutMs = 10_000, refreshMs = 6 * 3600e3, clock = Date.now } = {}) {
+    const views = (this.views ??= {});
+    const watch = (name, ref, docsOf) => {
+      const current = views[name];
+      if (current && !current.error && clock() - current.startedAt < refreshMs) return current.first;
+      current?.stop();
+      const view = { docs: null, error: null, startedAt: clock(), stop: () => {} };
+      view.first = new Promise((resolve) => {
+        view.stop = ref.onSnapshot((snap) => {
+          view.docs = docsOf(snap);
+          resolve(true);
+        }, (error) => {
+          view.error = error;
+          view.docs = null;
+          resolve(false);
+        });
+      });
+      views[name] = view;
+      return view.first;
+    };
+    const ready = Promise.all([
+      watch('openTasks', this.col('tasks').where('status', 'in', OPEN), (snap) => snap.docs),
+      watch('projects', this.col('projects'), (snap) => snap.docs),
+      watch('agents', this.col('agents'), (snap) => snap.docs),
+      watch('accounts', this.col('meta').doc('accounts'), (snap) => (snap.exists ? [snap] : [])),
+    ]).then((all) => all.every(Boolean));
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); });
+    try {
+      return await Promise.race([ready, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  stopLiveViews() {
+    for (const view of Object.values(this.views || {})) view.stop();
+    this.views = {};
+  }
+
+  /** A live view's documents, or null when this process has no ready view by that name. */
+  liveDocs(name) {
+    const view = this.views?.[name];
+    return view && !view.error && view.docs ? view.docs : null;
+  }
+
   /** Is this run lease live (see runs.js)? */
   liveRun(run, now = this.now(), opts = {}) {
     if (!isLive(run, { now: now.getTime(), staleMs: this.staleMs, ...opts })) return false;
@@ -1111,10 +1171,13 @@ export class Hub {
     return fromDoc(snap);
   }
 
-  /** All open (todo + claimed) tasks, optionally for one project, sorted. */
-  async openTasks(project) {
-    const snap = await this.col('tasks').where('status', 'in', OPEN).get();
-    let tasks = snap.docs.map(fromDoc);
+  /**
+   * All open (todo + claimed) tasks, optionally for one project, sorted. Served from the live view
+   * when this process keeps one (see startLiveViews), unless fresh is set.
+   */
+  async openTasks(project, { fresh = false } = {}) {
+    const docs = (!fresh && this.liveDocs('openTasks')) || (await this.col('tasks').where('status', 'in', OPEN).get()).docs;
+    let tasks = docs.map(fromDoc);
     if (project) tasks = tasks.filter((t) => t.project === project);
     return tasks.sort((a, b) => {
       if (a.status !== b.status) return a.status === 'claimed' ? -1 : 1;
@@ -1409,6 +1472,11 @@ export class Hub {
   }
 
   async getProject(project) {
+    const live = this.liveDocs('projects');
+    if (live) {
+      const doc = live.find((d) => d.id === project);
+      return doc ? fromDoc(doc) : null;
+    }
     const snap = await this.col('projects').doc(project).get();
     return snap.exists ? fromDoc(snap) : null;
   }
@@ -1587,8 +1655,9 @@ export class Hub {
 
   /** The order to fall back through when an AI runs out of usage, e.g. ['claude', 'grok-bot']. */
   async agentOrder() {
-    const snap = await this.col('meta').doc('accounts').get();
-    return (snap.exists && snap.data().order) || [];
+    const live = this.liveDocs('accounts');
+    const snap = live ? live[0] : await this.col('meta').doc('accounts').get();
+    return (snap?.exists && snap.data().order) || [];
   }
 
   async setAgentOrder(order) {
@@ -1599,8 +1668,9 @@ export class Hub {
 
   /** Names of the agents marked out of usage right now. */
   async outAgents(now = this.now()) {
-    const snap = await this.col('agents').where('status', '==', 'out').get();
-    return new Set(snap.docs.map(fromDoc).filter((a) => !a.until || toDate(a.until) > now).map((a) => a.name));
+    const docs = this.liveDocs('agents')?.filter((d) => d.data().status === 'out')
+      || (await this.col('agents').where('status', '==', 'out').get()).docs;
+    return new Set(docs.map(fromDoc).filter((a) => !a.until || toDate(a.until) > now).map((a) => a.name));
   }
 
   /** The first agent in the fallback order after `agent` that isn't out of usage. */
@@ -1720,8 +1790,8 @@ export class Hub {
 
   async agents() {
     const now = this.now();
-    const snap = await this.col('agents').get();
-    return snap.docs
+    const docs = this.liveDocs('agents') || (await this.col('agents').get()).docs;
+    return docs
       .map(fromDoc)
       .map((a) => {
         const expired = a.status === 'out' && a.until && a.until <= now;

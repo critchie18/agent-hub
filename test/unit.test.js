@@ -1737,6 +1737,49 @@ test('dispatch reads usage for a busy assignment and hub run prints the fallback
   assert.match(output.join('\n'), /Started codex on P-0002 \(work\).*usage headroom.*20% used.*skipped claude.*95% used/);
 });
 
+test('dispatch reads open tasks once when idle, and fresh from the database after it starts a job', async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const home = tmp('hub-dispatch-reads-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const oldHubHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (oldHubHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = oldHubHome;
+  });
+  const tasks = [{ id: 'P-0001', project: 'p', title: 'Build it', status: 'todo', phase: 'dev', assignee: 'codex' }];
+  const reads = [];
+  let loop = false;
+  const hub = {
+    now: () => NOW,
+    openTasks: async (project, { fresh = false } = {}) => { reads.push(fresh ? 'fresh' : 'any'); return tasks; },
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['codex'],
+    liveRun: (lease) => Boolean(lease),
+    isStale: () => false,
+    getProject: async () => ({ loop }),
+    takeDispatchLock: async () => () => {},
+    takeRun: async (id) => {
+      const task = tasks.find((item) => item.id === id);
+      task.run = { id: 'r1', agent: 'codex', kind: 'work' };
+      return task;
+    },
+    runStarted: async () => true,
+  };
+  const options = {
+    env: {}, config: { maxJobs: 2, projectFolders: { p: home } },
+    canRun: (agent) => agent === 'codex',
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
+    spawnFn: () => ({ pid: 2 }),
+  };
+  assert.deepEqual((await dispatch(hub, options)).started, []);
+  assert.deepEqual(reads, ['any'], 'an idle pass reads the open tasks once');
+  reads.length = 0;
+  loop = true;
+  assert.equal((await dispatch(hub, options)).started.length, 1);
+  assert.deepEqual(reads, ['any', 'fresh'], 'after its own write, it reads the database, not a live view');
+});
+
 test('dispatch only: starts just the named task, past the loop switch, with every other check (AH-0218)', async () => {
   const { dispatch } = await import('../src/dispatch.js');
   const mk = () => [

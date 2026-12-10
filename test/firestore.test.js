@@ -2704,3 +2704,92 @@ async function addAndTake(h, agent) {
 function toDateValue(v) {
   return v instanceof Date ? v : typeof v?.toDate === 'function' ? v.toDate() : new Date(v);
 }
+
+// Records the fields this hub's database queries filter on, and each document read by id.
+function recordReads(h) {
+  const reads = [];
+  const col = h.col.bind(h);
+  h.col = (name) => {
+    const ref = col(name);
+    const where = ref.where.bind(ref);
+    const doc = ref.doc.bind(ref);
+    ref.where = (field, ...rest) => { reads.push(`${name} where ${field}`); return where(field, ...rest); };
+    ref.get = () => { reads.push(`${name} all`); return col(name).get(); };
+    ref.doc = (id) => { reads.push(`${name}/${id}`); return doc(id); };
+    return ref;
+  };
+  return reads;
+}
+
+async function until(check, what) {
+  for (let i = 0; i < 100; i++) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+test('live views: the daemon reads open tasks, projects and agents once, then only the changes', { skip }, async () => {
+  const h = hub();
+  const other = hub();
+  const first = await h.addTask({ title: 'Watched', project: 'lv' });
+  await other.setLoop('lv', true);
+  await other.setAgentOrder(['codex', 'claude']);
+  await other.setOut({ agent: 'grok' });
+  assert.equal(await h.startLiveViews(), true);
+  const reads = recordReads(h);
+
+  assert.deepEqual((await h.openTasks('lv')).map((t) => t.id), [first.id]);
+  assert.equal((await h.getProject('lv')).loop, true);
+  assert.equal(await h.getProject('nothing-here'), null);
+  assert.deepEqual(await h.agentOrder(), ['codex', 'claude']);
+  assert.deepEqual([...await h.outAgents()], ['grok']);
+  assert.equal((await h.reviewBreakers()).size, 0);
+  assert.deepEqual(reads, [], 'answered from the live views');
+
+  // Another computer's changes reach the views without this hub reading anything.
+  const second = await other.addTask({ title: 'Added elsewhere', project: 'lv' });
+  await other.setLoop('lv', false);
+  await other.setBack({ agent: 'grok' });
+  await until(async () => (await h.openTasks('lv')).length === 2 && !(await h.getProject('lv')).loop
+    && !(await h.outAgents()).size, 'the views to follow the changes');
+  await other.col('tasks').doc(first.id).update({ status: 'done', phase: 'done' });
+  await until(async () => (await h.openTasks('lv')).every((t) => t.id === second.id), 'the closed task to leave the view');
+  assert.deepEqual(reads, [], 'still no reads');
+
+  // fresh reads the database itself; without views, every read does.
+  assert.equal((await h.openTasks('lv', { fresh: true })).length, 1);
+  assert.deepEqual(reads, ['tasks where status']);
+  h.stopLiveViews();
+  await h.getProject('lv');
+  assert.deepEqual(reads.slice(1), ['projects/lv']);
+});
+
+test('GitHub sync: an idle pass reads only changed and open tasks, never the whole project', { skip }, async () => {
+  const { linkProject, syncProject, pushTask } = await import('../src/sync.js');
+  const h = hub();
+  const gh = new FakeGitHub(now);
+  await linkProject(h, 'quiet', 'me/app');
+  const open = await h.addTask({ title: 'Still open', project: 'quiet' });
+  const old = await h.addTask({ title: 'Long done', project: 'quiet' });
+  await syncProject(h, gh, 'quiet');
+  await h.col('tasks').doc(old.id).update({ status: 'done', phase: 'done' });
+  await pushTask(h, gh, old.id);
+  advance(1);
+  await syncProject(h, gh, 'quiet'); // reads back the closed issue once
+
+  advance(1); // past the sync's look-back window
+  const reads = recordReads(h);
+  const summary = await syncProject(h, gh, 'quiet');
+  assert.deepEqual([summary.imported, summary.closed, summary.pushed, summary.warnings], [[], [], 0, []]);
+  assert.ok(!reads.some((r) => r === 'tasks where project'), reads.join(', '));
+  assert.ok(!reads.includes(`tasks/${old.id}`), 'the done task is not read');
+
+  // A person's comment on the open task's issue is still picked up, reading only that task.
+  advance(0.1);
+  await gh.personComments((await h.getTask(open.id)).github.issue, 'Any news?');
+  reads.length = 0;
+  assert.equal((await syncProject(h, gh, 'quiet')).comments, 1);
+  assert.ok(!reads.some((r) => r === 'tasks where project'), reads.join(', '));
+});
+
