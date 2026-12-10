@@ -800,8 +800,9 @@ install_dir_safe() {
   case "$real/" in "$(realpath -m "$SRV_ROOT")"/*)
     warn "Agent Hub's own folder ($real) is inside $SRV_ROOT, where the AI account can change files. Keep it in your home folder (the default, ~/agent-hub)."; return 1 ;;
   esac
-  # Every folder above it (and it): yours or root's, not writable by other accounts (other, a group
-  # that isn't yours or root's, or extra entries), and not writable by any AI account here now.
+  # Every folder above it (and it): yours or root's, not writable by every account, and not writable
+  # by any AI account here now. (Another group's write bits don't matter: an AI account is in its own
+  # group only, see ai_account_ok; root still checks group and extra entries inside the folder.)
   p="$real"
   while :; do
     if [ -e "$p" ]; then # (not made yet on a first run: the folders above it still count)
@@ -809,8 +810,7 @@ install_dir_safe() {
       if [ "$owner" != root ] && [ "$owner" != "$OP_USER" ]; then
         warn "$p (above or in Agent Hub's folder) belongs to $owner, who could replace Agent Hub. Keep Agent Hub in your home folder."; return 1
       fi
-      if [ -n "$($SUDO find "$p" -maxdepth 0 \( -perm -0002 -o \( -perm -0020 ! -group "$OP_GROUP" ! -group root \) \) ! -perm -1000 -print 2>/dev/null)" ] ||
-          [ -n "$($SUDO getfacl -s -p "$p" 2>/dev/null)" ]; then
+      if [ -n "$($SUDO find "$p" -maxdepth 0 -perm -0002 ! -perm -1000 -print 2>/dev/null)" ]; then
         warn "Other accounts can change $p (above or in Agent Hub's folder), so they could replace Agent Hub. Keep Agent Hub in your home folder, closed to other accounts (chmod 700 \"$HOME\")."; return 1
       fi
       for u in "$AI_USER" "${PREV_AI_USER:-}"; do
