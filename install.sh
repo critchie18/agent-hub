@@ -54,7 +54,7 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-NO=() WITH=() LIST_ONLY=0 SERVER_ARG="" AI_USER_ARG="" want_ai_user=0
+NO=() WITH=() LIST_ONLY=0 SERVER_ARG="" AI_USER_ARG="" want_ai_user=0 AI_ACCOUNT=0
 for arg in "$@"; do
   if [ "$want_ai_user" = 1 ]; then AI_USER_ARG="$arg"; want_ai_user=0; continue; fi
   case "$arg" in
@@ -62,6 +62,7 @@ for arg in "$@"; do
     --server) SERVER_ARG=1 ;;
     --no-server) SERVER_ARG=0 ;;
     --ai-user=*) AI_USER_ARG="${arg#--ai-user=}" ;;
+    --ai-account) AI_ACCOUNT=1 ;; # internal: the --server run starts this copy as the AI account
     --no-*) NO+=("${arg#--no-}") ;;
     --with-*) WITH+=("${arg#--with-}") ;;
     --skip=*) IFS=',' read -ra parts <<<"${arg#--skip=}"; NO+=("${parts[@]}") ;;
@@ -72,8 +73,13 @@ for arg in "$@"; do
   esac
 done
 [ "$want_ai_user" = 0 ] || { echo "--ai-user needs a name (--ai-user hub-ai)." >&2; exit 2; }
+if [ "$AI_ACCOUNT" = 1 ] && { [ -n "$SERVER_ARG$AI_USER_ARG" ] || [ "${#NO[@]}" -gt 0 ] || [ "${#WITH[@]}" -gt 0 ] || [ "$LIST_ONLY" = 1 ]; }; then
+  echo "--ai-account is started by --server only, with no other options." >&2; exit 2
+fi
 REPO_URL="https://github.com/critchie18/agent-hub.git"
 INSTALL_DIR="$(realpath -m "${AGENT_HUB_DIR:-$HOME/agent-hub}")" # without links, so what's checked is what runs
+# --ai-account: the root-owned copy this script runs from (/opt/agent-hub), never one the AI account can change
+[ "$AI_ACCOUNT" = 0 ] || INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SKIP_LOGIN="${AGENT_HUB_SKIP_LOGIN:-0}" # 1 = no Google sign-in (automated tests)
 STRICT="${AGENT_HUB_STRICT:-0}"         # 1 = exit with an error if anything failed (tests)
 NVM_VERSION="v0.40.3"
@@ -115,6 +121,8 @@ if have apt-get; then PM=apt
 elif have dnf; then PM=dnf
 else PM=none
 fi
+# The AI account has no sudo and installs nothing system-wide: the operator's run did that.
+[ "$AI_ACCOUNT" = 0 ] || { SUDO="" PM=none; }
 
 APT_FRESH=0
 pm_update() { if [ "$PM" = apt ]; then $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -y -q && APT_FRESH=1; fi; }
@@ -609,7 +617,13 @@ t_hub() {
 
 t_agent_setup() {
   have hub || { warn "Needs the hub command."; return 1; }
-  (cd / && hub setup-agents) # from /, so the folder you ran this in isn't recorded as a project
+  # from /, so the folder you ran this in isn't recorded as a project. On a server, Codex jobs get
+  # internet access in their sandbox (they push branches and open pull requests).
+  if [ "$SERVER" = 1 ] || [ "$AI_ACCOUNT" = 1 ]; then
+    (cd / && HUB_CODEX_NETWORK=1 hub setup-agents)
+  else
+    (cd / && hub setup-agents)
+  fi
 }
 
 t_github_signin() { # sign in to GitHub once so the AIs can push your work; set git's name/email if missing
@@ -622,6 +636,9 @@ t_github_signin() { # sign in to GitHub once so the AIs can push your work; set 
     gh auth login --hostname github.com --git-protocol https --web >&3 2>&4 || return 1
   fi
   gh auth setup-git || return 1
+  git_identity
+}
+git_identity() { # git's name and email from the GitHub sign-in, if they aren't set yet
   if [ -z "$(git config --global user.name)" ] || [ -z "$(git config --global user.email)" ]; then
     local login name id
     login="$(gh api user --jq .login 2>/dev/null)" || login=""
@@ -637,6 +654,117 @@ t_github_signin() { # sign in to GitHub once so the AIs can push your work; set 
 }
 
 v_github_signin() { gh api user --jq .login 2>/dev/null; }
+
+# ---------- the AI account's sign-ins (--ai-account, run by --server) ----------
+# Each AI is signed in by you, as the AI account, with your own subscription: a fresh sign-in of its
+# own, never a copy of yours. The check is hub's own (hub signin), the one it makes before starting a
+# job. Links, codes and the token you type go to the terminal only, never to the log.
+ai_signin_kind() { # $1 = agent; prints subscription, signed-out, api-key, unknown, skipped or not-installed
+  (cd / && HUB_NO_DISPATCH=1 HUB_GITHUB=off hub signin "$1" --json 2>/dev/null) | jq -r '.[0].kind // "unknown"' 2>/dev/null || echo unknown
+}
+ask_on_screen() { # $1 = question; 0 = go ahead, 1 = skip
+  local ans=""
+  printf '%s  %s [Enter = yes, s = skip] %s' "$B" "$1" "$N" >&3
+  read -r ans </dev/tty || ans=s
+  case "$ans" in s | S | skip | n | N | no) return 1 ;; *) return 0 ;; esac
+}
+ai_signin() { # $1 = agent, $2 = name, $3... = the sign-in command
+  local agent="$1" name="$2" kind
+  shift 2
+  section "sign in: $name"
+  kind="$(ai_signin_kind "$agent")"
+  case "$kind" in
+    subscription) printf '%s  OK signed in (subscription)%s\n' "$G" "$N"; record "signin-$agent" OK "signed in as $(id -un)"; return ;;
+    not-installed) note "Skipped: $name isn't installed for $(id -un)."; record "signin-$agent" skipped "$name isn't installed for $(id -un)"; return ;;
+    skipped) note "Skipped: not checked here (CI or the cloud)."; record "signin-$agent" skipped "not checked here (CI or the cloud)"; return ;;
+    api-key) warn "$name is signed in with an API key. Hub jobs use your subscription only, so sign in again with your subscription." ;;
+  esac
+  if [ "$SKIP_LOGIN" = 1 ]; then note "Not signed in; sign-ins are skipped (AGENT_HUB_SKIP_LOGIN=1)."; record "signin-$agent" skipped "AGENT_HUB_SKIP_LOGIN=1"; return; fi
+  if [ "$HAVE_TTY" != 1 ]; then
+    warn "Not signed in, and there's no terminal here to sign in from. Run the installer from a terminal."
+    record "signin-$agent" FAILED "not signed in (needs a terminal)"; FAILED=$((FAILED + 1)); return
+  fi
+  note "Not signed in as $(id -un). Sign in with YOUR OWN $name subscription (the same account you use yourself)."
+  case "$agent" in
+    codex) note "Codex: first turn on 'Device code login' in ChatGPT (Settings > Security), or the code will be refused." ;;
+    antigravity) note "Antigravity opens: sign in when it asks, then leave it (type /quit, or press Ctrl+C)." ;;
+  esac
+  if ! ask_on_screen "Sign in to $name as $(id -un) now?"; then
+    record "signin-$agent" skipped "you chose to skip it (run the installer again to sign in)"; return
+  fi
+  echo "($name sign-in shown on screen only; not copied to the log)"
+  (cd "$HOME" && "$@") </dev/tty >&3 2>&4 || true
+  kind="$(ai_signin_kind "$agent")"
+  if [ "$kind" = subscription ]; then
+    printf '%s  OK signed in (subscription)%s\n' "$G" "$N"; record "signin-$agent" OK "signed in as $(id -un)"
+  else
+    printf '%s  FAILED: %s still shows %s (carrying on with the rest)%s\n' "$R" "$name" "$kind" "$N"
+    record "signin-$agent" FAILED "still $kind; run the installer again to retry"; FAILED=$((FAILED + 1))
+  fi
+}
+# GitHub for the AI account: a fine-grained token limited to the hub's repositories, never your full
+# GitHub sign-in (which could also change GitHub Actions workflows and every other repository).
+gh_full_signin() { # 0 = signed in with an OAuth or classic token (it has scopes)
+  gh api -i user 2>/dev/null | tr -d '\r' | grep -qiE '^x-oauth-scopes: *[^ ]'
+}
+ai_github_signin() {
+  section "sign in: GitHub (for pushing branches and opening pull requests)"
+  have gh || { record signin-github FAILED "the GitHub CLI (gh) isn't installed"; FAILED=$((FAILED + 1)); return; }
+  if gh auth status --hostname github.com >/dev/null 2>&1; then
+    if gh_full_signin; then
+      warn "$(id -un) is signed in to GitHub with a full sign-in (it has OAuth scopes), not a fine-grained token."
+    else
+      gh auth setup-git >/dev/null 2>&1 || true
+      git_identity
+      printf '%s  OK %s%s\n' "$G" "$(gh api user --jq .login 2>/dev/null)" "$N"
+      record signin-github OK "fine-grained token for $(gh api user --jq .login 2>/dev/null)"; return
+    fi
+  fi
+  if [ "$SKIP_LOGIN" = 1 ]; then note "Not signed in; sign-ins are skipped (AGENT_HUB_SKIP_LOGIN=1)."; record signin-github skipped "AGENT_HUB_SKIP_LOGIN=1"; return; fi
+  if [ "$HAVE_TTY" != 1 ]; then record signin-github FAILED "needs a terminal"; FAILED=$((FAILED + 1)); return; fi
+  note "The AI account needs its own GitHub token, limited to the hub's repositories. Make one now:"
+  note "  1. Open https://github.com/settings/personal-access-tokens/new (Fine-grained token)."
+  note "  2. Name it (for example 'Agent Hub AI jobs on $(hostname)'), and pick an expiry date."
+  note "  3. Resource owner: whoever owns the hub's repositories. Repository access: Only select repositories,"
+  note "     and choose the repositories the AIs work on."
+  note "  4. Repository permissions: Contents = Read and write, Pull requests = Read and write."
+  note "     Nothing else (Metadata = Read-only is added for you). Never Workflows or Administration."
+  note "  5. Generate it and copy it. Paste it below: it isn't shown, and it's never saved in the log."
+  if ! ask_on_screen "Add the token for $(id -un) now?"; then
+    record signin-github skipped "you chose to skip it (run the installer again to add it)"; return
+  fi
+  local token=""
+  printf '  Token (hidden): ' >&3
+  IFS= read -rs token </dev/tty || token=""
+  printf '\n' >&3
+  case "$token" in
+    github_pat_*) ;;
+    *) token=""; warn "That isn't a fine-grained token (they start with github_pat_). Nothing was saved."
+      record signin-github FAILED "not a fine-grained token"; FAILED=$((FAILED + 1)); return ;;
+  esac
+  if ! printf '%s\n' "$token" | gh auth login --hostname github.com --git-protocol https --with-token >/dev/null 2>&1; then
+    token=""; warn "GitHub didn't accept that token."
+    record signin-github FAILED "GitHub refused the token"; FAILED=$((FAILED + 1)); return
+  fi
+  token=""
+  if gh_full_signin; then
+    warn "That token has OAuth scopes, so it isn't a fine-grained token. Signing it out again."
+    gh auth logout --hostname github.com >/dev/null 2>&1 || true
+    record signin-github FAILED "not a fine-grained token"; FAILED=$((FAILED + 1)); return
+  fi
+  gh auth setup-git >/dev/null 2>&1 || true
+  git_identity
+  printf '%s  OK %s%s\n' "$G" "$(gh api user --jq .login 2>/dev/null)" "$N"
+  record signin-github OK "fine-grained token for $(gh api user --jq .login 2>/dev/null)"
+}
+ai_account_signins() {
+  ai_signin claude "Claude Code" claude auth login --claudeai
+  ai_signin codex "OpenAI Codex" codex login --device-auth
+  ai_signin grok "Grok Build" grok login --device-auth
+  ai_signin antigravity "Google Antigravity" agy
+  ai_signin muse "Meta Muse Code" muse login
+  ai_github_signin
+}
 
 t_signin() {
   have gcloud || { warn "Needs the Google Cloud CLI."; return 1; }
@@ -1075,6 +1203,55 @@ s_system_hub() {
   note "/opt/agent-hub is hub ${commit:0:7}; you may start /usr/local/libexec/hub-job as $AI_USER, and nothing else."
 }
 
+# Stages 5 and 6: the AIs for the AI account, installed and signed in as that account. This same
+# installer runs again as the AI account, from the root-owned copy in /opt/agent-hub (the commit the
+# server-hub step just installed), with a clean environment: nothing of yours reaches it. Its output
+# goes into this run's log; its sign-in prompts and codes go to your terminal only.
+s_ai_tools() {
+  local aihome
+  aihome="$(getent passwd "$AI_USER" | cut -d: -f6)"
+  [ -n "$aihome" ] || { warn "Can't find $AI_USER's home folder."; return 1; }
+  $SUDO test -f /opt/agent-hub/install.sh || { warn "/opt/agent-hub/install.sh is missing (the server-hub step installs it)."; return 1; }
+  note "Installing the AIs for $AI_USER, as $AI_USER (in $aihome), then asking for each sign-in it's missing."
+  (cd / && $SUDO sudo -n -u "$AI_USER" -H -- env -i HOME="$aihome" USER="$AI_USER" LOGNAME="$AI_USER" SHELL=/bin/bash \
+    PATH="$aihome/.local/bin:$aihome/.npm-global/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-dumb}" \
+    AGENT_HUB_SKIP_LOGIN="$SKIP_LOGIN" AGENT_HUB_SKIP="${AGENT_HUB_SKIP:-}" \
+    bash /opt/agent-hub/install.sh --ai-account) || { warn "Some of $AI_USER's steps failed: see its summary above."; return 1; }
+}
+
+# Stage 7: AI jobs switch to the AI account (jobs.runAs) only once hub itself, through the job wrapper
+# and the sudo rule, finds at least one AI signed in as that account, and its GitHub token works.
+# person.operatorUid is set first, so person-only commands (approvals, settings) need your user ID.
+s_switch_jobs() {
+  local runas rows signed
+  set_op_setting person.operatorUid "$(id -u)" || return 1
+  runas="$(hub_op config get jobs.runAs --json)" && runas="$(jq -r '.value // empty' <<<"$runas")" ||
+    { warn "Couldn't read jobs.runAs with your hub (hub config get jobs.runAs)."; return 1; }
+  rows="$(hub_op signin --user "$AI_USER" --json)" && jq -e 'length > 0' >/dev/null 2>&1 <<<"$rows" ||
+    { warn "Couldn't check the AI sign-ins as $AI_USER (hub signin --user $AI_USER)."; return 1; }
+  jq -r '.[] | "    \(.agent): \(if .signedIn then "signed in" else .kind end)\(if .detail then " (\(.detail))" else "" end)"' <<<"$rows"
+  signed="$(jq '[.[] | select(.signedIn)] | length' <<<"$rows")"
+  if [ "$runas" = "$AI_USER" ]; then
+    note "AI jobs already run as $AI_USER."
+    [ "$signed" -gt 0 ] || { warn "No AI is signed in as $AI_USER, so no AI job can start. Run this again to sign in."; return 1; }
+    return 0
+  fi
+  if [ "$SKIP_LOGIN" = 1 ] && [ "$signed" -eq 0 ]; then
+    note "Not switching AI jobs to $AI_USER: sign-ins were skipped (AGENT_HUB_SKIP_LOGIN=1)."
+    return 0
+  fi
+  [ "$signed" -gt 0 ] || { warn "Not switching AI jobs to $AI_USER yet: no AI is signed in as $AI_USER. Run this again to sign in."; return 1; }
+  if ! as_ai gh auth status --hostname github.com >/dev/null 2>&1; then
+    warn "Not switching AI jobs to $AI_USER yet: it has no GitHub token, so its jobs couldn't push their work. Run this again to add it."; return 1
+  fi
+  if as_ai gh api -i user 2>/dev/null | tr -d '\r' | grep -qiE '^x-oauth-scopes: *[^ ]'; then
+    warn "Not switching AI jobs to $AI_USER yet: its GitHub sign-in isn't a fine-grained token. Run this again to replace it."; return 1
+  fi
+  set_op_setting jobs.runAs "$AI_USER" || return 1
+  note "AI jobs now run as $AI_USER ($signed AI(s) signed in). The loop is unchanged (hub loop status)."
+  note "To go back to running them as you:  hub config set jobs.runAs \"\""
+}
+
 # Stage 4c: broker settings, then the broker and the background service, as system services.
 # Both run Node from /usr/local/bin (root-owned, from the server-node step), not your own copy in your
 # home folder, which systemd may not be allowed to start (SELinux).
@@ -1218,7 +1395,9 @@ if ! have jq || ! have curl; then
     *) false ;;
   esac || { echo "Please install curl and jq, then run this again." >&2; exit 1; }
 fi
-if [ -n "${AGENT_HUB_CATALOG:-}" ]; then
+if [ "$AI_ACCOUNT" = 1 ]; then
+  CATALOG="$(cat "$INSTALL_DIR/tools.json")" # the same tool list as the operator's run, never a download
+elif [ -n "${AGENT_HUB_CATALOG:-}" ]; then
   CATALOG="$(cat "$AGENT_HUB_CATALOG")"
 elif [ -n "${AGENT_HUB_DIR:-}" ] && [ -f "$INSTALL_DIR/tools.json" ]; then
   CATALOG="$(cat "$INSTALL_DIR/tools.json")" # a specific Agent Hub folder (used by the automated tests)
@@ -1273,10 +1452,17 @@ TOOLS="$(jq -c --argjson u "$USER_JSON" '
       | . + {on: (if $isOff then false elif $isOn then true else ($t.default != false) end),
              why: (if $isOff then "left out" elif ($t.default == false and ($isOn | not)) then "off by default (add --with-\($t.name))" else "" end)})
 ' <<<"$CATALOG")"
+# --ai-account: only the AIs, their plugins, uv and agent setup, all on (Muse and its plugin too: Muse does
+# triage and research as the AI account). Leave one out with AGENT_HUB_SKIP. Never gcloud, hub init, its
+# own Node or hub, docker or system packages.
+AI_ACCOUNT_TOOLS='["uv","claude","codex","grok","antigravity","muse","claude-plugins","muse-plugin","agy-plugins","agent-setup"]'
+if [ "$AI_ACCOUNT" = 1 ]; then
+  TOOLS="$(jq -c --argjson set "$AI_ACCOUNT_TOOLS" 'map(select(.name as $n | $set | index([$n])) | .on = true | .why = "")' <<<"$TOOLS")"
+fi
 
 # --server and --ai-user: remembered in server.json
 SERVER=0 AI_USER=hub-ai PREV_AI_USER=""
-if [ -f "$SERVER_FILE" ]; then
+if [ -f "$SERVER_FILE" ] && [ "$AI_ACCOUNT" = 0 ]; then
   SERVER="$(jq -r 'if .server == true then 1 else 0 end' "$SERVER_FILE" 2>/dev/null || echo 0)"
   AI_USER="$(jq -r '.aiUser // "hub-ai"' "$SERVER_FILE" 2>/dev/null || echo hub-ai)"
   # The AI account the project folders were last set up for (older files: the remembered one)
@@ -1319,6 +1505,12 @@ while IFS=$'\t' read -r n w; do WHY[$n]="$w"; done < <(jq -r '.[] | select(.on |
 SKIP=",${AGENT_HUB_SKIP:-},$(jq -r '[.[] | select(.on | not) | .name] | join(",")' <<<"$TOOLS"),"
 
 # ---------- log file: a copy of everything this run prints (colours removed) ----------
+if [ "$AI_ACCOUNT" = 1 ]; then
+  # The operator's run keeps the log: everything printed here goes into it. Sign-in prompts, links
+  # and codes go to the terminal only (fds 3 and 4), so they're never in the log.
+  if (: </dev/tty >/dev/tty) 2>/dev/null; then exec 3>/dev/tty 4>/dev/tty; HAVE_TTY=1; else exec 3>/dev/null 4>/dev/null; HAVE_TTY=0; fi
+  finish_log() { :; }
+else
 LOG_DIR="$INST_HOME/logs"
 mkdir -p "$LOG_DIR"
 # keep the 9 most recent older logs (plus this one)
@@ -1334,6 +1526,7 @@ finish_log() {
   exec 1>&3 2>&4
   sleep 0.5 # let the log catch up
 }
+fi
 # ======================= run =======================
 
 if [ "$(id -u)" -eq 0 ] && [ "${AGENT_HUB_ALLOW_ROOT:-0}" != 1 ]; then
@@ -1341,12 +1534,16 @@ if [ "$(id -u)" -eq 0 ] && [ "${AGENT_HUB_ALLOW_ROOT:-0}" != 1 ]; then
   exit 1
 fi
 
+if [ "$AI_ACCOUNT" = 1 ]; then
+  printf '%sAgent Hub: the AIs for the AI account %s (installed as %s, in %s)%s\n' "$B" "$(id -un)" "$(id -un)" "$HOME" "$N"
+else
 printf '%sAgent Hub: install or update everything (Linux)%s\n' "$B" "$N"
 note "Firebase project: $PROJECT_ID    Agent Hub folder: $INSTALL_DIR"
 [ -z "$LEFT_OUT" ] || note "Leaving out (your choice, remembered): $LEFT_OUT. To include one again: --with-<name>"
 [ -z "$OFF_NOW" ] || note "Off unless you add them: $OFF_NOW (use --with-<name>)"
 note "See and change your tools any time:  hub tools"
 [ "$SERVER" != 1 ] || note "Server setup is on (--server): it sets up the AI account '$AI_USER' for AI jobs to run as. Turn it off with --no-server."
+fi
 if [ -n "$SUDO" ] && { [ "$PM" != none ] || [ "$SERVER" = 1 ]; }; then
   note "Some steps install system packages, so you'll be asked for your password."
   sudo -v || { echo "Can't continue without your password for the system packages." >&2; exit 1; }
@@ -1387,6 +1584,23 @@ while IFS= read -r -u 9 TOOL_JSON; do
   if declare -F "$vfn" >/dev/null; then vcmd="$vfn"; elif [ -n "$cmd" ]; then vcmd="$cmd $vargs"; else vcmd=""; fi
   run_tool "$name" "$fn" "$vcmd"
 done 9< <(jq -c '.[]' <<<"$TOOLS")
+
+print_results() {
+  local r name status detail col
+  for r in ${RESULTS[@]+"${RESULTS[@]}"}; do
+    IFS='|' read -r name status detail <<<"$r"
+    case "$status" in OK) col=$G ;; FAILED) col=$R ;; *) col=$Y ;; esac
+    printf '  %-18s %s%-8s%s %s\n' "$name" "$col" "$status" "$N" "$detail"
+  done
+}
+# --ai-account: the sign-ins, then this account's summary; the operator's run carries on from here.
+if [ "$AI_ACCOUNT" = 1 ]; then
+  ai_account_signins
+  section "Summary for the AI account ($(id -un))"
+  print_results
+  [ "$FAILED" -eq 0 ] || exit 1
+  exit 0
+fi
 
 # ---------- server setup (--server) ----------
 # Settings from your environment that say where hub and the AI CLIs find their sign-ins and config
@@ -1441,12 +1655,14 @@ if [ "$SERVER" = 1 ]; then
   OP_ENV="$(server_env)"
   SRV_ROOT=/srv/agent-hub SHARE_DIR=/srv/agent-hub/share PROJECTS_DIR=/srv/agent-hub/projects SRV_CHANGED=""
   if [ -z "$OP_NODE" ] || [ ! -f "$INSTALL_DIR/bin/hub.js" ]; then
-    for n in ai-account server-folders server-node server-hub server-services; do record "$n" skipped "needs node and hub (your own)"; done
+    for n in ai-account server-folders server-node server-hub ai-tools switch-jobs server-services; do record "$n" skipped "needs node and hub (your own)"; done
   else
     run_server_step ai-account s_ai_account ""
     run_server_step server-folders s_folders ai-account
     run_server_step server-node s_system_node ""
     run_server_step server-hub s_system_hub ai-account,server-folders,server-node
+    run_server_step ai-tools s_ai_tools ai-account,server-hub
+    run_server_step switch-jobs s_switch_jobs ai-account,server-folders,server-hub
     run_server_step server-services s_services server-folders,server-hub
   fi
 fi
@@ -1468,11 +1684,7 @@ if [ "$SERVER" = 1 ] && [ -n "${OP_NODE:-}" ] && [ -n "${PROJECTS_DIR:-}" ] && [
   fi
 fi
 section "Summary"
-for r in "${RESULTS[@]}"; do
-  IFS='|' read -r name status detail <<<"$r"
-  case "$status" in OK) col=$G ;; FAILED) col=$R ;; *) col=$Y ;; esac
-  printf '  %-15s %s%-8s%s %s\n' "$name" "$col" "$status" "$N" "$detail"
-done
+print_results
 echo
 if [ "$FAILED" -gt 0 ]; then
   warn "$FAILED item(s) failed. Fix what the messages above say, then run this again; it only redoes what's needed."

@@ -5841,3 +5841,55 @@ test('AH-0266 install.sh --server: the services get every location setting AI jo
   const missing = [...RUNNER_ENV].filter((v) => !listed.has(v) && !notNeeded.has(v));
   assert.deepEqual(missing, [], 'add these to SERVER_ENV_VARS in install.sh, or say why not');
 });
+
+test('AH-0266 hub signin: checks each AI as the AI account through the job wrapper, the way jobs start', async () => {
+  const { signInStatus, signInAgents, formatSignInStatus } = await import('../src/signin-status.js');
+  const { WRAPPER } = await import('../src/runas.js');
+  const calls = [];
+  const run = async (file, args) => {
+    calls.push([file, ...args]);
+    const cmd = args[args.indexOf('--cmd') + 1];
+    if (cmd === 'codex') return { code: 0, out: 'Logged in using ChatGPT' };
+    if (cmd === 'grok') return { code: 2, out: "hub-job: grok isn't installed for hub-ai" };
+    if (cmd === 'muse') return { code: 1, out: 'sudo: a password is required' };
+    if (cmd === 'claude') return { code: 0, out: JSON.stringify({ loggedIn: false }) };
+    return { code: 1, out: 'something else' };
+  };
+  const env = { PATH: '/usr/bin' };
+  const rows = await signInStatus({ user: 'hub-ai', env, run });
+  const by = Object.fromEntries(rows.map((r) => [r.agent, r]));
+  assert.equal(by.codex.kind, 'subscription');
+  assert.equal(by.codex.signedIn, true);
+  assert.equal(by.grok.kind, 'not-installed');
+  assert.equal(by.muse.kind, 'unreachable');
+  assert.match(by.muse.detail, /password is required/);
+  assert.equal(by.claude.kind, 'signed-out');
+  assert.equal(by.antigravity.kind, 'unknown');
+  // Every probe goes through sudo -n -u hub-ai and the wrapper, never straight to the AI's command.
+  for (const c of calls) assert.deepEqual(c.slice(0, 5), ['sudo', '-n', '-u', 'hub-ai', WRAPPER]);
+  assert.ok(calls.some((c) => c.includes('--cmd') && c[c.indexOf('--cmd') + 1] === 'agy'));
+  const text = formatSignInStatus(rows, 'hub-ai');
+  assert.match(text, /as hub-ai/);
+  assert.match(text, /claude\s+not signed in\n\s+sign in as hub-ai:\s+claude auth login --claudeai/);
+  await assert.rejects(signInStatus({ user: 'Not A User', env, run }), /Linux user name/);
+  assert.deepEqual(signInAgents(['agy', 'Codex']), ['antigravity', 'codex']);
+  assert.throws(() => signInAgents(['cursor']), /No AI called "cursor"/);
+  // As yourself: an AI that isn't on PATH isn't probed at all.
+  const mine = [];
+  const direct = await signInStatus({ agents: ['codex'], env: { PATH: '' }, run: async (...a) => { mine.push(a); return { code: 0, out: '' }; } });
+  assert.equal(direct[0].kind, 'not-installed');
+  assert.equal(mine.length, 0);
+});
+
+test('AH-0266 hub signin command: --user goes to the check; it needs no database', async () => {
+  const out = [];
+  let asked = null;
+  await run(['signin', 'agy', '--user', 'hub-ai', '--json'], {
+    getHub: () => { throw new Error('hub signin should not connect to the hub'); },
+    print: (line) => out.push(line),
+    signInStatus: async (o) => { asked = o; return [{ agent: 'antigravity', name: 'Google Antigravity', login: 'agy', kind: 'subscription', signedIn: true }]; },
+  });
+  assert.deepEqual(asked, { user: 'hub-ai', agents: ['antigravity'] });
+  assert.equal(JSON.parse(out.join('\n'))[0].signedIn, true);
+  await assert.rejects(run(['signin', '--user', ''], { print() {}, signInStatus: async () => [] }), /--user needs a name/);
+});

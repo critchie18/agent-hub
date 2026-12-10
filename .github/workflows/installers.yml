@@ -479,11 +479,12 @@ jobs:
   linux-server:
     # AH-0266: install.sh --server sets up a computer that runs AI jobs as a separate AI account.
     # GitHub's Ubuntu runner has sudo and systemd, so the services run for real here.
-    name: install.sh --server on Ubuntu (AI account, folders, wrapper, sudo rule, services)
+    name: install.sh --server on Ubuntu (AI account, folders, wrapper, sudo rule, services, the AI account's tools)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      AGENT_HUB_SKIP: build-tools,ripgrep,fd,gh,gcloud,uv,cf,claude,codex,grok,antigravity,muse,claude-plugins,agy-plugins,agent-setup,signin,github-signin
+      # Codex and agent setup stay on: the AI account's own run installs them as hub-ai (stage 5).
+      AGENT_HUB_SKIP: build-tools,ripgrep,fd,gh,gcloud,uv,cf,claude,grok,antigravity,muse,claude-plugins,muse-plugin,agy-plugins,signin,github-signin
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Close the home folder, as on a real server; pin the checkout
@@ -555,6 +556,21 @@ jobs:
           echo "$out" | grep -q "isn't available inside an AI job" || fail "unexpected: $out"
           out="$(sudo -u hub-ai -H env HUB_BROKER=/run/agent-hub/broker.sock /usr/local/bin/hub loop on 2>&1)" && fail "broker ran hub loop: $out"
           echo "$out" | grep -q "isn't available inside an AI job" || fail "unexpected: $out"
+          # Stage 5: the AIs are installed for hub-ai, as hub-ai, in its own home, with the hub rules
+          sudo -u hub-ai test -x /home/hub-ai/.local/bin/codex || fail "Codex isn't installed for hub-ai"
+          sudo grep -q 'network_access = true' /home/hub-ai/.codex/config.toml || fail "hub-ai's Codex jobs have no internet access"
+          sudo test -f /home/hub-ai/.claude/skills/agent-hub/SKILL.md || fail "agent setup didn't run for hub-ai"
+          ! sudo test -e /home/hub-ai/.config/gcloud || fail "hub-ai has a Google Cloud sign-in folder"
+          [ -z "$(sudo find /home/hub-ai -user root -print -quit)" ] || fail "root left files in hub-ai's home"
+          # Its output is in the operator's log
+          grep -q "Summary for the AI account (hub-ai)" "$(ls -1t "$HOME"/.agent-hub/logs/install-*.log | head -1)" || fail "the AI account's run isn't in the log"
+          # Stage 6's check runs as hub-ai through the wrapper and sudo rule (CI variables removed, so it really runs)
+          row="$(env -u CI -u GITHUB_ACTIONS bash -ic 'hub signin codex --user hub-ai --json')"
+          echo "$row"
+          case "$(jq -r '.[0].kind' <<<"$row")" in signed-out|unknown) ;; *) fail "hub signin as hub-ai: $row" ;; esac
+          # Stage 7: no sign-ins here, so jobs stay as they are; person-only commands now need your user ID
+          bash -ic 'hub config get jobs.runAs --json' | jq -e '.value == ""' >/dev/null || fail "jobs.runAs was set without any sign-in"
+          bash -ic 'hub config get person.operatorUid --json' | jq -e --argjson u "$(id -u)" '.value == $u' >/dev/null || fail "person.operatorUid isn't your user ID"
           echo "All server checks passed."
       - name: Second run changes nothing (safe to repeat)
         shell: bash

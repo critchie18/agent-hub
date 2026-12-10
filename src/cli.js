@@ -35,6 +35,7 @@ import { restrictedGitHubMode, strictestGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
+import { formatSignInStatus, signInAgents, signInDetail, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { labelRecalled } from './guard.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub } from './sync.js';
@@ -106,6 +107,7 @@ export const OPTIONS = {
   'cloud-build': { type: 'boolean' },
   builder: { type: 'string' },
   'follow-up-of': { type: 'string' },
+  user: { type: 'string' },
 };
 
 const list = (s) =>
@@ -846,6 +848,23 @@ async function runCommand(argv, ctx, state = {}) {
         }
       } catch (e) {
         checks.push({ group: 'Jobs', status: 'fix', label: 'jobs.runAs / brokerSocket / person.operatorUid', detail: e.message, fix: 'correct the value in ~/.agent-hub/config.json' });
+      }
+      // AH-0266: each AI's sign-in as the AI account, checked the way jobs start (through the wrapper).
+      try {
+        const runAs = runAsSetting(readConfig());
+        if (runAs && !runAsBlock(readConfig())) {
+          const rows = await (ctx.signInStatus || signInStatus)({ user: runAs });
+          for (const r of rows) {
+            const absent = /^not-installed$/.test(r.kind);
+            checks.push(r.signedIn
+              ? { group: 'Server', status: 'ok', label: `${r.name} as ${runAs}`, detail: 'signed in (subscription)' }
+              : { group: 'Server', status: absent ? 'info' : 'fix', label: `${r.name} as ${runAs}`,
+                detail: signInDetail(r),
+                fix: absent ? 'run the installer with --server (it installs each AI for the AI account)' : `run the installer with --server (it asks for each missing sign-in), or:  sudo -iu ${runAs}  then  ${r.login}` });
+          }
+        }
+      } catch (e) {
+        checks.push({ group: 'Server', status: 'fix', label: 'AI sign-ins as jobs.runAs', detail: `couldn't check: ${e.message}`, fix: 'run hub signin --user <AI account> to see why' });
       }
       const connected = checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail));
       const openTasks = connected ? withTimeout(hub().openTasks(), 25000) : Promise.resolve([]);
@@ -1995,6 +2014,14 @@ async function runCommand(argv, ctx, state = {}) {
       if (values.json) return emit(usageJson(rows));
       print(formatUsage(rows, clock()) + note);
       return print(`\n${USAGE_WINDOWS_LABEL}\n` + rows.map((r) => `  ${r.agent} | ${formatUsageWindows(r.usageWindows)}`).join('\n'));
+    }
+
+    case 'signin': {
+      // AH-0266: each AI's sign-in, as you or (--user) as the AI account through the job wrapper.
+      if (values.user !== undefined && !values.user) throw new HubError('--user needs a name, for example  hub signin --user hub-ai');
+      const user = values.user || '';
+      const rows = await (ctx.signInStatus || signInStatus)({ user, agents: signInAgents(args) });
+      return emit(rows, formatSignInStatus(rows, user));
     }
 
     case 'agents': {
