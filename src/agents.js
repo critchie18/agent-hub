@@ -269,10 +269,18 @@ export function skillFiles({ home = os.homedir(), env = process.env } = {}) {
   ];
 }
 
+/**
+ * AH-0266: Codex starts MCP servers with only a few environment variables (HOME, PATH, USER, ...)
+ * unless the entry lists more in env_vars. hub's MCP server needs these from an AI job: HUB_BROKER
+ * (a job running as the AI account reaches the hub only through the broker), the job's identity, and
+ * HUB_HOME for a hub kept outside ~/.agent-hub. Names only: Codex passes on their values.
+ */
+export const CODEX_MCP_ENV_VARS = Object.freeze(['HUB_BROKER', 'HUB_RUN_ID', 'HUB_AGENT', 'HUB_GITHUB', 'HUB_PROJECT', 'HUB_DEFAULT_PROJECT', 'HUB_NO_DISPATCH', 'HUB_HOME']);
+
 /** How each AI tool's own command adds a user-wide MCP server. */
 export const MCP_CLIENTS = [
   { tool: 'Claude Code', cmd: 'claude', agent: 'claude', defaults: { type: 'stdio', env: {} }, remove: ['mcp', 'remove', '--scope', 'user', SERVER_NAME], add: (c) => ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', ...c] },
-  { tool: 'OpenAI Codex', cmd: 'codex', agent: 'codex', replaces: true, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
+  { tool: 'OpenAI Codex', cmd: 'codex', agent: 'codex', replaces: true, extra: { env_vars: [...CODEX_MCP_ENV_VARS] }, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
   { tool: 'Google Antigravity', cmd: 'agy', agent: 'antigravity', replaces: true, defaults: { disabled: false }, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
   { tool: 'Grok Build', cmd: 'grok', agent: 'grok', replaces: true, defaults: { enabled: true }, add: (c) => ['mcp', 'add', SERVER_NAME, '--', ...c] },
   { tool: 'Meta Muse Code', cmd: 'muse', agent: 'muse', remove: ['mcp', 'remove', SERVER_NAME, '--user'], add: (c) => ['mcp', 'add', SERVER_NAME, '--user', '--', ...c] },
@@ -372,7 +380,7 @@ export async function registerMcp({
     const file = `${c.cmd} mcp`;
     const [command, ...args] = mcpCommand(c.agent, { node, script });
     const defaults = { args: [], ...c.defaults };
-    const want = { ...defaults, command, args };
+    const want = { ...defaults, command, args, ...c.extra }; // extra: settings hub adds itself after the add (finishCodexMcp)
     const have = current(c.cmd);
     if (have === MCP_UNKNOWN) {
       results.push({ what, file, result: `skipped: couldn't read its current "${SERVER_NAME}" entry; check the tool's MCP settings before running hub setup-agents again` });
@@ -381,7 +389,8 @@ export async function registerMcp({
     let replaceOld = null;
     if (have !== null) {
       const existing = { ...defaults, ...have };
-      if (isDeepStrictEqual(existing, want)) {
+      // Settings in extra are hub's own, set after the add (finishCodexMcp), so they don't call for one.
+      if (isDeepStrictEqual({ ...existing, ...c.extra }, want)) {
         results.push({ what, file, result: 'unchanged' });
         continue;
       }
@@ -391,7 +400,7 @@ export async function registerMcp({
       if (!c.replaces && c.remove && hubShaped(existing, want, c.agent)) replaceOld = [existing.command, ...existing.args];
       else if (!c.replaces || typeof existing.command !== 'string' ||
           !Array.isArray(existing.args) || existing.args.some((arg) => typeof arg !== 'string') ||
-          !isDeepStrictEqual({ ...existing, command, args }, want)) {
+          !isDeepStrictEqual({ ...existing, command, args, ...c.extra }, want)) {
         results.push({ what, file, result: `skipped: existing "${SERVER_NAME}" entry can't be safely replaced; update its command and arguments in the tool's MCP settings if needed` });
         continue;
       }
@@ -414,6 +423,47 @@ export async function registerMcp({
     results.push({ what, file, result: `failed: ${why}` });
   }
   return results;
+}
+
+/**
+ * Sets env_vars on Codex's [mcp_servers.agent-hub] table (see CODEX_MCP_ENV_VARS), leaving the rest
+ * of the file as it is. Returns { text, result }: unchanged, added, updated, or not-found (no entry).
+ */
+export function setCodexMcpEnvVars(text, names = CODEX_MCP_ENV_VARS) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.split(/\r?\n/);
+  const header = lines.findIndex((l) => /^\s*\[\s*mcp_servers\s*\.\s*(?:agent-hub|"agent-hub"|'agent-hub')\s*\]\s*(?:#.*)?$/.test(l));
+  if (header === -1) return { text, result: 'not-found' };
+  let end = lines.length;
+  for (let i = header + 1; i < lines.length; i++) if (/^\s*\[/.test(lines[i])) { end = i; break; }
+  const line = `env_vars = [${names.map((n) => JSON.stringify(n)).join(', ')}]`;
+  for (let i = header + 1; i < end; i++) {
+    if (/^\s*env_vars\s*=/.test(lines[i])) {
+      if (lines[i].trim() === line) return { text, result: 'unchanged' };
+      // Only a one-line list is replaced; anything else is left for the person to change.
+      if (!/^\s*env_vars\s*=\s*\[[^\]]*\]\s*(?:#.*)?$/.test(lines[i])) return { text, result: 'not-found' };
+      lines[i] = line;
+      return { text: lines.join(eol), result: 'updated' };
+    }
+  }
+  lines.splice(header + 1, 0, line);
+  return { text: lines.join(eol), result: 'added' };
+}
+
+/** After registerMcp: Codex's hub entry passes on the variables hub's MCP server needs in a job. */
+export function finishCodexMcp({ home = os.homedir(), env = process.env } = {}) {
+  const file = path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml');
+  const what = 'OpenAI Codex: hub tools get the AI job\'s hub settings (env_vars)';
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return { what, file, result: 'not installed' };
+  }
+  const set = setCodexMcpEnvVars(text);
+  if (set.result === 'not-found') return { what, file, result: `skipped: no "${SERVER_NAME}" entry with a one-line env_vars list to update` };
+  if (set.text !== text) fs.writeFileSync(file, set.text);
+  return { what, file, result: set.result };
 }
 
 /** Where each tool reads its global (every-folder) instructions. */

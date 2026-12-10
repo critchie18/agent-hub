@@ -11,6 +11,7 @@ import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
 import { listConfigSettings, parallelCapSettings } from './settings.js';
+import { runAsSetting } from './jobs.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
@@ -166,6 +167,14 @@ export async function runDoctor({
   const leftOut = leftOutByChoice(env);
   const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
   const ciCloud = detectCiOrCloud(env);
+  // AH-0266: with jobs.runAs set, AI jobs run as that account, so your own AIs' sign-ins don't decide
+  // anything: those are checked as that account (the Server group), not here.
+  let jobsAs = '';
+  try {
+    jobsAs = runAsSetting(resolvedConfig);
+  } catch {
+    // reported in the Jobs group
+  }
   // A new Doctor invocation refreshes status after sign-in, sharing the check
   // between its Apps and Headless sections.
   const checkSignIn = createSignInCheck((cmd, args) => run(cmd, args, { env }), { env });
@@ -258,6 +267,9 @@ export async function runDoctor({
   for (const app of APPS) {
     jobs.push((async () => {
       const G = 'AI apps';
+      if (jobsAs) {
+        return info(G, app.name, `${has(app.cmd) ? 'your own copy' : 'not installed for you'}; AI jobs run as ${jobsAs}, so its sign-in there is checked under Server`);
+      }
       if (!has(app.cmd)) {
         if (leftOut.includes(app.key)) return info(G, app.name, 'left out (your choice)');
         const dir = offPath(app.cmd);
@@ -305,6 +317,11 @@ export async function runDoctor({
       jobs.push((async () => {
         const label = `${app.name} (${app.key})`;
         const unattended = isUnattendedAllowed(app.key, resolvedConfig);
+        if (jobsAs) {
+          return unattended
+            ? info(G, label, `jobs run as ${jobsAs}: its sign-in is checked under Server`)
+            : info(G, label, `jobs run as ${jobsAs}; hub may start it unattended: no (dispatch skips ${app.key})`, `hub agents unattended ${app.key} on`);
+        }
         const verdict = (reason) => `hub may start unattended: ${reason ? `no (${reason})` : unattended ? 'yes' : 'no'}`;
         const apiKeys = apiKeyVarsSet(app.key, env);
         const copied = checkCopiedAuth(app.key, { home, env, hostname, platform, uid });

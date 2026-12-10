@@ -1,8 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { RUNNER_ORDER, checkCliSignIn } from './signin-guard.js';
 import { runCmd, which } from './doctor.js';
 import { asJobUser } from './runas.js';
 import { runAsSetting } from './jobs.js';
 import { HubError } from './errors.js';
+import { hubDir } from './config.js';
 
 /**
  * AH-0266: `hub signin`, each AI's sign-in on this computer, using the same checks hub makes before
@@ -40,12 +43,17 @@ const WRAPPER_NOT_INSTALLED = /^hub-job: \S+ isn't installed for /m;
  * says (subscription, signed-out, api-key, unknown, skipped), or not-installed, or unreachable
  * (the wrapper or sudo refused, so nothing was checked).
  */
-export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = process.env, run = runCmd } = {}) {
-  if (user) runAsSetting({ jobs: { runAs: user } }); // the same user-name rule as jobs.runAs
+export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = process.env, run = runCmd, platform = process.platform, has = (cmd) => Boolean(which(cmd, env)) } = {}) {
+  if (user) {
+    runAsSetting({ jobs: { runAs: user } }); // the same user-name rule as jobs.runAs
+    if (platform !== 'linux') throw new HubError('hub signin --user works on Linux only (AI jobs run as another user only there).');
+  }
+  const noSudo = user && !has('sudo');
   return Promise.all(agents.map(async (agent) => {
     const info = SIGN_IN[agent];
     const row = { agent, name: info.name, login: info.login };
-    if (!user && !which(info.cmd, env)) return { ...row, kind: 'not-installed', signedIn: false };
+    if (!user && !has(info.cmd)) return { ...row, kind: 'not-installed', signedIn: false };
+    if (noSudo) return { ...row, kind: 'unreachable', signedIn: false, detail: 'sudo is not installed' };
     let refused = null;
     const probe = async (cmd, args) => {
       if (!user) return run(cmd, args, { env, timeout: 60000 });
@@ -86,4 +94,36 @@ export function formatSignInStatus(rows, user = '') {
     }
   }
   return lines.join('\n');
+}
+
+/**
+ * The AI account install.sh --server set up (server.json: server true and aiUser), or "" when this
+ * computer isn't set up that way. Shown by doctor before jobs.runAs is switched over.
+ */
+export function serverAiUser(file = path.join(hubDir(), 'server.json')) {
+  try {
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return s?.server === true && typeof s.aiUser === 'string' ? runAsSetting({ jobs: { runAs: s.aiUser } }) : '';
+  } catch {
+    return '';
+  }
+}
+
+/** doctor's Server group: each AI's sign-in as the AI account (rows from signInStatus with that user). */
+export function serverSignInChecks(rows, user, { switched = true } = {}) {
+  const G = 'Server';
+  const checks = [];
+  if (!switched) {
+    checks.push({ group: G, status: 'info', label: 'AI jobs run as', detail: `not ${user} yet: install.sh --server switches them (jobs.runAs) once an AI and GitHub are signed in as ${user}`, fix: 'run the installer with --server again after signing in' });
+  }
+  for (const r of rows) {
+    const label = `${r.name} as ${user}`;
+    const detail = signInDetail(r);
+    if (r.signedIn) checks.push({ group: G, status: 'ok', label, detail });
+    else if (r.kind === 'not-installed') checks.push({ group: G, status: 'info', label, detail, fix: 'run the installer with --server (it installs each AI for the AI account)' });
+    else if (r.kind === 'skipped') checks.push({ group: G, status: 'info', label, detail });
+    else if (r.kind === 'unreachable') checks.push({ group: G, status: 'fix', label, detail, fix: 'run the installer with --server again (it puts back the job wrapper and the sudo rule)' });
+    else checks.push({ group: G, status: 'fix', label, detail, fix: `run the installer with --server (it asks for each missing sign-in), or:  sudo -iu ${user}  then  ${r.login}` });
+  }
+  return checks;
 }

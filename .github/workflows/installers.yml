@@ -517,6 +517,8 @@ jobs:
           check /etc/tmpfiles.d/agent-hub.conf "root:root 644"
           grep -qx "d /run/agent-hub 2750 $me hub-ai -" /etc/tmpfiles.d/agent-hub.conf || fail "tmpfiles entry"
           sudo grep -qx "$me ALL=(hub-ai) NOPASSWD: /usr/local/libexec/hub-job" /etc/sudoers.d/zz-agent-hub || fail "sudo rule"
+          # Whatever runs as hub-ai from a terminal gets a terminal of its own (no typing into yours)
+          sudo grep -qx "Defaults>hub-ai use_pty" /etc/sudoers.d/zz-agent-hub || fail "use_pty for hub-ai"
           # Allowed without a password: hub-job starts and prints its usage (exit 2)
           rc=0; sudo -k -n -u hub-ai /usr/local/libexec/hub-job >/dev/null 2>&1 || rc=$?; [ "$rc" = 2 ] || fail "sudo rule doesn't let $me start hub-job as hub-ai (exit $rc)"
           sudo visudo -c
@@ -559,6 +561,9 @@ jobs:
           # Stage 5: the AIs are installed for hub-ai, as hub-ai, in its own home, with the hub rules
           sudo -u hub-ai test -x /home/hub-ai/.local/bin/codex || fail "Codex isn't installed for hub-ai"
           sudo grep -q 'network_access = true' /home/hub-ai/.codex/config.toml || fail "hub-ai's Codex jobs have no internet access"
+          # Codex passes the job's broker and identity on to hub's MCP server
+          sudo grep -q '^env_vars = \["HUB_BROKER"' /home/hub-ai/.codex/config.toml || fail "hub-ai's Codex MCP entry has no env_vars"
+          ! sudo test -e /home/hub-ai/.agent-hub/tools.json || fail "the AI account's run read or wrote tool choices in its home"
           sudo test -f /home/hub-ai/.claude/skills/agent-hub/SKILL.md || fail "agent setup didn't run for hub-ai"
           ! sudo test -e /home/hub-ai/.config/gcloud || fail "hub-ai has a Google Cloud sign-in folder"
           [ -z "$(sudo find /home/hub-ai -user root -print -quit)" ] || fail "root left files in hub-ai's home"
