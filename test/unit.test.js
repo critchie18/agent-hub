@@ -4488,7 +4488,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 33); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models
+    assert.equal((await cli()).settings.length, 34); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models, 1 GH-353 monthly review
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -6824,4 +6824,134 @@ test('GH-352: dispatch checks Grok against the shared models.perAi choice (Codex
   };
   await dispatch(hub, options);
   assert.deepEqual(leased, [['P-0003', 'grok']], 'grok-4.7 (the old default) is not needed once grok-4.8 is chosen');
+});
+
+test('GH-353: the monthly workflow report counts each workflow from task history, using no AI', async () => {
+  const { workflowReport, formatWorkflowReport, previousMonth, monthBounds, parseMonth, parseMonthlyReview, monthlyReviewProject } = await import('../src/reports.js');
+  assert.equal(previousMonth(new Date('2026-12-01T00:00:01Z')), '2026-11');
+  assert.equal(previousMonth(new Date('2027-01-15T12:00:00Z')), '2026-12');
+  assert.deepEqual(monthBounds('2026-11'), { from: new Date('2026-11-01T00:00:00Z'), to: new Date('2026-12-01T00:00:00Z') });
+  assert.throws(() => parseMonth('2026-13'), /YYYY-MM/);
+  assert.equal(parseMonthlyReview('OFF'), 'off');
+  assert.equal(parseMonthlyReview('Agent-Hub'), 'agent-hub');
+  assert.throws(() => parseMonthlyReview('bad name!'), /"off" or the name of the project/);
+  assert.equal(monthlyReviewProject({}), null);
+  assert.equal(monthlyReviewProject({ reports: { monthlyReview: 'off' } }), null);
+  assert.equal(monthlyReviewProject({ reports: { monthlyReview: 'agent-hub' } }), 'agent-hub');
+
+  const at = (s) => new Date(`2026-11-${s}Z`);
+  const tasks = [
+    { id: 'A-1', workflow: 'standard', phase: 'done', status: 'done', createdAt: at('02T00:00:00'), doneAt: at('02T10:00:00'), metrics: { ciFailures: 2 } },
+    { id: 'A-2', workflow: 'standard', phase: 'done', status: 'done', createdAt: at('03T00:00:00'), doneAt: at('03T20:00:00') },
+    { id: 'A-3', workflow: 'fast-track', phase: 'cancelled', status: 'done', createdAt: at('04T00:00:00'), doneAt: at('05T00:00:00') },
+    { id: 'A-4', phase: 'done', status: 'done', createdAt: at('04T00:00:00'), doneAt: at('04T01:00:00') },
+    { id: 'A-5', workflow: 'standard', phase: 'done', status: 'done', createdAt: new Date('2026-10-01Z'), doneAt: new Date('2026-12-01T00:00:00Z') },
+  ];
+  const events = {
+    'A-1': [
+      { action: 'created', agent: 'claude', to: 'triage' },
+      { action: 'workflow', agent: 'claude', to: 'standard' },
+      { action: 'skip', agent: 'claude', from: 'design' },
+      { action: 'phase', agent: 'muse', from: 'triage', to: 'planning' },
+      { action: 'phase', agent: 'claude', from: 'dev', to: 'review' },
+      { action: 'review', agent: 'codex', verdict: 'changes' },
+      { action: 'phase', agent: 'hub', from: 'review', to: 'dev' },
+      { action: 'review', agent: 'codex', verdict: 'pass' },
+      { action: 'done', agent: 'claude', from: 'review', to: 'done' },
+    ],
+    'A-2': [
+      { action: 'workflow', agent: 'claude', from: 'quick-fix', to: 'standard' },
+      { action: 'skip', agent: 'claude', from: 'planning' },
+      { action: 'handoff', agent: 'grok' },
+      { action: 'review', agent: 'antigravity', verdict: 'fail' },
+      { action: 'note', agent: 'claude' },
+    ],
+    'A-3': [{ action: 'phase', agent: 'claude', from: 'dev', to: 'cancelled' }],
+  };
+  const report = workflowReport(tasks, events, { month: '2026-11' });
+  assert.deepEqual(Object.keys(report.workflows), ['fast-track', 'none', 'standard'], 'A-5 closed in December is left out; a task with no workflow counts as none');
+  assert.deepEqual(report.workflows.standard, {
+    finished: 2, cancelled: 0, reviews: 3, sentBack: 2, movedBack: 1, movedUp: 1, ciFailures: 2,
+    skipped: { design: 1, plan: 1 }, turns: { muse: 1, claude: 2, codex: 2, grok: 1, antigravity: 1 }, medianHours: 15,
+  });
+  assert.equal(report.workflows['fast-track'].cancelled, 1);
+  assert.equal(report.workflows['fast-track'].medianHours, null, 'a cancelled task has no time to finish');
+  assert.equal(report.workflows['fast-track'].movedBack, 0, 'cancelling is not a move back');
+  assert.equal(report.totals.closed, 4);
+  assert.equal(report.totals.turns.claude, 3);
+  const text = formatWorkflowReport(report);
+  assert.match(text, /Workflow report for November 2026 \(UTC\): 4 tasks closed/);
+  assert.match(text, /standard:\n  finished 2, cancelled 0, median 15 hours/);
+  assert.match(text, /sent back 2 \(changes or fail\); moved back to an earlier step 1 times; moved up to a bigger workflow 1 times; CI failures 2/);
+  assert.match(text, /AI turns .*: claude 2, codex 2/);
+  assert.match(formatWorkflowReport(workflowReport([], {}, { month: '2026-11' })), /no tasks were finished or cancelled/);
+});
+
+test('GH-353: the monthly review is filed once, as a research task the AI only suggests from', async () => {
+  const { fileMonthlyReview, forgetFiledReportsForTests, reviewTaskDetails } = await import('../src/reports.js');
+  const { promptFor } = await import('../src/delegate.js');
+  forgetFiledReportsForTests();
+  const reports = new Map();
+  const added = [];
+  let projects = new Set(['agent-hub']);
+  let closed = [{ id: 'A-1', workflow: 'standard', phase: 'done', status: 'done', createdAt: new Date('2026-11-02Z'), doneAt: new Date('2026-11-03Z') }];
+  let failAdd = false;
+  const reads = { getReport: 0 };
+  const hub = {
+    getReport: async (k) => { reads.getReport += 1; return reports.get(k) || null; },
+    getProject: async (p) => (projects.has(p) ? { name: p } : null),
+    closedTasksBetween: async ({ from, to }) => closed.filter((t) => t.doneAt >= from && t.doneAt < to),
+    taskEvents: async () => [{ action: 'review', agent: 'codex', verdict: 'pass' }],
+    claimReport: async (k, f) => { if (reports.has(k)) return false; reports.set(k, { ...f }); return true; },
+    updateReport: async (k, f) => { reports.set(k, { ...reports.get(k), ...f }); },
+    dropReport: async (k) => { reports.delete(k); },
+    addTask: async (t) => { if (failAdd) throw new Error('database down'); added.push(t); return { id: 'AH-0900', ...t }; },
+  };
+  const now = new Date('2026-12-01T00:05:00Z');
+  assert.equal(await fileMonthlyReview(hub, { now, config: {} }), null, 'off by default');
+  assert.equal(await fileMonthlyReview(hub, { now, config: { reports: { monthlyReview: 'off' } } }), null);
+  assert.equal(reads.getReport, 0, 'off reads nothing');
+
+  const on = { reports: { monthlyReview: 'other' } };
+  const missing = await fileMonthlyReview(hub, { now, config: on });
+  assert.match(missing.note, /names the project "other", which the hub doesn't have/);
+  assert.equal(await fileMonthlyReview(hub, { now, config: on }), null, 'the same note is given once');
+  assert.equal(reports.size, 0, 'nothing claimed, so fixing the setting files it this month');
+
+  const config = { reports: { monthlyReview: 'agent-hub' } };
+  failAdd = true;
+  await assert.rejects(fileMonthlyReview(hub, { now, config }), /database down/);
+  assert.equal(reports.size, 0, 'a failed filing gives the month back');
+  failAdd = false;
+  assert.deepEqual(await fileMonthlyReview(hub, { now, config }), { month: '2026-11', task: 'AH-0900' });
+  assert.equal(reports.get('workflows-2026-11').task, 'AH-0900');
+  assert.equal(added.length, 1);
+  const t = added[0];
+  assert.equal(t.title, 'Monthly workflow review: November 2026');
+  assert.deepEqual([t.project, t.kind, t.workflow, t.phase, t.report, t.skip[0]], ['agent-hub', 'research', 'research', 'planning', 'workflows-2026-11', 'triage']);
+  assert.match(t.details, /Workflow report for November 2026/);
+  assert.match(t.details, /Roles \(roles\.primary/);
+  assert.match(t.details, /Models \(models\.perAi/);
+  assert.match(t.details, /standard: triage -> plan -> spec -> code/);
+
+  const before = reads.getReport;
+  assert.equal(await fileMonthlyReview(hub, { now, config }), null, 'once a month');
+  assert.equal(reads.getReport, before, 'a running daemon remembers it filed this month');
+  forgetFiledReportsForTests();
+  assert.equal(await fileMonthlyReview(hub, { now, config }), null, 'another computer (or a restart) sees the record');
+  assert.equal(added.length, 1);
+
+  closed = [];
+  const jan = await fileMonthlyReview(hub, { now: new Date('2027-01-01T00:00:00Z'), config });
+  assert.match(jan.note, /No tasks were closed in December 2026/);
+  assert.equal(reports.get('workflows-2026-12').skipped, 'no tasks closed', 'no job when nothing closed');
+  assert.equal(added.length, 1);
+
+  const prompt = promptFor({ agent: 'muse', task: { id: 'AH-0900', ...t, details: reviewTaskDetails({ month: '2026-11', workflows: {}, totals: {} }, {}) }, dir: '/srv/p', kind: 'research' });
+  assert.match(prompt, /suggest changes; you change nothing/);
+  assert.match(prompt, /--type question --task AH-0900/);
+  assert.match(prompt, /Never change a setting yourself/);
+  assert.match(prompt, /hub done AH-0900 --agent muse/);
+  assert.doesNotMatch(prompt, /docs\/plans|pull request \(link it/, 'no plan file and no pull request');
+  projects = new Set();
 });

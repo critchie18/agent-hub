@@ -3275,6 +3275,73 @@ test('GH-352: models through hub model and the settings API, with help and histo
   await h.setSharedSetting({ key: 'models.whenLimited', value: undefined, by: 'user' });
 });
 
+test('GH-353: the monthly workflow review: report, setting, filed once, and AIs can\'t change settings while it runs', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: { isTTY: true } };
+  const cli = (...args) => run([...args, '--project', 'reports'], ctx).then(() => out.at(-1));
+  const { callTool } = await import('../src/mcp.js');
+  const tool = (name, args = {}) => callTool({ name, args: { project: 'reports', ...args }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'claude' });
+  const { fileMonthlyReview, forgetFiledReportsForTests, previousMonth } = await import('../src/reports.js');
+  advance(1);
+  const month = clock.toISOString().slice(0, 7);
+
+  // Two closed tasks in this month: a fast-track one cancelled, and a research one finished.
+  const quick = await h.addTask({ title: 'Fix a typo in the guide', project: 'reports', workflow: 'fast-track', agent: 'claude' });
+  await h.setPhase({ taskId: quick.id, phase: 'cancelled', agent: 'claude', note: 'not needed' });
+  const research = await h.addTask({ title: 'Research plan limits', project: 'reports', kind: 'research', workflow: 'research', skip: ['triage'], skipWhy: 'test', phase: 'planning', agent: 'claude' });
+  advance(2);
+  await h.done({ taskId: research.id, agent: 'muse', summary: 'wrote it up' });
+
+  const report = await cli('report', 'workflows', '--month', month, '--project', 'reports');
+  assert.match(report, /2 tasks closed/);
+  assert.match(report, /fast-track:\n  finished 0, cancelled 1/);
+  assert.match(report, /research:\n  finished 1, cancelled 0, median 2 hours[\s\S]*steps skipped: triage 1/);
+  assert.match(report, /AI turns .*: (muse 1, claude 1|claude 1, muse 1)/);
+  const viaTool = await tool('hub_report_workflows', { month });
+  assert.equal(viaTool.isError, undefined, viaTool.content[0].text);
+  assert.match(viaTool.content[0].text, /fast-track/);
+  await assert.rejects(cli('report', 'workflows', '--month', '2026-13'), /YYYY-MM/);
+
+  // The setting: off by default, with help; an AI may turn it on (an everyday setting).
+  assert.match(await cli('config', 'get', 'reports.monthlyReview'), /reports\.monthlyReview = off \(default/);
+  const help = await tool('hub_settings_help', { key: 'reports.monthlyReview' });
+  assert.match(help.content[0].text, /no AI[\s\S]*questions for the person[\s\S]*never changes a setting/);
+  await assert.rejects(cli('config', 'set', 'reports.monthlyReview', 'two words'), /"off" or the name of the project/);
+  const on = await tool('hub_settings_set', { key: 'reports.monthlyReview', value: 'reports', asked_by: 'Casey' });
+  assert.equal(on.isError, undefined, on.content[0].text);
+
+  // Filed once for every computer: the next month's first pass files it, a second pass doesn't.
+  const next = new Date(Date.UTC(clock.getUTCFullYear(), clock.getUTCMonth() + 1, 1, 0, 1));
+  assert.equal(previousMonth(next), month);
+  forgetFiledReportsForTests();
+  const filed = await fileMonthlyReview(h, { now: next, config: await h.configWithShared() });
+  assert.ok(filed?.task, JSON.stringify(filed));
+  forgetFiledReportsForTests();
+  assert.equal(await fileMonthlyReview(h, { now: next, config: await h.configWithShared() }), null);
+  assert.equal(await h.claimReport(`workflows-${month}`, {}), false);
+  assert.equal((await h.getReport(`workflows-${month}`)).task, filed.task);
+  const task = await h.getTask(filed.task);
+  assert.deepEqual([task.project, task.kind, task.workflow, task.phase, task.report], ['reports', 'research', 'research', 'planning', `workflows-${month}`]);
+  assert.match(task.details, /fast-track:\n  finished 0, cancelled 1/);
+  assert.match((await h.taskEvents(task.id)).map((e) => `${e.action} ${e.from || ''}`).join('|'), /skip triage/);
+
+  // While an AI has it claimed, that AI can't change a shared setting; others and the person can.
+  await h.claim({ agent: 'muse', project: 'reports', taskId: task.id });
+  await assert.rejects(cli('config', 'set', 'roles.whenBusy', 'next', '--agent', 'muse'), /monthly workflow review, is claimed by muse[\s\S]*question for the person/);
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'next', '--agent', 'claude'), /roles\.whenBusy = "?next"?/);
+  // While its job runs, no AI can (a job's commands can't always be told apart); the person can.
+  assert.ok(await h.takeRun(task.id, { id: 'run-report', agent: 'muse', kind: 'research', computer: 'other-pc' }));
+  await assert.rejects(cli('config', 'set', 'roles.whenBusy', 'wait', '--agent', 'claude'), /is running \(muse\)/);
+  const viaMcp = await tool('hub_settings_set', { key: 'roles.whenBusy', value: 'wait' });
+  assert.equal(viaMcp.isError, true);
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'wait'), /roles\.whenBusy = "?wait"?/);
+  await h.done({ taskId: task.id, agent: 'muse', summary: 'two suggestions' });
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'next', '--agent', 'claude'), /next/, 'free again once the review is done');
+  await h.setSharedSetting({ key: 'roles.whenBusy', value: undefined, by: 'user' });
+  await h.setSharedSetting({ key: 'reports.monthlyReview', value: undefined, by: 'user' });
+});
+
 // GH-52 (AH-0282): fail loudly. A signed-out AI and an unreachable GitHub each produce a visible
 // reason and exactly one question for the user, never an empty result; both clear by themselves.
 async function outageSetup(prefix) {

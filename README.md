@@ -723,6 +723,8 @@ Each AI also has **primary roles**, the steps it is first choice for (Claude: co
 
 Each AI's **model and effort** for hub jobs is a setting too, for all its jobs or one step (`hub model list`, `hub model set claude opus --step review --effort high`). Only the AI's own company's models that its plan includes are accepted, and `hub doctor` checks them against each tool's model list. Bigger models and higher effort use the plan up faster. See [docs/settings.md](docs/settings.md#models-shared).
 
+Once a month the hub can also ask one AI to **review how the workflows did** and suggest changes (off by default; `hub config set reports.monthlyReview <project>`). The hub builds the report from task history without any AI (`hub report workflows` shows any month's), files it as one research task, and the AI records its suggestions as questions for you. It never changes a setting itself. See [docs/settings.md](docs/settings.md#monthly-workflow-review-shared).
+
 Tasks can go back (for example, a review sends it back to dev). Every change is logged with **which AI** did it, **in what role** (planner, spec-writer, designer, developer, reviewer, runbook-writer, deployer) and when. When an AI finishes its phase it moves the task on, and the task goes back in the queue for whichever AI takes the next step; `hub` points out when the same AI reviewed its own work.
 
 ```bash
