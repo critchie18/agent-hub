@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
-import { readConfig, grokModelFor } from './config.js';
+import { readConfig } from './config.js';
 import { MODEL_LISTS, chosenModels } from './models.js';
 import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
@@ -16,7 +16,7 @@ import { runAsSetting } from './jobs.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
-  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem,
+  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelsProblem,
 } from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
@@ -375,8 +375,7 @@ export async function runDoctor({
 
         if (app.key === 'grok' && status.kind === 'subscription') {
           // GH-352: every Grok model a hub job may use (models.perAi, else agents.grok.model).
-          const modelProblem = chosenModels('grok', await modelCfg).map((m) => grokModelProblem(m, status.models)).find(Boolean)
-            ?? grokModelProblem(grokModelFor(resolvedConfig), status.models);
+          const modelProblem = grokModelsProblem(await modelCfg, status.models);
           if (modelProblem) {
             problems.push(modelProblem);
             todos.push('choose a grok-* model listed by `grok models`: hub model set grok <model> (or agents.grok.model in ~/.agent-hub/config.json)');

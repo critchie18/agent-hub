@@ -6766,3 +6766,45 @@ test('GH-352: hub doctor checks each chosen model against the tool\'s own model 
   checks = await doctor({ codex: 'gpt-6.2-sol' });
   assert.equal(label(checks, 'OpenAI Codex').status, 'info', 'an unreadable list is reported, not failed');
 });
+
+test('GH-352: the Grok job guard checks the models Grok jobs will use (models.perAi), not only agents.grok.model (Codex review on PR 377)', async () => {
+  const { runnerConfigBlock, runnerGuardBlock } = await import('../src/signin-guard.js');
+  const { grokModelsFor } = await import('../src/config.js');
+  const status = { kind: 'subscription', models: ['grok-4.8'] };
+  const chosen = { models: { perAi: { grok: { model: 'grok-4.8' } } } };
+  assert.deepEqual(grokModelsFor(chosen), ['grok-4.8'], 'the legacy default no longer counts once a model is chosen');
+  assert.equal(await runnerGuardBlock('grok', { env: {}, config: chosen, check: async () => status }), null);
+  assert.match(await runnerGuardBlock('grok', { env: {}, config: {}, check: async () => status }), /grok-4\.7" is not in the `grok models` list/);
+  // Each step's model counts too.
+  const step = { models: { perAi: { grok: { model: 'grok-4.8', steps: { test: 'grok-4.9' } } } } };
+  assert.deepEqual(grokModelsFor(step), ['grok-4.8', 'grok-4.9']);
+  assert.match(await runnerGuardBlock('grok', { env: {}, config: step, check: async () => status }), /grok-4\.9/);
+  assert.equal(runnerConfigBlock('grok', { env: {}, config: chosen }), null);
+  assert.deepEqual(grokModelsFor({ agents: { grok: { model: 'grok-4.5' } } }), ['grok-4.5']);
+});
+
+test('GH-352: dispatch checks Grok against the shared models.perAi choice (Codex review on PR 377)', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const task = { id: 'P-0003', project: 'p', title: 'Test it', status: 'todo', phase: 'dev', assignee: 'grok' };
+  const leased = [];
+  const shared = { models: { perAi: { grok: 'grok-4.8' } } };
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => [task],
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['grok'],
+    liveRun: () => false,
+    getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
+    takeRun: async (id, { agent }) => { leased.push([id, agent]); },
+    configWithShared: async (c) => ({ ...c, ...shared }),
+  };
+  const options = {
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() } },
+    canRun: (agent) => agent === 'grok',
+    runSignIn: fakeRun([['grok models', { code: 0, out: 'You are logged in with grok.com.\n\nAvailable models:\n  * grok-4.8 (default)\n' }]]),
+  };
+  await dispatch(hub, options);
+  assert.deepEqual(leased, [['P-0003', 'grok']], 'grok-4.7 (the old default) is not needed once grok-4.8 is chosen');
+});

@@ -356,7 +356,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
     const canRunFn = canRun || ((a) => canRunHere(a, { env, config: settings }));
     const checked = new Map();
     const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
-    const guard = (agent) => runnerConfigBlock(agent, { env, config: settings });
+    // GH-352: the guards read the shared settings too (models.perAi chooses Grok's model); set each round.
+    let guardConfig = settings;
+    const guard = (agent) => runnerConfigBlock(agent, { env, config: guardConfig });
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
@@ -405,6 +407,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const route = safeRouteSettings(settings);
       const review = safeReviewSettings(settings);
       const shared = hub.configWithShared ? await hub.configWithShared(settings) : settings;
+      guardConfig = shared;
       const roles = rolesSettings(shared);
       const models = modelsSettings(shared);
       const missingFolder = (p) => folderMissing(folders[p]);
@@ -422,7 +425,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       }
       lastRound = { candidates, context: { ...context, usage }, settings };
       const job = await selectJob(candidates, { ...context, usage, waiting, guardSkipped, waitingOn },
-        { guard, checked, env, config: settings, check });
+        { guard, checked, env, config: shared, check });
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
@@ -583,10 +586,10 @@ async function recordOutagesAfterPass(hub, { computer, env, check, checked, guar
   return recordDispatchOutages(hub, {
     computer, checked, startFailures, startedAgents, missing, waiting, out, tasks: candidates,
     waitingOn: new Map([...waitingOn].filter(([id]) => !tried.has(id))), // a task that started isn't waiting
-    recheck: async (agent) => (runner(agent) ? runnerGuardBlock(agent, { env, config: settings, check }) : undefined),
+    recheck: async (agent) => (runner(agent) ? runnerGuardBlock(agent, { env, config: guardConfig, check }) : undefined),
     runners: RUNNER_ORDER.filter(runner),
     usageBlocked: (agent) => usageBlock(agent, context.routing, context.usage),
-    fixFor: (agent) => (grokModel(agent) ? 'choose a Grok model your plan includes:  hub config set agents.grok.model <model>' : signInFix(agent, settings)),
+    fixFor: (agent) => (grokModel(agent) ? 'choose a Grok model your plan includes:  hub model set grok <model>' : signInFix(agent, settings)),
   });
 }
 
@@ -616,6 +619,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   readUsage = readAllUsage, jobs, eligibleOnly = false,
 } = {}) {
   const folders = config.projectFolders || {};
+  const sharedConfig = hub.configWithShared ? await hub.configWithShared(config) : config;
   const [out, order, tasks, reviewBreakers] = await Promise.all([
     hub.outAgents(now), hub.agentOrder(), hub.openTasks(), hub.reviewBreakers?.(),
   ]);
@@ -640,10 +644,8 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reviewers[p] = pr?.reviewers || {};
   }
   const context = {
-    ...await (async () => {
-      const shared = hub.configWithShared ? await hub.configWithShared(config) : config;
-      return { roles: rolesSettings(shared), models: modelsSettings(shared) };
-    })(),
+    roles: rolesSettings(sharedConfig),
+    models: modelsSettings(sharedConfig),
     folders, missingFolder: (p) => folderMissing(folders[p]), loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
     caps: parallelCapSettings(config).caps, reaping,
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
@@ -662,7 +664,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
       // Dispatch reports usage read failures. Queue explanations still work without quota data.
     }
   }
-  const guard = (agent) => runnerConfigBlock(agent, { env, config });
+  const guard = (agent) => runnerConfigBlock(agent, { env, config: sharedConfig });
   const checked = new Map();
   const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
   if (eligibleOnly && (!local || config.paused || env.HUB_NO_DISPATCH === '1')) return [];
@@ -674,7 +676,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
       const guardSkipped = new Map();
       const reviewSkipped = new Map();
       const reasons = new Map();
-      job = await selectJob([t], { ...context, guardSkipped, reviewSkipped, reasons }, { guard, checked, env, config, check });
+      job = await selectJob([t], { ...context, guardSkipped, reviewSkipped, reasons }, { guard, checked, env, config: sharedConfig, check });
       if (!job) why = reasons.get(t.id) || [reviewSkipped.get(t.id), guardSkipped.get(t.id)].filter(Boolean).join('; ') || null;
     }
     if (!eligibleOnly || job) queue.push({ id: t.id, title: t.title, why });

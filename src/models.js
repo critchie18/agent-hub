@@ -179,11 +179,13 @@ export function jobModel(agent, task, kind, config) {
   return modelFor(agent, jobStep(task || {}, kind), config);
 }
 
-/** Every model a saved choice names for `agent` (its own and its steps'), for the model-list check. */
+/**
+ * Every model `agent`'s jobs can use: its own choice (else its default, such as Grok's
+ * agents.grok.model) and each step's. For the job guard and the model-list check.
+ */
 export function chosenModels(agent, config) {
   const mine = modelsSettings(config).perAi[agent] || {};
-  const list = [mine.model, ...Object.values(mine.steps || {}).map((c) => c.model)].filter(Boolean);
-  if (agent === 'grok') list.push(grokModelFor(config));
+  const list = [modelFor(agent, null, config).model, ...Object.values(mine.steps || {}).map((c) => c.model)].filter(Boolean);
   return [...new Set(list)];
 }
 
