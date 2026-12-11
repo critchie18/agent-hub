@@ -6878,6 +6878,14 @@ test('GH-355: inspectReviewPrs drops merged or closed PRs, re-queues pushed comm
     task, allowedRepos: ['me/repo'], work: 'dev',
   });
   assert.equal(merged.outcome, 'drop');
+  // Codex review of PR 387: a deploy or runbook review checks work after the merge, so it still runs.
+  for (const work of ['deploy', 'runbook']) {
+    const later = await inspectReviewPrs({
+      gh: ghFor({ state: 'closed', merged: true, head: { sha: '1'.repeat(40) } }),
+      task, allowedRepos: ['me/repo'], work,
+    });
+    assert.equal(later.outcome, 'ok', `a ${work} review of a merged PR is not dropped`);
+  }
   assert.equal(merged.state, 'merged');
   assert.match(merged.reason, /already merged/);
 
@@ -7003,6 +7011,16 @@ test('GH-355: PR review comment marker passes scrubText untouched and postPendin
   });
   assert.equal(posted.length, 1);
   assert.equal(fresh[0].commentId, 88);
+
+  // Codex review of PR 387: the same AI reviewing another phase at the same commit posts its own comment.
+  const runbook = formatPrReviewComment({ taskId: 'AH-0281', work: 'runbook', verdict: 'pass', by: 'codex', sha: 'abcdef1234567890' });
+  assert.notEqual(runbook.marker, marker, 'the phase is part of the marker');
+  const later = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'runbook', verdict: 'pass', by: 'codex', sha: 'abcdef1234567890',
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 2, 'the earlier dev comment does not stand in for the runbook verdict');
+  assert.equal(later[0].commentId, 88);
 });
 
 test('GH-355: a saved PR bookmark is re-evaluated when review settings or the task change, not only the PR (Codex review of PR 386)', async () => {

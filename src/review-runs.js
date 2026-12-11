@@ -155,8 +155,8 @@ export function queuedShaMap(task, links = taskPrLinks(task)) {
 
 /**
  * Checks a task's linked GitHub PRs right before a review job begins (or before posting a pending verdict):
- *   - closed (not merged) -> { outcome: 'drop', state: 'closed', ... }
- *   - merged              -> { outcome: 'drop', state: 'merged', ... }
+ *   - closed (not merged) -> { outcome: 'drop', state: 'closed', ... }   (code reviews only)
+ *   - merged              -> { outcome: 'drop', state: 'merged', ... }   (code reviews only)
  *   - head SHA moved      -> { outcome: 'requeue', prs, changed, reason }
  *   - already reviewed    -> { outcome: 'already-reviewed', state: 'already-reviewed', ... }
  *   - still open & ready  -> { outcome: 'ok', prs, prefetched }
@@ -188,7 +188,10 @@ export async function inspectReviewPrs({ gh, task, allowedRepos = [], work = 'de
     prefetched.set(`${link.repo}#${link.number}`, pr);
   }
 
-  const closedUnmerged = fetched.find((p) => !p.merged && p.state === 'closed');
+  // Codex review of PR 387: a merged or closed pull request makes only a code review pointless.
+  // Reviews of other phases (runbook, deploy) check work that comes after the merge, so they still run.
+  const codeReview = work === 'dev';
+  const closedUnmerged = codeReview ? fetched.find((p) => !p.merged && p.state === 'closed') : null;
   if (closedUnmerged) {
     return {
       outcome: 'drop',
@@ -201,7 +204,7 @@ export async function inspectReviewPrs({ gh, task, allowedRepos = [], work = 'de
     };
   }
 
-  if (fetched.every((p) => p.merged)) {
+  if (codeReview && fetched.every((p) => p.merged)) {
     const first = fetched[0];
     return {
       outcome: 'drop',
@@ -250,15 +253,17 @@ export async function inspectReviewPrs({ gh, task, allowedRepos = [], work = 'de
 // ---------- 2. Post-confirmed PR review comments ----------
 
 /** Hidden marker matching src/guard.js (`<!-- agent-hub:[\w=-]+ -->`) for idempotent PR review posts. */
-export function reviewPrMarker(taskId, agent, shaOrWork) {
+// Codex review of PR 387: the reviewed phase is always part of the marker, so a later review of
+// another phase at the same commit by the same AI is never mistaken for an earlier one.
+export function reviewPrMarker(taskId, agent, work, sha = '') {
   const clean = (s) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-  return `<!-- agent-hub:review=${clean(taskId)}-${clean(agent)}-${clean(shaOrWork || 'review')} -->`;
+  return `<!-- agent-hub:review=${[taskId, agent, work || 'review', sha].map(clean).filter(Boolean).join('-')} -->`;
 }
 
 export function formatPrReviewComment({ taskId, work, verdict, by, note = '', sha = null }) {
   const label = { pass: 'PASS', changes: 'PASS WITH CHANGES', fail: 'FAIL' }[verdict] || String(verdict || '').toUpperCase();
   const shaText = sha ? String(sha).split(',').filter(Boolean).map((s) => s.slice(0, 12)).join(', ') : '';
-  const marker = reviewPrMarker(taskId, by, shaText || work);
+  const marker = reviewPrMarker(taskId, by, work, shaText);
   return {
     marker,
     body: [
