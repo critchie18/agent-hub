@@ -6765,6 +6765,23 @@ test('GH-352: hub doctor checks each chosen model against the tool\'s own model 
   assert.equal(label(checks, 'OpenAI Codex'), undefined, 'nothing chosen for Codex: nothing to check');
   checks = await doctor({ codex: 'gpt-6.2-sol' });
   assert.equal(label(checks, 'OpenAI Codex').status, 'info', 'an unreadable list is reported, not failed');
+
+  // With jobs.runAs, the list is read as the AI account through the job wrapper, the way jobs run,
+  // even when the tool isn't installed for this user (Codex review on PR 377).
+  const calls = [];
+  const asAi = async (cmd, args) => {
+    calls.push([cmd, ...args].join(' '));
+    return /--cmd agy --timeout \d+ -- models$/.test([cmd, ...args].join(' ')) ? { code: 0, out: 'gemini-4-carbon-high\tGemini 4 Carbon (High)\n' } : { code: 0, out: '' };
+  };
+  const viaAi = (ready) => runDoctor({ run: asAi, has: () => false, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p',
+    config: { jobs: { runAs: 'hub-ai' } }, jobAccountReady: () => ready,
+    modelConfig: async () => ({ models: { perAi: { antigravity: 'gemini-4-carbon-high' } } }) });
+  checks = await viaAi(true);
+  assert.equal(label(checks, 'Google Antigravity').status, 'ok');
+  assert.match(label(checks, 'Google Antigravity').detail, /checked for hub-ai/);
+  assert.ok(calls.some((c) => /^sudo -n -u hub-ai .* run --cmd agy --timeout 30 -- models$/.test(c)), calls.join('\n'));
+  checks = await viaAi(false);
+  assert.match(label(checks, 'Google Antigravity').detail, /runs? as hub-ai, which isn't ready yet/);
 });
 
 test('GH-352: the Grok job guard checks the models Grok jobs will use (models.perAi), not only agents.grok.model (Codex review on PR 377)', async () => {

@@ -12,7 +12,8 @@ import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
 import { listConfigSettings, parallelCapSettings } from './settings.js';
-import { runAsSetting } from './jobs.js';
+import { runAsBlock, runAsSetting } from './jobs.js';
+import { asJobUser } from './runas.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import {
@@ -165,6 +166,7 @@ export async function runDoctor({
   hostname = os.hostname(),
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
   modelConfig = null, // async () => the config with shared settings (models.perAi); GH-352
+  jobAccountReady = (cfg) => !runAsBlock(cfg), // jobs.runAs is set up (AH-0241)
 } = {}) {
   const leftOut = leftOutByChoice(env);
   const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
@@ -532,22 +534,27 @@ export async function runDoctor({
     return ok(G, 'Git repository', `linked to ${firstLine(remote.out).replace(/^https?:\/\/(www\.)?github\.com\//, 'GitHub: ').replace(/\.git$/, '')}`);
   })());
 
-  // GH-352: each model chosen for hub jobs is in the tool's own model list on this computer.
+  // GH-352: each model chosen for hub jobs is in the tool's own model list on this computer, read
+  // the way jobs run: as the AI account through the job wrapper when jobs.runAs is set (AH-0241).
+  const listAs = jobsAs && jobAccountReady(resolvedConfig) ? jobsAs : '';
   for (const [agent, list] of Object.entries(MODEL_LISTS)) {
     const app = APPS.find((a) => a.key === agent);
-    if (!app || !has(app.cmd) || ciCloud.length) continue;
+    if (!app || ciCloud.length || (!jobsAs && !has(app.cmd))) continue;
     jobs.push((async () => {
       const chosen = chosenModels(agent, await modelCfg);
       if (!chosen.length) return null;
       const label = `${app.name} models for hub jobs`;
-      const [cmd, ...cmdArgs] = list.command;
+      if (jobsAs && !listAs) return info('Setup', label, `${chosen.join(', ')}; AI jobs run as ${jobsAs}, which isn't ready yet, so its model list is checked once it is`);
+      const [program, ...programArgs] = list.command;
+      const [cmd, cmdArgs] = listAs ? asJobUser(listAs, program, programArgs, { timeoutMs: 30000 }) : [program, programArgs];
+      const where = listAs ? `for ${listAs}` : 'on this computer';
       let models = null;
-      try { models = list.parse(String((await run(cmd, cmdArgs, { timeout: 30000 }))?.out || '')); } catch { /* unknown */ }
-      if (!models) return info('Setup', label, `${chosen.join(', ')}; couldn't read the tool's model list (${list.command.join(' ')})`);
+      try { models = list.parse(String((await run(cmd, cmdArgs, { timeout: 35000 }))?.out || '')); } catch { /* unknown */ }
+      if (!models) return info('Setup', label, `${chosen.join(', ')}; couldn't read the tool's model list ${where} (${list.command.join(' ')})`);
       const missing = chosen.filter((m) => !models.includes(m));
       return missing.length
-        ? fix('Setup', label, `${missing.join(', ')} not in ${list.command.join(' ')} on this computer, so those jobs would fail`, `choose one it lists: hub model set ${agent} <model> [--step <step>]`)
-        : ok('Setup', label, chosen.join(', '));
+        ? fix('Setup', label, `${missing.join(', ')} not in ${list.command.join(' ')} ${where}, so those jobs would fail`, `choose one it lists: hub model set ${agent} <model> [--step <step>]`)
+        : ok('Setup', label, `${chosen.join(', ')}${listAs ? ` (checked ${where})` : ''}`);
     })());
   }
 
