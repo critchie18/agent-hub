@@ -6670,7 +6670,8 @@ test('GH-352: a model and effort for each AI, per step; own-company plan models 
     { claude: { model: 'sonnet', effort: 'medium', steps: { plan: { model: 'opus' }, review: { model: 'opus', effort: 'high' } } } });
   assert.deepEqual(m.parseModels({ codex: { model: 'default', effort: 'default' } }), {});
   // Refused: other companies' models, models that can bill beyond the plan, the tool's auto choice, unknown AIs, steps and efforts.
-  assert.throws(() => m.parseModels({ antigravity: 'claude-opus-5-5-high' }), /only Google models[\s\S]*gemini-\*/);
+  assert.throws(() => m.parseModels({ antigravity: 'claude-opus-5-5-high' }), /second allowance[\s\S]*hub model set antigravity claude-opus-5-5-high --when-out/);
+  assert.throws(() => m.parseModels({ antigravity: 'gpt-6.2-sol' }), /only Google models[\s\S]*gemini-\*/);
   assert.throws(() => m.parseModels({ grok: 'auto-smart' }), /only xAI models/);
   assert.throws(() => m.parseModels({ grok: 'claude-opus-5' }), /only xAI models/);
   assert.throws(() => m.parseModels({ codex: 'gemini-4-neon-high' }), /only OpenAI models/);
@@ -6722,6 +6723,100 @@ test('GH-352: a model and effort for each AI, per step; own-company plan models 
   assert.deepEqual(m.MODEL_LISTS.muse.parse('muse: local session messaging disabled: session logging is required\nmuse-wonder-1.0\nmuse-spark-1.3\n'), ['muse-wonder-1.0', 'muse-spark-1.3']);
   assert.deepEqual(m.MODEL_LISTS.codex.parse('{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}'), ['gpt-6.2-sol']);
   assert.equal(m.MODEL_LISTS.codex.parse('not json'), null);
+});
+
+test('Antigravity whenOut: its plan\'s Claude allowance is used while Gemini is used up, and that work counts as Anthropic\'s for reviews', async () => {
+  const m = await import('../src/models.js');
+  const { applyAllowances } = await import('../src/routing.js');
+  const { crossVendorCheck, workVendorsOf } = await import('../src/workflow.js');
+  const { RUNNERS } = await import('../src/delegate.js');
+  // The setting: only Antigravity has a second allowance, only its plan's Claude models, never per step.
+  assert.deepEqual(m.parseModels({ antigravity: { model: 'gemini-4-neon-high', whenOut: 'Claude-Opus-5-5-High' } }), { antigravity: { model: 'gemini-4-neon-high', whenOut: 'claude-opus-5-5-high' } });
+  assert.deepEqual(m.parseModels({ antigravity: { whenOut: 'default' } }), {});
+  assert.throws(() => m.parseModels({ codex: { whenOut: 'claude-opus-5-5-high' } }), /Only antigravity has a second allowance/);
+  assert.throws(() => m.parseModels({ antigravity: { whenOut: 'gemini-4-neon-high' } }), /whenOut must be one of the Claude models/);
+  assert.throws(() => m.parseModels({ antigravity: { whenOut: 'gpt-oss-120b' } }), /whenOut must be one of the Claude models/);
+  assert.throws(() => m.parseModels({ antigravity: { steps: { review: { whenOut: 'claude-opus-5-5-high' } } } }), /has "whenOut"; use model, effort\./);
+  const config = { models: { perAi: { antigravity: { model: 'gemini-4-neon-high', effort: 'high', whenOut: 'claude-opus-5-5-high' } } } };
+  assert.deepEqual(m.whenOutModel('antigravity', config), { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic' });
+  assert.equal(m.whenOutModel('antigravity', {}), null);
+  assert.deepEqual(m.chosenModels('antigravity', config), ['gemini-4-neon-high', 'claude-opus-5-5-high'], 'hub doctor checks it against agy models');
+  assert.match(m.formatModel('antigravity', config), /when its Gemini allowance is used up: claude-opus-5-5-high \(from its Claude allowance; reviewed as Anthropic's work\)/);
+  assert.equal(m.allowanceOf('antigravity', null).id, 'gemini');
+  assert.equal(m.allowanceOf('codex', 'gpt-6.2-sol'), null);
+
+  // The job: a run dispatch started on the second allowance carries the model; no --effort with it.
+  const onClaude = { id: 'T-1', phase: 'dev', run: { agent: 'antigravity', model: 'claude-opus-5-5-high', vendor: 'anthropic', allowance: 'claude' } };
+  assert.deepEqual(m.jobModel('antigravity', onClaude, 'work', config), { model: 'claude-opus-5-5-high', effort: null });
+  assert.deepEqual(m.jobModel('antigravity', { ...onClaude, run: { agent: 'antigravity' } }, 'work', config), { model: 'gemini-4-neon-high', effort: 'high' });
+  assert.deepEqual(m.jobModel('antigravity', { ...onClaude, run: { agent: 'antigravity', model: 'gpt-6.2-sol' } }, 'work', config), { model: 'gemini-4-neon-high', effort: 'high' }, 'a run model that isn\'t a whenOut model is ignored');
+  const agy = RUNNERS.antigravity.args({ prompt: 'P', kind: 'work', dir: '/w', file: '/r/f.md', config, task: onClaude, home: '/home/x', env: {} });
+  assert.deepEqual(agy.slice(0, 4), ['-p', 'P', '--model', 'claude-opus-5-5-high']);
+  assert.ok(!agy.includes('--effort'));
+
+  // Routing: Gemini first; the Claude allowance only while Gemini is used up, and only with whenOut set.
+  const now = new Date(NOW);
+  const later = new Date(now.getTime() + 3600_000);
+  const reading = (gemini, claude) => new Map([['antigravity', { name: 'x', usedPercent: Math.max(gemini, claude ?? 0), windows: [
+    { name: 'Gemini 5-hour', usedPercent: gemini, resetsAt: later },
+    ...(claude === undefined ? [] : [{ name: 'Claude and GPT 5-hour', usedPercent: claude, resetsAt: later }]),
+  ] }]]);
+  const routing = { maxUsedPercent: 90 };
+  let r = applyAllowances({ usage: reading(40, 95), out: new Set(), routing, config, now });
+  assert.equal(r.second.size, 0, 'Gemini has room: Gemini');
+  assert.equal(r.usage.get('antigravity').name, 'Gemini 5-hour', 'a full Claude allowance doesn\'t hold back Gemini jobs');
+  r = applyAllowances({ usage: reading(95), out: new Set(), routing, config, now });
+  assert.deepEqual({ ...r.second.get('antigravity'), reason: undefined }, { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic', reason: undefined });
+  assert.match(r.second.get('antigravity').reason, /Gemini 5-hour is 95% used/);
+  assert.equal(r.usage.get('antigravity').usedPercent, 0, 'an allowance not used yet counts as unused');
+  r = applyAllowances({ usage: reading(95, 30), out: new Set(), routing, config, now });
+  assert.equal(r.usage.get('antigravity').name, 'Claude and GPT 5-hour');
+  r = applyAllowances({ usage: reading(95, 95), out: new Set(), routing, config, now });
+  assert.equal(r.second.size, 0);
+  assert.ok(r.usage.get('antigravity').windows.some((w) => w.name === 'Gemini 5-hour'), 'both used up: its reading says why');
+  r = applyAllowances({ usage: reading(95), out: new Set(), routing, config: {}, now });
+  assert.equal(r.second.size, 0, 'no whenOut: never another model');
+  // A hold the hub recorded when a job hit Google's limit (before usage shows it).
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: later }]]), now });
+  assert.equal(r.second.get('antigravity')?.model, 'claude-opus-5-5-high');
+  assert.match(r.second.get('antigravity').reason, /its Gemini allowance is used up until/);
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: later, claude: later }]]), now });
+  assert.ok(r.out.has('antigravity'), 'both held: out');
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config: {}, allowanceOut: new Map([['antigravity', { gemini: later }]]), now });
+  assert.ok(r.out.has('antigravity'), 'Gemini held and no whenOut: out');
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: now }]]), now: later });
+  assert.equal(r.second.size, 0, 'a hold that has reset is over');
+
+  // Reviews: a task's work done on Claude's models counts as Anthropic's.
+  const task = { builder: 'antigravity', builderVendor: 'google', workVendors: { dev: ['anthropic'] } };
+  assert.deepEqual(workVendorsOf(task, 'review'), ['anthropic'], 'the code steps share one list');
+  assert.equal(crossVendorCheck({ builder: 'antigravity', builderVendor: 'google', builderVendors: workVendorsOf(task, 'dev'), reviewer: 'claude' }).sameVendor, true);
+  assert.equal(crossVendorCheck({ builder: 'antigravity', builderVendor: 'google', builderVendors: workVendorsOf(task, 'dev'), reviewer: 'codex' }).differentVendor, true);
+  assert.equal(crossVendorCheck({ builder: 'claude', reviewer: 'antigravity', reviewerVendor: 'anthropic' }).sameVendor, true, 'Antigravity on Claude reviews as Anthropic');
+  assert.equal(crossVendorCheck({ builder: 'codex', reviewer: 'antigravity', reviewerVendor: 'anthropic' }).differentVendor, true);
+});
+
+test('Antigravity whenOut: dispatch gives Claude\'s code review to an AI of another company when Antigravity would run on Claude', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { rolesSettings } = await import('../src/roles.js');
+  const base = {
+    out: new Set(['codex']), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 3, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: rolesSettings({ roles: { primary: { antigravity: ['review'] } } }),
+  };
+  const review = { id: 'r', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } };
+  assert.equal(nextJob([review], base).agent, 'antigravity', 'on Gemini, Antigravity may review Claude\'s code');
+  const second = new Map([['antigravity', { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic', reason: 'Gemini 5-hour is 95% used' }]]);
+  const job = nextJob([review], { ...base, second });
+  assert.notEqual(job?.agent, 'antigravity', 'on Claude it may not');
+  assert.notEqual(job?.agent, 'claude');
+  // Code Antigravity wrote on Claude: Claude doesn't review it; a third company does.
+  const agyCode = { ...review, id: 'a', builder: 'antigravity', builderVendor: 'google', workVendors: { dev: ['anthropic'] }, review: { phase: 'dev', author: 'antigravity', authorVendor: 'google' } };
+  const picked = nextJob([agyCode], { ...base, out: new Set(['codex', 'grok', 'muse']) });
+  assert.equal(picked, null, 'only Claude is left, and it may not review that code');
+  // A work job on the second allowance says why.
+  const work = { id: 'w', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', assignee: 'antigravity', workedBy: {} };
+  assert.match(nextJob([work], { ...base, second }).reason, /on claude-opus-5-5-high, because Gemini 5-hour is 95% used/);
 });
 
 test('GH-352: models.whenLimited wait holds a step for its out-of-usage first choice; next-ai moves on', async () => {
