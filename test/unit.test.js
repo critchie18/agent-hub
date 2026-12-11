@@ -6981,3 +6981,77 @@ test('GH-353: the monthly review is filed once, as a research task the AI only s
   assert.doesNotMatch(prompt, /docs\/plans|pull request \(link it/, 'no plan file and no pull request');
   projects = new Set();
 });
+
+test('daemon: a pass that never finishes ends the daemon, so the service starts a fresh one', async () => {
+  const { runDaemon } = await import('../src/daemon.js');
+  const home = tmp('hub-stuck-');
+  await withEnvAsync({ HUB_HOME: home }, async () => {
+    const logs = [];
+    let stuck = 0;
+    let passes = 0;
+    // A database or GitHub call that never answers.
+    await runDaemon(1, () => { passes++; return new Promise(() => {}); }, { maxPassMs: 50, onStuck: () => { stuck++; }, log: (m) => logs.push(m) });
+    assert.equal(passes, 1);
+    assert.equal(stuck, 1, 'it exits with an error, so systemd (Restart=on-failure) restarts it');
+    assert.match(logs.join('\n'), /run for 0 seconds without finishing[\s\S]*fresh daemon starts/);
+    assert.ok(!fs.existsSync(path.join(home, 'daemon.json')), 'it gives up its place for the next daemon');
+    // A pass that finishes in time is an ordinary pass: no exit. (Stopped as hub daemon stop does: its entry goes.)
+    let ok = 0;
+    await runDaemon(1, async () => { ok++; fs.rmSync(path.join(home, 'daemon.json'), { force: true }); }, { maxPassMs: 5000, onStuck: () => { stuck++; }, log: () => {} });
+    assert.equal(ok, 1);
+    assert.equal(stuck, 1);
+  });
+});
+
+test('gh calls that never answer time out as "GitHub couldn\'t be reached", so a daemon pass can finish', { skip: process.platform === 'win32' && 'uses a shell script stand-in' }, async () => {
+  const { ghRunner } = await import('../src/github.js');
+  const { classifyGitHubError } = await import('../src/outages.js');
+  const home = tmp('hub-ghslow-');
+  const fake = path.join(home, 'gh');
+  fs.writeFileSync(fake, '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+  const started = Date.now();
+  await assert.rejects(ghRunner({ exe: fake, timeoutMs: 200 })(['api', 'repos/o/r/issues']), (e) => {
+    assert.match(e.message, /GitHub didn't answer within 0 seconds \(gh api repos\/o\/r\/issues\): timed out/);
+    assert.equal(classifyGitHubError(e.message)?.reason, "GitHub couldn't be reached");
+    return true;
+  });
+  assert.ok(Date.now() - started < 10_000, 'it stopped waiting');
+  const quick = path.join(home, 'gh-ok');
+  fs.writeFileSync(quick, '#!/bin/sh\necho hello\n', { mode: 0o755 });
+  assert.equal(await ghRunner({ exe: quick, timeoutMs: 5000 })(['api', 'x']), 'hello\n');
+});
+
+test('AH-0266 loop test findings: Claude reads its instructions in the AI user\'s job folder; Codex may write the project\'s git folder', async () => {
+  const { RUNNERS, codexGitDirs } = await import('../src/delegate.js');
+  const { jobFilesDir } = await import('../src/runas.js');
+  const claude = (o) => RUNNERS.claude.args({ prompt: 'P', file: '/srv/op/.agent-hub/runs/r1.md', kind: 'work', ...o });
+  const addDirs = (args) => args.flatMap((a, i) => (args[i - 1] === '--add-dir' ? [a] : []));
+  // As jobs.runAs, the wrapper saves the instructions in the AI user's own folder.
+  assert.deepEqual(addDirs(claude({ home: '/home/hub-ai' })), [jobFilesDir('/home/hub-ai')]);
+  assert.equal(jobFilesDir('/home/hub-ai'), path.join('/home/hub-ai', '.hub-jobs'));
+  const wrapper = fs.readFileSync(new URL('../scripts/hub-job', import.meta.url), 'utf8');
+  assert.match(wrapper, /jobs="\$home\/\.hub-jobs"/, 'the wrapper and hub agree on the folder');
+  // A review's pull request copy is in jobs.shareDir, so it is named too.
+  assert.deepEqual(addDirs(claude({ home: '/home/hub-ai', kind: 'review', packet: { dir: '/srv/agent-hub/share/p1' } })), [jobFilesDir('/home/hub-ai'), '/srv/agent-hub/share/p1']);
+  // As this user: the runs folder, which already holds the review copy.
+  assert.deepEqual(addDirs(claude({})), ['/srv/op/.agent-hub/runs']);
+  assert.deepEqual(addDirs(claude({ kind: 'review', packet: { dir: '/srv/op/.agent-hub/runs/p1' } })), ['/srv/op/.agent-hub/runs']);
+
+  // Codex: its sandbox keeps .git read-only, so a work job names the git folders; a review doesn't.
+  const repo = tmp('hub-codexgit-');
+  fs.mkdirSync(path.join(repo, '.git'));
+  fs.mkdirSync(path.join(repo, 'src'));
+  assert.deepEqual(codexGitDirs(path.join(repo, 'src')), ['--add-dir', path.join(repo, '.git')]);
+  const work = RUNNERS.codex.args({ prompt: 'P', dir: repo, kind: 'work' });
+  assert.deepEqual(work.slice(work.indexOf('--add-dir'), work.indexOf('--add-dir') + 2), ['--add-dir', path.join(repo, '.git')]);
+  assert.ok(!RUNNERS.codex.args({ prompt: 'P', dir: repo, kind: 'review' }).includes('--add-dir'));
+  // A linked worktree: its own git folder and the shared one.
+  const wt = tmp('hub-codexwt-');
+  const own = path.join(repo, '.git', 'worktrees', 'wt');
+  fs.mkdirSync(own, { recursive: true });
+  fs.writeFileSync(path.join(own, 'commondir'), '../..\n');
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${own}\n`);
+  assert.deepEqual(codexGitDirs(wt), ['--add-dir', own, '--add-dir', path.join(repo, '.git')]);
+  // Not a git folder: nothing extra.
+  assert.deepEqual(codexGitDirs(tmp('hub-nogit-')), []);
+});

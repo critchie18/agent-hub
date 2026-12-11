@@ -36,11 +36,14 @@ export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
 // Issue and PR conversation comments both use the issues endpoint.
 const MARKDOWN_WRITE = /^\/?repos\/([^/]+)\/[^/]+\/(?:issues(?:\/\d+(?:\/comments)?|\/comments\/\d+)?|pulls(?:\/\d+)?)\/?(?:\?.*)?$/i;
 
-/** Runs `gh` and returns its output. Rejects with the reason gh gave. */
-export function ghRunner() {
+/** How long one gh call may take before the hub stops waiting for it (a stalled network never answers). */
+export const GH_TIMEOUT_MS = 2 * 60_000;
+
+/** Runs `gh` and returns its output. Rejects with the reason gh gave, or when it hasn't answered in timeoutMs. */
+export function ghRunner({ timeoutMs = GH_TIMEOUT_MS, exe: exeOverride } = {}) {
   return (args, input) =>
     new Promise((resolve, reject) => {
-      const exe = which('gh') || 'gh';
+      const exe = exeOverride || which('gh') || 'gh';
       let child;
       try {
         child = spawn(exe, args, { windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } });
@@ -50,11 +53,20 @@ export function ghRunner() {
       }
       const out = [];
       const err = [];
+      let timedOut = false;
+      const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs) : null;
       child.stdout.on('data', (d) => out.push(d));
       child.stderr.on('data', (d) => err.push(d));
-      child.on('error', (e) =>
-        reject(new HubError(e.code === 'ENOENT' ? 'The GitHub CLI (gh) is not installed. Run the Agent Hub installer.' : `gh failed: ${e.message}`)));
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        reject(new HubError(e.code === 'ENOENT' ? 'The GitHub CLI (gh) is not installed. Run the Agent Hub installer.' : `gh failed: ${e.message}`));
+      });
       child.on('close', (code) => {
+        clearTimeout(timer);
+        if (timedOut) {
+          reject(new HubError(`GitHub didn't answer within ${Math.round(timeoutMs / 1000)} seconds (gh ${args.slice(0, 3).join(' ')}): timed out, so the hub stopped waiting.`));
+          return;
+        }
         const stdout = Buffer.concat(out).toString('utf8');
         const stderr = Buffer.concat(err).toString('utf8').trim();
         if (code === 0) resolve(stdout);

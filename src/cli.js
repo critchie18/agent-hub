@@ -48,6 +48,7 @@ import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGi
 import { prLinks } from './workflow.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
 import { formatOutages, listOutages } from './outages.js';
+import { DEFAULT_HOLD_MINUTES } from './usage-limit.js';
 
 export const HELP = renderHelp();
 
@@ -2238,7 +2239,11 @@ async function runCommand(argv, ctx, state = {}) {
           if (input.error && input.error !== 'rate_limit') return;
           const u = readUsage(now, 24 * 3600e3);
           const resets = [u?.five_hour, u?.seven_day].filter((w) => w?.used_percentage >= 80 && w.resets_at).map((w) => resetTime(w.resets_at)).filter((d) => d > now);
-          const until = resets.length ? new Date(Math.max(...resets.map((d) => d.getTime()))) : null;
+          // No reading to say when it resets (a job's sign-in has no status line): hold it for the
+          // default time, as dispatch does for the other AIs (PR #342), rather than until further
+          // notice, which nothing would ever end (the loop starts no job for an AI marked out).
+          const until = resets.length ? new Date(Math.max(...resets.map((d) => d.getTime())))
+            : new Date(now.getTime() + DEFAULT_HOLD_MINUTES * 60_000);
           await withTimeout(h.setOut({ agent, until, note: 'usage limit reached (noticed by the hub)' }), 12000);
           const proj0 = await withTimeout(h.getProject(p), 12000);
           if (!proj0) return;
