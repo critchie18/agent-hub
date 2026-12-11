@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { grokModelFor } from './config.js';
+import { installRootsBlock, isSyncedPath } from './native-runner.js';
+import { authFilesFor, CONFIG_DIR_ENVS, getEnvInsensitive } from './auth-storage.js';
+export { authFilesFor } from './auth-storage.js';
 
 /**
  * Shared headless sign-in guard for Agent Hub runners (issue #63).
@@ -37,24 +40,10 @@ const CLOUD_ENVS = [
   'CLOUD_SHELL', 'CODESPACES', 'GITPOD_WORKSPACE_ID',
 ];
 
-const SYNCED_DIR_RE = /(?:^|[\\/])(dropbox|onedrive(?: - [^\\/]+)?|google\s*drive|googledrive|icloud(?:\s*drive)?|mobile documents|nextcloud|syncthing|box\s*sync)(?:[\\/]|$)/i;
-
-export const isSyncedPath = (file) => SYNCED_DIR_RE.test(file);
-
 function isTruthyEnv(value) {
   if (value === undefined || value === null) return false;
   const s = String(value).trim().toLowerCase();
   return Boolean(s) && s !== '0' && s !== 'false' && s !== 'no' && s !== 'off';
-}
-
-function getEnvInsensitive(env, name) {
-  if (!env || typeof env !== 'object') return undefined;
-  if (Object.hasOwn(env, name)) return env[name];
-  const upper = name.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === upper) return v;
-  }
-  return undefined;
 }
 
 /** Non-empty API-key env variables set for this runner (canonical names). */
@@ -82,13 +71,20 @@ export function isUnattendedAllowed(agent, config = null) {
 /**
  * Checks the unattended setting and API-key environment before probing a runner.
  */
-export function runnerConfigBlock(agent, { env = process.env, config = null } = {}) {
-  if (!isUnattendedAllowed(agent, config)) {
-    return `hub may not start ${agent} unattended (turn on: hub agents unattended ${agent} on)`;
-  }
+export function vendorPolicyBlock(agent, env = process.env) {
+  if (detectCiOrCloud(env).length) return 'subscription runners are disabled in CI or cloud';
   const keys = apiKeyVarsSet(agent, env);
   if (keys.length) {
     return `${keys.join(', ')} is set (subscription sign-in only; unset ${keys.join(' ')} to dispatch ${agent} jobs)`;
+  }
+  return null;
+}
+
+export function runnerConfigBlock(agent, { env = process.env, config = null, checkInstallRoots = !config?.jobs?.runAs, ...context } = {}) {
+  const blocked = vendorPolicyBlock(agent, env) || (checkInstallRoots && installRootsBlock(agent, { env, config, ...context }));
+  if (blocked) return blocked;
+  if (!isUnattendedAllowed(agent, config)) {
+    return `hub may not start ${agent} unattended (turn on: hub agents unattended ${agent} on)`;
   }
   if (agent === 'grok') return grokModelProblem(grokModelFor(config));
   return null;
@@ -366,63 +362,6 @@ async function runSignInProbe(agent, probe, run) {
 }
 
 /** Config dir env overrides per runner (for synced/shared-path detection). */
-const CONFIG_DIR_ENVS = {
-  claude: ['CLAUDE_CONFIG_DIR'],
-  codex: ['CODEX_HOME'],
-  antigravity: ['ANTIGRAVITY_HOME', 'GEMINI_CLI_HOME'],
-  grok: ['GROK_HOME'],
-  muse: [],
-};
-
-/** Known auth / credential file locations for each runner. */
-export function authFilesFor(agent, { home = os.homedir(), env = process.env } = {}) {
-  const xdgConfig = getEnvInsensitive(env, 'XDG_CONFIG_HOME') || path.join(home, '.config');
-  switch (agent) {
-    case 'claude': {
-      const dir = getEnvInsensitive(env, 'CLAUDE_CONFIG_DIR') || path.join(home, '.claude');
-      return [
-        { file: path.join(dir, '.credentials.json'), dedicated: true },
-        { file: path.join(dir, 'credentials.json'), dedicated: true },
-        { file: getEnvInsensitive(env, 'CLAUDE_CONFIG_DIR') ? path.join(dir, '.claude.json') : path.join(home, '.claude.json'), dedicated: false },
-      ];
-    }
-    case 'codex': {
-      const dir = getEnvInsensitive(env, 'CODEX_HOME') || path.join(home, '.codex');
-      return [
-        { file: path.join(dir, 'auth.json'), dedicated: true },
-      ];
-    }
-    case 'antigravity': {
-      const geminiDir = getEnvInsensitive(env, 'GEMINI_CLI_HOME') || path.join(home, '.gemini');
-      const agyDir = getEnvInsensitive(env, 'ANTIGRAVITY_HOME') || path.join(geminiDir, 'antigravity-cli');
-      return [
-        { file: path.join(geminiDir, 'oauth_creds.json'), dedicated: true },
-        { file: path.join(geminiDir, 'google_accounts.json'), dedicated: true },
-        { file: path.join(agyDir, 'auth.json'), dedicated: true },
-        { file: path.join(agyDir, 'credentials.json'), dedicated: true },
-      ];
-    }
-    case 'grok': {
-      const dir = getEnvInsensitive(env, 'GROK_HOME') || path.join(home, '.grok');
-      return [
-        { file: path.join(dir, 'auth.json'), dedicated: true },
-        { file: path.join(dir, 'credentials.json'), dedicated: true },
-        { file: path.join(dir, 'session.json'), dedicated: true },
-      ];
-    }
-    case 'muse': {
-      return [
-        { file: path.join(home, '.muse', 'auth.json'), dedicated: true },
-        { file: path.join(home, '.muse', 'credentials.json'), dedicated: true },
-        { file: path.join(xdgConfig, 'muse', 'auth.json'), dedicated: true },
-        { file: path.join(xdgConfig, 'muse', 'credentials.json'), dedicated: true },
-      ];
-    }
-    default:
-      return [];
-  }
-}
-
 function displayPath(file, home) {
   if (home && file.startsWith(home + path.sep)) return `~${file.slice(home.length)}`;
   return path.basename(file);
@@ -440,6 +379,7 @@ export function checkCopiedAuth(agent, {
 } = {}) {
   const warnings = [];
   const seen = new Set();
+  const defaults = new Set(authFilesFor(agent, { home, env: {} }).map(({ file }) => file));
 
   for (const envName of CONFIG_DIR_ENVS[agent] || []) {
     const dir = getEnvInsensitive(env, envName);
@@ -450,7 +390,7 @@ export function checkCopiedAuth(agent, {
     }
   }
 
-  for (const { file, dedicated } of authFilesFor(agent, { home, env })) {
+  for (const { file, dedicated } of authFilesFor(agent, { home, env, platform: process.platform })) {
     if (seen.has(file)) continue;
     seen.add(file);
 
@@ -461,7 +401,7 @@ export function checkCopiedAuth(agent, {
       continue; // file does not exist
     }
 
-    const label = displayPath(file, home);
+    const label = defaults.has(file) ? displayPath(file, home) : 'custom auth file';
     const reasons = [];
 
     if (lstat.isSymbolicLink()) {

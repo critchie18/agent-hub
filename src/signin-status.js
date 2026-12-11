@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { RUNNER_ORDER, checkCliSignIn } from './signin-guard.js';
 import { runCmd, which } from './doctor.js';
-import { asJobUser } from './runas.js';
+import { probeInvocation, resolveProbe } from './runas.js';
 import { runAsSetting } from './jobs.js';
 import { HubError } from './errors.js';
-import { hubDir } from './config.js';
+import { hubDir, readConfig } from './config.js';
 
 /**
  * AH-0266: `hub signin`, each AI's sign-in on this computer, using the same checks hub makes before
@@ -36,36 +36,35 @@ export function signInAgents(names = []) {
   });
 }
 
-const WRAPPER_NOT_INSTALLED = /^hub-job: \S+ isn't installed for /m;
-
 /**
  * One row per AI: { agent, name, kind, signedIn, login, detail? }. kind is what checkCliSignIn
  * says (subscription, signed-out, api-key, unknown, skipped), or not-installed, or unreachable
  * (the wrapper or sudo refused, so nothing was checked).
  */
-export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = process.env, run = runCmd, platform = process.platform, has = (cmd) => Boolean(which(cmd, env)) } = {}) {
+export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = process.env, run = runCmd, platform = process.platform, has, config = readConfig(), verify = resolveProbe } = {}) {
   if (user) {
     runAsSetting({ jobs: { runAs: user } }); // the same user-name rule as jobs.runAs
     if (platform !== 'linux') throw new HubError('hub signin --user works on Linux only (AI jobs run as another user only there).');
   }
-  const noSudo = user && !has('sudo');
+  const simulated = run !== runCmd && has && verify === resolveProbe;
+  const noSudo = user && !(has ? has('sudo') : which('sudo', env));
   return Promise.all(agents.map(async (agent) => {
     const info = SIGN_IN[agent];
     const row = { agent, name: info.name, login: info.login };
-    if (!user && !has(info.cmd)) return { ...row, kind: 'not-installed', signedIn: false };
     if (noSudo) return { ...row, kind: 'unreachable', signedIn: false, detail: 'sudo is not installed' };
-    let refused = null;
-    const probe = async (cmd, args) => {
-      if (!user) return run(cmd, args, { env, timeout: 60000 });
-      const result = await run(...asJobUser(user, cmd, args, { timeoutMs: 60000 }), { env, timeout: 75000 });
-      const out = String(result?.out || '');
-      if (WRAPPER_NOT_INSTALLED.test(out)) refused = refused || 'not-installed';
-      else if (/^(sudo|hub-job): /m.test(out) && result?.code !== 0) refused = refused || out.split('\n').find((l) => /^(sudo|hub-job): /.test(l));
-      return result;
-    };
-    const status = await checkCliSignIn(agent, probe, { env });
-    if (refused === 'not-installed') return { ...row, kind: 'not-installed', signedIn: false };
-    if (refused) return { ...row, kind: 'unreachable', signedIn: false, detail: refused };
+    const descriptor = simulated
+      ? ((user || has(info.cmd)) ? { ok: true, executable: info.cmd, prefixArgs: [], user } : { ok: false, reason: 'not installed' })
+      : verify(agent, { env, config, user, platform });
+    if (!descriptor.ok) {
+      const reason = descriptor.reason;
+      const kind = reason === 'not installed' ? 'not-installed'
+        : /disabled in CI| is set/.test(reason) ? 'skipped' : 'unreachable';
+      return { ...row, kind, signedIn: false, ...(kind === 'unreachable' ? { detail: reason } : {}) };
+    }
+    const status = await checkCliSignIn(agent, (_cmd, args) => {
+      const call = probeInvocation(agent, descriptor, args, { env, config, timeoutMs: 60000 });
+      return run(call.executable, call.args, { ...call.options, verified: true, timeout: user ? 75000 : 60000 });
+    }, { env });
     return { ...row, kind: status.kind, signedIn: status.kind === 'subscription' };
   }));
 }

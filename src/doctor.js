@@ -14,8 +14,9 @@ import { listConfigSettings, parallelCapSettings } from './settings.js';
 import { runAsSetting } from './jobs.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
+import { resolveRunner, vendorInvocation, VENDOR_COMMAND } from './native-runner.js';
 import {
-  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem,
+  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem, runnerConfigBlock, vendorPolicyBlock,
 } from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
@@ -72,14 +73,19 @@ export function findOffPath(cmd, { home = os.homedir(), env = process.env, platf
 }
 
 /** Runs a program and returns { code, out } (stdout + stderr). Never throws. */
-export function runCmd(cmd, args, { timeout = 30000, env = process.env } = {}) {
+export function runCmd(cmd, args, { timeout = 30000, env = process.env, verified = false } = {}) {
   return new Promise((resolve) => {
-    const exe = which(cmd, env) || cmd;
-    const [file, fileArgs, extra] = launch(exe, args);
-    execFile(file, fileArgs, { timeout, windowsHide: true, env, encoding: 'utf8', maxBuffer: 4 << 20, ...extra }, (err, stdout, stderr) => {
-      const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
-      resolve({ code, out: `${stdout || ''}${stderr || ''}`.trim() });
-    });
+    const [file, fileArgs, extra] = verified
+      ? [cmd, args, { shell: false }]
+      : launch(which(cmd, env) || cmd, args);
+    try {
+      execFile(file, fileArgs, { timeout, windowsHide: true, env, encoding: 'utf8', maxBuffer: 4 << 20, ...extra }, (err, stdout, stderr) => {
+        if (err && typeof err.code !== 'number') return resolve({ code: 1, out: '' });
+        resolve({ code: err?.code || 0, out: `${stdout || ''}${stderr || ''}`.trim() });
+      });
+    } catch {
+      resolve({ code: 1, out: '' });
+    }
   });
 }
 
@@ -151,7 +157,7 @@ const info = (group, label, detail = '', todo) => ({ group, status: 'info', labe
  */
 export async function runDoctor({
   run = runCmd,
-  has = (cmd) => Boolean(which(cmd)),
+  has,
   env = process.env,
   home = os.homedir(),
   cwd = process.cwd(),
@@ -161,9 +167,10 @@ export async function runDoctor({
   offPath = (cmd) => findOffPath(cmd, { home, env }),
   platform = process.platform,
   config,
-  hostname = os.hostname(),
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
 } = {}) {
+  const simulated = run !== runCmd && has;
+  has ??= (cmd) => Boolean(which(cmd, env, platform));
   const leftOut = leftOutByChoice(env);
   const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
   const ciCloud = detectCiOrCloud(env);
@@ -177,7 +184,24 @@ export async function runDoctor({
   }
   // A new Doctor invocation refreshes status after sign-in, sharing the check
   // between its Apps and Headless sections.
-  const checkSignIn = createSignInCheck((cmd, args) => run(cmd, args, { env }), { env });
+  const verified = new Map();
+  const descriptor = (agent) => {
+    if (!verified.has(agent)) {
+      const cmd = VENDOR_COMMAND[agent];
+      verified.set(agent, simulated
+        ? (has(cmd) ? { ok: true, executable: cmd, prefixArgs: [] } : { ok: false, reason: 'not installed' })
+        : resolveRunner(agent, { env, config: resolvedConfig, home, platform, cwd }));
+    }
+    return verified.get(agent);
+  };
+  const runVendor = (cmd, args, options = {}) => {
+    const agent = RUNNER_ORDER.find((key) => VENDOR_COMMAND[key] === cmd);
+    const candidate = descriptor(agent);
+    if (vendorPolicyBlock(agent, env) || !candidate.ok) return { code: 1, out: '' };
+    const invocation = vendorInvocation(agent, candidate, args, env, { platform });
+    return run(invocation.executable, invocation.args, { ...options, ...invocation.options, verified: true });
+  };
+  const checkSignIn = createSignInCheck(runVendor, { env });
   const getSignIn = (app) => checkSignIn(app.key);
   const jobs = [];
   for (const { path: diagPath, message, fix: diagFix } of listConfigSettings(resolvedConfig).diagnostics) {
@@ -270,7 +294,10 @@ export async function runDoctor({
       if (jobsAs) {
         return info(G, app.name, `${has(app.cmd) ? 'your own copy' : 'not installed for you'}; AI jobs run as ${jobsAs}, so its sign-in there is checked under Server`);
       }
-      if (!has(app.cmd)) {
+      const candidate = descriptor(app.key);
+      if (!candidate.ok) {
+        if (candidate.reason !== 'not installed') return fix(G, app.name, candidate.reason,
+          'Use the vendor installer or set agents.<agent>.installRoots to an array of dedicated local installation directories.');
         if (leftOut.includes(app.key)) return info(G, app.name, 'left out (your choice)');
         const dir = offPath(app.cmd);
         if (dir) {
@@ -284,11 +311,11 @@ export async function runDoctor({
       const apiKeys = apiKeyVarsSet(app.key, env);
       const skipProbe = apiKeys.length > 0 || ciCloud.length > 0;
       const [v, status] = await Promise.all([
-        run(app.cmd, ['--version'], { timeout: 15000 }),
+        skipProbe ? Promise.resolve({ code: 1, out: '' }) : runVendor(app.cmd, ['--version'], { timeout: 15000 }),
         skipProbe ? Promise.resolve(null) : getSignIn(app),
       ]);
-      const ver = firstLine(v.out).replace(/^.*?(\d+\.\d+[\w.\-+]*).*$/, '$1');
-      const label = `${app.name}${ver && /\d/.test(ver) ? ` ${ver}` : ''}`;
+      const ver = v.code === 0 && /^(?:(?:codex-cli|claude|agy|grok|muse) )?(v?\d+\.\d+\.\d+(?:[-+][a-z0-9.-]{1,32})?)(?: \(Claude Code\))?$/i.exec(v.out.trim())?.[1];
+      const label = ver ? app.name + ' ' + ver : app.name;
       if (apiKeys.length) {
         return fix(G, label, `API key env var set (${apiKeys.join(', ')}); subscription sign-in only`, `unset ${apiKeys.join(' ')} and run: ${app.signin}`);
       }
@@ -322,7 +349,8 @@ export async function runDoctor({
             ? info(G, label, `jobs run as ${jobsAs}: its sign-in is checked under Server`)
             : info(G, label, `jobs run as ${jobsAs}; hub may start it unattended: no (dispatch skips ${app.key})`, `hub agents unattended ${app.key} on`);
         }
-        const verdict = (reason) => `hub may start unattended: ${reason ? `no (${reason})` : unattended ? 'yes' : 'no'}`;
+        const configured = runnerConfigBlock(app.key, { env, config: resolvedConfig, home, platform });
+        const verdict = (reason = null) => `hub may start unattended: ${reason ? `no (${reason})` : unattended ? 'yes' : 'no'}`;
         const apiKeys = apiKeyVarsSet(app.key, env);
         const copied = checkCopiedAuth(app.key, { home, env, platform, uid });
         const problems = [];
@@ -337,17 +365,22 @@ export async function runDoctor({
           todos.push(`use local auth storage and sign in separately on this computer: ${app.signin}`);
         }
 
-        if (!has(app.cmd)) {
+        const candidate = descriptor(app.key);
+        if (!candidate.ok) {
+          if (candidate.reason !== 'not installed') {
+            return fix(G, label, [...problems, verdict(configured || candidate.reason)].join('; '),
+              [...todos, 'Use the vendor installer or check agents.<agent>.installRoots.'].join('; '));
+          }
           const base = leftOut.includes(app.key) ? 'left out (your choice)' : 'not installed';
-          if (problems.length) return fix(G, label, [base, ...problems, verdict('not installed')].join('; '), todos.join('; '));
-          return info(G, label, `${base}; ${verdict('not installed')}`);
+          if (problems.length) return fix(G, label, [base, ...problems, verdict(configured || 'not installed')].join('; '), todos.join('; '));
+          return info(G, label, `${base}; ${verdict(configured || 'not installed')}`);
         }
 
         if (apiKeys.length || ciCloud.length) {
           const skipped = apiKeys.length
             ? 'sign-in probe skipped while API key env var is set'
             : `sign-in probe skipped in CI or cloud (${ciCloud.join(', ')})`;
-          const switchText = verdict(apiKeys.length ? 'API key env var set' : 'CI or cloud');
+          const switchText = verdict(configured);
           if (problems.length) return fix(G, label, [...problems, skipped, switchText].join('; '), todos.join('; '));
           return info(G, label, `${skipped}; ${switchText}`);
         }
@@ -377,7 +410,7 @@ export async function runDoctor({
             todos.push('set agents.grok.model in ~/.agent-hub/config.json to a grok-* model listed by: grok models');
           }
         }
-        const switchText = verdict(signInBlock(status) || (problems.find((p) => p.startsWith('Grok model')) ?? null));
+        const switchText = verdict(configured || signInBlock(status) || (problems.find((p) => p.startsWith('Grok model')) ?? null));
         if (problems.length) {
           const parts = status.kind === 'subscription' ? [signInText, ...problems, switchText] : [...problems, switchText];
           return fix(G, label, parts.join('; '), todos.join('; '));
@@ -443,11 +476,11 @@ export async function runDoctor({
     }
     return ok(G, 'Hub tools (MCP) and skill', `in ${have.join(', ')}`);
   })());
-  if (has('muse') && (platform === 'win32')) {
+  if (descriptor('muse').ok && !vendorPolicyBlock('muse', env) && platform === 'win32') {
     jobs.push((async () => {
       const G = 'Setup';
       // Muse runs commands in a Windows sandbox that needs a one-time setup as administrator.
-      const r = await run('muse', ['sandbox', 'windows', 'check'], { timeout: 20000 });
+      const r = await runVendor('muse', ['sandbox', 'windows', 'check'], { timeout: 20000 });
       if (/status=ready/.test(r.out)) return ok(G, 'Muse command sandbox', 'ready');
       if (leftOut.includes('muse')) return info(G, 'Muse command sandbox', 'left out (your choice)');
       return fix(G, 'Muse command sandbox', 'not set up, so Muse can\'t run commands (git, tests)', 'in PowerShell opened as administrator:  muse sandbox windows setup');
@@ -476,10 +509,10 @@ export async function runDoctor({
       return fix(G, 'Codex model', `${r.from || 'not set'}; the newest Sol/Astra is ${newest}`, 'hub setup-agents');
     })());
   }
-  if (has('claude')) {
+  if (descriptor('claude').ok && !vendorPolicyBlock('claude', env)) {
     jobs.push((async () => {
       const G = 'Setup';
-      const r = await run('claude', ['plugin', 'list', '--json']);
+      const r = await runVendor('claude', ['plugin', 'list', '--json']);
       let ids = [];
       try { ids = JSON.parse(r.out).map((p) => p.id); } catch { /* unknown */ }
       const missing = PLUGINS.filter((p) => !ids.includes(p));
@@ -491,7 +524,7 @@ export async function runDoctor({
       // optional (off by default); checked only once you've turned it on
       jobs.push((async () => {
         const G = 'Setup';
-        const r = await run('claude', ['plugin', 'list', '--json']);
+        const r = await runVendor('claude', ['plugin', 'list', '--json']);
         let ids = [];
         try { ids = JSON.parse(r.out).map((p) => p.id); } catch { /* unknown */ }
         return ids.includes('muse@meta-muse-code')
@@ -500,10 +533,10 @@ export async function runDoctor({
       })());
     }
   }
-  if (has('agy')) {
+  if (descriptor('antigravity').ok && !vendorPolicyBlock('antigravity', env)) {
     jobs.push((async () => {
       const G = 'Setup';
-      const r = await run('agy', ['plugin', 'list']);
+      const r = await runVendor('agy', ['plugin', 'list']);
       if (/conductor/i.test(r.out)) return ok(G, 'Antigravity plugins', 'conductor');
       if (leftOut.includes('agy-plugins')) return info(G, 'Antigravity plugins', 'left out (your choice)');
       return fix(G, 'Antigravity plugins', 'Conductor is missing', 'run the Agent Hub installer again');

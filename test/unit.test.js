@@ -982,8 +982,8 @@ test('MCP: every AI tool installed gets hub tools under its own agent name; miss
   const { registerMcp } = await import('../src/agents.js');
   const calls = [];
   const run = async (cmd, args) => { calls.push([cmd, ...args].join(' ')); return cmd === 'grok' && args[1] === 'add' ? { code: 1, out: 'grok: not signed in\nmore' } : { code: 0, out: '' }; };
-  const results = await registerMcp({ run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js', current: () => null });
-  assert.deepEqual(results.map((r) => r.result), ['added', 'added', 'added', 'failed: grok: not signed in', 'not installed']);
+  const results = await registerMcp({ env: {}, run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js', current: () => null });
+  assert.deepEqual(results.map((r) => r.result), ['added', 'added', 'added', 'failed: the vendor rejected MCP registration', 'not installed']);
   assert.deepEqual(calls, [
     'claude mcp add --scope user agent-hub -- /n/node /h/bin/hub.js mcp --agent claude',
     'codex mcp add agent-hub -- /n/node /h/bin/hub.js mcp --agent codex',
@@ -1001,8 +1001,8 @@ test('MCP: a failed first add is retried and a persistent failure is reported', 
     if (cmd === 'codex' && args[1] === 'add') return ++codexAdds === 1 ? { code: 1, out: 'busy' } : { code: 0, out: '' };
     return { code: 0, out: '' };
   };
-  const results = await registerMcp({ run, has: (c) => ['claude', 'codex'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: () => null });
-  assert.equal(results[0].result, 'failed: claude: timed out', 'nothing was there, so nothing was lost');
+  const results = await registerMcp({ env: {}, run, has: (c) => ['claude', 'codex'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: () => null });
+  assert.equal(results[0].result, 'failed: the vendor rejected MCP registration', 'nothing was there, so nothing was lost');
   assert.equal(results[1].result, 'added', 'the second try worked');
   assert.equal(codexAdds, 2);
 });
@@ -1024,7 +1024,7 @@ test('MCP: persistent update failures leave the old entry intact', async () => {
     return { code: 1, out: 'disk full' };
   };
   const results = await registerMcp({ run, has: (c) => c === 'codex', home, env: { CODEX_HOME: home }, node: '/n/node', script: '/h/bin/hub.js' });
-  assert.equal(results[1].result, 'failed: disk full');
+  assert.equal(results[1].result, 'failed: the vendor rejected MCP registration');
   assert.deepEqual(calls, ['add', 'add']);
   assert.equal(fs.readFileSync(config, 'utf8'), old);
 });
@@ -1040,7 +1040,7 @@ test('MCP: a change to the entry settings prevents retry after a failed add', as
     entry = changed;
     return { code: 1, out: 'busy' };
   };
-  await registerMcp({ run, has: (c) => c === 'codex', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  await registerMcp({ env: {}, run, has: (c) => c === 'codex', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
   assert.deepEqual(calls, ['add']);
   assert.deepEqual(entry, changed);
 });
@@ -1057,7 +1057,7 @@ test('MCP: a hub-written Claude entry with an old Node path is removed and re-ad
     entry = { type: 'stdio', command: c[0], args: c.slice(1), env: {} };
     return { code: 0, out: '' };
   };
-  let results = await registerMcp({ run: ok, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  let results = await registerMcp({ env: {}, run: ok, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
   assert.equal(results[0].result, 'updated');
   assert.deepEqual(calls, ['mcp remove', 'mcp add']);
   assert.equal(entry.command, '/n/node');
@@ -1070,13 +1070,13 @@ test('MCP: a hub-written Claude entry with an old Node path is removed and re-ad
     entry = { type: 'stdio', command: c[0], args: c.slice(1), env: {} };
     return { code: 0, out: '' };
   };
-  results = await registerMcp({ run: failNew, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
-  assert.equal(results[0].result, 'failed: claude: disk full; the entry it had before was put back as it was');
+  results = await registerMcp({ env: {}, run: failNew, has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  assert.equal(results[0].result, 'failed: the vendor rejected MCP registration; the entry it had before was put back as it was');
   assert.deepEqual(entry, old);
 
   // An entry with extra settings is not hub-shaped, so it is never removed.
   entry = { ...old, env: { MODE: 'local' } };
-  results = await registerMcp({ run: async () => assert.fail('must not touch a customized entry'), has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
+  results = await registerMcp({ env: {}, run: async () => assert.fail('must not touch a customized entry'), has: (c) => c === 'claude', current: () => entry, node: '/n/node', script: '/h/bin/hub.js' });
   assert.match(results[0].result, /^skipped: existing "agent-hub" entry can't be safely replaced/);
 });
 
@@ -1092,6 +1092,7 @@ test('MCP: setup skips customized, unreadable, and delete-first entries', async 
   fs.writeFileSync(claude, JSON.stringify({ mcpServers: { 'agent-hub': { command: '/old/node', args: ['old-hub.js'] } } }));
   fs.writeFileSync(muse, '{invalid');
   const results = await registerMcp({
+    env: {},
     run: async () => assert.fail('setup must leave these entries in place'),
     has: (c) => ['claude', 'codex', 'muse'].includes(c),
     home, env: { CODEX_HOME: home, XDG_CONFIG_HOME: home }, node: '/n/node', script: '/h/bin/hub.js',
@@ -1106,14 +1107,14 @@ test('hub update shows each AI tool whose hub entry failed or was skipped, and n
   const { setupProblems } = await import('../src/cli.js');
   const out = [
     'Claude Code: hub rules: already set  (C:\\u\\.claude\\CLAUDE.md)',
-    'Claude Code: hub tools (MCP server "agent-hub"): failed: claude: disk full  (claude mcp)',
+    'Claude Code: hub tools (MCP server "agent-hub"): failed: the vendor rejected MCP registration  (claude mcp)',
     'OpenAI Codex: hub tools (MCP server "agent-hub"): skipped: couldn\'t read its current "agent-hub" entry; check the tool\'s MCP settings before running hub setup-agents again  (codex mcp)',
     'Claude Code: hooks (project memory at start, reminder before stopping): skipped, because C:\\u\\settings.json isn\'t valid JSON. Fix that file, then run  hub setup-agents  again',
     'Grok Build: hub tools (MCP server "agent-hub"): added  (grok mcp)',
   ].join('\r\n');
   const notes = setupProblems(out);
   assert.equal(notes.length, 3);
-  assert.match(notes[0], /^Note: Claude Code: hub tools .*failed: claude: disk full/);
+  assert.match(notes[0], /^Note: Claude Code: hub tools .*failed: the vendor rejected MCP registration/);
   assert.match(notes[1], /^Note: OpenAI Codex: .*skipped: couldn't read/);
   assert.match(notes[2], /^Note: Claude Code: hooks .*skipped, because/);
   assert.deepEqual(setupProblems(undefined), []);
@@ -1124,7 +1125,7 @@ test('MCP: an entry that is already right is left alone, so a failing add can\'t
   const calls = [];
   const run = async (cmd, args) => { calls.push(`${cmd} ${args[1]}`); return { code: 1, out: 'down' }; };
   const right = (cmd) => ({ command: '/n/node', args: ['/h/bin/hub.js', 'mcp', '--agent', cmd] });
-  const results = await registerMcp({ run, has: (c) => ['claude', 'codex', 'muse'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: right });
+  const results = await registerMcp({ env: {}, run, has: (c) => ['claude', 'codex', 'muse'].includes(c), node: '/n/node', script: '/h/bin/hub.js', current: right });
   assert.deepEqual(results.filter((r) => r.result !== 'not installed').map((r) => r.result), ['unchanged', 'unchanged', 'unchanged']);
   assert.deepEqual(calls, [], 'nothing removed or added');
 });
@@ -1422,7 +1423,7 @@ test('review runners pass only the intended permissions to each fake CLI', async
       }
       const job = startJob({
         agent, task: reviewTask, dir: home,
-        kind: 'review', now: NOW, config: agent === 'muse' ? { agents: { muse: { kinds: ['review'] } } } : {}, spawnFn: (command, args) => {
+        kind: 'review', now: NOW, env: {}, verify: () => ({ ok: true, executable: exe, prefixArgs: [] }), config: agent === 'muse' ? { agents: { muse: { kinds: ['review'] } } } : {}, spawnFn: (command, args) => {
           assert.equal(command, exe);
           argv = args;
           return { pid: 42 };
@@ -1981,17 +1982,17 @@ test('job prompts: reviews only review; phase work names the next phase; the com
     let seen;
     const fakeSpawn = (f, a, { env }) => {
       seen = [f, ...a];
-      for (const key of ['HUB_HOME', 'HTTPS_PROXY', 'no_proxy', 'CODEX_HOME']) assert.equal(env[key], vars[key]);
+      for (const key of ['HUB_HOME', 'CODEX_HOME']) assert.equal(env[key], vars[key]);
       assert.equal(env.HUB_AGENT, 'codex');
-      for (const key of ['HUB_NO_DISPATCH', 'NODE_OPTIONS', 'OPENAI_API_KEY']) assert.ok(!(key in env), key);
+      for (const key of ['HUB_NO_DISPATCH', 'NODE_OPTIONS', 'OPENAI_API_KEY', 'HTTPS_PROXY', 'no_proxy']) assert.ok(!(key in env), key);
       return { pid: 4242, on() {}, unref() {} };
     };
-    const job = startJob({ agent: 'codex', task, dir: '/w', kind: 'review', spawnFn: fakeSpawn, now: new Date('2026-11-29T12:00:00Z') });
+    const job = startJob({ agent: 'codex', task, dir: '/w', kind: 'review', env: { ...vars, OPENAI_API_KEY: undefined }, verify: fakeNativeRunner, spawnFn: fakeSpawn, now: new Date('2026-11-29T12:00:00Z') });
     const line = seen[seen.length - 1];
     assert.ok(line.length < 1000, `short command line (${line.length})`);
     assert.match(line, /Read your instructions in this file and follow them exactly: .*X-0002-codex-review-/);
     assert.match(fs.readFileSync(job.file, 'utf8'), /reviewer of the dev work/);
-    assert.match(fs.readFileSync(job.log, 'utf8'), /# command: .*codex.* exec --sandbox read-only .*<instructions in /);
+    assert.match(fs.readFileSync(job.log, 'utf8'), /# command: .* exec --sandbox read-only .*<instructions in /);
     assert.equal(job.pid, 4242);
   } finally {
     for (const [key, value] of Object.entries(prev)) {
@@ -2130,8 +2131,8 @@ test('usage: every reader reports "not available" when its command is missing, w
   const saved = process.env.PATH;
   process.env.PATH = tmp('usage-empty-path-');
   try {
-    const rows = await readAllUsage({ now: NOW, only: ['codex', 'grok', 'antigravity', 'muse'] });
-    for (const r of rows) assert.match(r.reason, /isn't installed on this computer/, r.agent);
+    const rows = await readAllUsage({ now: NOW, env: { PATH: process.env.PATH }, only: ['codex', 'grok', 'antigravity', 'muse'] });
+    for (const r of rows) assert.equal(r.reason, 'not installed', r.agent);
   } finally {
     process.env.PATH = saved;
   }
@@ -2150,7 +2151,7 @@ sleep 5
   const saved = process.env.PATH;
   process.env.PATH = `${dir}${path.delimiter}${saved}`;
   try {
-    const r = await codexRateLimits({ timeout: 4000 });
+    const r = await codexRateLimits({ timeout: 4000, verify: testUsageRunner });
     assert.equal(r.result.rateLimits.primary.usedPercent, 7);
     const sent = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l).method);
     assert.deepEqual(sent, ['initialize', 'initialized', 'account/rateLimits/read']);
@@ -2183,13 +2184,19 @@ async function withPath(dir, fn) {
   try { return await fn(); } finally { process.env.PATH = saved; }
 }
 const unix = { skip: process.platform === 'win32' };
+const fakeNativeRunner = (agent) => ({ ok: true, executable: process.execPath, prefixArgs: [], identity: agent });
+const testUsageRunner = (agent, { env }) => ({
+  ok: true, prefixArgs: [], executable: path.join(env.PATH.split(path.delimiter)[0], agent === 'antigravity' ? 'agy' : agent),
+});
 
 test('usage: a tool\'s own error output never reaches the terminal, --json or MCP (it could carry a token)', unix, async () => {
   const secret = '{"accountId":"acct-SECRET-123","token":"tok-SECRET-456"}';
   const dir = fakeCommand('grok', `echo '${secret}'; echo 'boom tok-SECRET-456' >&2; exit 1`);
   fs.writeFileSync(path.join(dir, 'agy'), `#!/bin/sh\necho 'error: not signed in (token tok-SECRET-456)' >&2; exit 1\n`, { mode: 0o755 });
   await withPath(dir, async () => {
-    const ctx = (out) => ({ getHub: () => ({ agents: async () => [] }), print: (s) => out.push(s), now: () => NOW });
+    const ctx = (out) => ({ getHub: () => ({ agents: async () => [] }), print: (s) => out.push(s), now: () => NOW,
+      usageReaders: Object.fromEntries(['grok', 'antigravity'].map((agent) =>
+        [agent, (options) => READERS[agent]({ ...options, verify: testUsageRunner })])) });
     for (const flags of [[], ['--json']]) {
       const out = [];
       await run(['usage', 'grok', 'antigravity', ...flags], ctx(out));
@@ -2209,7 +2216,7 @@ test('usage: a command that hangs, or leaves something holding its output open, 
   const dir = fakeCommand('agy', `(sleep 2; touch "${mark}") & sleep 3`);
   await withPath(dir, async () => {
     const t0 = Date.now();
-    const r = await runCommandOut('agy', ['usage'], { timeout: 200 });
+    const r = await runCommandOut('agy', ['usage'], { timeout: 200, verify: testUsageRunner });
     assert.ok(Date.now() - t0 < 900, `settled in ${Date.now() - t0} ms`);
     assert.equal(r.timedOut, true);
   });
@@ -2218,7 +2225,7 @@ test('usage: a command that hangs, or leaves something holding its output open, 
   const dir2 = fakeCommand('muse', `echo '{"allowance":null,"reason":"no_allowance"}'; (sleep 2; touch "${mark2}") & exit 0`);
   await withPath(dir2, async () => {
     const t0 = Date.now();
-    const u = await READERS.muse();
+    const u = await READERS.muse({ verify: testUsageRunner });
     assert.ok(Date.now() - t0 < 900, `settled in ${Date.now() - t0} ms`);
     assert.equal(u.reason, 'this Muse sign-in has no subscription allowance');
   });
@@ -2240,7 +2247,7 @@ test('usage: codex app-server that exits early, closes stdin, answers garbage or
   for (const [script, want] of cases) {
     await withPath(fakeCommand('codex', script), async () => {
       const t0 = Date.now();
-      const r = await codexRateLimits({ timeout: 400 });
+      const r = await codexRateLimits({ timeout: 400, verify: testUsageRunner });
       assert.ok(Date.now() - t0 < 1200, `${script}: settled in ${Date.now() - t0} ms`);
       assert.ok(r.error, script);
       if (want) assert.equal(r.error, want, script);
@@ -2255,7 +2262,7 @@ test('usage: stderr written just before a quick exit is still read', unix, async
   const { runCommandOut } = await import('../src/usage.js');
   for (let i = 0; i < 20; i++) {
     await withPath(fakeCommand('agy', `echo 'error: not signed in' >&2; exit 1`), async () => {
-      const r = await runCommandOut('agy', ['usage']);
+      const r = await runCommandOut('agy', ['usage'], { verify: testUsageRunner });
       assert.match(r.stderr, /not signed in/);
       assert.equal(r.code, 1);
     });
@@ -2277,19 +2284,17 @@ const waitFor = async (file, ms) => {
   return fs.existsSync(file);
 };
 
-test('usage: on Windows a hanging .cmd launcher (run through cmd.exe) and what it started are stopped at the deadline', { skip: process.platform !== 'win32' }, async () => {
+test('usage: on Windows arbitrary .cmd launchers are rejected before spawning', { skip: process.platform !== 'win32' }, async () => {
   const { runCommandOut } = await import('../src/usage.js');
   const dir = tmp('usage-win-');
-  const { started, mark } = windowsShim(dir);
-  await withPath(dir, async () => {
-    const t0 = Date.now();
-    const r = await runCommandOut('agy', ['usage', '--json'], { timeout: 2500 });
-    assert.ok(Date.now() - t0 < 4000, `settled in ${Date.now() - t0} ms`);
-    assert.equal(r.timedOut, true);
+  const { started } = windowsShim(dir);
+  const result = await runCommandOut('agy', ['usage', '--json'], {
+    env: { PATH: dir, PATHEXT: '.CMD' },
+    config: { agents: { antigravity: { installRoots: [dir] } } },
+    spawnFn: () => assert.fail('launched a batch wrapper'),
   });
-  assert.ok(fs.existsSync(started), 'the child had started before the deadline, so the check below means something');
-  await new Promise((r) => setTimeout(r, 4500));
-  assert.ok(!fs.existsSync(mark), 'the command under cmd.exe was stopped too');
+  assert.equal(result.blocked, 'runner location is unverified');
+  assert.equal(fs.existsSync(started), false);
 });
 
 test('usage: on Windows, stopping only cmd.exe leaves the child running (the check above can fail)', { skip: process.platform !== 'win32' }, async () => {
@@ -3413,8 +3418,8 @@ test('Doctor never reports unattended start for missing runners, API keys, or CI
   const home = tmp('doctor-start-verdict-');
   for (const [env, installed, reason] of [
     [{}, false, 'not installed'],
-    [{ CI: 'true' }, true, 'CI or cloud'],
-    [{ OPENAI_API_KEY: 'test' }, true, 'API key env var set'],
+    [{ CI: 'true' }, true, 'subscription runners are disabled in CI or cloud'],
+    [{ OPENAI_API_KEY: 'test' }, true, 'OPENAI_API_KEY is set (subscription sign-in only; unset OPENAI_API_KEY to dispatch codex jobs)'],
   ]) {
     const checks = await runDoctor({ env, home, cwd: home, has: (cmd) => installed && cmd === 'codex', config: {},
       run: async (cmd, args) => {
@@ -3980,7 +3985,7 @@ test('review jobs with a PR copy: the prompt names the copy and commit, and each
     const cwds = {};
     for (const agent of ['muse', 'codex']) {
       // Muse reviews only where the person widened agents.muse.kinds (AH-0191).
-      startJob({ agent, task, dir: '/w', kind: 'review', config: agent === 'muse' ? { agents: { muse: { kinds: ['review'] } } } : {}, packet, spawnFn: (f, a, o) => { cwds[agent] = o.cwd; return { pid: 1, unref() {}, on() {} }; } });
+      startJob({ agent, task, dir: '/w', kind: 'review', env: {}, verify: fakeNativeRunner, config: agent === 'muse' ? { agents: { muse: { kinds: ['review'] } } } : {}, packet, spawnFn: (f, a, o) => { cwds[agent] = o.cwd; return { pid: 1, unref() {}, on() {} }; } });
     }
     assert.deepEqual(cwds, { muse: packet.dir, codex: '/w' }, 'Muse runs inside the copy; others in the project');
   } finally {
@@ -5658,16 +5663,16 @@ test('AH-0241 wrapper: jobs, sign-in and usage checks start as jobs.runAs throug
       return { pid: 4242, on() {}, unref() {} };
     };
     const task = { id: 'AH-9', title: 't', phase: 'dev' };
-    const job = startJob({ agent: 'codex', task, dir: home, spawnFn, env: { PATH: '/usr/bin' }, config, runId: 'run-1', runAsCheck: () => null, jobHome: () => '/home/hub-ai' });
+    const job = startJob({ agent: 'codex', task, dir: home, spawnFn, env: { PATH: '/usr/bin' }, config, runId: 'run-1', runAsCheck: () => null, verify: () => ({ ok: true, identity: 'fixture', user: 'hub-ai' }), jobHome: () => '/home/hub-ai' });
     assert.equal(job.pid, 4242);
-    assert.equal(calls[0].file, 'sudo');
+    assert.equal(calls[0].file, '/usr/bin/sudo');
     assert.deepEqual(calls[0].args.slice(0, 9), ['-n', '-u', 'hub-ai', WRAPPER, 'start', '--cmd', 'codex', '--run', 'run-1']);
     assert.ok(calls[0].args.includes(job.file), 'the wrapper is told which path to replace');
     assert.equal(calls[0].input, 'fd', 'instructions go on standard input');
     assert.match(fs.readFileSync(job.log, 'utf8'), /as hub-ai/);
     // Antigravity's home-based rules name the AI user's skill folder, not this user's.
     for (const kind of ['work', 'review']) {
-      startJob({ agent: 'antigravity', task, dir: home, kind, spawnFn, env: { PATH: '/usr/bin' }, config, runId: `agy-${kind}`, runAsCheck: () => null, jobHome: () => '/home/hub-ai' });
+      startJob({ agent: 'antigravity', task, dir: home, kind, spawnFn, env: { PATH: '/usr/bin' }, config, runId: `agy-${kind}`, runAsCheck: () => null, verify: () => ({ ok: true, identity: 'fixture', user: 'hub-ai' }), jobHome: () => '/home/hub-ai' });
       const rules = calls.at(-1).args.find((a) => a.startsWith('{'));
       assert.match(rules, /read_file\(\/home\/hub-ai\/\.gemini\/skills\/agent-hub\)/, kind);
       assert.doesNotMatch(rules, new RegExp(`read_file\\(${os.homedir().replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}/\\.gemini`), kind);
@@ -5931,7 +5936,9 @@ test('AH-0266 install.sh --server: the services get every location setting AI jo
   const listed = new Set(/^SERVER_ENV_VARS="([^"]*)"/m.exec(text)[1].split(/\s+/));
   // Set by systemd from the unit itself, Windows-only, or left out on purpose (see install.sh).
   const notNeeded = new Set(['PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TMP', 'TEMP',
-    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR']);
+    'SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR', 'USER', 'LOGNAME', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA',
+    'WINDIR', 'SYSTEMDRIVE', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'HUB_HOME', 'HUB_PROJECT',
+    'HUB_GITHUB', 'HUB_STALE_HOURS', 'HUB_BROKER', 'MUSE_AUTH_PATH']);
   const missing = [...RUNNER_ENV].filter((v) => !listed.has(v) && !notNeeded.has(v));
   assert.deepEqual(missing, [], 'add these to SERVER_ENV_VARS in install.sh, or say why not');
 });
@@ -5950,17 +5957,22 @@ test('AH-0266 hub signin: checks each AI as the AI account through the job wrapp
     return { code: 1, out: 'something else' };
   };
   const env = { PATH: '/usr/bin' };
-  const rows = await signInStatus({ user: 'hub-ai', env, run, platform: 'linux', has: () => true });
+  const verify = (agent) => {
+    if (agent === 'grok') return { ok: false, reason: 'not installed' };
+    if (agent === 'muse') return { ok: false, reason: 'could not verify the runner as the jobs.runAs user' };
+    return { ok: true, user: 'hub-ai', identity: 'fixture' };
+  };
+  const rows = await signInStatus({ user: 'hub-ai', env, run, platform: 'linux', has: () => true, verify });
   const by = Object.fromEntries(rows.map((r) => [r.agent, r]));
   assert.equal(by.codex.kind, 'subscription');
   assert.equal(by.codex.signedIn, true);
   assert.equal(by.grok.kind, 'not-installed');
   assert.equal(by.muse.kind, 'unreachable');
-  assert.match(by.muse.detail, /password is required/);
+  assert.match(by.muse.detail, /could not verify the runner/);
   assert.equal(by.claude.kind, 'signed-out');
   assert.equal(by.antigravity.kind, 'unknown');
   // Every probe goes through sudo -n -u hub-ai and the wrapper, never straight to the AI's command.
-  for (const c of calls) assert.deepEqual(c.slice(0, 5), ['sudo', '-n', '-u', 'hub-ai', WRAPPER]);
+  for (const c of calls) assert.deepEqual(c.slice(0, 5), ['/usr/bin/sudo', '-n', '-u', 'hub-ai', WRAPPER]);
   assert.ok(calls.some((c) => c.includes('--cmd') && c[c.indexOf('--cmd') + 1] === 'agy'));
   const text = formatSignInStatus(rows, 'hub-ai');
   assert.match(text, /as hub-ai/);
@@ -6494,4 +6506,321 @@ test('GH-350: checkTaskCi reads the pull request\'s head commit checks from GitH
   assert.match(ciRefusal({ ...two, ci: { ...both, pr: 'https://github.com/o/r/pull/5', state: 'passing' } }, 'test', 'review', settings), /haven't been checked yet/);
   assert.equal(ciRefusal({ ...two, ci: { ...both, state: 'passing', failing: [] } }, 'test', 'review', settings), null);
   assert.equal(await checkTaskCi(hub, gh, { id: 'AH-10', links: {} }), null);
+});
+
+function fixtureExecutable(platform) {
+  if (platform !== 'win32') return Buffer.from(platform === 'darwin' ? 'cafebabe' : '7f454c46', 'hex');
+  const bytes = Buffer.alloc(96);
+  bytes.write('MZ');
+  bytes.writeUInt32LE(64, 60);
+  bytes.writeUInt32LE(0x4550, 64);
+  return bytes;
+}
+
+test('AH-0166 native runner layouts and first PATH match are verified without launching', async () => {
+  const { createHash } = await import('node:crypto');
+  const { resolveRunner, vendorInvocation } = await import('../src/native-runner.js');
+  const hash = (s) => createHash('sha256').update(s).digest('hex');
+  function fixtures(platform) {
+    const windows = platform === 'win32';
+    const p = windows ? path.win32 : path.posix;
+    const files = new Map();
+    const key = (file) => windows ? p.normalize(file).toLowerCase() : p.normalize(file);
+    const fail = () => { throw Object.assign(new Error('missing fixture'), { code: 'ENOENT' }); };
+    let ino = 0;
+    const add = (file, bytes, target) => {
+      const content = bytes === undefined ? null : Buffer.from(bytes);
+      files.set(key(file), { file, target, content, stat: {
+        ino: ++ino, dev: 1, size: content?.length ?? 0, mode: 0o755, mtimeMs: 1, ctimeMs: 1,
+        isFile: () => content !== null, isDirectory: () => content === null && !target,
+        isSymbolicLink: () => Boolean(target),
+      } });
+    };
+    const get = (file) => files.get(key(file)) ?? fail();
+    const realPath = (file) => {
+      const item = get(file);
+      return item.target ? realPath(item.target) : item.file;
+    };
+    const io = {
+      lstatSync: (file) => get(file).stat, statSync: (file) => get(realPath(file)).stat,
+      realpathSync: realPath, openSync: (file) => get(file).content, closeSync() {},
+      readSync: (fd, data, offset, length, position) => fd.copy(data, offset, position, position + length),
+    };
+    const home = windows ? 'C:/Users/casey' : '/home/casey';
+    const appdata = p.join(home, 'AppData', 'Roaming');
+    const localdata = p.join(home, 'AppData', 'Local');
+    const localBin = p.join(home, '.local', 'bin');
+    const node = windows ? 'C:/Program Files/nodejs/node.exe' : '/usr/bin/node';
+    const systemroot = process.platform === 'win32' ? process.env.SystemRoot : 'C:/Windows';
+    const env = { PATH: localBin, APPDATA: appdata, LOCALAPPDATA: localdata, SYSTEMROOT: systemroot, PATHEXT: '.exe;.cmd' };
+    const opts = { platform, home, io, node, env, cwd: home, arch: 'x64' };
+    const binary = fixtureExecutable(platform);
+    add(node, binary);
+    return { ...opts, p, add, binary, appdata, localdata, localBin, systemroot, opts };
+  }
+
+  for (const platform of ['linux', 'darwin', 'win32']) {
+    const { p, add, home, localBin, localdata, appdata, systemroot, binary, env, node, opts } = fixtures(platform);
+    const windows = platform === 'win32';
+    const exe = windows ? '.exe' : '';
+    const claude = p.join(localBin, 'claude' + exe);
+    const versions = p.join(home, '.local', 'share', 'claude', 'versions');
+    const claudeVersion = p.join(versions, '2.1.7');
+    if (windows) add(claude, binary);
+    else {
+      add(claudeVersion, binary);
+      add(claude, undefined, claudeVersion);
+    }
+    assert.equal(resolveRunner('claude', opts).executable, windows ? claude : claudeVersion);
+    const agyDir = windows ? p.join(localdata, 'agy', 'bin') : localBin;
+    add(p.join(agyDir, 'agy' + exe), binary);
+    assert.equal(resolveRunner('antigravity', { ...opts, env: { ...env, PATH: agyDir } }).ok, true);
+
+    const custom = p.join(home, 'vendor-tools', 'codex');
+    add(custom);
+    add(p.join(custom, 'codex' + exe), binary);
+    const config = { agents: { codex: { installRoots: [custom] } } };
+    const configured = { ...opts, config, env: { ...env, PATH: custom } };
+    assert.equal(resolveRunner('codex', configured).ok, true);
+    for (const root of [home, p.parse(home).root, p.join(home, 'OneDrive', 'vendor'), 'relative', '']) {
+      assert.equal(resolveRunner('codex', {
+        ...configured, config: { agents: { codex: { installRoots: [custom, root] } } },
+      }).reason, 'invalid agents.codex.installRoots');
+    }
+    const shadow = p.join(home, 'shadow');
+    add(p.join(shadow, 'codex' + exe), undefined, p.join(shadow, 'missing'));
+    const first = windows ? 'Path' : 'PATH';
+    const { PATH: ignored, ...withoutPath } = env;
+    assert.equal(resolveRunner('codex', {
+      ...configured, env: { ...withoutPath, [first]: [shadow, custom].join(p.delimiter) },
+    }).reason, 'runner location is unverified');
+    assert.equal(resolveRunner('codex', {
+      ...configured, env: { ...env, PATH: ['shadow', custom].join(p.delimiter) },
+    }).reason, 'runner location is unverified');
+
+    const prefix = windows ? p.join(appdata, 'npm') : p.join(home, '.local');
+    const modules = p.join(prefix, ...(!windows ? ['lib'] : []), 'node_modules');
+    const codex = p.join(modules, '@openai', 'codex');
+    const launcher = p.join(codex, 'bin', 'codex.js');
+    const launcherBytes = '#!/usr/bin/env node\n// deterministic fixture\n';
+    const shim = [
+      '@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b',
+      ':start', 'SETLOCAL', 'CALL :find_dp0', '', 'IF EXIST "%dp0%\\node.exe" (',
+      '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"',
+      '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', '',
+      'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*', '',
+    ].join('\r\n');
+    const bin = windows ? p.join(prefix, 'codex.cmd') : p.join(localBin, 'codex');
+    add(launcher, launcherBytes);
+    add(p.join(codex, 'package.json'), JSON.stringify({ name: '@openai/codex', type: 'module', bin: { codex: 'bin/codex.js' } }));
+    if (windows) add(bin, shim);
+    else add(bin, undefined, launcher);
+    const target = { linux: 'unknown-linux-musl', darwin: 'apple-darwin', win32: 'pc-windows-msvc' }[platform];
+    const dist = p.join(modules, '@openai', 'codex-' + platform + '-x64');
+    add(dist);
+    add(p.join(dist, 'package.json'), '{"name":"@openai/codex"}');
+    add(p.join(dist, 'vendor', 'x86_64-' + target, 'bin', 'codex' + exe), binary);
+    const codexOptions = { ...opts, env: { ...env, PATH: p.dirname(bin) }, codexFingerprints: new Set([hash(launcherBytes)]) };
+    const npm = resolveRunner('codex', codexOptions);
+    assert.equal(npm.executable, node, platform);
+    assert.deepEqual(npm.prefixArgs, [launcher]);
+    if (windows) add(bin, shim + 'echo modified\r\n');
+    else add(launcher, launcherBytes + '// modified\n');
+    assert.equal(resolveRunner('codex', codexOptions).reason, 'runner launcher is unsupported or modified');
+
+    const grokHome = p.join(home, '.grok');
+    const grokBin = p.join(grokHome, 'bin');
+    const grok = p.join(grokBin, 'grok' + exe);
+    const agentHost = p.join(grokBin, 'agent-host' + exe);
+    const downloads = p.join(grokHome, 'downloads');
+    const managed = p.join(downloads, 'agent-host-2.0.0');
+    add(grokHome);
+    add(managed, binary);
+    if (windows) {
+      add(grok, binary);
+      add(agentHost, binary);
+    } else {
+      add(grok, undefined, agentHost);
+      add(agentHost, undefined, managed);
+    }
+    const grokOptions = { ...opts, env: { ...env, PATH: grokBin } };
+    assert.equal(resolveRunner('grok', grokOptions).executable, windows ? grok : managed);
+    if (!windows) {
+      const legacy = p.join(downloads, 'grok-1.0.0');
+      add(legacy, binary);
+      add(grok, undefined, legacy);
+      assert.equal(resolveRunner('grok', grokOptions).executable, legacy);
+    }
+
+    const museDir = windows ? p.join(localdata, 'Programs', 'muse') : localBin;
+    const muse = p.join(museDir, 'muse' + (windows ? '.cmd' : ''));
+    const script = windows ? p.join(museDir, '.muse-launcher.ps1') : muse;
+    const scriptBytes = windows ? '# PowerShell fixture\r\n' : '#!/bin/bash\n# Bash fixture\n';
+    const shell = windows ? p.join(systemroot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : '/bin/bash';
+    if (windows) {
+      add(muse, '@echo off\r\nsetlocal\r\n"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0.muse-launcher.ps1" %*\r\nexit /b %ERRORLEVEL%\r\n');
+    } else {
+      add(muse, binary);
+      assert.equal(resolveRunner('muse', opts).executable, muse);
+    }
+    add(shell, binary);
+    add(script, scriptBytes);
+    add(p.join(museDir, '.muse-version'), '1.2.3-R1\n');
+    add(p.join(museDir, 'muse-bin-1.2.3-R1' + exe), binary);
+    const museOptions = { ...opts, env: { ...env, PATH: museDir }, museFingerprints: { posix: hash(scriptBytes), win32: hash(scriptBytes) } };
+    const verified = resolveRunner('muse', museOptions);
+    assert.equal(verified.executable, shell, platform);
+    const args = ['exec', '--prompt-file', p.join(home, 'a & b.md'), '--trust-workspace'];
+    const call = vendorInvocation('muse', verified, args, { ...env, MUSE_NO_AUTO_UPDATE: '0' }, { platform });
+    assert.deepEqual(call.args.slice(-args.length), args);
+    assert.equal(call.args.at(-args.length - 1), script);
+    assert.equal(call.options.shell, false);
+    assert.equal(call.options.env.MUSE_NO_AUTO_UPDATE, '1');
+    add(p.join(museDir, '.muse-version'), '../../vendor\n');
+    assert.equal(resolveRunner('muse', museOptions).reason, 'runner launcher is unsupported or modified');
+  }
+});
+
+test('AH-0166 rejects an unverified launcher across local vendor entry points', async (t) => {
+  const { registerMcp } = await import('../src/agents.js');
+  const { signInStatus } = await import('../src/signin-status.js');
+  const { startJob, localRunnerAvailability } = await import('../src/delegate.js');
+  const { dispatch, explainQueue } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const dir = tmp('runner-wrapper-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, process.platform === 'win32' ? 'claude.exe' : 'claude');
+  fs.writeFileSync(file, '#!/bin/sh\necho synthetic-token\n', { mode: 0o755 });
+  const profile = dir + '-profile';
+  const env = { HOME: profile, USERPROFILE: profile, PATH: dir, PATHEXT: '.EXE' };
+  const config = { agents: { claude: { installRoots: [dir] } }, projectFolders: { p: dir }, routing: { maxUsedPercent: 80 } };
+  const reason = 'runner launcher is unsupported or modified';
+  const notCalled = () => assert.fail('attempted vendor launch');
+  const checks = await runDoctor({ env, config, home: profile, run: (cmd) => {
+    assert.notEqual(cmd, file);
+    return { code: 1, out: '' };
+  } });
+  assert.ok(checks.some((row) => row.group === 'AI apps' && row.detail.includes(reason)));
+  assert.ok(checks.some((row) => row.group === 'Headless sign-in' && row.detail.includes('hub may start unattended: no (' + reason + ')')));
+  assert.ok((await registerMcp({ env, config, run: notCalled })).some((row) => row.result.includes(reason)));
+  assert.equal((await signInStatus({ agents: ['claude'], env, config, run: notCalled }))[0].detail, reason);
+  assert.deepEqual(await localRunnerAvailability('claude', { env, config, check: notCalled }), { available: false, reason });
+  const task = { id: 'P-0001', project: 'p', title: 'Assigned', status: 'todo', phase: 'dev', assignee: 'claude' };
+  assert.throws(() => startJob({ agent: 'claude', task, config, env, dir, spawnFn: notCalled }), { message: reason });
+  const hub = {
+    now: () => NOW, openTasks: async () => [task], outAgents: async () => new Set(),
+    agentOrder: async () => ['claude', 'codex'], liveRun: () => false, isStale: () => false,
+    getProject: async () => ({ loop: true }), takeDispatchLock: async () => () => {}, takeRun: notCalled,
+  };
+  const blocked = await dispatch(hub, { env, config, jobs: NO_JOBS, spawnFn: notCalled, runSignIn: notCalled });
+  assert.deepEqual(blocked.started, []);
+  assert.match(blocked.notes.join('\n'), /claude: runner launcher is unsupported or modified/);
+  const queue = await explainQueue(hub, { env: { ...env, HUB_NO_DISPATCH: '1' }, config, jobs: NO_JOBS, runSignIn: notCalled });
+  assert.match(JSON.stringify(queue), /claude: runner launcher is unsupported or modified/);
+});
+
+test('AH-0166 removes a run lease if the verified launcher changes during acquisition', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const task = { id: 'P-0001', project: 'p', title: 'Assigned', status: 'todo', phase: 'dev', assignee: 'codex' };
+  let identity = 'before';
+  let lease;
+  let failure;
+  const hub = {
+    now: () => NOW, openTasks: async () => [task], outAgents: async () => new Set(), agentOrder: async () => ['codex'],
+    liveRun: () => false, getProject: async () => ({ loop: true }), takeDispatchLock: async () => () => {},
+    takeRun: async (_id, run) => {
+      identity = 'after';
+      lease = run;
+      return { ...task, run };
+    },
+    runFailed: async (_id, run, reason) => {
+      assert.equal(run, lease);
+      lease = null;
+      failure = reason;
+    },
+  };
+  const result = await dispatch(hub, {
+    env: {}, config: { projectFolders: { p: os.tmpdir() } }, jobs: NO_JOBS,
+    verify: () => ({ ok: true, identity, executable: process.execPath, prefixArgs: [] }),
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
+    spawnFn: () => assert.fail('spawned after verification changed'),
+  });
+  assert.deepEqual(result.started, []);
+  assert.equal(lease, null);
+  assert.match(failure, /runner changed before launch$/);
+});
+
+test('AH-0166 probe and job environments keep scoped local context', async () => {
+  const { vendorEnv } = await import('../src/native-runner.js');
+  const env = {
+    Path: 'vendor path', HOME: 'profile', CODEX_HOME: 'codex profile', GROK_HOME: 'different profile',
+    gH_TokEn: 'secret', GITHUB_TOKEN: 'secret', NODE_OPTIONS: 'secret', GEMINI_API_KEY: 'secret',
+    HTTPS_PROXY: 'secret', HUB_INVENTED_TOKEN: 'secret', COMSPEC: 'secret', ANTHROPIC_AUTH_TOKEN: 'secret',
+    HUB_HOME: 'Hub profile', GH_CONFIG_DIR: 'gh profile', HUB_AGENT: 'inherited', HUB_NO_DISPATCH: '1',
+  };
+  assert.deepEqual(vendorEnv('codex', env, { platform: 'win32' }), {
+    PATH: 'vendor path', HOME: 'profile', CODEX_HOME: 'codex profile', NO_COLOR: '1',
+  });
+  assert.deepEqual(vendorEnv('codex', env, { platform: 'win32', job: true, runId: 'new' }), {
+    PATH: 'vendor path', HOME: 'profile', CODEX_HOME: 'codex profile', HUB_HOME: 'Hub profile',
+    GH_CONFIG_DIR: 'gh profile', HUB_AGENT: 'codex', HUB_RUN_ID: 'new',
+  });
+  assert.equal(env.HUB_AGENT, 'inherited');
+});
+
+test('AH-0166 verified probes use exact executable and redact diagnostic output', async (t) => {
+  const { registerMcp } = await import('../src/agents.js');
+  const { signInStatus } = await import('../src/signin-status.js');
+  const { runCommandOut } = await import('../src/usage.js');
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const dir = fs.realpathSync(tmp('runner-positive-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, process.platform === 'win32' ? 'claude.exe' : 'claude');
+  fs.writeFileSync(file, fixtureExecutable(process.platform), { mode: 0o755 });
+  const home = dir + '-profile';
+  const secret = 'SYNTHETIC_SECRET_IN_PROBE';
+  const env = {
+    HOME: home, USERPROFILE: home, PATH: dir, PATHEXT: '.EXE', gH_ToKeN: secret,
+    GEMINI_API_KEY: secret, NODE_OPTIONS: secret, HTTPS_PROXY: secret, HUB_TEST_TOKEN: secret,
+  };
+  const config = { agents: { claude: { installRoots: [dir] } } };
+  const { resolveRunner } = await import('../src/native-runner.js');
+  const selected = resolveRunner('claude', { env, config });
+  assert.equal(selected.ok, true, selected.reason);
+  const calls = [];
+  const run = async (cmd, args, options) => {
+    if (cmd !== selected.executable) return { code: 1, out: '' };
+    calls.push(args);
+    assert.equal(options.verified, true);
+    assert.equal(options.shell, false);
+    assert.equal(options.env.PATH, dir);
+    assert.doesNotMatch(JSON.stringify(options.env), new RegExp(secret));
+    return args[0] === 'auth'
+      ? { code: 0, out: JSON.stringify({ loggedIn: true, subscriptionType: 'pro', token: secret }) }
+      : { code: 0, out: 'unexpected ' + secret + ' 1.0.0' };
+  };
+  const checks = await runDoctor({ env, home, config, run });
+  assert.deepEqual(calls.filter((argv) => argv[0] === 'auth'), [['auth', 'status', '--json']]);
+  assert.ok(calls.some((argv) => argv[0] === '--version'));
+  assert.ok(calls.some((argv) => argv[0] === 'plugin'));
+  assert.ok(checks.some((row) => row.group === 'Headless sign-in' && row.detail.includes('hub may start unattended: yes')));
+  assert.doesNotMatch(JSON.stringify(checks), new RegExp(secret));
+  const rows = await signInStatus({ agents: ['claude'], env, config, run });
+  assert.equal(rows[0].kind, 'subscription');
+  assert.doesNotMatch(JSON.stringify(rows), new RegExp(secret));
+  const setup = await registerMcp({ env, config, run, current: () => null, node: process.execPath });
+  assert.ok(setup.some((row) => row.result === 'added'));
+  assert.ok(calls.some((argv) => argv[0] === 'mcp'));
+  const usage = await runCommandOut('claude', ['usage'], { env, config, spawnFn: (cmd, args, options) => {
+    assert.equal(cmd, selected.executable);
+    assert.deepEqual(args, ['usage']);
+    assert.equal(options.shell, false);
+    assert.doesNotMatch(JSON.stringify(options.env), new RegExp(secret));
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    queueMicrotask(() => child.emit('close', 0));
+    return child;
+  } });
+  assert.equal(usage.code, 0);
 });

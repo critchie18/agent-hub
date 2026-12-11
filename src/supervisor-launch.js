@@ -19,12 +19,12 @@ export async function dispatchLock(hub, computer, deadline) {
 }
 
 /** The parent only waits for startup. The supervisor owns the child and its slot thereafter. */
-export async function launchSupervisor(reservation, { env, config, packet, limits }) {
+export async function launchSupervisor(reservation, { env, config, packet, limits, selected }) {
   const { agent, runId, reservedAt } = reservation;
   const file = launchFile(agent, runId);
-  fs.writeFileSync(file, JSON.stringify({ config, packet, limits }), { flag: 'wx', mode: 0o600 });
+  fs.writeFileSync(file, JSON.stringify({ config, packet, limits, selected }), { flag: 'wx', mode: 0o600 });
   const childEnv = { ...runnerEnv(agent, env, runId), HUB_HOME: hubDir() };
-  for (const key of ['FIRESTORE_EMULATOR_HOST', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT']) {
+  for (const key of ['FIRESTORE_EMULATOR_HOST', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'HUB_CREDENTIALS', 'HUB_PROJECT_ID']) {
     if (env[key]) childEnv[key] = env[key];
   }
   return new Promise((resolve) => {

@@ -1,7 +1,7 @@
 import os from 'node:os';
 import { restrictedGitHubMode } from './github-mode.js';
 import { phaseOf, reviewWork, preferredReviewer, compareTasks, taskStopReason, reviewBreakerReason, approvalReason, needsDeployApproval, hasAskRunGrant } from './store.js';
-import { canRun as canRunHere, RUNNERS, startJob, jobFiles, localSignInCheck } from './delegate.js';
+import { localRunnerBlock, RUNNERS, startJob, jobFiles, localSignInCheck } from './delegate.js';
 import { hubDir, readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
 import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
@@ -18,6 +18,7 @@ import { jobSettings, jobSnapshot, packetRunsDir, runAsSetting, newRunId, canoni
 import { DEFAULT_MAX_PARALLEL, parallelCapSettings } from './settings.js';
 import { launchSupervisor, dispatchLock } from './supervisor-launch.js';
 import { HubError } from './errors.js';
+import { resolveLocalRunner } from './runas.js';
 import { builderOf, cloudBuildSkipReason, crossVendorCheck, safeReviewSettings, safeRouteSettings } from './workflow.js';
 
 /**
@@ -259,7 +260,11 @@ export function projectRepos(linked, folder, origin = (dir) => readOriginUrl(dir
  */
 export async function dispatch(hub, { project = null, allowTask = null, only = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
   canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage,
-  runSignIn, github = null, jobs = null, reasons = new Map() } = {}) {
+  runSignIn, verify, github = null, jobs = null, reasons = new Map() } = {}) {
+  const verifyRunner = verify || ((spawnFn || runSignIn) && canRun
+    ? (agent) => canRun(agent) ? { ok: true, executable: process.execPath, prefixArgs: [], identity: agent }
+      : { ok: false, reason: 'not installed' }
+    : resolveLocalRunner);
   const started = [];
   const notes = [];
   const reaped = [];
@@ -295,7 +300,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       // A job that ended because its AI ran out of plan usage is a pause, not a failure.
       const limit = !remote && t.run.pid && !alive(t.run.pid) ? detectUsageLimit(readLogTail(t.run.log), now) : null;
       if (limit) {
-        const hold = await limitHoldUntil(limit, t.run.agent, { now, readUsage: (o) => readUsage({ ...o, clock: () => hub.now(), config: read() }) });
+        const hold = await limitHoldUntil(limit, t.run.agent, { now, readUsage: (o) => readUsage({ ...o, clock: () => hub.now(), config: read(), env }) });
         if (await hub.runPaused(t.id, t.run, { why: limit.message, until: hold.until }, shouldReap)) {
           reaped.push(t.id);
           notes.push(`${t.run.agent} hit its usage limit on ${t.id}; it is out until ${hold.until.toISOString()} and the task goes to another AI.`);
@@ -319,10 +324,6 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
     const devRunner = settings.devRunner || DEFAULT_DEV_RUNNER;
     const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
     const routing = settings.routing && typeof settings.routing === 'object' ? settings.routing : null;
-    const canRunFn = canRun || ((a) => canRunHere(a, { env, config: settings }));
-    const checked = new Map();
-    const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
-    const guard = (agent) => runnerConfigBlock(agent, { env, config: settings });
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
@@ -337,6 +338,15 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         }
       }
       settings = read();
+      const verified = new Map();
+      const resolve = (agent) => {
+        if (!verified.has(agent)) verified.set(agent, verifyRunner(agent, { env, config: settings }));
+        return verified.get(agent);
+      };
+      const guard = (agent) => localRunnerBlock(agent, { env, config: settings, verify: resolve });
+      const checked = new Map();
+      const baseCheck = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env, settings, verifyRunner);
+      const check = (agent) => baseCheck(agent, resolve(agent));
       const folders = settings.projectFolders || {};
       const capSettings = parallelCapSettings(settings);
       // The first round reuses the read above unless reaping changed tasks since. Later rounds follow
@@ -365,11 +375,11 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const reviewBreakers = await hub.reviewBreakers?.();
       const route = safeRouteSettings(settings);
       const review = safeReviewSettings(settings);
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
+      const context = { out, order, reviewers, loops, allowTask, canRun: canRun || (() => true), running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
       if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
-          const rows = await readUsage({ now, clock: () => hub.now(), config: settings });
+          const rows = await readUsage({ now, clock: () => hub.now(), config: settings, env });
           usage = routingUsage(rows, hub.now(), settings);
         } catch (e) {
           usage = new Map();
@@ -381,6 +391,12 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
+      const selected = resolve(agent);
+      const current = verifyRunner(agent, { env, config: settings });
+      if (!current.ok || current.identity !== selected.identity) {
+        notes.push(`Didn't start ${agent} on ${task.id}: runner changed before launch`);
+        continue;
+      }
       const reservedAt = new Date();
       const runId = newRunId(reservedAt);
       const folder = canonicalFolder(folders[task.project]);
@@ -438,10 +454,10 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       try {
         // GH-350: the prompt quotes the step's done check from the shared workflows.steps setting.
         const jobConfig = hub.configWithShared ? await hub.configWithShared(settings) : settings;
-        const args = { agent, task: leased, dir: folder, kind, now, env, config: jobConfig, packet: jobPacket, runId };
+        const args = { agent, task: leased, dir: folder, kind, now, env, config: jobConfig, packet: jobPacket, runId, selected };
         let launch;
         if (spawnFn) {
-          const r = startJob({ ...args, spawnFn });
+          const r = startJob({ ...args, spawnFn, verify: verifyRunner });
           if (!r.pid) throw new Error('no process id');
           updateReservation(agent, runId, { state: 'running', runner: { pid: r.pid }, log: r.log });
           if (jobSettings(settings).countProcesses && jobs) jobs.record?.({ agent, task: task.id, project: task.project, kind, pid: r.pid, startedAt: now, log: r.log });
@@ -529,7 +545,7 @@ function snapshot(tasks, config, { computer, live, jobs, alive, spawnFn, prune =
 /** Why each open task isn't being started (for hub run). */
 export async function explainQueue(hub, { project = null, allowTask = null, now = hub.now(), computer = os.hostname(),
   config = readConfig() || {}, alive = pidAlive, env = process.env, canRun, runSignIn,
-  readUsage = readAllUsage, jobs, eligibleOnly = false,
+  readUsage = readAllUsage, jobs, eligibleOnly = false, verify = resolveLocalRunner,
 } = {}) {
   const folders = config.projectFolders || {};
   const [out, order, tasks, reviewBreakers] = await Promise.all([
@@ -558,7 +574,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   const context = {
     folders, loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
     caps: parallelCapSettings(config).caps, reaping,
-    canRun: canRun || ((a) => canRunHere(a, { env, config })),
+    canRun: canRun || (() => true),
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
     maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
     routing: config.routing, route: safeRouteSettings(config), review: safeReviewSettings(config), limits: reviewLimits(config), reviewBreakers,
@@ -568,15 +584,22 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   const local = !detectCiOrCloud(env).length;
   if (local && usesUsage(context.routing) && candidates.some((t) => !skipReason(t, context))) {
     try {
-      const rows = await readUsage({ now, clock: () => hub.now(), config });
+      const rows = await readUsage({ now, clock: () => hub.now(), config, env });
       context.usage = routingUsage(rows, hub.now(), config);
     } catch {
       // Dispatch reports usage read failures. Queue explanations still work without quota data.
     }
   }
-  const guard = (agent) => runnerConfigBlock(agent, { env, config });
+  const verified = new Map();
+  const resolve = (agent) => {
+    if (!verified.has(agent)) verified.set(agent, verify(agent, { env, config }));
+    return verified.get(agent);
+  };
+  const guard = (agent) => canRun && runSignIn
+    ? runnerConfigBlock(agent, { env, config }) : localRunnerBlock(agent, { env, config, verify: resolve });
   const checked = new Map();
-  const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
+  const baseCheck = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env, config, verify);
+  const check = (agent) => runSignIn ? baseCheck(agent) : baseCheck(agent, resolve(agent));
   if (eligibleOnly && (!local || config.paused || env.HUB_NO_DISPATCH === '1')) return [];
   const queue = [];
   for (const t of candidates) {
