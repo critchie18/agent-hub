@@ -250,7 +250,8 @@ export const RUNNERS = {
       // As jobs.runAs (home is the AI user's), the wrapper saves the instructions in that user's own job
       // folder, and a review's pull request copy is in jobs.shareDir, not in this user's runs folder (AH-0266).
       const base = home ? jobFilesDir(home) : path.dirname(file);
-      const copy = review && packet?.dir && !`${packet.dir}${path.sep}`.startsWith(`${base}${path.sep}`) ? [packet.dir] : [];
+      const rel = review && packet?.dir ? path.relative(base, packet.dir) : '';
+      const copy = review && packet?.dir && (rel.startsWith('..') || path.isAbsolute(rel)) ? [packet.dir] : [];
       const dirs = [base, ...copy];
       return [
         '-p', prompt, ...dirs.flatMap((d) => ['--add-dir', d]), ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
