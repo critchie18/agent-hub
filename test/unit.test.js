@@ -1403,6 +1403,10 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
   assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
   assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
+  // An asked Antigravity job runs on the build profile too, so it gets the command list (AH-0308 on pvm-ai:
+  // a chained "git status -sb && git branch ..." was refused and ended the job).
+  assert.match(jobPrompt({ agent: 'antigravity', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /Your shell is limited\. Run only these commands, one per call[\s\S]*contain ; & \|/);
+  assert.doesNotMatch(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /Your shell is limited/);
 });
 
 test('review runners pass only the intended permissions to each fake CLI', async (t) => {

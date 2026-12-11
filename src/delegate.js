@@ -342,6 +342,9 @@ export function jobPrompt({ agent, task, dir }) {
     `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@${os.hostname()}"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. Finish: hub done ${task.id} --agent ${agent} --summary "what you did and where"   (or hub_done).`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
+    // An asked job runs on the same build profile (AH-0184): without the list, Antigravity chained
+    // `git status -sb && git branch ...`, which was refused and ended its job (pvm-ai test, AH-0308).
+    agent === 'antigravity' ? ANTIGRAVITY_BUILD_RULE : null,
     ...taskData(task),
   ].filter(Boolean).join('\n');
 }
