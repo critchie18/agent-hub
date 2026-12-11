@@ -23,7 +23,7 @@ const bool = (description) => ({ type: 'boolean', description });
 const list = (description) => ({ type: 'array', items: { type: 'string' }, description });
 const oneOf = (values, description) => ({ type: 'string', enum: values, description });
 
-const PHASES = ['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
+const PHASES = ['triage', 'planning', 'spec', 'design', 'dev', 'test', 'review', 'runbook', 'deploy', 'done', 'cancelled'];
 const NOTE_TYPES = ['note', 'decision', 'fact', 'howto', 'gotcha', 'runbook', 'reference', 'finding', 'question'];
 
 // Every tool also takes these: which project (default: from the folder) and the folder itself.
@@ -99,9 +99,16 @@ export const TOOLS = [
     cmd: (a) => argv(['task', 'workflow', a.id, a.workflow], { note: a.note }),
   },
   {
+    name: 'hub_task_ci',
+    description: "Read the automatic tests (CI) on a task's pull request from GitHub and record them. In the test step, check them before moving the task on: it leaves test only once they pass (workflows.requireCi).",
+    props: { id: str('Task ID') },
+    required: ['id'],
+    cmd: (a) => argv(['task', 'ci', a.id]),
+  },
+  {
     name: 'hub_task_skip',
     description: 'Leave one step still ahead out of a task (e.g. spec for a one-line fix). Say why: the next reviewer checks it. Review of code can never be skipped.',
-    props: { id: str('Task ID'), step: str('The step: plan, spec, design, runbook or deploy'), note: str('Why it is not needed') },
+    props: { id: str('Task ID'), step: str('The step: triage, plan, spec, design, test, runbook or deploy'), note: str('Why it is not needed') },
     required: ['id', 'step', 'note'],
     cmd: (a) => argv(['task', 'skip', a.id, a.step], { note: a.note }),
   },
@@ -112,8 +119,14 @@ export const TOOLS = [
     cmd: () => argv(['workflow', 'list']),
   },
   {
+    name: 'hub_workflow_steps',
+    description: 'What each step (triage, plan, spec, design, code, test, review, runbook, deploy) does, what it produces, and its done check, which the AI doing it and its reviewer work to.',
+    props: {},
+    cmd: () => argv(['workflow', 'steps']),
+  },
+  {
     name: 'hub_workflow_set',
-    description: 'Add or change a workflow when the user asks. Steps in order from: plan, spec, design, code, review, runbook?, deploy? (? = only when the change goes live). A workflow with code must have review. Changes only affect new tasks.',
+    description: 'Add or change a workflow when the user asks. Steps in order from: triage, plan, spec, design, code, test, review, runbook?, deploy? (? = only when the change goes live). A workflow with code must have review; test needs code. Changes only affect new tasks.',
     props: { name: str('Workflow name, e.g. hotfix'), steps: list('Steps, e.g. ["code", "review"]'), description: str('When to use it'), asked_by: str('Who asked for the change') },
     required: ['name', 'steps'],
     cmd: (a) => argv(['workflow', 'set', a.name, ...(a.steps || [])], { description: a.description, 'asked-by': a.asked_by }),
@@ -252,7 +265,7 @@ export function toolList() {
 
 /** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
 const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer', 'hub_usage',
-  'hub_task_workflow', 'hub_task_skip', 'hub_workflow_list', 'hub_workflow_set', 'hub_workflow_remove', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
+  'hub_task_workflow', 'hub_task_skip', 'hub_task_ci', 'hub_workflow_list', 'hub_workflow_steps', 'hub_workflow_set', 'hub_workflow_remove', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
 
 export async function callTool({ name, args = {}, run, ctx, agent, desktop = false }) {
   const tool = TOOLS.find((t) => t.name === name);
@@ -288,7 +301,7 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
 /** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
 /** Tools that only read. Also the only extra tools a review job may be given (reviewTools in config.json). */
 export const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage',
-  'hub_workflow_list', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get']);
+  'hub_workflow_list', 'hub_workflow_steps', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get']);
 /** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
 const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run', 'hub_usage']); // the online hub has no AI tools to start or ask
 

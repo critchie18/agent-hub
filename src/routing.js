@@ -39,7 +39,8 @@ export function usageBlock(agent, routing, usage) {
 
 // Preferences are explicit priorities. Headroom orders the remaining candidates.
 export function rankAgents(agents, task, routing, usage, allowed) {
-  const kind = taskKind(task);
+  // GH-350: a task in the triage step is triage work, whatever its title says.
+  const kind = task.phase === 'triage' ? 'triage' : taskKind(task);
   const prefer = routing.prefer?.[kind] ?? (kind === 'triage' || kind === 'research' ? ['muse'] : routing.prefer?.default);
   const preferred = Array.isArray(prefer) ? prefer.filter((agent) => allowed(agent)) : [];
   const fallback = agents.filter((agent) => !preferred.includes(agent));

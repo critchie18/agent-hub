@@ -9,9 +9,9 @@ import { RUNNER_ORDER } from './signin-guard.js';
  * is for a person at an interactive terminal (hub config set agents.<ai>.kinds ...).
  *
  * The kinds of job:
- *   triage   - a triage task (kind triage, or "triage"/"scan" in its title) in the planning phase
+ *   triage   - the triage step, or a triage task (kind triage, or "triage"/"scan" in its title) in the planning phase
  *   research - a research task (kind research, or "research" in its title) in the planning phase
- *   work     - any other phase's work: planning, spec, design, dev, runbook, deploy
+ *   work     - any other phase's work: planning, spec, design, dev, test, runbook, deploy
  *   rework   - work sent back to its author by a review
  *   review   - reviewing another AI's work
  */
@@ -46,6 +46,8 @@ export function taskKind(task) {
 export function jobKindOf(task, jobType = 'work') {
   if (jobType === 'review') return 'review';
   const phase = task.phase || (task.status === 'done' ? 'done' : 'dev');
+  // GH-350: the triage step is triage work, also when it's sent back to be redone.
+  if (phase === 'triage') return 'triage';
   const k = taskKind(task);
   if ((k === 'triage' || k === 'research') && phase === 'planning') return k;
   return jobType === 'rework' ? 'rework' : 'work';

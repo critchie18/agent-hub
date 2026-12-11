@@ -282,6 +282,7 @@ test('phases: forward, skip, back; roles and history logged; review-by-same-AI w
   r = await h.setPhase({ taskId: t.id, phase: 'review', agent: 'codex' });
   assert.equal(r.status, 'todo', 'by default the task goes back to the queue for the next phase');
   await h.linkTask({ taskId: t.id, kind: 'PR', url: 'https://github.com/x/y/pull/1', agent: 'codex' });
+  await h.recordCi({ taskId: t.id, ci: { pr: 'https://github.com/x/y/pull/1', sha: 'abc', state: 'passing', total: 2 } }); // GH-350
   await h.addTaskNote({ taskId: t.id, agent: 'grok', role: 'reviewer', note: 'looks good' });
   await h.claim({ agent: 'grok', project: 'app', taskId: t.id });
   r = await h.setPhase({ taskId: t.id, phase: 'deploy', agent: 'grok', keep: true });
@@ -297,7 +298,7 @@ test('phases: forward, skip, back; roles and history logged; review-by-same-AI w
   const task = await h.getTask(t.id);
   assert.equal(task.links.pr, 'https://github.com/x/y/pull/1');
   const ev = await h.taskEvents(t.id);
-  assert.deepEqual(ev.map((e) => e.action), ['created', 'claimed', 'phase', 'claimed', 'phase', 'phase', 'claimed', 'phase', 'link', 'note', 'claimed', 'phase', 'approved', 'done', 'phase']);
+  assert.deepEqual(ev.map((e) => e.action), ['created', 'claimed', 'phase', 'claimed', 'phase', 'phase', 'claimed', 'phase', 'link', 'ci', 'note', 'claimed', 'phase', 'approved', 'done', 'phase']);
   assert.deepEqual(ev.filter((e) => e.action === 'claimed').map((e) => `${e.agent}:${e.role}`), ['claude:planner', 'claude:developer', 'codex:developer', 'grok:reviewer']);
   assert.ok(ev.every((e) => e.at instanceof Date));
   const board = await h.board({ project: 'app' });
@@ -2923,8 +2924,9 @@ test('GH-349: workflows choose a task\'s steps; moves follow them; skips, moving
   const std = await h.addTask({ title: 'Add a dark mode', project: 'wf' });
   assert.equal(std.workflow, 'standard');
   assert.equal(std.workflowBy, 'default');
-  assert.deepEqual(std.steps, ['planning', 'spec', 'dev', 'review', 'runbook?', 'deploy?']);
+  assert.deepEqual(std.steps, ['triage', 'planning', 'spec', 'dev', 'test', 'review', 'runbook?', 'deploy?']);
   assert.equal(std.goesLive, true);
+  assert.equal(std.phase, 'triage', 'GH-350: the standard workflow starts with triage');
   const forced = await h.addTask({ title: 'Change how Codex signs in', project: 'wf', workflow: 'fast-track' });
   assert.equal(forced.workflow, 'full');
   assert.match(forced.workflowWarnings[0], /sign-in.*full workflow, not fast-track/);
@@ -2946,18 +2948,32 @@ test('GH-349: workflows choose a task\'s steps; moves follow them; skips, moving
   // Skips when the task is made: an AI says why; review of code can never be skipped.
   await assert.rejects(h.addTask({ title: 'Y', project: 'wf', agent: 'claude', skip: ['plan'] }), /Say why plan can be skipped/);
   await assert.rejects(h.addTask({ title: 'Y', project: 'wf', skip: ['review'] }), /can never be skipped/);
-  const noPlan = await h.addTask({ title: 'Tidy the README', project: 'wf', agent: 'claude', skip: ['plan'], skipWhy: 'one paragraph' });
+  const noPlan = await h.addTask({ title: 'Tidy the README', project: 'wf', agent: 'claude', skip: ['triage', 'plan'], skipWhy: 'one paragraph' });
   assert.equal(noPlan.phase, 'spec');
-  assert.equal(noPlan.skips[0].phase, 'planning');
+  assert.deepEqual(noPlan.skips.map((x) => x.phase), ['triage', 'planning']);
 
   // Moves follow the steps: jumping over spec is refused; a phase the workflow lacks goes on to the next step.
-  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'dev', agent: 'claude' }), /spec comes next.*hub task skip/s);
+  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'planning', agent: 'claude' }).then(() => h.setPhase({ taskId: std.id, phase: 'dev', agent: 'claude' })), /spec comes next.*hub task skip/s);
   const toSpec = await h.setPhase({ taskId: std.id, phase: 'spec', agent: 'claude' });
   assert.equal(toSpec.phase, 'spec');
   const redirected = await h.setPhase({ taskId: std.id, phase: 'design', agent: 'claude' });
   assert.equal(redirected.phase, 'dev');
   assert.match(redirected.warnings.join(' '), /no design step, so .* goes to code/);
-  const reviewed = await h.setPhase({ taskId: std.id, phase: 'review', agent: 'claude' });
+  // GH-350: test comes between code and review, and leaves only with passing CI (workflows.requireCi).
+  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'review', agent: 'claude' }), /test comes next/);
+  assert.equal((await h.setPhase({ taskId: std.id, phase: 'test', agent: 'claude' })).phase, 'test');
+  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'review', agent: 'grok' }), /no pull request linked.*hub task link/s);
+  const prUrl = 'https://github.com/x/wf/pull/7';
+  await h.linkTask({ taskId: std.id, kind: 'pr', url: prUrl, agent: 'claude' });
+  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'review', agent: 'grok' }), /haven't been checked yet.*hub task ci/s);
+  const failing = await h.recordCi({ taskId: std.id, ci: { pr: prUrl, sha: 'abc1234def', state: 'failing', failing: ['unit tests'], pending: [], total: 3 } });
+  assert.equal(failing.ciChanged, true);
+  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'review', agent: 'grok' }), /failed \(unit tests\).*hub task phase .* dev/s);
+  await h.recordCi({ taskId: std.id, ci: { pr: prUrl, sha: 'abc1234def', state: 'pending', failing: [], pending: ['CI'], total: 3 } });
+  await assert.rejects(h.setPhase({ taskId: std.id, phase: 'review', agent: 'grok' }), /still running/);
+  await h.recordCi({ taskId: std.id, ci: { pr: prUrl, sha: 'abc1234def', state: 'passing', failing: [], pending: [], total: 3 } });
+  assert.match((await h.taskEvents(std.id)).filter((e) => e.action === 'ci').map((e) => e.note).join('\n'), /CI failing .* unit tests[\s\S]*CI passing \(3 checks\)/);
+  const reviewed = await h.setPhase({ taskId: std.id, phase: 'review', agent: 'grok' });
   assert.equal(reviewed.phase, 'review');
   // Runbook and deploy are only for a change that goes live: finishing after review is fine.
   const finished = await h.done({ taskId: std.id, agent: 'codex', summary: 'code only' });
@@ -2972,6 +2988,7 @@ test('GH-349: workflows choose a task\'s steps; moves follow them; skips, moving
   // hub task skip: an AI must say why; then the move is allowed.
   await assert.rejects(h.skipStep({ taskId: noPlan.id, step: 'spec', agent: 'claude', why: 'x' }), /already at spec/);
   const t2 = await h.addTask({ title: 'Another change', project: 'wf' });
+  await h.setPhase({ taskId: t2.id, phase: 'planning', agent: 'muse' });
   await assert.rejects(h.skipStep({ taskId: t2.id, step: 'spec', agent: 'claude' }), /Say why spec/);
   await assert.rejects(h.skipStep({ taskId: t2.id, step: 'review', agent: 'claude', why: 'x' }), /never be skipped/);
   await h.skipStep({ taskId: t2.id, step: 'spec', agent: 'claude', why: 'the plan says exactly what to change' });
@@ -2980,8 +2997,8 @@ test('GH-349: workflows choose a task\'s steps; moves follow them; skips, moving
   // Moving up: fast-track -> full goes back to plan, the first step it missed; skips are cleared.
   const up = await h.setWorkflow({ taskId: labelled.id, workflow: 'full', agent: 'claude', note: 'touches sign-in after all' });
   assert.equal(up.movedUp, true);
-  assert.equal(up.backTo, 'planning');
-  assert.equal((await h.getTask(labelled.id)).phase, 'planning');
+  assert.equal(up.backTo, 'triage');
+  assert.equal((await h.getTask(labelled.id)).phase, 'triage');
   // Moving to a lighter workflow is for the person only.
   await assert.rejects(h.setWorkflow({ taskId: labelled.id, workflow: 'fast-track', agent: 'claude' }), /Only the person can move a task to a lighter workflow/);
   const down = await h.setWorkflow({ taskId: labelled.id, workflow: 'fast-track', agent: 'user', person: true });
@@ -2992,8 +3009,134 @@ test('GH-349: workflows choose a task\'s steps; moves follow them; skips, moving
   // Editing a workflow changes new tasks only.
   const before = await h.addTask({ title: 'Before the edit', project: 'wf', workflow: 'quick-fix' });
   await h.setSharedSetting({ key: 'workflows.list', value: { ...(await import('../src/task-workflows.js')).BUILTIN_WORKFLOWS, 'quick-fix': { description: '', steps: ['dev', 'review'] } }, by: 'user' });
-  assert.deepEqual((await h.getTask(before.id)).steps, ['spec', 'dev', 'review', 'runbook?', 'deploy?']);
+  assert.deepEqual((await h.getTask(before.id)).steps, ['triage', 'spec', 'dev', 'test', 'review', 'runbook?', 'deploy?']);
   assert.deepEqual((await h.addTask({ title: 'After the edit', project: 'wf', workflow: 'quick-fix' })).steps, ['dev', 'review']);
+});
+
+test('GH-350: triage chooses the workflow; its work is reviewed; triage jobs go to triage AIs', { skip }, async () => {
+  const h = hub();
+  await h.setGates('tri', true);
+  await h.setSharedSetting({ key: 'workflows.default', value: undefined, by: 'user' }); // standard
+  const { jobKindOf } = await import('../src/agent-kinds.js');
+  const { rankAgents } = await import('../src/routing.js');
+
+  // A task nobody gave a workflow starts at triage, which is triage work (Muse's by default).
+  const t = await h.addTask({ title: 'Fix the button colour', project: 'tri' });
+  assert.equal(t.phase, 'triage');
+  assert.equal(jobKindOf(t), 'triage');
+  assert.equal(jobKindOf(t, 'rework'), 'triage');
+  assert.equal(rankAgents(['claude', 'muse'], t, {}, null, () => true)[0].agent, 'muse');
+
+  // During triage the AI may choose a lighter workflow (the reviewer checks it) ...
+  const chosen = await h.setWorkflow({ taskId: t.id, workflow: 'quick-fix', agent: 'muse', note: 'clear cause' });
+  assert.equal(chosen.workflow, 'quick-fix');
+  assert.equal(chosen.workflowBy, 'triage by muse');
+  // ... but not when a topic forces full, or someone picked one on purpose, or triage is over.
+  const billing = await h.addTask({ title: 'Billing page typo', project: 'tri' });
+  assert.equal(billing.workflow, 'full');
+  await assert.rejects(h.setWorkflow({ taskId: billing.id, workflow: 'fast-track', agent: 'muse' }), /about billing, so it keeps the full workflow/);
+  const picked = await h.addTask({ title: 'Picked', project: 'tri', workflow: 'standard' });
+  await assert.rejects(h.setWorkflow({ taskId: picked.id, workflow: 'fast-track', agent: 'muse' }), /someone picked on purpose/);
+
+  // Leaving triage waits for another AI's review of the triage.
+  const held = await h.setPhase({ taskId: t.id, phase: 'spec', agent: 'muse', note: 'P2, quick-fix' });
+  assert.equal(held.waitingReview, true);
+  assert.equal(held.review.phase, 'triage');
+  const passed = await h.review({ taskId: t.id, agent: 'claude', verdict: 'pass', note: 'agree: clear cause' });
+  assert.equal(passed.movedTo, 'spec');
+
+  // Code -> test -> review needs no review of its own; leaving test needs passing CI.
+  await assert.rejects(h.setWorkflow({ taskId: t.id, workflow: 'fast-track', agent: 'claude' }), /Only the person .* once triage is over/);
+  assert.equal((await h.setPhase({ taskId: t.id, phase: 'dev', agent: 'claude' })).waitingReview, true);
+  assert.equal((await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'spec ok' })).movedTo, 'dev');
+  const toTest = await h.setPhase({ taskId: t.id, phase: 'test', agent: 'claude' });
+  assert.equal(toTest.phase, 'test');
+  assert.equal(toTest.waitingReview, undefined);
+  await h.linkTask({ taskId: t.id, kind: 'pr', url: 'https://github.com/x/tri/pull/3', agent: 'claude' });
+  await h.recordCi({ taskId: t.id, ci: { pr: 'https://github.com/x/tri/pull/3', sha: 'def', state: 'passing', total: 1 } });
+  const toReview = await h.setPhase({ taskId: t.id, phase: 'review', agent: 'grok' });
+  assert.equal(toReview.phase, 'review');
+  assert.equal(toReview.waitingReview, undefined);
+  // A failed code review sends it back to code, and the tests are checked again after.
+  const back = await h.review({ taskId: t.id, agent: 'codex', verdict: 'fail', note: 'wrong colour' });
+  assert.equal(back.movedTo, 'dev');
+  assert.equal((await h.getTask(t.id)).ci, undefined);
+  await h.setPhase({ taskId: t.id, phase: 'test', agent: 'claude' });
+  await assert.rejects(h.setPhase({ taskId: t.id, phase: 'review', agent: 'grok' }), /haven't been checked yet/);
+  // Only the person can force it.
+  const forced = await h.setPhase({ taskId: t.id, phase: 'review', agent: 'user', force: true });
+  assert.equal(forced.phase, 'review');
+
+  // Codex review of PR 358: a passed code review is kept, but the task waits for the tests.
+  const { taskStopReason } = await import('../src/store.js');
+  const pr = 'https://github.com/x/tri/pull/3';
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e1', state: 'passing', total: 1 } });
+  assert.equal((await h.done({ taskId: t.id, agent: 'claude', summary: 'colour fixed' })).waitingReview, true);
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e2', state: 'pending', pending: ['CI'], total: 1 } });
+  const ciHeld = await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'looks right' });
+  assert.equal(ciHeld.movedTo, null);
+  assert.equal(ciHeld.phase, 'review');
+  assert.equal(ciHeld.ciHold.next, 'done');
+  assert.equal(ciHeld.reviews.dev.verdict, 'pass');
+  assert.match(ciHeld.warnings.join(' '), /still running.*moves on to done by itself once they pass/s);
+  assert.match(taskStopReason(ciHeld, {}), /its review passed; it moves on to done by itself once the automatic tests/);
+  assert.ok((await h.taskEvents(t.id)).some((e) => e.action === 'ci-hold' && e.to === 'done'));
+  // An AI can't push it past the tests; still running keeps it waiting.
+  await assert.rejects(h.setPhase({ taskId: t.id, phase: 'done', agent: 'claude' }), /still running/);
+  assert.equal((await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e2', state: 'pending', pending: ['CI'], total: 1 } })).movedTo, undefined);
+  // Failing tests send it back to code, with a fresh review and a fresh test run needed.
+  const failed = await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e2', state: 'failing', failing: ['unit tests'], total: 1 } });
+  assert.equal(failed.movedTo, 'dev');
+  const inDev = await h.getTask(t.id);
+  assert.equal(inDev.ciHold, undefined);
+  assert.equal(inDev.ci, undefined);
+  assert.equal(inDev.reviews?.dev, undefined);
+  assert.match((await h.taskEvents(t.id)).at(-1).note, /failed after the review passed: unit tests/);
+  // Fixed: tested, reviewed while the new run is going, then on by itself once it passes.
+  await h.setPhase({ taskId: t.id, phase: 'test', agent: 'claude' });
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e3', state: 'passing', total: 1 } });
+  await h.setPhase({ taskId: t.id, phase: 'review', agent: 'grok' });
+  assert.equal((await h.done({ taskId: t.id, agent: 'claude', summary: 'colour fixed again' })).waitingReview, true);
+  await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e4', state: 'pending', pending: ['CI'], total: 1 } });
+  assert.equal((await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'good now' })).ciHold.next, 'done');
+  const passedCi = await h.recordCi({ taskId: t.id, ci: { pr, sha: 'e4', state: 'passing', total: 1 } });
+  assert.equal(passedCi.movedTo, 'done');
+  const finished = await h.getTask(t.id);
+  assert.equal(finished.phase, 'done');
+  assert.equal(finished.ciHold, undefined);
+
+  // Codex review of PR 358: when the person turns the CI check off, passed reviews waiting for it move on.
+  const t3 = await h.addTask({ title: 'Another colour', project: 'tri', workflow: 'fast-track' });
+  const pr3 = 'https://github.com/x/tri/pull/4';
+  await h.linkTask({ taskId: t3.id, kind: 'pr', url: pr3, agent: 'claude' });
+  await h.setPhase({ taskId: t3.id, phase: 'test', agent: 'claude' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f1', state: 'passing', total: 1 } });
+  await h.setPhase({ taskId: t3.id, phase: 'review', agent: 'grok' });
+  await h.done({ taskId: t3.id, agent: 'claude', summary: 'done' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f2', state: 'pending', pending: ['CI'], total: 1 } });
+  const firstHold = (await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass', note: 'ok' })).ciHold;
+  assert.equal(firstHold.next, 'done');
+  assert.equal(firstHold.sha, 'f2', 'the hold is for the commit that was reviewed');
+  // A newer commit that passes doesn't ride on the old review: back to code, to be reviewed again.
+  const newer = await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f3', state: 'passing', total: 1 } });
+  assert.equal(newer.movedTo, 'dev');
+  const t3dev = await h.getTask(t3.id);
+  assert.equal(t3dev.reviews?.dev, undefined);
+  assert.equal(t3dev.ciHold, undefined);
+  assert.match((await h.taskEvents(t3.id)).at(-1).note, /new commits \(f3\) since the review passed at f2/);
+  await h.setPhase({ taskId: t3.id, phase: 'test', agent: 'claude' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f3', state: 'passing', total: 1 } });
+  await h.setPhase({ taskId: t3.id, phase: 'review', agent: 'grok' });
+  await h.done({ taskId: t3.id, agent: 'claude', summary: 'done' });
+  await h.recordCi({ taskId: t3.id, ci: { pr: pr3, sha: 'f4', state: 'pending', pending: ['CI'], total: 1 } });
+  assert.equal((await h.review({ taskId: t3.id, agent: 'codex', verdict: 'pass', note: 'ok' })).ciHold.sha, 'f4');
+  assert.deepEqual((await h.releaseCiHold({ taskId: t3.id })).ciHold.next, 'done', 'still held while the check is on');
+  const off = await h.setSharedSetting({ key: 'workflows.requireCi', value: false, by: 'user' });
+  assert.deepEqual(off.released, [t3.id]);
+  const t3done = await h.getTask(t3.id);
+  assert.equal(t3done.phase, 'done');
+  assert.equal(t3done.ciHold, undefined);
+  await h.setSharedSetting({ key: 'workflows.requireCi', value: undefined, by: 'user' });
 });
 
 test('GH-349: settings API: shared settings through hub config and the MCP tools, with help, history and the person-only loosening', { skip }, async () => {

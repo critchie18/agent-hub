@@ -203,23 +203,24 @@ Where `hub broker` listens (AH-0241). Once AI jobs run as their own user, that u
 
 ## Workflows (shared)
 
-A workflow is the list of steps a task goes through. Each task copies its workflow's steps when it is created (`hub task show <id>` shows them), so editing a workflow only affects new tasks. Steps, in the hub's order: `plan` (planning), `spec`, `design`, `code` (dev), `review`, `runbook`, `deploy`. `runbook?` and `deploy?` run only when the task's change goes live. A workflow with code always has review. See the [plan](plans/GH-349-workflows.md).
+A workflow is the list of steps a task goes through. Each task copies its workflow's steps when it is created (`hub task show <id>` shows them), so editing a workflow only affects new tasks. Steps, in the hub's order: `triage`, `plan` (planning), `spec`, `design`, `code` (dev), `test`, `review`, `runbook`, `deploy`. `runbook?` and `deploy?` run only when the task's change goes live. A workflow with code always has review; test needs code. What each step does and its done check: `hub workflow steps` ([`workflows.steps`](#workflowssteps)). See the plans for [workflows](plans/GH-349-workflows.md) and [triage and test](plans/GH-350-triage-and-test.md).
 
 | Workflow (built in) | Steps |
 | --- | --- |
-| `full` | plan, spec, design, code, review, runbook?, deploy? |
-| `standard` (default) | plan, spec, code, review, runbook?, deploy? |
-| `quick-fix` | spec (three lines), code, review, runbook?, deploy? |
-| `fast-track` | code, review, runbook?, deploy? |
-| `research` | plan (research only, no code) |
+| `full` | triage, plan, spec, design, code, test, review, runbook?, deploy? |
+| `standard` (default) | triage, plan, spec, code, test, review, runbook?, deploy? |
+| `quick-fix` | triage, spec (three lines), code, test, review, runbook?, deploy? |
+| `fast-track` | code, test, review, runbook?, deploy? |
+| `research` | triage, plan (research only, no code) |
 
 Who picks a task's workflow, first match wins: a topic in `workflows.forced` (always `full`); the workflow asked for (`hub task new --workflow <name>`, or a `workflow:<name>` label on the GitHub issue); triage and research tasks (`research`); otherwise `workflows.default`. A task whose size is listed in the older `phases.bySize` setting and that names no workflow keeps using that list.
 
-On a task with a workflow, `hub task phase` moves it to its next step: a phase the workflow leaves out goes on to the next step, and jumping over a step still to do is refused. To leave a step out, say why: `hub task skip <id> <step> --note "..."` (an AI must give a reason, and the next reviewer checks it; review of code can never be skipped). Any AI can move a task up to a bigger workflow (`hub task workflow <id> full`); it goes back to the first step it missed. Moving to a lighter workflow is for the person. Finishing a task after review without its runbook and deploy steps means its change doesn't go live.
+On a task with a workflow, `hub task phase` moves it to its next step: a phase the workflow leaves out goes on to the next step, and jumping over a step still to do is refused. To leave a step out, say why: `hub task skip <id> <step> --note "..."` (an AI must give a reason, and the next reviewer checks it; review of code can never be skipped). Any AI can move a task up to a bigger workflow (`hub task workflow <id> full`); it goes back to the first step it missed. Moving to a lighter workflow is for the person, except during triage: choosing the workflow is the triage step's job, so the AI doing triage may pick a lighter one for a task that got the default (not one someone picked on purpose, and never away from `full` for a forced topic), and the AI that reviews the triage checks the choice. Finishing a task after review without its runbook and deploy steps means its change doesn't go live.
 
 ```sh
 hub workflow list
-hub workflow set hotfix code,review --description "Urgent one-line fixes"
+hub workflow steps
+hub workflow set hotfix code,test,review --description "Urgent one-line fixes"
 hub workflow remove hotfix
 hub workflow default standard
 hub task new "Fix the typo on the help page" --workflow fast-track
@@ -257,3 +258,31 @@ A task whose title, details or labels mention one of these topics uses the `full
 | `workflows.goesLiveByDefault` | `true` or `false` | `true` | Shared | Anyone |
 
 Whether a new task runs its `runbook?` and `deploy?` steps after review. Per task: `hub task new --goes-live|--no-goes-live`, or `hub task live <id> on|off`. Every deploy still waits for the person's OK.
+
+## `workflows.requireCi`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `workflows.requireCi` | `true` or `false` | `true` | Shared | Turning on: anyone. Turning off: the person, in a terminal (a protection) |
+
+A task with code (a linked pull request, or a code step in its workflow) leaves the test step, or moves past review, only once the automatic tests (CI) on its pull request have passed. The hub reads them from GitHub on a computer signed in to it: `hub task ci <id>` (or the `hub_task_ci` tool), and `hub task phase`, `hub task review` and `hub done` read them first by themselves; `hub github sync` reads them for tasks in test or review. A task back in code has its result cleared, so its new commits are checked again. Every check must have finished and passed (neutral and skipped count as passed; cancelled doesn't); a pull request with no checks at all doesn't pass. Only the person can force one move past it (`--force`). A passed code review (from an AI, or a GitHub review the hub accepts) is kept, but the task waits: it moves on by itself once the tests pass, or goes back to code if they fail. When a task links more than one pull request, the tests on each of them count. The wait is for the commit that was reviewed: if the pull request gets newer commits, the task goes back to code so they're reviewed too. A GitHub approval is checked again before it moves the task on, so one dismissed meanwhile doesn't count. Turning the setting off moves such a waiting task on. GitHub's combined commit status counts too, so a status the hub couldn't read (past the first 100) can't make the tests look passed.
+
+## `workflows.steps`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `workflows.steps` | Object of steps, each with any of `does`, `produces` and `doneWhen` (text up to 600 characters): `{"test": {"doneWhen": "..."}}` | The texts Casey approved on 2026-12-10 | Shared | Anyone |
+
+What each step does, what it produces, and its done check. The AI doing a step is told its done check, and so is the AI that reviews it. Set only what you change; the rest keeps the built-in text. Plan versus spec: the plan answers "should we, and can we?" and ends in go or no-go; the spec answers "exactly what will it do, and how do we prove it?".
+
+| Step | Done when (built in) |
+| --- | --- |
+| triage | The task has a workflow and a priority, or is cancelled as a duplicate or not needed. |
+| plan | The reviewer agrees it is possible and within vendor terms. A blocker stops the task and goes to the person as a question. |
+| spec | Every behavior has a check, and nothing in it contradicts the plan. |
+| design | The reviewer agrees it meets the spec without needless change. |
+| code | The pull request builds and the AI's own checks pass. |
+| test | Every spec check passes and the automatic tests (CI) on the pull request are green. |
+| review | Pass. Changes or fail send it back to code, then one re-review. |
+| runbook | The reviewer could follow it without asking questions. |
+| deploy | The person approved, it went live, and the runbook's checks pass. |
