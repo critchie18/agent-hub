@@ -1,10 +1,22 @@
 import { HubError } from './errors.js';
-import { readConfig } from './config.js';
+import { readConfig, reviewLimits } from './config.js';
 import { toDate } from './time.js';
 import { phaseOf, PHASES, approvalReason } from './store.js';
 import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIATIONS } from './github.js';
 import { prLinks, safePilotSettings, safeReviewSettings } from './workflow.js';
 import { ciState, safeWorkflowSettings } from './task-workflows.js';
+import {
+  advanceIssueBookmark,
+  allowedPrRepos,
+  buildPrBookmark,
+  commentBookmarkSince,
+  filterIssuesFromBookmark,
+  inspectReviewPrs,
+  isReviewPostingLive,
+  postPendingReviewToPrs,
+  prChangedFromBookmark,
+  reviewRunSettings,
+} from './review-runs.js';
 
 /**
  * Keeps a project's tasks and its GitHub issues in step.
@@ -25,7 +37,6 @@ const associationOf = (value) => typeof value === 'string' ? value.trim().toUppe
 
 const CLOSED = ['done', 'cancelled'];
 const toMs = (d) => toDate(d)?.getTime() ?? 0;
-const OVERLAP_MS = 5 * 60e3; // re-read a few minutes back, in case computers' clocks differ
 const POSTED_ACTIONS = new Set(['created', 'phase', 'priority', 'note', 'link', 'review', 'review-requested', 'handoff', 'done', 'took-over', 'released']);
 
 function issueTitle(t) {
@@ -301,6 +312,9 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
   if (!links.length) return null;
   const link = links[0];
   const pr = gh.pullRequest ? await gh.pullRequest(link.repo, link.number) : await gh.api('GET', `repos/${link.repo}/pulls/${link.number}`);
+  if (task.prBookmark && !task.ciHold && !prChangedFromBookmark(pr, task.prBookmark)) {
+    return { accepted: Boolean(task.githubReview), skipped: true, reason: 'unchanged since saved PR bookmark', task };
+  }
   const reviews = gh.pullRequestReviews
     ? await gh.pullRequestReviews(link.repo, link.number)
     : await gh.list(`repos/${link.repo}/pulls/${link.number}/reviews?per_page=100`);
@@ -324,7 +338,7 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
       // Commit statuses are best-effort for metrics
     }
   }
-  return hub.recordGithubPrReview({
+  const res = await hub.recordGithubPrReview({
     taskId: task.id,
     pr: { ...pr, repo: link.repo, number: link.number, html_url: pr?.html_url || link.url },
     reviews,
@@ -332,6 +346,10 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
     statuses,
     config: cfg,
   });
+  if (typeof hub.col === 'function') {
+    await hub.col('tasks').doc(task.id).update({ prBookmark: buildPrBookmark(pr, reviews) }).catch(() => {});
+  }
+  return res;
 }
 
 /**
@@ -396,9 +414,30 @@ async function prCiState(gh, link) {
   return { link, sha, state };
 }
 
+function importKey(project, repo, issueNumber) {
+  return `github-import-${project}-${String(repo).toLowerCase().replace(/[^a-z0-9._-]+/g, '~')}-${issueNumber}`;
+}
+
+async function ensureTrackingComment(hub, gh, repo, issue, task) {
+  if (task.github?.trackingPosted) return;
+  const marker = taskMarker(task.id);
+  let alreadyOnGithub = false;
+  if (Number(issue.comments) > 0) {
+    const existing = await gh.commentsSince(repo, issue.number, null);
+    alreadyOnGithub = Array.isArray(existing) && existing.some((c) => String(c?.body || '').includes(marker));
+  }
+  if (!alreadyOnGithub) {
+    await gh.comment(repo, issue.number, `Tracked in Agent Hub as **${task.id}**.\n\n${marker}\n${EVENT_MARKER}`);
+  }
+  await hub.col('tasks').doc(task.id).update({ 'github.trackingPosted': true });
+  task.github = { ...(task.github || {}), trackingPosted: true };
+}
+
 /**
  * Applies GitHub's side to the hub: new issues become tasks, closures/reopenings are applied,
  * people's comments are added to task history. Then pushes tasks that need it.
+ * GH-355: resumes from saved item bookmarks (`github.bookmarks.issues`, `task.github.commentsThrough`,
+ * `task.prBookmark`) rather than a fixed or local-clock lookback window.
  * Returns a summary.
  */
 export async function syncProject(hub, gh, project, { importIssues = true, autoApprove = AUTO_APPROVE_ASSOCIATIONS, config = undefined } = {}) {
@@ -410,120 +449,227 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
   const repo = link?.repo;
   if (!repo) throw new HubError(`Project "${project}" isn't linked to GitHub. Link it:  hub github link <owner/repo>`);
   const startedAt = hub.now();
-  const since = link.pulledAt ? new Date(toMs(link.pulledAt) - OVERLAP_MS).toISOString() : null;
+  const savedIssueBookmark = link.bookmarks?.issues || null;
+  const querySince = savedIssueBookmark?.updatedAt || (link.pulledAt ? toDate(link.pulledAt).toISOString() : null);
+  let currentIssueBookmark = savedIssueBookmark;
+  const saveProjectBookmark = async (pulledAt = null) => {
+    const nextGithub = {
+      ...link,
+      ...(pulledAt ? { pulledAt } : {}),
+      ...(currentIssueBookmark ? { bookmarks: { ...(link.bookmarks || {}), issues: currentIssueBookmark } } : {}),
+    };
+    await hub.col('projects').doc(project).set({ github: nextGithub }, { mergeFields: ['github'] });
+  };
   const summary = { repo, imported: [], closed: [], reopened: [], comments: 0, pushed: 0, warnings: [] };
   const touched = new Set();
 
-  const issues = await gh.issuesSince(repo, since);
+  const rawIssues = await gh.issuesSince(repo, querySince);
+  const issues = filterIssuesFromBookmark(rawIssues, savedIssueBookmark);
   const me = issues.length ? await gh.me() : null;
   const actions = issues.length ? issueActions(await tasksForIssues(hub, project, repo, issues), issues, repo, importIssues, me) : [];
-  for (const { issue, task: existing, action } of actions) {
-    let task = existing;
-    const autoApproveImport = action === 'import' && trusted.has(associationOf(issue.author_association));
-    const priority = priorityFrom(issue.labels);
-    if (action === 'bind') {
-      const github = { repo, issue: issue.number, url: issue.html_url, postedThrough: null };
-      // Bound through a marker: a person approves it before the hub starts an AI on it.
-      const gate = { githubNeedsApproval: 'bound', approvedBy: null, approvedAt: null };
-      await hub.col('tasks').doc(task.id).update({ github, ...gate, ...(priority === undefined ? {} : { priority }) });
-      task = { ...task, github, ...gate };
-      touched.add(task.id);
-    }
-    if (action === 'import') {
-      const issueLabels = (issue.labels || []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean);
-      const created = await hub.addTask({
-        title: issue.title, details: String(issue.body || '').slice(0, 8000), project, priority, agent: 'github', role: 'person',
-        ...(issueLabels.length ? { labels: issueLabels } : {}),
-        config: cfg,
-        mayRefuse: false, // never refuse an import; hub doctor lists it (AH-0203)
-      });
-      const ref = hub.col('tasks').doc(created.id);
-      await ref.update({ github: { repo, issue: issue.number, url: issue.html_url, postedThrough: null, commentsThrough: 0 } });
-      await hub.logEvent(ref, { agent: 'github', role: 'person', action: 'note', note: `from issue #${issue.number}, opened by @${issue.user?.login || 'someone'}` });
-      // AH-0115: what the guard took out of the issue's title or text (kinds only, never the text).
-      if (created.guardNotes?.length) {
-        await hub.logEvent(ref, { agent: 'agent-hub', role: null, action: 'guard', note: `issue #${issue.number}: ${created.guardNotes.join(' ')}` });
-        summary.warnings.push(`${created.id} (#${issue.number}): ${created.guardNotes.join(' ')}`);
+  const actionByIssue = new Map(actions.map((entry) => [entry.issue.number, entry]));
+
+  try {
+    for (const issue of issues) {
+      const entry = actionByIssue.get(issue.number);
+      if (!entry) {
+        currentIssueBookmark = advanceIssueBookmark(currentIssueBookmark, issue);
+        continue;
       }
-      await gh.comment(repo, issue.number, `Tracked in Agent Hub as **${created.id}**.\n\n${taskMarker(created.id)}\n${EVENT_MARKER}`);
-      summary.imported.push(`${created.id} (#${issue.number})`);
-      task = { ...created, github: { repo, issue: issue.number, commentsThrough: 0 } };
-      touched.add(created.id);
-    }
-    // GitHub is authoritative for closing and reopening, unless the hub has a change it hasn't sent yet.
-    const phase = phaseOf(task);
-    if (!task.githubDirty) {
-      const wantsClose = issue.state === 'closed' && !CLOSED.includes(phase);
-      const wantsReopen = issue.state === 'open' && CLOSED.includes(phase);
-      let allowed = true;
-      if (wantsClose || wantsReopen) {
-        const login = (wantsClose ? issue.closed_by?.login : null) || await gh.lastActor(repo, issue.number, wantsClose ? 'closed' : 'reopened');
-        allowed = Boolean(login) && await gh.canMaintain(repo, login);
-        if (!allowed) {
-          summary.warnings.push(`${task.id}: issue #${issue.number} was ${wantsClose ? 'closed' : 'reopened'} on GitHub by ${login ? `@${login}` : 'someone unknown'}, who isn't a trusted maintainer, so the task was left as it is`);
+      const { action } = entry;
+      let task = entry.task;
+      const autoApproveImport = action === 'import' && trusted.has(associationOf(issue.author_association));
+      const priority = priorityFrom(issue.labels);
+      if (action === 'bind') {
+        const github = { repo, issue: issue.number, url: issue.html_url, postedThrough: null, commentsThrough: 0, trackingPosted: true };
+        // Bound through a marker: a person approves it before the hub starts an AI on it.
+        const gate = { githubNeedsApproval: 'bound', approvedBy: null, approvedAt: null };
+        await hub.col('tasks').doc(task.id).update({ github, ...gate, ...(priority === undefined ? {} : { priority }) });
+        task = { ...task, github, ...gate };
+        touched.add(task.id);
+      }
+      if (action === 'import') {
+        const metaRef = hub.col('meta').doc(importKey(project, repo, issue.number));
+        const priorImport = await metaRef.get();
+        let recovered = null;
+        if (priorImport.exists && priorImport.data()?.taskId) {
+          const snap = await hub.col('tasks').doc(priorImport.data().taskId).get();
+          if (snap.exists) recovered = { id: snap.id, ...snap.data() };
+        }
+        if (recovered) {
+          const ref = hub.col('tasks').doc(recovered.id);
+          const github = {
+            repo,
+            issue: issue.number,
+            url: issue.html_url,
+            postedThrough: recovered.github?.postedThrough ?? null,
+            commentsThrough: recovered.github?.commentsThrough ?? 0,
+            ...(recovered.github?.commentsBookmarkAt ? { commentsBookmarkAt: recovered.github.commentsBookmarkAt } : {}),
+            trackingPosted: Boolean(recovered.github?.trackingPosted),
+          };
+          if (!recovered.github?.issue) {
+            await ref.update({ github });
+            await hub.logEvent(ref, { agent: 'github', role: 'person', action: 'note', note: `from issue #${issue.number}, opened by @${issue.user?.login || 'someone'}` });
+          }
+          task = { ...recovered, github };
+          await ensureTrackingComment(hub, gh, repo, issue, task);
+          touched.add(recovered.id);
+        } else {
+          const issueLabels = (issue.labels || []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean);
+          const created = await hub.addTask({
+            title: issue.title, details: String(issue.body || '').slice(0, 8000), project, priority, agent: 'github', role: 'person',
+            ...(issueLabels.length ? { labels: issueLabels } : {}),
+            config: cfg,
+            mayRefuse: false, // never refuse an import; hub doctor lists it (AH-0203)
+          });
+          await metaRef.set({ taskId: created.id, project, repo, issue: issue.number, at: hub.now() });
+          const ref = hub.col('tasks').doc(created.id);
+          const github = { repo, issue: issue.number, url: issue.html_url, postedThrough: null, commentsThrough: 0, trackingPosted: false };
+          await ref.update({ github });
+          await hub.logEvent(ref, { agent: 'github', role: 'person', action: 'note', note: `from issue #${issue.number}, opened by @${issue.user?.login || 'someone'}` });
+          // AH-0115: what the guard took out of the issue's title or text (kinds only, never the text).
+          if (created.guardNotes?.length) {
+            await hub.logEvent(ref, { agent: 'agent-hub', role: null, action: 'guard', note: `issue #${issue.number}: ${created.guardNotes.join(' ')}` });
+            summary.warnings.push(`${created.id} (#${issue.number}): ${created.guardNotes.join(' ')}`);
+          }
+          task = { ...created, github };
+          await ensureTrackingComment(hub, gh, repo, issue, task);
+          summary.imported.push(`${created.id} (#${issue.number})`);
+          touched.add(created.id);
+        }
+      } else if (action === 'sync' && task?.github?.trackingPosted === false) {
+        await ensureTrackingComment(hub, gh, repo, issue, task);
+      }
+      // GitHub is authoritative for closing and reopening, unless the hub has a change it hasn't sent yet.
+      const phase = phaseOf(task);
+      if (!task.githubDirty) {
+        const wantsClose = issue.state === 'closed' && !CLOSED.includes(phase);
+        const wantsReopen = issue.state === 'open' && CLOSED.includes(phase);
+        let allowed = true;
+        if (wantsClose || wantsReopen) {
+          const login = (wantsClose ? issue.closed_by?.login : null) || await gh.lastActor(repo, issue.number, wantsClose ? 'closed' : 'reopened');
+          allowed = Boolean(login) && await gh.canMaintain(repo, login);
+          if (!allowed) {
+            summary.warnings.push(`${task.id}: issue #${issue.number} was ${wantsClose ? 'closed' : 'reopened'} on GitHub by ${login ? `@${login}` : 'someone unknown'}, who isn't a trusted maintainer, so the task was left as it is`);
+          }
+        }
+        if (allowed && wantsClose) {
+          const to = ['not_planned', 'duplicate'].includes(issue.state_reason) ? 'cancelled' : 'done';
+          // A person closed it, so it closes (review gates are for the AIs' work).
+          await hub.syncIssuePhase({ taskId: task.id, phase: to, issueState: issue.state, note: `issue #${issue.number} closed on GitHub` });
+          summary.closed.push(task.id);
+          touched.add(task.id);
+        } else if (allowed && wantsReopen) {
+          const back = [...PHASES].reverse().find((p) => !CLOSED.includes(p) && task.workedBy?.[p]) || 'dev';
+          task = await hub.syncIssuePhase({ taskId: task.id, phase: back, issueState: issue.state, note: `issue #${issue.number} reopened on GitHub` });
+          summary.reopened.push(task.id);
+          touched.add(task.id);
         }
       }
-      if (allowed && wantsClose) {
-        const to = ['not_planned', 'duplicate'].includes(issue.state_reason) ? 'cancelled' : 'done';
-        // A person closed it, so it closes (review gates are for the AIs' work).
-        await hub.syncIssuePhase({ taskId: task.id, phase: to, issueState: issue.state, note: `issue #${issue.number} closed on GitHub` });
-        summary.closed.push(task.id);
-        touched.add(task.id);
-      } else if (allowed && wantsReopen) {
-        const back = [...PHASES].reverse().find((p) => !CLOSED.includes(p) && task.workedBy?.[p]) || 'dev';
-        task = await hub.syncIssuePhase({ taskId: task.id, phase: back, issueState: issue.state, note: `issue #${issue.number} reopened on GitHub` });
-        summary.reopened.push(task.id);
-        touched.add(task.id);
-      }
-    }
-    const ref = hub.col('tasks').doc(task.id);
-    // Record each comment and its gate together so dispatch cannot see unapproved text.
-    if (issue.comments > 0) {
-      const through = task.github?.commentsThrough || 0;
-      const comments = await gh.commentsSince(repo, issue.number, action === 'import' ? null : since);
-      const pending = comments.filter((comment) => comment.id > through).sort((a, b) => a.id - b.id);
-      for (const comment of pending) {
-        const raw = String(comment.body || '');
-        const fromHub = raw.includes(EVENT_MARKER);
-        // AH-0115: an imported comment is redacted and stripped (it already exists on GitHub, so it isn't refused).
-        const guarded = fromHub ? null : hub.guardText([{ key: 'body', where: 'The comment', text: raw.slice(0, 2000) }], { mayRefuse: false });
-        const body = fromHub ? raw : `${guarded.values.body}${guarded.notes.length ? ` (Agent Hub: ${guarded.notes.join(' ')})` : ''}`;
-        const added = await hub.db.runTransaction(async (tx) => {
-          const current = (await tx.get(ref)).data();
-          if (comment.id <= (current.github?.commentsThrough || 0)) return false;
-          const update = { 'github.commentsThrough': comment.id };
-          if (!fromHub) {
-            if (!trusted.has(associationOf(comment.author_association)) && (autoApproveImport || !approvalReason(current))) {
-              Object.assign(update, { githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null });
+      const ref = hub.col('tasks').doc(task.id);
+      // Record each comment and its gate together so dispatch cannot see unapproved text.
+      if (issue.comments > 0) {
+        const through = task.github?.commentsThrough || 0;
+        const comments = await gh.commentsSince(repo, issue.number, commentBookmarkSince(task));
+        const pending = comments.filter((comment) => comment.id > through).sort((a, b) => a.id - b.id);
+        for (const comment of pending) {
+          const raw = String(comment.body || '');
+          const fromHub = raw.includes(EVENT_MARKER);
+          // AH-0115: an imported comment is redacted and stripped (it already exists on GitHub, so it isn't refused).
+          const guarded = fromHub ? null : hub.guardText([{ key: 'body', where: 'The comment', text: raw.slice(0, 2000) }], { mayRefuse: false });
+          const body = fromHub ? raw : `${guarded.values.body}${guarded.notes.length ? ` (Agent Hub: ${guarded.notes.join(' ')})` : ''}`;
+          const bookmarkAt = comment.updated_at || comment.created_at || null;
+          const added = await hub.db.runTransaction(async (tx) => {
+            const current = (await tx.get(ref)).data();
+            if (comment.id <= (current.github?.commentsThrough || 0)) return false;
+            const update = {
+              'github.commentsThrough': comment.id,
+              ...(bookmarkAt ? { 'github.commentsBookmarkAt': bookmarkAt } : {}),
+            };
+            if (!fromHub) {
+              if (!trusted.has(associationOf(comment.author_association)) && (autoApproveImport || !approvalReason(current))) {
+                Object.assign(update, { githubNeedsApproval: 'comment', approvedBy: null, approvedAt: null });
+              }
+              hub.logEvent(ref, {
+                agent: 'github', role: 'person', action: 'note', note: `@${comment.user?.login || 'someone'} on GitHub: ${body}`,
+              }, tx);
             }
-            hub.logEvent(ref, {
-              agent: 'github', role: 'person', action: 'note', note: `@${comment.user?.login || 'someone'} on GitHub: ${body}`,
-            }, tx);
-          }
-          tx.update(ref, update);
-          return !fromHub;
-        });
-        if (added) summary.comments++;
+            tx.update(ref, update);
+            return !fromHub;
+          });
+          task = { ...task, github: { ...(task.github || {}), commentsThrough: Math.max(task.github?.commentsThrough || 0, comment.id), ...(bookmarkAt ? { commentsBookmarkAt: bookmarkAt } : {}) } };
+          if (added) summary.comments++;
+        }
       }
+      // Keep a trusted import undispatchable until all its existing comments have been checked.
+      if (autoApproveImport) {
+        await hub.db.runTransaction(async (tx) => {
+          const current = (await tx.get(ref)).data();
+          if (current.githubNeedsApproval || current.approvedBy) return;
+          tx.update(ref, { approvedBy: 'github-trusted', approvedAt: hub.now() });
+          hub.logEvent(ref, {
+            agent: 'github', role: 'person', action: 'approved',
+            note: `auto-approved: @${issue.user?.login || 'someone'} (${associationOf(issue.author_association)})`,
+          }, tx);
+        });
+      }
+      currentIssueBookmark = advanceIssueBookmark(currentIssueBookmark, issue);
     }
-    // Keep a trusted import undispatchable until all its existing comments have been checked.
-    if (autoApproveImport) {
-      await hub.db.runTransaction(async (tx) => {
-        const current = (await tx.get(ref)).data();
-        if (current.githubNeedsApproval || current.approvedBy) return;
-        tx.update(ref, { approvedBy: 'github-trusted', approvedAt: hub.now() });
-        hub.logEvent(ref, {
-          agent: 'github', role: 'person', action: 'approved',
-          note: `auto-approved: @${issue.user?.login || 'someone'} (${associationOf(issue.author_association)})`,
-        }, tx);
-      });
+  } catch (err) {
+    if (currentIssueBookmark !== savedIssueBookmark) {
+      await saveProjectBookmark(null).catch(() => {});
+    }
+    throw err;
+  }
+
+  const shared = hub.configWithShared ? await hub.configWithShared(cfg) : cfg;
+  const limits = reviewLimits(shared);
+  const runCfg = reviewRunSettings(shared);
+  const allowedRepos = allowedPrRepos({ configuredRepos: cfg?.reviewPacket?.allowedRepos, projectRepo: repo });
+
+  // GH-355: flush any staged review verdicts waiting for their PR comment to post (e.g. deferred or retried).
+  if (hub.claimPendingReviewPost) {
+    for (const t of await hub.openTasks(project)) {
+      if (!t.pendingReviewPost) continue;
+      if (t.run && hub.liveRun?.(t.run, startedAt)) continue;
+      if (isReviewPostingLive(t.pendingReviewPost, startedAt)) continue;
+      if ((t.pendingReviewPost.attempts || 0) >= (limits.reviewFailedRuns ?? limits.failedRuns)) continue;
+      const claimed = await hub.claimPendingReviewPost(t.id, { maxAttempts: limits.reviewFailedRuns ?? limits.failedRuns });
+      if (!claimed) continue;
+      try {
+        if (runCfg.checkPrBeforeStart && allowedRepos.length) {
+          const check = await inspectReviewPrs({
+            gh,
+            task: claimed.task,
+            allowedRepos,
+            work: claimed.pendingReviewPost.work || 'dev',
+            expectedSha: claimed.pendingReviewPost.sha,
+          });
+          if (check.outcome === 'drop' || check.outcome === 'already-reviewed') {
+            await hub.dropQueuedReview(t.id, null, check);
+            touched.add(t.id);
+            continue;
+          }
+          if (check.outcome === 'requeue') {
+            await hub.requeueReviewForCommit(t.id, null, check);
+            touched.add(t.id);
+            continue;
+          }
+        }
+        const postedPrs = await postPendingReviewToPrs(gh, t.id, claimed.pendingReviewPost);
+        await hub.completePendingReview({ taskId: t.id, prs: postedPrs, config: shared });
+        summary.reviewsPosted = (summary.reviewsPosted || 0) + 1;
+        touched.add(t.id);
+      } catch (e) {
+        await hub.failPendingReviewPost({ taskId: t.id, error: e.message, prs: e.prs, config: shared });
+        summary.warnings.push(`${t.id} review post: ${e.message}`);
+      }
     }
   }
 
   // GH-350: the automatic tests on the pull requests of tasks in test or review, and of tasks
   // whose passed review waits for them (ciHold). Read before the PR reviews below, so an accepted
   // review moves the task on only once its tests are known to pass.
-  const shared = hub.configWithShared ? await hub.configWithShared(cfg) : cfg;
   if (!safeWorkflowSettings(shared).requireCi) {
     // Codex review of PR 358: with the check turned off, a passed review waiting for it moves on.
     for (const t of await hub.openTasks(project)) {
@@ -574,7 +720,7 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
       summary.warnings.push(`${t.id}: ${e.message}`);
     }
   }
-  await hub.col('projects').doc(project).set({ github: { ...link, pulledAt: startedAt } }, { merge: true });
+  await saveProjectBookmark(startedAt);
   return summary;
 }
 

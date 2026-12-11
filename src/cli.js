@@ -45,6 +45,7 @@ import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './a
 import { labelRecalled } from './guard.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub, checkTaskCi } from './sync.js';
 import { prLinks } from './workflow.js';
+import { allowedPrRepos, postPendingReviewToPrs, reviewRunSettings, taskPrLinks } from './review-runs.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
 import { formatOutages, listOutages } from './outages.js';
 
@@ -150,12 +151,23 @@ export function fmtTask(t, now) {
     s += `  (waiting for approval: ${approvalReason(t)})`;
   } else if (needsDeployApproval(t)) {
     s += '  (ready to deploy, waiting for your OK)';
+  } else if (t.reviewDropped) {
+    s += `  (${t.reviewDropped.reason})`;
+  } else if (t.pendingReviewPost) {
+    s += `  (review verdict by ${t.pendingReviewPost.by} saved; waiting to post to pull request${t.pendingReviewPost.error ? `: ${t.pendingReviewPost.error}` : ''})`;
   } else if (t.assignee && t.status === 'todo') {
     s += `  (for ${t.assignee})`;
   } else if (t.ciHold) {
     s += `  (review passed; moves on to ${t.ciHold.next} once the automatic tests (CI) pass)`;
   } else if (t.review) {
-    s += `  (waiting for a review of the ${t.review.phase} work by an AI other than ${t.review.author})`;
+    const extra = t.reviewNotice?.action === 'requeued'
+      ? `; ${t.reviewNotice.reason}`
+      : t.reviewRetry?.agent
+        ? `; retrying with ${t.reviewRetry.agent}`
+        : '';
+    s += `  (waiting for a review of the ${t.review.phase} work by an AI other than ${t.review.author}${extra})`;
+  } else if (phaseOf(t) === 'review' && (t.reviewNotice?.action === 'requeued' || t.reviewRetry?.agent)) {
+    s += `  (${t.reviewNotice?.action === 'requeued' ? t.reviewNotice.reason : `retrying review with ${t.reviewRetry.agent}`})`;
   } else if (t.returnedTo) {
     s += `  (back with ${t.returnedTo}: review said ${t.lastReview?.verdict === 'fail' ? 'FAIL' : 'make changes'})`;
   } else if (t.lastHandoff) {
@@ -182,11 +194,15 @@ function workflowLines(t) {
 async function showTask(h, id, now) {
   const t = await h.getTask(id);
   const reviewing = t.review || phaseOf(t) === 'review';
-  const [events, breakers] = await Promise.all([h.taskEvents(t.id), reviewing && h.reviewBreakers()]);
+  const [events, breakers, sharedCfg] = await Promise.all([
+    h.taskEvents(t.id),
+    reviewing && h.reviewBreakers(),
+    h.configWithShared ? h.configWithShared(readConfig()) : readConfig(),
+  ]);
   const reviewBlocks = breakers ? [...breakers]
     .filter(([agent]) => agent !== reviewWork(t).author)
     .map(([agent, breaker]) => reviewBreakerReason(agent, breaker)) : [];
-  const stopped = ['done', 'cancelled'].includes(phaseOf(t)) ? null : taskStopReason(t, reviewLimits(readConfig()));
+  const stopped = ['done', 'cancelled'].includes(phaseOf(t)) ? null : taskStopReason(t, reviewLimits(sharedCfg));
   const lines = [fmtTask({ ...t, stale: h.isStale(t, now) }, now), `Project: ${t.project}   Phase: ${phaseOf(t)}   Status: ${t.status}`];
   const metaBits = [
     t.size && `Size: ${t.size}`,
@@ -202,6 +218,7 @@ async function showTask(h, id, now) {
   if (needsDeployApproval(t)) lines.push(`Deploy: ready to deploy, waiting for your OK (run: hub task approve ${t.id} deploy)`);
   else if (t.deployApprovedBy) lines.push(`Deploy approved by: ${t.deployApprovedBy}${t.deployApprovedAt ? ` (${relTime(t.deployApprovedAt, now)})` : ''}`);
   if (stopped) lines.push(`Stopped: ${stopped}`);
+  else if (t.reviewNotice?.reason) lines.push(`Review: ${t.reviewNotice.reason}`);
   lines.push(...reviewBlocks);
   if (t.details) lines.push('', t.details);
   const links = Object.entries(t.links || {});
@@ -310,7 +327,9 @@ function fmtStatus(s, now) {
   out.push('');
   out.push(`To do (${s.todo.length}):`);
   for (const t of s.todo.slice(0, 10)) out.push('  ' + fmtTask(t, now));
-  if (s.todo.length > 10) out.push(`  ...and ${s.todo.length - 10} more (hub tasks)`);
+  const extraNotices = s.todo.slice(10).filter((t) => t.reviewDropped || t.reviewNotice || t.pendingReviewPost);
+  for (const t of extraNotices) out.push('  ' + fmtTask(t, now));
+  if (s.todo.length > 10 + extraNotices.length) out.push(`  ...and ${s.todo.length - 10 - extraNotices.length} more (hub tasks)`);
   if (!s.todo.length) out.push('  (nothing)');
   const others = Object.entries(s.otherProjects);
   if (others.length) {
@@ -472,16 +491,17 @@ export function setupProblems(output) {
 export async function forYou(hub, project, now, { person = false, read = readConfig, write = writeConfig } = {}) {
   const config = read() || {};
   const since = config.userLastLooked ? new Date(config.userLastLooked) : null;
-  const [questions, proj, open] = await Promise.all([
+  const [questions, proj, open, sharedCfg] = await Promise.all([
     hub.listNotes({ type: 'question', project, limit: 50 }).catch(() => []),
     hub.getProject(project).catch(() => null),
     hub.openTasks(project).catch(() => []),
+    hub.configWithShared ? hub.configWithShared(config).catch(() => config) : Promise.resolve(config),
   ]);
   const asks = questions.filter((n) => n.status === 'open');
   const deploys = (proj?.deploys || []).map((d) => ({ ...d, at: d.at?.toDate ? d.at.toDate() : new Date(d.at) })).filter((d) => !since || d.at > since);
   const unapproved = open.filter((t) => needsApproval(t));
   const readyDeploy = open.filter((t) => !needsApproval(t) && needsDeployApproval(t));
-  const limits = reviewLimits(config);
+  const limits = reviewLimits(sharedCfg);
   const stopped = open.map((task) => ({ task, reason: taskStopReason(task, limits) })).filter((row) => row.reason);
   const lines = [];
   if (asks.length || deploys.length || unapproved.length || readyDeploy.length || stopped.length) lines.push('For you (the user):');
@@ -822,6 +842,48 @@ async function runCommand(argv, ctx, state = {}) {
       return [];
     } catch (e) {
       return [`Couldn't read the automatic tests (CI) from GitHub: ${e.message}`];
+    }
+  };
+  const projectAllowedPrRepos = async (projectName, cfg = readConfig()) => {
+    const proj = await hub().getProject(projectName);
+    const folders = cfg?.projectFolders || {};
+    let originUrl = '';
+    try {
+      const dir = folders[projectName] || (projectName === project() ? cwd : '');
+      originUrl = dir ? (readOriginUrl(dir) || '') : '';
+    } catch {
+      originUrl = '';
+    }
+    return allowedPrRepos({
+      configuredRepos: cfg?.reviewPacket?.allowedRepos,
+      projectRepo: proj?.github?.repo || null,
+      originUrl,
+    });
+  };
+  const allowedTaskPrs = async (task, cfg = readConfig()) => {
+    const links = taskPrLinks(task);
+    if (!links.length) return [];
+    const allowed = new Set(await projectAllowedPrRepos(task.project, cfg));
+    return links.filter((l) => allowed.has(l.repo));
+  };
+  // GH-355: captures the PR head commit when queuing a review so dispatch detects new pushes before starting.
+  const readQueuedPrs = async (task, cfg = readConfig()) => {
+    if (!task || process.env.HUB_CLOUD === '1' || ['off', 'defer'].includes(githubMode)) return null;
+    if (!ctx.getGitHub && (ctx.dispatch === false || ctx.dispatchJob)) return null;
+    try {
+      const targets = await allowedTaskPrs(task, cfg);
+      if (!targets.length) return null;
+      const outPrs = [];
+      for (const target of targets) {
+        const pr = gh().pullRequest
+          ? await gh().pullRequest(target.repo, target.number)
+          : await gh().api('GET', `repos/${target.repo}/pulls/${target.number}`);
+        const sha = typeof pr?.head?.sha === 'string' ? pr.head.sha.trim() : '';
+        if (sha) outPrs.push({ url: target.url, repo: target.repo, number: target.number, sha });
+      }
+      return outPrs.length ? outPrs : null;
+    } catch {
+      return null;
     }
   };
   // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
@@ -1790,7 +1852,9 @@ async function runCommand(argv, ctx, state = {}) {
         const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
         const phase = needArg(rest[1], `hub task phase ${id} review --agent ${agent}   (phases: ${PHASES.join(', ')})`);
         const ciNotes = await refreshCi(id, phase);
-        const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep, force: values.force });
+        const current = await hub().getTask(id).catch(() => null);
+        const queuedPrs = await readQueuedPrs(current);
+        const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep, force: values.force, queuedPrs });
         if (t.waitingReview) {
           return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
             `It moves to ${t.review.next} by itself once the review passes. It's back in the queue for a reviewer; you can take other work.`, t.id);
@@ -1807,16 +1871,54 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub === 'link') {
         const id = needArg(rest[0], 'hub task link AH-0042 pr https://github.com/...');
-        const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user', builder: values.builder });
-        return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`, t.id);
+        const kind = needArg(rest[1], `hub task link ${id} pr <url>`);
+        const url = rest.slice(2).join(' ');
+        const current = await hub().getTask(id).catch(() => null);
+        const isPrLink = String(kind).trim().toLowerCase() === 'pr' || taskPrLinks({ links: { [kind]: url } }).length > 0;
+        const queuedPrs = isPrLink && current && (current.review || phaseOf(current) === 'review')
+          ? await readQueuedPrs({ ...current, links: { ...(current.links || {}), [kind]: url } })
+          : null;
+        const t = await hub().linkTask({ taskId: id, kind, url, agent: values.agent || process.env.HUB_AGENT || 'user', builder: values.builder, queuedPrs });
+        return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${url}`, t.id);
       }
       if (sub === 'review') {
         const agent = forceAgent(values, ctx, 'hub task review');
         const id = needArg(rest[0], 'hub task review AH-0042 pass --agent codex');
         const verdict = needArg(values.verdict || rest[1], `hub task review ${id} pass|changes|fail --agent ${agent} --note "..."`);
+        const note = values.note ?? rest.slice(2).join(' ');
         // GH-350: a passed code review moves the task on only once its tests pass: read them first.
         const ciNotes = await refreshCi(id, 'done');
-        const t = await hub().review({ taskId: id, agent, verdict, note: values.note ?? rest.slice(2).join(' '), then: values.then, force: values.force });
+        const sharedCfg = await hub().configWithShared();
+        const runCfg = reviewRunSettings(sharedCfg);
+        const current = await hub().getTask(id);
+        const targetPrs = githubMode !== 'off' && runCfg.postToPr
+          ? await allowedTaskPrs(current, sharedCfg)
+          : [];
+        let t;
+        if (targetPrs.length) {
+          const deferPost = githubMode === 'defer' || process.env.HUB_CLOUD === '1';
+          const staged = await hub().stageReview({
+            taskId: id, agent, verdict, note, then: values.then, force: values.force,
+            prs: targetPrs, posting: !deferPost, config: sharedCfg,
+          });
+          if (deferPost) {
+            return emitTask(
+              staged,
+              `Saved ${agent}'s review verdict (${staged.pendingReviewPost.verdict.toUpperCase()}) on ${staged.id}. The review stays open and will be marked done once hub github sync posts it to the pull request.`,
+              staged.id,
+            );
+          }
+          let postedPrs;
+          try {
+            postedPrs = await postPendingReviewToPrs(gh(), staged.id, staged.pendingReviewPost);
+          } catch (e) {
+            await hub().failPendingReviewPost({ taskId: staged.id, error: e.message, prs: e.prs, config: sharedCfg });
+            throw new HubError(`Saved ${agent}'s review verdict in the hub, but couldn't post the comment to the pull request (${e.message}). The review stays open and will be retried.`);
+          }
+          t = await hub().completePendingReview({ taskId: staged.id, prs: postedPrs, config: sharedCfg });
+        } else {
+          t = await hub().review({ taskId: id, agent, verdict, note, then: values.then, force: values.force, config: sharedCfg });
+        }
         const lines = [`Review of ${t.id}'s ${t.reviewed} work: ${t.verdict.toUpperCase()}.`];
         if (t.movedTo && t.verdict === 'pass') lines.push(`It moved on to ${t.movedTo}.`);
         else if (t.ciHold && t.verdict === 'pass') lines.push(`It moves on to ${t.ciHold.next} by itself once the automatic tests (CI) on its pull request pass; if they fail, it goes back to code.`);
@@ -1918,7 +2020,9 @@ async function runCommand(argv, ctx, state = {}) {
     case 'done': {
       const agent = forceAgent(values, ctx, 'hub done');
       const ciNotes = await refreshCi(args[0], 'done');
-      const t = await hub().done({ taskId: args[0], agent, summary: values.summary, force: values.force });
+      const current = args[0] ? await hub().getTask(args[0]).catch(() => null) : null;
+      const queuedPrs = await readQueuedPrs(current);
+      const t = await hub().done({ taskId: args[0], agent, summary: values.summary, force: values.force, queuedPrs });
       if (t.waitingReview) {
         return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
           'It is done by itself once the review passes, with your summary kept. It\'s back in the queue for a reviewer; you can take other work.', t.id);

@@ -140,6 +140,30 @@ Turning it on needs a person's local interactive terminal (AH-0167): it lets a r
 
 When `true`, a cross-vendor review posted on a task's linked GitHub PR satisfies the hub review gate for `dev`, allowing cloud-built tasks to reach `done`. It counts only when the reviewer's vendor differs from the task's recorded builder vendor and the PR is merged or approved (and not requesting changes or dismissed). Optional `review.githubReviewerVendors` in `config.json` maps custom GitHub logins to vendor or agent names.
 
+## `review.checkPrBeforeStart`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `review.checkPrBeforeStart` | `true`, `false` | `true` | Shared | Anyone |
+
+Right before a review job starts on a task with a linked GitHub pull request, the hub looks up the pull request on GitHub (GH-355). If the pull request was already merged or closed, the review is dropped instead of run; if new commits arrived since the review was queued, it is re-queued for the new commit instead of reviewing old code; and if that commit was already reviewed for the step, it isn't reviewed a second time. The reason shows in `hub status`, and no failed run is counted.
+
+## `review.postToPr`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `review.postToPr` | `true`, `false` | `true` | Shared | Anyone |
+
+When `true`, a hub review of a task with a linked GitHub pull request (in the project's allowed repository) posts its verdict and note as a comment on the pull request, and counts the review as done only once the verdict is saved in the hub and the comment is confirmed on the pull request. If the post fails, the review stays open and is retried (`review.retries`) without re-running the AI on the same commit.
+
+## `review.retries`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `review.retries` | Whole numbers `0` to `5` | `1` | Shared | Anyone |
+
+How many times an interrupted review job or failed pull-request comment post is retried by the same AI before the hub stops and surfaces the task in `hub status`. While the first AI's result is still running, posting, or waiting for its retry, a second AI never picks the review up as not done.
+
 ## `pilot.metrics`
 
 | Key | Accepted values | Default | Scope |

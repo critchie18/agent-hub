@@ -22,6 +22,15 @@ import {
   validatePhasesBySize,
 } from './workflow.js';
 import {
+  DEFAULT_CHECK_PR_BEFORE_START,
+  DEFAULT_POST_REVIEW_TO_PR,
+  DEFAULT_REVIEW_RETRIES,
+  MAX_REVIEW_RETRIES,
+  MIN_REVIEW_RETRIES,
+  parseReviewRunSetting,
+  reviewRunSettings,
+} from './review-runs.js';
+import {
   BUILTIN_WORKFLOWS,
   DEFAULT_FORCED_TOPICS,
   DEFAULT_REQUIRE_CI,
@@ -147,6 +156,37 @@ const WORKFLOW_SCHEMA = [
     docAnchor: 'pilotmetrics',
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local' }));
+
+// GH-355 (AH-0281): no wasted or repeated review runs. Shared settings so every computer behaves the same.
+const SHARED_REVIEW_SCHEMA = [
+  {
+    key: 'review.checkPrBeforeStart', path: ['review', 'checkPrBeforeStart'], type: 'boolean', default: DEFAULT_CHECK_PR_BEFORE_START,
+    range: Object.freeze({ values: Object.freeze([true, false]) }),
+    authorization: 'any',
+    description: 'Check a task\'s linked GitHub pull request right before a review job starts: drop the review if merged or closed, re-queue if new commits arrived, and skip commits already reviewed (default true).',
+    help: 'Saves AI subscription usage on reviews nobody needs. When a review is dropped or re-queued, no failed run is counted and the reason is shown in hub status.',
+    example: 'hub config set review.checkPrBeforeStart true',
+    docAnchor: 'reviewcheckprbeforestart',
+  },
+  {
+    key: 'review.postToPr', path: ['review', 'postToPr'], type: 'boolean', default: DEFAULT_POST_REVIEW_TO_PR,
+    range: Object.freeze({ values: Object.freeze([true, false]) }),
+    authorization: 'any',
+    description: 'Post hub review verdicts on a task\'s linked GitHub pull request as a PR comment, and mark the review done only once the comment is on the PR (default true).',
+    help: 'Applies when the task links a GitHub pull request in the project\'s allowed repository. If posting fails, the review stays open with the saved verdict and is retried up to review.retries times without re-running the AI on the same commit.',
+    example: 'hub config set review.postToPr true',
+    docAnchor: 'reviewposttopr',
+  },
+  {
+    key: 'review.retries', path: ['review', 'retries'], type: 'review-retries', default: DEFAULT_REVIEW_RETRIES,
+    range: Object.freeze({ min: MIN_REVIEW_RETRIES, max: MAX_REVIEW_RETRIES, values: `a whole number from ${MIN_REVIEW_RETRIES} to ${MAX_REVIEW_RETRIES}` }),
+    authorization: 'any',
+    description: `How many times an interrupted or unposted review is retried by the same AI before stopping (default ${DEFAULT_REVIEW_RETRIES}).`,
+    help: 'While the first AI\'s review is running, posting, or waiting for its retry, a second AI never picks it up as not done. Set 0 to stop immediately without a retry.',
+    example: 'hub config set review.retries 1',
+    docAnchor: 'reviewretries',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
 // AH-0266: the server settings `install.sh --server` writes (AH-0241's separate AI account). Every
 // write is person-only (never inside an AI's hub job); turning a protection off (unset runAs or
@@ -294,7 +334,7 @@ const SHARED_MODELS_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA]);
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SHARED_REVIEW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -554,6 +594,12 @@ function pathSettingValue(schema, config) {
   if (group === 'review') {
     const raw = section?.[name];
     if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
+    if (schema.scope === 'shared') {
+      const r = reviewRunSettings({ review: { [name]: raw } });
+      const diagnostic = r.diagnostics.find((d) => d.key === schema.key);
+      if (diagnostic) return { value: schema.default, source: 'default', diagnostic };
+      return { value: r[name], source: 'custom' };
+    }
     try {
       const parsed = reviewSettings({ review: { [name]: raw } });
       return { value: parsed[name], source: 'custom' };
@@ -578,7 +624,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA];
+  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SHARED_REVIEW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -1003,6 +1049,8 @@ export function checkSharedSetting(key, rawValue, { ctx = {}, values = {}, env =
   const schema = resolveSchemaEntry(key);
   if (schema.scope !== 'shared') throw new HubError(`${schema.key} isn't a shared setting.`);
   const [group, name] = schema.path;
+  // GH-355: review check, PR posting and retry count are shared everyday settings.
+  if (group === 'review') return rawValue === undefined ? undefined : parseReviewRunSetting(name, rawValue);
   // GH-351: roles are everyday settings (preferences, never locks): checked, open to anyone.
   if (group === 'roles') return rawValue === undefined ? undefined : parseRoleSetting(name, rawValue);
   // GH-352: models are everyday settings too; the check keeps each AI on its own company's plan models.
