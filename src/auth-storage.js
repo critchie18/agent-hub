@@ -70,4 +70,3 @@ export function authFilesFor(agent, { home = os.homedir(), env = process.env, pl
       return [];
   }
 }
-

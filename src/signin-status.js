@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { RUNNER_ORDER, checkCliSignIn } from './signin-guard.js';
+import { RUNNER_ORDER, checkCliSignIn, grokModelProblem, runnerConfigBlock, signInBlock } from './signin-guard.js';
 import { runCmd, which } from './doctor.js';
 import { probeInvocation, resolveProbe } from './runas.js';
 import { runAsSetting } from './jobs.js';
 import { HubError } from './errors.js';
-import { hubDir, readConfig } from './config.js';
+import { grokModelFor, hubDir, readConfig } from './config.js';
 
 /**
  * AH-0266: `hub signin`, each AI's sign-in on this computer, using the same checks hub makes before
@@ -41,7 +41,7 @@ export function signInAgents(names = []) {
  * says (subscription, signed-out, api-key, unknown, skipped), or not-installed, or unreachable
  * (the wrapper or sudo refused, so nothing was checked).
  */
-export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = process.env, run = runCmd, platform = process.platform, has, config = readConfig(), verify = resolveProbe } = {}) {
+export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = process.env, run = runCmd, platform = process.platform, has, config = readConfig(), verify = resolveProbe, unattendedVerdict = false } = {}) {
   if (user) {
     runAsSetting({ jobs: { runAs: user } }); // the same user-name rule as jobs.runAs
     if (platform !== 'linux') throw new HubError('hub signin --user works on Linux only (AI jobs run as another user only there).');
@@ -51,7 +51,8 @@ export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = pro
   return Promise.all(agents.map(async (agent) => {
     const info = SIGN_IN[agent];
     const row = { agent, name: info.name, login: info.login };
-    if (noSudo) return { ...row, kind: 'unreachable', signedIn: false, detail: 'sudo is not installed' };
+    const verdict = (reason) => unattendedVerdict ? { unattendedBlock: reason } : {};
+    if (noSudo) return { ...row, kind: 'unreachable', signedIn: false, detail: 'sudo is not installed', ...verdict('sudo is not installed') };
     const descriptor = simulated
       ? ((user || has(info.cmd)) ? { ok: true, executable: info.cmd, prefixArgs: [], user } : { ok: false, reason: 'not installed' })
       : verify(agent, { env, config, user, platform });
@@ -59,13 +60,16 @@ export async function signInStatus({ user = '', agents = RUNNER_ORDER, env = pro
       const reason = descriptor.reason;
       const kind = reason === 'not installed' ? 'not-installed'
         : /disabled in CI| is set/.test(reason) ? 'skipped' : 'unreachable';
-      return { ...row, kind, signedIn: false, ...(kind === 'unreachable' ? { detail: reason } : {}) };
+      return { ...row, kind, signedIn: false, ...(kind === 'unreachable' ? { detail: reason } : {}), ...verdict(reason) };
     }
     const status = await checkCliSignIn(agent, (_cmd, args) => {
       const call = probeInvocation(agent, descriptor, args, { env, config, timeoutMs: 60000 });
       return run(call.executable, call.args, { ...call.options, verified: true, timeout: user ? 75000 : 60000 });
     }, { env });
-    return { ...row, kind: status.kind, signedIn: status.kind === 'subscription' };
+    const configured = runnerConfigBlock(agent, { env, config, checkInstallRoots: !user });
+    const model = agent === 'grok' && status.models ? grokModelProblem(grokModelFor(config), status.models) : null;
+    return { ...row, kind: status.kind, signedIn: status.kind === 'subscription',
+      ...verdict(configured || signInBlock(status) || model) };
   }));
 }
 
@@ -117,7 +121,9 @@ export function serverSignInChecks(rows, user, { switched = true } = {}) {
   }
   for (const r of rows) {
     const label = `${r.name} as ${user}`;
-    const detail = signInDetail(r);
+    const detail = [signInDetail(r), ...(Object.hasOwn(r, 'unattendedBlock')
+      ? [`hub may start unattended: ${r.unattendedBlock ? `no (${r.unattendedBlock})` : 'yes'}`]
+      : [])].join('; ');
     if (r.signedIn) checks.push({ group: G, status: 'ok', label, detail });
     else if (r.kind === 'not-installed') checks.push({ group: G, status: 'info', label, detail, fix: 'run the installer with --server (it installs each AI for the AI account)' });
     else if (r.kind === 'skipped') checks.push({ group: G, status: 'info', label, detail });

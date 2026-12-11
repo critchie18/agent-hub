@@ -314,7 +314,7 @@ export async function runDoctor({
         skipProbe ? Promise.resolve({ code: 1, out: '' }) : runVendor(app.cmd, ['--version'], { timeout: 15000 }),
         skipProbe ? Promise.resolve(null) : getSignIn(app),
       ]);
-      const ver = v.code === 0 && /^(?:(?:codex-cli|claude|agy|grok|muse) )?(v?\d+\.\d+\.\d+(?:[-+][a-z0-9.-]{1,32})?)(?: \(Claude Code\))?$/i.exec(v.out.trim())?.[1];
+      const ver = v.code === 0 && /^(?:(?:codex-cli|claude|agy|grok|muse) )?(v?\d+\.\d+\.\d+(?:-(?:(?:alpha|beta|rc|dev|preview|nightly)[.-]?\d{0,8}|r\d{1,8}(?:\.\d{1,4})?))?)(?: \(Claude Code\))?$/i.exec(v.out.trim())?.[1];
       const label = ver ? app.name + ' ' + ver : app.name;
       if (apiKeys.length) {
         return fix(G, label, `API key env var set (${apiKeys.join(', ')}); subscription sign-in only`, `unset ${apiKeys.join(' ')} and run: ${app.signin}`);

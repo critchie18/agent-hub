@@ -1001,7 +1001,7 @@ async function runCommand(argv, ctx, state = {}) {
         const runAs = runAsSetting(readConfig());
         const user = runAs || (ctx.serverAiUser || serverAiUser)();
         if (user && !(runAs && runAsBlock(readConfig()))) {
-          const rows = await (ctx.signInStatus || signInStatus)({ user });
+          const rows = await (ctx.signInStatus || signInStatus)({ user, unattendedVerdict: Boolean(runAs), env: ctx.runnerOptions?.env });
           checks.push(...serverSignInChecks(rows, user, { switched: Boolean(runAs) }));
         }
       } catch (e) {
@@ -2243,7 +2243,7 @@ async function runCommand(argv, ctx, state = {}) {
       // AH-0266: each AI's sign-in, as you or (--user) as the AI account through the job wrapper.
       if (values.user !== undefined && !values.user) throw new HubError('--user needs a name, for example  hub signin --user hub-ai');
       const user = values.user || '';
-      const rows = await (ctx.signInStatus || signInStatus)({ user, agents: signInAgents(args) });
+      const rows = await (ctx.signInStatus || signInStatus)({ user, agents: signInAgents(args), ...(ctx.runnerOptions?.env ? { env: ctx.runnerOptions.env } : {}) });
       return emit(rows, formatSignInStatus(rows, user));
     }
 

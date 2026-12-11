@@ -6823,4 +6823,11 @@ test('AH-0166 verified probes use exact executable and redact diagnostic output'
     return child;
   } });
   assert.equal(usage.code, 0);
+  const readings = [
+    parseCodex({ rateLimits: { limitId: 'extra', limitName: secret, planType: secret, primary: { usedPercent: 10 } } }),
+    parseAgy({ command: { data: { groups: [{ name: secret, buckets: [{ window: secret, remaining_fraction: 0.9, reset_time: NOW }] }] } } }),
+    parseMuse({ allowance: { tier: secret, window: { usedPercent: 20 }, asOfMs: NOW.getTime() } }),
+  ];
+  assert.ok(readings.every((entry) => entry.status === 'ok'));
+  assert.doesNotMatch(JSON.stringify(readings), new RegExp(secret));
 });

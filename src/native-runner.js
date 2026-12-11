@@ -221,7 +221,8 @@ function npmCodex(file, prefix, c, files) {
   const root = p.join(modules, '@openai', 'codex');
   const entry = p.join(root, 'bin', 'codex.js');
   if (windows) {
-    if (!CODEX_SHIMS.has(bounded(file, c, files, 4096).toString())) throw new Error('unsupported shim');
+    const shim = inspect(file, c, files, { exact: p.join(prefix, 'codex.cmd') }).real;
+    if (!CODEX_SHIMS.has(bounded(shim, c, files, 4096).toString())) throw new Error('unsupported shim');
   } else {
     inspect(file, c, files, { exact: entry });
   }
@@ -334,7 +335,7 @@ function layout(agent, file, roots, c) {
   const at = (dir, name = exe) => dir && equal(file, p.join(dir, name));
   for (const { original, canonical } of roots) {
     if (at(original) || at(canonical)) return agent === 'muse' && !windows
-      ? { muse: true, exact: p.join(canonical, exe) } : { exact: p.join(canonical, exe) };
+      ? { muse: p.join(canonical, exe) } : { exact: p.join(canonical, exe) };
   }
   const appdata = get('APPDATA');
   const localdata = get('LOCALAPPDATA');
@@ -351,7 +352,10 @@ function layout(agent, file, roots, c) {
       break;
     case 'codex': {
       if (windows && at(programs && p.join(programs, 'OpenAI', 'Codex', 'bin'))) return { exact: file };
-      const prefixes = roots.flatMap(({ original, canonical }) => [original, canonical]);
+      const matchesPrefix = (prefix) => windows ? at(prefix, 'codex.cmd') : at(p.join(prefix, 'bin'));
+      const configured = roots.find(({ original, canonical }) => matchesPrefix(original) || matchesPrefix(canonical));
+      if (configured) return { npm: configured.canonical };
+      const prefixes = [];
       if (windows && appdata) prefixes.push(p.join(appdata, 'npm'));
       if (!windows) {
         prefixes.push(local, '/usr', '/usr/local', '/opt/homebrew', p.join(home, '.npm-global'));
@@ -363,21 +367,23 @@ function layout(agent, file, roots, c) {
         }
       }
       for (const prefix of prefixes) {
-        if (windows ? at(prefix, 'codex.cmd') : at(p.join(prefix, 'bin'))) return { npm: prefix };
+        if (matchesPrefix(prefix)) return { npm: prefix };
       }
       break;
     }
     case 'grok': {
       const grok = get('GROK_HOME') || p.join(home, '.grok');
-      for (const root of [grok, ...roots.map(({ canonical }) => canonical)]) {
-        if (at(p.join(root, 'bin'))) return { grok: installationRoot(root, c).canonical };
-      }
+      if (at(p.join(grok, 'bin'))) return { grok: installationRoot(grok, c).canonical };
+      const configured = roots.find(({ original, canonical }) => at(p.join(original, 'bin')) || at(p.join(canonical, 'bin')));
+      if (configured) return { grok: configured.canonical };
       break;
     }
     case 'muse': {
-      const dirs = roots.flatMap(({ original, canonical }) => [original, canonical]);
-      dirs.push(windows ? programs && p.join(programs, 'muse') : localBin);
-      if (dirs.some((dir) => at(dir, windows ? 'muse.cmd' : 'muse'))) return { muse: true };
+      const name = windows ? 'muse.cmd' : 'muse';
+      const configured = roots.find(({ original, canonical }) => at(original, name) || at(canonical, name));
+      if (configured) return { muse: p.join(configured.canonical, name) };
+      const dir = windows ? programs && p.join(programs, 'muse') : localBin;
+      if (at(dir, name)) return { muse: file };
       break;
     }
   }
@@ -414,8 +420,9 @@ export function resolveRunner(agent, options = {}) {
     else if (form.grok) invocation = { executable: grokBinary(file, form.grok, c, files) };
     else if (form.claudeVersions && !c.equal(c.io.realpathSync(file), file)) {
       invocation = { executable: inspect(file, c, files, { under: form.claudeVersions, executable: true }).real };
-    } else if (form.muse && (c.windows || !nativeFormat(inspect(file, c, files, { lexical: true }).real, c))) {
-      invocation = museScript(file, c, files);
+    } else if (form.muse) {
+      const { real } = inspect(file, c, files, { exact: form.muse });
+      invocation = !c.windows && nativeFormat(real, c) ? { executable: real } : museScript(real, c, files);
     } else {
       invocation = { executable: inspect(file, c, files, { exact: form.exact || file, executable: true }).real };
     }
