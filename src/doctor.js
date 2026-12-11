@@ -7,6 +7,7 @@ import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
 import { readConfig, grokModelFor } from './config.js';
+import { MODEL_LISTS, chosenModels } from './models.js';
 import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
@@ -163,9 +164,11 @@ export async function runDoctor({
   config,
   hostname = os.hostname(),
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
+  modelConfig = null, // async () => the config with shared settings (models.perAi); GH-352
 } = {}) {
   const leftOut = leftOutByChoice(env);
   const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
+  const modelCfg = modelConfig ? Promise.resolve().then(modelConfig).catch(() => resolvedConfig) : Promise.resolve(resolvedConfig);
   const ciCloud = detectCiOrCloud(env);
   // AH-0266: with jobs.runAs set, AI jobs run as that account, so your own AIs' sign-ins don't decide
   // anything: those are checked as that account (the Server group), not here.
@@ -371,10 +374,12 @@ export async function runDoctor({
         }
 
         if (app.key === 'grok' && status.kind === 'subscription') {
-          const modelProblem = grokModelProblem(grokModelFor(resolvedConfig), status.models);
+          // GH-352: every Grok model a hub job may use (models.perAi, else agents.grok.model).
+          const modelProblem = chosenModels('grok', await modelCfg).map((m) => grokModelProblem(m, status.models)).find(Boolean)
+            ?? grokModelProblem(grokModelFor(resolvedConfig), status.models);
           if (modelProblem) {
             problems.push(modelProblem);
-            todos.push('set agents.grok.model in ~/.agent-hub/config.json to a grok-* model listed by: grok models');
+            todos.push('choose a grok-* model listed by `grok models`: hub model set grok <model> (or agents.grok.model in ~/.agent-hub/config.json)');
           }
         }
         const switchText = verdict(signInBlock(status) || (problems.find((p) => p.startsWith('Grok model')) ?? null));
@@ -528,7 +533,26 @@ export async function runDoctor({
     return ok(G, 'Git repository', `linked to ${firstLine(remote.out).replace(/^https?:\/\/(www\.)?github\.com\//, 'GitHub: ').replace(/\.git$/, '')}`);
   })());
 
-  const checks = await Promise.all(jobs);
+  // GH-352: each model chosen for hub jobs is in the tool's own model list on this computer.
+  for (const [agent, list] of Object.entries(MODEL_LISTS)) {
+    const app = APPS.find((a) => a.key === agent);
+    if (!app || !has(app.cmd) || ciCloud.length) continue;
+    jobs.push((async () => {
+      const chosen = chosenModels(agent, await modelCfg);
+      if (!chosen.length) return null;
+      const label = `${app.name} models for hub jobs`;
+      const [cmd, ...cmdArgs] = list.command;
+      let models = null;
+      try { models = list.parse(String((await run(cmd, cmdArgs, { timeout: 30000 }))?.out || '')); } catch { /* unknown */ }
+      if (!models) return info('Setup', label, `${chosen.join(', ')}; couldn't read the tool's model list (${list.command.join(' ')})`);
+      const missing = chosen.filter((m) => !models.includes(m));
+      return missing.length
+        ? fix('Setup', label, `${missing.join(', ')} not in ${list.command.join(' ')} on this computer, so those jobs would fail`, `choose one it lists: hub model set ${agent} <model> [--step <step>]`)
+        : ok('Setup', label, chosen.join(', '));
+    })());
+  }
+
+  const checks = (await Promise.all(jobs)).filter(Boolean);
   const { settings, errors } = usageWindowSettings(resolvedConfig);
   checks.push(...Object.entries(settings).map(([agent, entry]) => ({
     ...info(USAGE_WINDOWS_LABEL, agent, formatUsageWindows(entry)), usageWindows: entry,

@@ -95,6 +95,8 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub workflow default <name>` | The workflow a task follows when nobody picked one. |
 | `hub role list` | Each AI's primary roles (the steps it is first choice for), the kinds of job it may take, and roles.whenBusy. Also available as `hub role`. |
 | `hub role set <ai> <steps>` | Set an AI's primary roles, e.g. hub role set antigravity plan,spec,design ("none" for none). Roles are preferences: an AI out of usage is passed over. |
+| `hub model list` | The model and effort each AI uses for hub jobs, per step where set, and models.whenLimited. Also available as `hub model`. |
+| `hub model set <ai> <model\|default> [--effort <level>\|default] [--step <step>]` | Choose an AI's model or effort, for every job or one step, e.g. hub model set claude opus --step review --effort high. Only its own company's plan models. |
 
 ## Knowledge base
 
