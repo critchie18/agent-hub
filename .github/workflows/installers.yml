@@ -4,7 +4,7 @@ name: Installers
 # Also runs weekly, because the AI tools' own installers change often.
 on:
   push:
-    paths: ['install.sh', 'install.ps1', 'tools.json', 'test/installers-grok.test.js', '.github/workflows/installers.yml']
+    paths: ['install.sh', 'install.ps1', 'tools.json', 'test/installers-grok.test.js', 'test/installers-node.test.js', '.github/workflows/installers.yml']
   schedule:
     - cron: '17 6 * * 1'
   workflow_dispatch:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
-      - run: node --test test/installers-grok.test.js
+      - run: node --test test/installers-grok.test.js test/installers-node.test.js
 
   windows:
     env:
