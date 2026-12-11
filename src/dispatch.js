@@ -9,6 +9,7 @@ import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js'
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { DEFAULT_AGENT_KINDS, agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
 import { rolesNeedUsage, rolesSettings } from './roles.js';
+import { modelsSettings } from './models.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
@@ -114,6 +115,17 @@ export function nextJob(tasks, c) {
     capacity(task, first.agent, type);
     return true;
   };
+  // GH-352 models.whenLimited "wait": a first-choice AI that is out of usage (or near its reserve)
+  // holds its step until its usage resets, instead of the step going to the next AI.
+  const waitsForLimit = (task, ranked, type) => {
+    if (c.models?.whenLimited !== 'wait') return false;
+    const first = ranked.find(({ agent }) => agent && c.canRun(agent) && !guard(agent) && !kindBlock(agent, task, type));
+    if (!first?.primary) return false;
+    const why = c.out.has(first.agent) ? 'out of usage' : blocked(first.agent);
+    if (!why) return false;
+    c.reasons?.set(task.id, `waiting for ${first.agent}, the first choice for this step, to have usage again (${why}; models.whenLimited is wait)`);
+    return true;
+  };
   const result = (task, agent, kind, reason, skipped = []) => {
     if (capacity(task, agent, kind)) return null;
     const window = c.usage?.get(agent);
@@ -185,7 +197,8 @@ export function nextJob(tasks, c) {
         otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
           .filter(({ agent }) => differentVendor(agent, info.authorVendor || info.author));
         // roles.whenBusy applies here too: a busy first-choice primary reviewer holds the review.
-        if (waitsForBusy(t, otherVendors.filter(({ agent }) => agent && !excluded(agent) && agent !== info.author), 'review')) continue;
+        const others = otherVendors.filter(({ agent }) => agent && !excluded(agent) && agent !== info.author);
+        if (waitsForLimit(t, others, 'review') || waitsForBusy(t, others, 'review')) continue;
         const index = otherVendors.findIndex(({ agent }) => ok(agent));
         if (index >= 0) {
           const { agent, reason } = otherVendors[index];
@@ -205,7 +218,8 @@ export function nextJob(tasks, c) {
         } else if (chosen !== info.author) explainCapacity(t, [chosen], 'review');
         continue;
       }
-      if (waitsForBusy(t, candidates.filter(({ agent }) => !excluded(agent) && agent !== info.author), 'review')) continue;
+      const ranked = candidates.filter(({ agent }) => !excluded(agent) && agent !== info.author);
+      if (waitsForLimit(t, ranked, 'review') || waitsForBusy(t, ranked, 'review')) continue;
       const index = candidates.findIndex(({ agent }) => ok(agent));
       if (index >= 0) {
         const { agent, reason } = candidates[index];
@@ -234,7 +248,7 @@ export function nextJob(tasks, c) {
     }
     const candidates = rank([c.devRunner, ...order], t, undefined, kind);
     const considered = [worker, ...candidates.map(({ agent }) => agent)];
-    if (waitsForBusy(t, candidates, kind)) continue;
+    if (waitsForLimit(t, candidates, kind) || waitsForBusy(t, candidates, kind)) continue;
     const index = candidates.findIndex(({ agent }) => usable(agent, t, kind));
     if (index >= 0) {
       const { agent, reason } = candidates[index];
@@ -342,7 +356,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
     const canRunFn = canRun || ((a) => canRunHere(a, { env, config: settings }));
     const checked = new Map();
     const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
-    const guard = (agent) => runnerConfigBlock(agent, { env, config: settings });
+    // GH-352: the guards read the shared settings too (models.perAi chooses Grok's model); set each round.
+    let guardConfig = settings;
+    const guard = (agent) => runnerConfigBlock(agent, { env, config: guardConfig });
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
@@ -390,9 +406,12 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const reviewBreakers = await hub.reviewBreakers?.();
       const route = safeRouteSettings(settings);
       const review = safeReviewSettings(settings);
-      const roles = rolesSettings(hub.configWithShared ? await hub.configWithShared(settings) : settings);
+      const shared = hub.configWithShared ? await hub.configWithShared(settings) : settings;
+      guardConfig = shared;
+      const roles = rolesSettings(shared);
+      const models = modelsSettings(shared);
       const missingFolder = (p) => folderMissing(folders[p]);
-      const context = { roles, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
+      const context = { roles, models, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
       // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
       if ((usesUsage(routing) || rolesNeedUsage(roles.primary)) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
@@ -406,7 +425,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       }
       lastRound = { candidates, context: { ...context, usage }, settings };
       const job = await selectJob(candidates, { ...context, usage, waiting, guardSkipped, waitingOn },
-        { guard, checked, env, config: settings, check });
+        { guard, checked, env, config: shared, check });
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
@@ -567,10 +586,10 @@ async function recordOutagesAfterPass(hub, { computer, env, check, checked, guar
   return recordDispatchOutages(hub, {
     computer, checked, startFailures, startedAgents, missing, waiting, out, tasks: candidates,
     waitingOn: new Map([...waitingOn].filter(([id]) => !tried.has(id))), // a task that started isn't waiting
-    recheck: async (agent) => (runner(agent) ? runnerGuardBlock(agent, { env, config: settings, check }) : undefined),
+    recheck: async (agent) => (runner(agent) ? runnerGuardBlock(agent, { env, config: guardConfig, check }) : undefined),
     runners: RUNNER_ORDER.filter(runner),
     usageBlocked: (agent) => usageBlock(agent, context.routing, context.usage),
-    fixFor: (agent) => (grokModel(agent) ? 'choose a Grok model your plan includes:  hub config set agents.grok.model <model>' : signInFix(agent, settings)),
+    fixFor: (agent) => (grokModel(agent) ? 'choose a Grok model your plan includes:  hub model set grok <model>' : signInFix(agent, settings)),
   });
 }
 
@@ -600,6 +619,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   readUsage = readAllUsage, jobs, eligibleOnly = false,
 } = {}) {
   const folders = config.projectFolders || {};
+  const sharedConfig = hub.configWithShared ? await hub.configWithShared(config) : config;
   const [out, order, tasks, reviewBreakers] = await Promise.all([
     hub.outAgents(now), hub.agentOrder(), hub.openTasks(), hub.reviewBreakers?.(),
   ]);
@@ -624,7 +644,8 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reviewers[p] = pr?.reviewers || {};
   }
   const context = {
-    roles: rolesSettings(hub.configWithShared ? await hub.configWithShared(config) : config),
+    roles: rolesSettings(sharedConfig),
+    models: modelsSettings(sharedConfig),
     folders, missingFolder: (p) => folderMissing(folders[p]), loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
     caps: parallelCapSettings(config).caps, reaping,
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
@@ -643,7 +664,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
       // Dispatch reports usage read failures. Queue explanations still work without quota data.
     }
   }
-  const guard = (agent) => runnerConfigBlock(agent, { env, config });
+  const guard = (agent) => runnerConfigBlock(agent, { env, config: sharedConfig });
   const checked = new Map();
   const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
   if (eligibleOnly && (!local || config.paused || env.HUB_NO_DISPATCH === '1')) return [];
@@ -655,7 +676,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
       const guardSkipped = new Map();
       const reviewSkipped = new Map();
       const reasons = new Map();
-      job = await selectJob([t], { ...context, guardSkipped, reviewSkipped, reasons }, { guard, checked, env, config, check });
+      job = await selectJob([t], { ...context, guardSkipped, reviewSkipped, reasons }, { guard, checked, env, config: sharedConfig, check });
       if (!job) why = reasons.get(t.id) || [reviewSkipped.get(t.id), guardSkipped.get(t.id)].filter(Boolean).join('; ') || null;
     }
     if (!eligibleOnly || job) queue.push({ id: t.id, title: t.title, why });

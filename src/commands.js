@@ -81,6 +81,8 @@ export const COMMAND_GROUPS = [
     ['workflow default', '<name>', 'The workflow a task follows when nobody picked one.'],
     ['role list', '', 'Each AI\'s primary roles (the steps it is first choice for), the kinds of job it may take, and roles.whenBusy.', { aliases: ['role'] }],
     ['role set', '<ai> <steps>', 'Set an AI\'s primary roles, e.g. hub role set antigravity plan,spec,design ("none" for none). Roles are preferences: an AI out of usage is passed over.'],
+    ['model list', '', 'The model and effort each AI uses for hub jobs, per step where set, and models.whenLimited.', { aliases: ['model'] }],
+    ['model set', '<ai> <model|default> [--effort <level>|default] [--step <step>]', 'Choose an AI\'s model or effort, for every job or one step, e.g. hub model set claude opus --step review --effort high. Only its own company\'s plan models.'],
   ]],
   ['Knowledge base', [
     ['note', '"title" [--body "..."] [--type <type>] [--tags a,b] [--source <url>] [--task <id>] [--global] [--confidence <level>] [--evidence "..."] [--method <method>] [--severity <level>] [--status <status>] [--replaces <note-id>]', 'Save a knowledge entry, such as a decision, finding, or question.'],

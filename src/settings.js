@@ -34,6 +34,7 @@ import {
   safeWorkflowSettings,
 } from './task-workflows.js';
 import { DEFAULT_ROLES, DEFAULT_WHEN_BUSY, ROLE_STEPS, WHEN_BUSY, formatRoles, parseRoleSetting, rolesSettings } from './roles.js';
+import { DEFAULT_WHEN_LIMITED, EFFORTS, WHEN_LIMITED, modelsSettings, parseModelSetting } from './models.js';
 
 /**
  * Canonical per-AI concurrency settings (AH-0164, AH-0222) and compatible settings registry hooks
@@ -266,7 +267,34 @@ const SHARED_ROLES_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA]);
+// GH-352: the model (and effort) each AI uses for hub jobs, optionally per step. Shared, like the roles.
+const SHARED_MODELS_SCHEMA = [
+  {
+    key: 'models.perAi', path: ['models', 'perAi'], type: 'models', default: {},
+    range: Object.freeze({ steps: ROLE_STEPS, efforts: EFFORTS }),
+    authorization: 'any',
+    description: 'The model, and effort, each AI uses for hub jobs, with optional choices for single steps.',
+    help: 'Each AI uses only its own company\'s models that its own subscription plan includes: sonnet, opus or haiku for Claude; gpt-* for Codex; gemini-* for Antigravity; grok-* for Grok; muse-* for Muse. '
+      + 'Other companies\' models (Antigravity and Grok\'s cursor.com sign-in list some) are refused, so a review by a different AI is really by a different company, and so are models that can use paid usage credits instead of the plan (Claude\'s Fable and 1M-context models). '
+      + 'hub doctor checks each choice against the tool\'s own model list on that computer. A step\'s own choice comes first, then the AI\'s, then the default: Claude on sonnet at medium effort, Grok on agents.grok.model (else grok-4.7), the others on their tool\'s own default. '
+      + 'Usage cost: a bigger model or higher effort uses up the plan\'s allowance faster (for example Opus faster than Sonnet, high effort faster than medium), so save them for the steps that need them, such as plan and review. '
+      + `Steps: ${ROLE_STEPS.join(', ')}. Effort levels: ${Object.entries(EFFORTS).map(([a, e]) => `${a} ${e.join('|')}`).join('; ')}.`,
+    example: 'hub model set claude opus --step review --effort high   (or all at once: hub config set models.perAi \'{"claude": {"model": "sonnet", "steps": {"review": {"model": "opus", "effort": "high"}}}}\')',
+    docAnchor: 'modelsperai',
+  },
+  {
+    key: 'models.whenLimited', path: ['models', 'whenLimited'], type: 'enum', default: DEFAULT_WHEN_LIMITED,
+    range: Object.freeze({ values: WHEN_LIMITED }),
+    authorization: 'any',
+    description: 'When the first-choice AI for a step is out of usage: give the step to the next AI (next-ai, the default) or wait until its usage resets (wait).',
+    help: 'Usage limits belong to each AI\'s plan, so this is about the AI, whichever model it was using. The hub never switches an AI to another model to get past a limit, and never buys extra usage. '
+      + 'With wait, steps whose first-choice AI is out of usage wait for it, which can take up to its weekly reset; other steps go on.',
+    example: 'hub config set models.whenLimited wait',
+    docAnchor: 'modelswhenlimited',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
+
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -306,6 +334,15 @@ export const RULES_REGISTER = Object.freeze([
     cli: 'hub config get|set|unset review.crossVendor|review.acceptGithubReview',
     enforcedIn: ['src/workflow.js', 'src/store.js', 'src/dispatch.js', 'src/sync.js', 'src/settings.js'],
     testRef: 'test/unit.test.js (AH-0252)',
+  }),
+  Object.freeze({
+    id: 'plan-models-only',
+    rule: 'Hub jobs use only each AI\'s own company\'s models that its subscription plan includes (models.perAi); models that can bill paid usage credits are refused',
+    why: 'No API billing or paid extra usage, and a review by a different AI is really by a different company.',
+    settingKey: 'models.perAi',
+    cli: 'hub model list|set, hub config get|set|unset models.perAi',
+    enforcedIn: ['src/models.js', 'src/settings.js', 'src/delegate.js', 'src/doctor.js'],
+    testRef: 'test/unit.test.js, test/firestore.test.js (GH-352)',
   }),
 ]);
 
@@ -463,6 +500,12 @@ function pathSettingValue(schema, config) {
       },
     };
   }
+  if (group === 'models') {
+    const m = modelsSettings(config);
+    const diagnostic = m.diagnostics.find((d) => d.key === schema.key);
+    const custom = section?.[name] !== undefined && section?.[name] !== null && !diagnostic;
+    return { value: name === 'perAi' ? m.perAi : m.whenLimited, source: custom ? 'custom' : 'default', ...(diagnostic && { diagnostic }) };
+  }
   if (group === 'roles') {
     const r = rolesSettings(config);
     const diagnostic = r.diagnostics.find((d) => d.key === schema.key);
@@ -535,7 +578,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA];
+  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -962,6 +1005,8 @@ export function checkSharedSetting(key, rawValue, { ctx = {}, values = {}, env =
   const [group, name] = schema.path;
   // GH-351: roles are everyday settings (preferences, never locks): checked, open to anyone.
   if (group === 'roles') return rawValue === undefined ? undefined : parseRoleSetting(name, rawValue);
+  // GH-352: models are everyday settings too; the check keeps each AI on its own company's plan models.
+  if (group === 'models') return rawValue === undefined ? undefined : parseModelSetting(name, rawValue);
   const current = safeWorkflowSettings(config);
   const unset = rawValue === undefined;
   const next = unset ? (Array.isArray(schema.default) ? [...schema.default] : structuredClone(schema.default)) : parseWorkflowSetting(name, rawValue, config);
@@ -1007,6 +1052,7 @@ const AUTHORIZATION_TEXT = {
 function allowedText(schema) {
   if (schema.type === 'steps') return schema.range.values;
   if (schema.type === 'roles') return `an object of AIs to lists of steps; steps: ${schema.range.steps.join(', ')}`;
+  if (schema.type === 'models') return `an object of AIs to a model name or {"model", "effort", "steps": {"<step>": ...}}; steps: ${schema.range.steps.join(', ')}`;
   if (schema.type === 'workflows') return `an object of workflows, each {"description": "...", "steps": [...]}; steps: ${schema.range.steps.join(', ')}`;
   if (schema.type === 'kinds') return `a list of job kinds: ${schema.range.values.join(', ')}`;
   if (schema.type === 'boolean') return 'true or false';
