@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { taskKindRefusal } from './agent-kinds.js';
 import { which, launch, runCmd } from './doctor.js';
-import { hubDir, readConfig, grokModelFor } from './config.js';
+import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { nextStep, safeWorkflowSettings, stepLabel, stepText } from './task-workflows.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
@@ -13,6 +13,7 @@ import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './l
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
 import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { jobModel } from './models.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -214,10 +215,14 @@ export function antigravityBuildPermissions(config, { dir, file, home = os.homed
   };
 }
 
+/** GH-352: --model and the tool's effort flag, each only when a choice is set. */
+const modelArgs = ({ model, effort }, effortFlag) => [...(model ? ['--model', model] : []), ...(effort ? [effortFlag, effort] : [])];
+const codexModelArgs = ({ model, effort }) => [...(model ? ['-m', model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : [])];
+
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
-  // Hub jobs are coding and review work, so Claude runs them on Sonnet (the newest, by its alias) at
-  // medium effort, not the Opus orchestrator model a person's sessions use (user decision n-addhs).
+  // GH-352: each job's model and effort come from models.perAi (jobModel). Unset, Claude runs on
+  // Sonnet (the newest, by its alias) at medium effort, not the Opus a person's sessions use (user decision n-addhs).
   // --add-dir: the job's instructions file is in the hub's runs folder, outside the project.
   claude: {
     cmd: 'claude',
@@ -225,10 +230,11 @@ export const RUNNERS = {
     jobMatch: jobMatchers.claude,
     // Reads the runs folder (--add-dir), which holds the review packet too.
     readScope: 'outside-cwd',
-    args: ({ prompt, file, kind, config }) => {
+    args: ({ prompt, file, kind, config, task }) => {
       const review = kind === 'review';
+      const { model, effort } = jobModel('claude', task, kind, config);
       return [
-        '-p', prompt, '--add-dir', path.dirname(file), '--model', 'sonnet', '--effort', 'medium',
+        '-p', prompt, '--add-dir', path.dirname(file), ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
         '--permission-mode', review ? 'dontAsk' : 'acceptEdits',
         ...(review
           ? ['--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
@@ -244,9 +250,9 @@ export const RUNNERS = {
     jobMatch: jobMatchers.codex,
     // The read-only sandbox limits writes and network, not reads (checked live, codex 0.174.0).
     readScope: 'outside-cwd',
-    args: ({ prompt, dir, kind, config }) => [
+    args: ({ prompt, dir, kind, config, task }) => [
       ...(kind === 'review' ? ['--ask-for-approval', 'never'] : []),
-      'exec', '--sandbox', kind === 'review' ? 'read-only' : 'workspace-write',
+      'exec', ...codexModelArgs(jobModel('codex', task, kind, config)), '--sandbox', kind === 'review' ? 'read-only' : 'workspace-write',
       ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : []),
       '--skip-git-repo-check', '-C', dir, prompt,
     ],
@@ -258,7 +264,7 @@ export const RUNNERS = {
     jobMatch: jobMatchers.antigravity,
     readScope: 'outside-cwd',
     // `home`/`env`: the job user's, when jobs run as jobs.runAs (AH-0241), so ~ rules name its folders.
-    args: ({ prompt, kind, dir, file, config, packet, home, env }) => ['-p', prompt, ...(kind === 'review' ? [
+    args: ({ prompt, kind, dir, file, config, packet, home, env, task }) => ['-p', prompt, ...modelArgs(jobModel('antigravity', task, kind, config), '--effort'), ...(kind === 'review' ? [
       '--mode', 'plan', '--settings', JSON.stringify({
         permissions: {
           allow: [`read_file(${dir})`, `read_file(${file})`, ...(packet?.dir ? [`read_file(${packet.dir})`] : []),
@@ -278,11 +284,11 @@ export const RUNNERS = {
     // Grok reads outside its working folder with these review flags (checked live, Grok 2.0.13);
     // --add-dir fails headless ("not trusted"), so the packet gets an explicit Read rule instead.
     readScope: 'outside-cwd',
-    args: ({ file, kind, config, packet }) => {
-      const model = grokModelFor(config);
+    args: ({ file, kind, config, packet, task }) => {
+      const { model, effort } = jobModel('grok', task, kind, config);
       const problem = grokModelProblem(model);
       if (problem) throw new Error(problem);
-      return ['--model', model, '--prompt-file', file, '--permission-mode', kind === 'review' ? 'dontAsk' : 'auto',
+      return ['--model', model, ...(effort ? ['--reasoning-effort', effort] : []), '--prompt-file', file, '--permission-mode', kind === 'review' ? 'dontAsk' : 'auto',
         ...(kind === 'review' ? [
           '--no-subagents', '--deny', 'Bash', '--deny', 'Edit', '--allow', 'Read', '--allow', 'Grep',
           ...(packet?.dir ? ['--allow', `Read(${path.join(packet.dir, '**')})`] : []),
@@ -296,7 +302,7 @@ export const RUNNERS = {
     jobMatch: jobMatchers.muse,
     // Muse's file tools reach only its one workspace, so a review with a PR copy runs inside the copy.
     readScope: 'cwd-only',
-    args: ({ file, kind, packet }) => ['exec', '--prompt-file', file,
+    args: ({ file, kind, packet, config, task }) => ['exec', ...modelArgs(jobModel('muse', task, kind, config), '--reasoning-effort'), '--prompt-file', file,
       ...(kind === 'review'
         ? [...(packet?.dir ? ['--workspace', packet.dir] : []), '--disable-write', '--disable-shell']
         : ['--disable-approval', '--user-input-auto-resolve', '--trust-workspace'])],
@@ -544,7 +550,7 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   const exe = user ? r.cmd : (which(r.cmd, env) || r.cmd);
   // As jobs.runAs, home-based rules name the AI user's folders, and its environment is the wrapper's fixed one.
   const as = user ? { home: jobHome(user), env: {} } : {};
-  const args = r.args({ prompt, file, dir, kind, config, packet, ...as });
+  const args = r.args({ prompt, file, dir, kind, config, packet, task, ...as });
   // AH-0241: as jobs.runAs, through the root-owned wrapper, with the instructions on standard input
   // (this user's files are closed to the AI user).
   const [f, a, extra] = user

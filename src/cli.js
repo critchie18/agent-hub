@@ -38,7 +38,8 @@ import { restrictedGitHubMode, strictestGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
-import { ROLE_STEPS, parseRoleSteps, rolesSettings } from './roles.js';
+import { ROLE_STEPS, parseRoleSteps, roleStep, rolesSettings } from './roles.js';
+import { EFFORTS, formatModel, modelsSettings } from './models.js';
 import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { labelRecalled } from './guard.js';
@@ -71,6 +72,8 @@ export const OPTIONS = {
   until: { type: 'string', short: 'u' },
   note: { type: 'string' },
   key: { type: 'string' },
+  step: { type: 'string' },
+  effort: { type: 'string' },
   limit: { type: 'string' },
   winget: { type: 'string' },
   apt: { type: 'string' },
@@ -999,6 +1002,43 @@ async function runCommand(argv, ctx, state = {}) {
       throw new HubError('Use hub role list, or hub role set <ai> <steps>.');
     }
 
+    case 'model': {
+      // GH-352: the model and effort each AI uses for hub jobs, a friendlier view of the shared models.* settings.
+      const sub = (args[0] || 'list').toLowerCase();
+      const config = await hub().configWithShared();
+      const m = modelsSettings(config);
+      const passOn = [...(values.agent ? ['--agent', values.agent] : []), ...(values['asked-by'] ? ['--asked-by', values['asked-by']] : []), ...(values.note ? ['--note', values.note] : []), ...(values.json ? ['--json'] : [])];
+      if (sub === 'list') {
+        return emit({ perAi: m.perAi, whenLimited: m.whenLimited }, [
+          ...RUNNER_ORDER.map((a) => `${a}: ${formatModel(a, config)}`),
+          '',
+          `When the first-choice AI is out of usage: ${m.whenLimited === 'wait' ? 'wait until its usage resets' : 'give the step to the next AI'} (models.whenLimited)`,
+          'Each AI uses only its own company\'s models that its plan includes; bigger models and higher effort use the plan up faster. hub doctor checks each choice against the tool\'s own model list.',
+          `Change: hub model set <ai> <model|default> [--effort <level>|default] [--step <step>]   (steps: ${ROLE_STEPS.join(', ')}; hub config help models.perAi)`,
+        ].join('\n'));
+      }
+      if (sub === 'set') {
+        const agent = needArg(args[1], 'hub model set claude opus --step review').toLowerCase();
+        if (!RUNNER_ORDER.includes(agent)) throw new HubError(`"${args[1]}" isn't an AI the hub runs (${RUNNER_ORDER.join(', ')}).`);
+        const model = args[2];
+        if (!model && !values.effort) throw new HubError(`Give a model, an effort, or both: hub model set ${agent} <model|default> [--effort ${EFFORTS[agent].join('|')}|default] [--step <step>].`);
+        const step = values.step ? roleStep(values.step) : null;
+        const entry = structuredClone(m.perAi[agent] || {});
+        const target = step ? { ...(entry.steps?.[step] || {}) } : entry;
+        if (model) { if (model.toLowerCase() === 'default') delete target.model; else target.model = model; }
+        if (values.effort) { if (values.effort.toLowerCase() === 'default') delete target.effort; else target.effort = values.effort; }
+        if (step) {
+          entry.steps = { ...(entry.steps || {}), [step]: target };
+          if (!Object.keys(target).length) delete entry.steps[step];
+          if (!Object.keys(entry.steps).length) delete entry.steps;
+        }
+        const perAi = { ...m.perAi, [agent]: entry };
+        if (!Object.keys(entry).length) delete perAi[agent];
+        return run(['config', 'set', 'models.perAi', JSON.stringify(perAi), ...passOn], ctx);
+      }
+      throw new HubError('Use hub model list, or hub model set <ai> <model|default> [--effort <level>] [--step <step>].');
+    }
+
     case 'doctor': {
       const pingHub = async () => {
         const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('ETIMEDOUT')), 25000).unref());
@@ -1007,6 +1047,7 @@ async function runCommand(argv, ctx, state = {}) {
       const checks = await runDoctor({
         pingHub, cwd, project: project(),
         invalidAgentOrder: async () => (await withTimeout(hub().agentOrder(), 25000)).filter((agent) => !Object.hasOwn(RUNNERS, agent)),
+        modelConfig: () => withTimeout(hub().configWithShared(), 25000),
       });
       const heartbeat = readHeartbeat(clock());
       checks.push({ group: 'Background work', label: 'Hub heartbeat',

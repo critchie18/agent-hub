@@ -4488,7 +4488,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 31); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings
+    assert.equal((await cli()).settings.length, 33); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -6659,4 +6659,169 @@ test('GH-351: primary roles pick the AI for a step; usage, kinds and the author 
   const { rolesNeedUsage } = await import('../src/roles.js');
   assert.equal(rolesNeedUsage(rolesSettings({}).primary), false);
   assert.equal(rolesNeedUsage(rolesSettings({ roles: { primary: { grok: ['code'] } } }).primary), true);
+});
+
+test('GH-352: a model and effort for each AI, per step; own-company plan models only; each tool gets its flags', async () => {
+  const m = await import('../src/models.js');
+  const { RUNNERS } = await import('../src/delegate.js');
+  // The setting: shorthand, steps (by job, aliases accepted), effort; "default" means not set.
+  assert.deepEqual(m.parseModels({ claude: 'opus' }), { claude: { model: 'opus' } });
+  assert.deepEqual(m.parseModels('{"claude": {"model": "sonnet", "effort": "medium", "steps": {"Planning": "opus", "review": {"model": "opus", "effort": "high"}}}}'),
+    { claude: { model: 'sonnet', effort: 'medium', steps: { plan: { model: 'opus' }, review: { model: 'opus', effort: 'high' } } } });
+  assert.deepEqual(m.parseModels({ codex: { model: 'default', effort: 'default' } }), {});
+  // Refused: other companies' models, models that can bill beyond the plan, the tool's auto choice, unknown AIs, steps and efforts.
+  assert.throws(() => m.parseModels({ antigravity: 'claude-opus-5-5-high' }), /only Google models[\s\S]*gemini-\*/);
+  assert.throws(() => m.parseModels({ grok: 'auto-smart' }), /only xAI models/);
+  assert.throws(() => m.parseModels({ grok: 'claude-opus-5' }), /only xAI models/);
+  assert.throws(() => m.parseModels({ codex: 'gemini-4-neon-high' }), /only OpenAI models/);
+  assert.throws(() => m.parseModels({ muse: 'gpt-6.2-sol' }), /only Meta models/);
+  assert.throws(() => m.parseModels({ claude: 'fable' }), /paid usage credits/);
+  assert.throws(() => m.parseModels({ claude: 'opus[1m]' }), /paid usage credits/);
+  assert.throws(() => m.parseModels({ claude: 'gpt-6.2-sol' }), /only Anthropic models/);
+  assert.throws(() => m.parseModels({ gemini: 'gemini-4-neon-high' }), /isn't an AI the hub runs/);
+  assert.throws(() => m.parseModels({ claude: { steps: { merge: 'opus' } } }), /isn't a step/);
+  assert.throws(() => m.parseModels({ claude: { effort: 'turbo' } }), /low, medium, high, xhigh, max/);
+  assert.throws(() => m.parseModels({ muse: { effort: 'ultra' } }), /effort must be one of/);
+  assert.throws(() => m.parseModels({ claude: { model: 'opus', speed: 'fast' } }), /has "speed"/);
+  assert.equal(m.parseWhenLimited('Wait'), 'wait');
+  assert.throws(() => m.parseWhenLimited('cheaper-model'), /"next-ai" or "wait"/);
+  // A broken saved value falls back to the defaults, with a diagnostic.
+  assert.match(m.modelsSettings({ models: { perAi: 'x', whenLimited: 'soon' } }).diagnostics.map((d) => d.message).join(' '), /must be an object[\s\S]*"next-ai" or "wait"/);
+
+  // Which choice a job gets: the step's, then the AI's, then the default.
+  const config = { models: { perAi: { claude: { model: 'sonnet', steps: { review: { model: 'opus', effort: 'high' }, plan: { effort: 'high' } } }, grok: { steps: { test: { model: 'grok-4.6', effort: 'low' } } } } } };
+  assert.deepEqual(m.modelFor('claude', 'review', config), { model: 'opus', effort: 'high' });
+  assert.deepEqual(m.modelFor('claude', 'plan', config), { model: 'sonnet', effort: 'high' });
+  assert.deepEqual(m.modelFor('claude', 'code', {}), { model: 'sonnet', effort: 'medium' }, 'unset: Sonnet at medium, as before');
+  assert.deepEqual(m.modelFor('codex', 'review', {}), { model: null, effort: null }, 'unset: the tool\'s own default');
+  assert.deepEqual(m.modelFor('grok', 'code', { agents: { grok: { model: 'grok-4.5' } } }), { model: 'grok-4.5', effort: null });
+  assert.deepEqual(m.jobModel('grok', { phase: 'test' }, 'work', config), { model: 'grok-4.6', effort: 'low' });
+  assert.deepEqual(m.jobModel('claude', { phase: 'dev' }, 'review', config), { model: 'opus', effort: 'high' });
+  assert.deepEqual(m.chosenModels('claude', config), ['sonnet', 'opus']);
+  assert.equal(m.formatModel('claude', config), 'sonnet, medium effort; review: opus, high effort; plan: sonnet, high effort');
+
+  // Each tool's own flags.
+  const task = { id: 'T-1', phase: 'dev' };
+  const claude = RUNNERS.claude.args({ prompt: 'P', file: '/r/f.md', kind: 'review', config, task });
+  assert.deepEqual(claude.slice(claude.indexOf('--model'), claude.indexOf('--model') + 4), ['--model', 'opus', '--effort', 'high']);
+  const claudeDefault = RUNNERS.claude.args({ prompt: 'P', file: '/r/f.md', kind: 'work', config: {}, task });
+  assert.deepEqual(claudeDefault.slice(claudeDefault.indexOf('--model'), claudeDefault.indexOf('--model') + 4), ['--model', 'sonnet', '--effort', 'medium']);
+  const codexCfg = { models: { perAi: { codex: { model: 'gpt-6.2-sol', effort: 'high' } } } };
+  const codex = RUNNERS.codex.args({ prompt: 'P', dir: '/w', kind: 'work', config: codexCfg, task });
+  assert.deepEqual(codex.slice(0, 5), ['exec', '-m', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"']);
+  assert.ok(!RUNNERS.codex.args({ prompt: 'P', dir: '/w', kind: 'work', config: {}, task }).includes('-m'), 'no -m when not set');
+  const agy = RUNNERS.antigravity.args({ prompt: 'P', kind: 'work', dir: '/w', file: '/r/f.md', config: { models: { perAi: { antigravity: 'gemini-4-neon-high' } } }, task, home: '/home/x', env: {} });
+  assert.deepEqual(agy.slice(0, 4), ['-p', 'P', '--model', 'gemini-4-neon-high']);
+  const grok = RUNNERS.grok.args({ file: '/f.md', kind: 'work', config, task: { phase: 'test' } });
+  assert.deepEqual(grok.slice(0, 4), ['--model', 'grok-4.6', '--reasoning-effort', 'low']);
+  const muse = RUNNERS.muse.args({ file: '/f.md', kind: 'work', config: { models: { perAi: { muse: { model: 'muse-spark-1.3', effort: 'low' } } } }, task: { phase: 'triage' } });
+  assert.deepEqual(muse.slice(0, 5), ['exec', '--model', 'muse-spark-1.3', '--reasoning-effort', 'low']);
+
+  // Each tool's own model list, as printed on pvm-ai (Dec 2026).
+  assert.deepEqual(m.MODEL_LISTS.antigravity.parse('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n'), ['gemini-4-neon-high', 'claude-opus-5-5-low']);
+  assert.deepEqual(m.MODEL_LISTS.muse.parse('muse: local session messaging disabled: session logging is required\nmuse-wonder-1.0\nmuse-spark-1.3\n'), ['muse-wonder-1.0', 'muse-spark-1.3']);
+  assert.deepEqual(m.MODEL_LISTS.codex.parse('{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}'), ['gpt-6.2-sol']);
+  assert.equal(m.MODEL_LISTS.codex.parse('not json'), null);
+});
+
+test('GH-352: models.whenLimited wait holds a step for its out-of-usage first choice; next-ai moves on', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { rolesSettings } = await import('../src/roles.js');
+  const base = {
+    out: new Set(['claude']), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 3, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: rolesSettings({}),
+  };
+  const t = { id: 'c', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {} };
+  assert.notEqual(nextJob([t], base).agent, 'claude', 'next-ai (the default): another AI codes');
+  const reasons = new Map();
+  assert.equal(nextJob([t], { ...base, models: { whenLimited: 'wait' }, reasons }), null);
+  assert.match(reasons.get('c'), /waiting for claude, the first choice for this step, to have usage again \(out of usage; models\.whenLimited is wait\)/);
+  // A step with no first choice isn't held, and nor is one whose first choice has usage.
+  assert.ok(nextJob([t], { ...base, models: { whenLimited: 'wait' }, roles: rolesSettings({ roles: { primary: { claude: [] } } }) }));
+  assert.equal(nextJob([t], { ...base, out: new Set(), models: { whenLimited: 'wait' } }).agent, 'claude');
+  // A review: the first-choice reviewer out of usage holds it too.
+  const review = { ...t, id: 'r', phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } };
+  const held = new Map();
+  assert.equal(nextJob([review], { ...base, out: new Set(['codex']), models: { whenLimited: 'wait' }, reasons: held }), null);
+  assert.match(held.get('r'), /waiting for codex/);
+  assert.ok(nextJob([review], { ...base, out: new Set(['codex']) }), 'next-ai: another company reviews');
+});
+
+test('GH-352: hub doctor checks each chosen model against the tool\'s own model list', async () => {
+  const { runDoctor } = await import('../src/doctor.js');
+  const home = tmp('doc-models-');
+  const run = fakeRun([
+    ['agy models', { code: 0, out: 'Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n' }],
+    ['muse exec --list-models', { code: 0, out: 'muse-spark-1.3\n' }],
+  ]);
+  const doctor = (perAi) => runDoctor({ run, has: (c) => ['agy', 'muse', 'codex'].includes(c), env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p',
+    modelConfig: async () => ({ models: { perAi } }) });
+  const label = (checks, name) => checks.find((c) => c.label === `${name} models for hub jobs`);
+  let checks = await doctor({ antigravity: { model: 'gemini-4-neon-high', steps: { review: 'gemini-4-carbon-high' } }, muse: 'muse-spark-1.3' });
+  assert.equal(label(checks, 'Google Antigravity').status, 'fix');
+  assert.match(label(checks, 'Google Antigravity').detail, /gemini-4-carbon-high not in agy models on this computer/);
+  assert.equal(label(checks, 'Meta Muse Code').status, 'ok');
+  assert.equal(label(checks, 'OpenAI Codex'), undefined, 'nothing chosen for Codex: nothing to check');
+  checks = await doctor({ codex: 'gpt-6.2-sol' });
+  assert.equal(label(checks, 'OpenAI Codex').status, 'info', 'an unreadable list is reported, not failed');
+
+  // With jobs.runAs, the list is read as the AI account through the job wrapper, the way jobs run,
+  // even when the tool isn't installed for this user (Codex review on PR 377).
+  const calls = [];
+  const asAi = async (cmd, args) => {
+    calls.push([cmd, ...args].join(' '));
+    return /--cmd agy --timeout \d+ -- models$/.test([cmd, ...args].join(' ')) ? { code: 0, out: 'gemini-4-carbon-high\tGemini 4 Carbon (High)\n' } : { code: 0, out: '' };
+  };
+  const viaAi = (ready) => runDoctor({ run: asAi, has: () => false, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p',
+    config: { jobs: { runAs: 'hub-ai' } }, jobAccountReady: () => ready,
+    modelConfig: async () => ({ models: { perAi: { antigravity: 'gemini-4-carbon-high' } } }) });
+  checks = await viaAi(true);
+  assert.equal(label(checks, 'Google Antigravity').status, 'ok');
+  assert.match(label(checks, 'Google Antigravity').detail, /checked for hub-ai/);
+  assert.ok(calls.some((c) => /^sudo -n -u hub-ai .* run --cmd agy --timeout 30 -- models$/.test(c)), calls.join('\n'));
+  checks = await viaAi(false);
+  assert.match(label(checks, 'Google Antigravity').detail, /runs? as hub-ai, which isn't ready yet/);
+});
+
+test('GH-352: the Grok job guard checks the models Grok jobs will use (models.perAi), not only agents.grok.model (Codex review on PR 377)', async () => {
+  const { runnerConfigBlock, runnerGuardBlock } = await import('../src/signin-guard.js');
+  const { grokModelsFor } = await import('../src/config.js');
+  const status = { kind: 'subscription', models: ['grok-4.8'] };
+  const chosen = { models: { perAi: { grok: { model: 'grok-4.8' } } } };
+  assert.deepEqual(grokModelsFor(chosen), ['grok-4.8'], 'the legacy default no longer counts once a model is chosen');
+  assert.equal(await runnerGuardBlock('grok', { env: {}, config: chosen, check: async () => status }), null);
+  assert.match(await runnerGuardBlock('grok', { env: {}, config: {}, check: async () => status }), /grok-4\.7" is not in the `grok models` list/);
+  // Each step's model counts too.
+  const step = { models: { perAi: { grok: { model: 'grok-4.8', steps: { test: 'grok-4.9' } } } } };
+  assert.deepEqual(grokModelsFor(step), ['grok-4.8', 'grok-4.9']);
+  assert.match(await runnerGuardBlock('grok', { env: {}, config: step, check: async () => status }), /grok-4\.9/);
+  assert.equal(runnerConfigBlock('grok', { env: {}, config: chosen }), null);
+  assert.deepEqual(grokModelsFor({ agents: { grok: { model: 'grok-4.5' } } }), ['grok-4.5']);
+});
+
+test('GH-352: dispatch checks Grok against the shared models.perAi choice (Codex review on PR 377)', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const task = { id: 'P-0003', project: 'p', title: 'Test it', status: 'todo', phase: 'dev', assignee: 'grok' };
+  const leased = [];
+  const shared = { models: { perAi: { grok: 'grok-4.8' } } };
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => [task],
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['grok'],
+    liveRun: () => false,
+    getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
+    takeRun: async (id, { agent }) => { leased.push([id, agent]); },
+    configWithShared: async (c) => ({ ...c, ...shared }),
+  };
+  const options = {
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() } },
+    canRun: (agent) => agent === 'grok',
+    runSignIn: fakeRun([['grok models', { code: 0, out: 'You are logged in with grok.com.\n\nAvailable models:\n  * grok-4.8 (default)\n' }]]),
+  };
+  await dispatch(hub, options);
+  assert.deepEqual(leased, [['P-0003', 'grok']], 'grok-4.7 (the old default) is not needed once grok-4.8 is chosen');
 });

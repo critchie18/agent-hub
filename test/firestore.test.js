@@ -3238,6 +3238,43 @@ test('GH-351: roles through hub role and the settings API, with help and history
   await assert.rejects(h2.review({ taskId: code.id, agent: 'chatgpt', verdict: 'pass', note: 'ok' }), /shares the openai vendor/);
 });
 
+test('GH-352: models through hub model and the settings API, with help and history; other companies\' models refused', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: { isTTY: true } };
+  const cli = (...args) => run([...args, '--project', 'models'], ctx).then(() => out.at(-1));
+  const { callTool } = await import('../src/mcp.js');
+  const tool = (name, args = {}) => callTool({ name, args: { project: 'models', ...args }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'claude' });
+
+  assert.match(await cli('model', 'list'), /claude: sonnet, medium effort[\s\S]*codex: the tool's own default[\s\S]*grok: grok-4\.7[\s\S]*give the step to the next AI \(models\.whenLimited\)/);
+  // An everyday setting: an AI can change it at the person's word, through the tool.
+  const set = await tool('hub_model_set', { ai: 'claude', model: 'opus', effort: 'high', step: 'review', asked_by: 'Casey' });
+  assert.equal(set.isError, undefined, set.content[0].text);
+  assert.match(set.content[0].text, /models\.perAi = .*"claude":\{"steps":\{"review":\{"model":"opus","effort":"high"\}\}\}/);
+  assert.match(await cli('model', 'set', 'codex', 'gpt-6.2-sol'), /"codex":\{"model":"gpt-6\.2-sol"\}/);
+  assert.match(await cli('model', 'set', 'claude', '--effort', 'low'), /"claude":\{"effort":"low","steps":\{"review":\{"model":"opus","effort":"high"\}\}\}/);
+  assert.match(await cli('model', 'list'), /claude: sonnet, low effort; review: opus, high effort[\s\S]*codex: gpt-6\.2-sol/);
+  // "default" takes a choice back off; an AI with nothing left drops out of the setting.
+  assert.doesNotMatch(await cli('model', 'set', 'codex', 'default'), /"codex"/);
+  await assert.rejects(cli('model', 'set', 'antigravity', 'claude-opus-5-5-high'), /only Google models/);
+  await assert.rejects(cli('model', 'set', 'claude', 'fable'), /paid usage credits/);
+  await assert.rejects(cli('model', 'set', 'grok', 'grok-4.7', '--step', 'merge'), /isn't a step/);
+  await assert.rejects(cli('model', 'set', 'gemini', 'x'), /isn't an AI the hub runs/);
+  await assert.rejects(cli('model', 'set', 'claude'), /Give a model, an effort, or both/);
+  const refused = await tool('hub_settings_set', { key: 'models.perAi', value: '{"grok": "auto-smart"}' });
+  assert.equal(refused.isError, true);
+  assert.match(await cli('config', 'set', 'models.whenLimited', 'wait'), /models\.whenLimited = "?wait"?/);
+  await assert.rejects(cli('config', 'set', 'models.whenLimited', 'cheaper'), /"next-ai" or "wait"/);
+  const help = await tool('hub_settings_help', { key: 'models.perAi' });
+  assert.match(help.content[0].text, /own company[\s\S]*paid usage credits[\s\S]*hub doctor[\s\S]*faster/);
+  assert.match(await cli('config', 'history', 'models.perAi'), /claude.*\(asked by Casey\).*models\.perAi/);
+  // The job gets the shared choice: the config a job is started with has it.
+  const { jobModel } = await import('../src/models.js');
+  assert.deepEqual(jobModel('claude', { phase: 'dev' }, 'review', await h.configWithShared()), { model: 'opus', effort: 'high' });
+  await h.setSharedSetting({ key: 'models.perAi', value: undefined, by: 'user' });
+  await h.setSharedSetting({ key: 'models.whenLimited', value: undefined, by: 'user' });
+});
+
 // GH-52 (AH-0282): fail loudly. A signed-out AI and an unreachable GitHub each produce a visible
 // reason and exactly one question for the user, never an empty result; both clear by themselves.
 async function outageSetup(prefix) {

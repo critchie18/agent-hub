@@ -321,3 +321,36 @@ An AI not listed keeps its default roles; give it `[]` (or `hub role set <ai> no
 | `roles.whenBusy` | `wait`, `next` | `wait` | Shared | Anyone |
 
 When the first-choice AI for a step is only busy with another job: `wait` holds the step for it; `next` gives it to the next AI. An AI out of usage, near its reserve, or unable to run on this computer is always passed over at once.
+
+## Models (shared)
+
+Which model, and how much effort, each AI uses for hub jobs: one choice for all of an AI's jobs, and optionally a different one for single steps (for example Opus for plan and review, Sonnet for code). See the [models plan](plans/GH-352-models.md).
+
+- **Only the AI's own plan models.** Each AI uses only its own company's models that its own subscription plan includes: `sonnet`, `opus`, `haiku` (or a full `claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*` name) for Claude; `gpt-*` for Codex; `gemini-*` for Antigravity; `grok-*` for Grok; `muse-*` for Muse. Antigravity and Grok's cursor.com sign-in also offer other companies' models; the hub refuses them, so that a review by a different AI is really by a different company. Claude's Fable and 1M-context models are refused because they can use paid usage credits instead of the plan.
+- **Checked against the tool.** `hub doctor` on each computer checks every chosen model against the tool's own list (`codex debug models`, `agy models`, `grok models`, `muse exec --list-models`; Claude has no list command, so its names are checked by pattern only).
+- **Usage cost.** A bigger model or a higher effort uses up the plan's allowance faster (Opus faster than Sonnet, `high` faster than `medium`). Keep them for the steps that need them.
+- **Defaults** (nothing set): Claude on `sonnet` at `medium` effort; Grok on `agents.grok.model` from the computer's `config.json`, else `grok-4.7`; Codex, Antigravity and Muse on their tool's own default.
+
+```sh
+hub model list
+hub model set claude opus --step review --effort high
+hub model set claude default --step review
+hub model set antigravity gemini-4-neon-high
+hub config set models.whenLimited wait
+```
+
+## `models.perAi`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `models.perAi` | Object of AIs to a model name, or `{"model", "effort", "steps": {"<step>": "<model>" or {"model", "effort"}}}` | `{}` (the defaults above) | Shared | Anyone |
+
+Steps are the role steps (`triage`, `research`, `plan`, `spec`, `design`, `code`, `test`, `review`, `runbook`, `deploy`). A step's own choice comes first, then the AI's, then the default. Effort levels: Claude and Codex `low`, `medium`, `high`, `xhigh`, `max`; Antigravity also `none`; Grok `low`, `medium`, `high`; Muse `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (Muse's `ultra` isn't offered: it isn't clear that it stays inside the plan). `hub model set <ai> <model|default> [--effort <level>|default] [--step <step>]` changes one choice and keeps the rest.
+
+## `models.whenLimited`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `models.whenLimited` | `next-ai`, `wait` | `next-ai` | Shared | Anyone |
+
+When the first-choice AI for a step (its [primary role](#rolesprimary)) is out of usage or near its reserve: `next-ai` gives the step to the next AI; `wait` holds the step until that AI's usage resets, which can take until its weekly reset. Usage limits belong to each AI's plan, not to one model, so the hub never switches an AI to another model to get past a limit, and never buys extra usage.

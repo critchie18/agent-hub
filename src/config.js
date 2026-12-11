@@ -67,6 +67,23 @@ export function grokModelFor(config) {
   return String(value).trim();
 }
 
+/**
+ * GH-352: every Grok model a hub job may use: models.perAi.grok's own choice (else grokModelFor)
+ * and each step's. Read as stored (the shared setting is checked when it is set), so the sign-in
+ * guard can use it without the settings code.
+ */
+export function grokModelsFor(config) {
+  const raw = config?.models?.perAi;
+  const mine = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw.grok : undefined;
+  const pick = (c) => {
+    const v = typeof c === 'string' ? c : c && typeof c === 'object' ? c.model : undefined;
+    return typeof v === 'string' && v.trim() && v.trim() !== 'default' ? v.trim() : null;
+  };
+  const steps = mine && typeof mine === 'object' && mine.steps && typeof mine.steps === 'object' && !Array.isArray(mine.steps)
+    ? Object.values(mine.steps).map(pick).filter(Boolean) : [];
+  return [...new Set([pick(mine) || grokModelFor(config), ...steps])];
+}
+
 // Retry counts exclude the first attempt. The failed-verdict limit retains one extra attempt
 // for author rework, preserving the previous defaults of two failed jobs and three fail verdicts.
 function countSetting(value, fallback, minimum, maximum) {

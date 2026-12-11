@@ -146,6 +146,14 @@ export const TOOLS = [
     required: ['ai', 'steps'],
     cmd: (a) => argv(['role', 'set', a.ai, (a.steps || []).length ? a.steps.join(',') : 'none'], { 'asked-by': a.asked_by }),
   },
+  { name: 'hub_models', description: 'The model and effort each AI uses for hub jobs (per step where set), and what happens when the first-choice AI is out of usage.', props: {}, cmd: () => argv(['model', 'list']) },
+  {
+    name: 'hub_model_set',
+    description: 'Choose an AI\'s model and/or effort for hub jobs when the user asks, for every job or for one step (triage, research, plan, spec, design, code, test, review, runbook, deploy). Only that AI\'s own company\'s models that its plan includes; "default" goes back to the default.',
+    props: { ai: str('The AI: claude, codex, antigravity, grok or muse'), model: str('Model, e.g. opus, gpt-6.2-sol, gemini-4-neon-high, grok-4.7, muse-spark-1.3, or default'), effort: str('Effort, e.g. low, medium, high, or default'), step: str('Only for this step (leave out for every job)'), asked_by: str('Who asked for the change') },
+    required: ['ai'],
+    cmd: (a) => argv(['model', 'set', a.ai, ...(a.model ? [a.model] : [])], { effort: a.effort, step: a.step, 'asked-by': a.asked_by }),
+  },
   {
     name: 'hub_settings_help',
     description: 'What every hub setting does: allowed values, default, current value, where it is kept, who may change it, and an example. Give key for one setting in full.',
@@ -273,7 +281,7 @@ export function toolList() {
 
 /** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
 const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer', 'hub_usage',
-  'hub_task_workflow', 'hub_task_skip', 'hub_task_ci', 'hub_workflow_list', 'hub_workflow_steps', 'hub_workflow_set', 'hub_workflow_remove', 'hub_roles', 'hub_role_set', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
+  'hub_task_workflow', 'hub_task_skip', 'hub_task_ci', 'hub_workflow_list', 'hub_workflow_steps', 'hub_workflow_set', 'hub_workflow_remove', 'hub_roles', 'hub_role_set', 'hub_models', 'hub_model_set', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
 
 export async function callTool({ name, args = {}, run, ctx, agent, desktop = false }) {
   const tool = TOOLS.find((t) => t.name === name);
