@@ -324,7 +324,7 @@ export async function runDoctor({
         }
         const verdict = (reason) => `hub may start unattended: ${reason ? `no (${reason})` : unattended ? 'yes' : 'no'}`;
         const apiKeys = apiKeyVarsSet(app.key, env);
-        const copied = checkCopiedAuth(app.key, { home, env, hostname, platform, uid });
+        const copied = checkCopiedAuth(app.key, { home, env, platform, uid });
         const problems = [];
         const todos = [];
 
@@ -333,8 +333,8 @@ export async function runDoctor({
           todos.push(`unset ${apiKeys.join(' ')} and sign in with: ${app.signin}`);
         }
         if (copied.length) {
-          problems.push(`auth file looks copied (${copied.map((c) => `${c.file}: ${c.reason}`).join('; ')})`);
-          todos.push(`remove copied auth files and sign in directly on this computer: ${app.signin}`);
+          problems.push(`unsafe auth storage (${copied.map((c) => `${c.file}: ${c.reason}`).join('; ')})`);
+          todos.push(`use local auth storage and sign in separately on this computer: ${app.signin}`);
         }
 
         if (!has(app.cmd)) {

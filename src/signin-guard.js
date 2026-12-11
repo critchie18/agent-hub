@@ -39,13 +39,7 @@ const CLOUD_ENVS = [
 
 const SYNCED_DIR_RE = /(?:^|[\\/])(dropbox|onedrive(?: - [^\\/]+)?|google\s*drive|googledrive|icloud(?:\s*drive)?|mobile documents|nextcloud|syncthing|box\s*sync)(?:[\\/]|$)/i;
 
-const HOSTNAME_KEYS = new Set([
-  'hostname', 'host_name', 'machine', 'machinename', 'machine_name',
-  'computer', 'computername', 'computer_name', 'devicename', 'device_name',
-  'sourcehost', 'source_host', 'originhost', 'origin_host',
-]);
-
-const MAX_AUTH_JSON_BYTES = 1024 * 1024;
+export const isSyncedPath = (file) => SYNCED_DIR_RE.test(file);
 
 function isTruthyEnv(value) {
   if (value === undefined || value === null) return false;
@@ -429,65 +423,9 @@ export function authFilesFor(agent, { home = os.homedir(), env = process.env } =
   }
 }
 
-const normalizeHost = (h) => String(h || '').trim().toLowerCase().replace(/\.local$/i, '');
-
-function currentHomeSignature(home) {
-  const raw = String(home || '').trim();
-  const win = raw.match(/^[a-z]:[\\/]users[\\/]([^\\/]+)/i);
-  if (win) return { kind: 'win', user: win[1].toLowerCase() };
-  const mac = raw.match(/^\/Users\/([^/]+)/);
-  if (mac) return { kind: 'mac', user: mac[1].toLowerCase() };
-  const linux = raw.match(/^\/home\/([^/]+)/);
-  if (linux) return { kind: 'linux', user: linux[1].toLowerCase() };
-  return { kind: null, user: path.basename(raw.replace(/[\\/]+$/, '')).toLowerCase() };
-}
-
-function hasForeignHomePath(str, homeSig) {
-  if (typeof str !== 'string' || str.length < 6 || str.length > 500) return false;
-  const patterns = [
-    ['win', /(?:^|[\s"'=])([a-z]:[\\/]users[\\/]([^\\/\s"']+))(?:[\\/]|$)/i],
-    ['mac', /(?:^|[\s"'=])(\/Users\/([^/\s"']+))(?:\/|$)/],
-    ['linux', /(?:^|[\s"'=])(\/home\/([^/\s"']+))(?:\/|$)/],
-  ];
-  for (const [kind, re] of patterns) {
-    const m = str.match(re);
-    if (!m) continue;
-    const foundUser = m[2].toLowerCase();
-    if (homeSig.kind && homeSig.kind !== kind) return true;
-    if (foundUser && foundUser !== homeSig.user) return true;
-  }
-  return false;
-}
-
-function inspectAuthJson(obj, currentHost, homeSig, depth = 0) {
-  if (!obj || typeof obj !== 'object' || depth > 5) return [];
-  const reasons = new Set();
-  const entries = Array.isArray(obj) ? obj.map((v, i) => [String(i), v]) : Object.entries(obj);
-  for (const [key, val] of entries) {
-    if (!Array.isArray(obj) && hasForeignHomePath(key, homeSig)) {
-      reasons.add('references another user home path');
-    }
-    if (typeof val === 'string') {
-      const k = key.toLowerCase();
-      if (HOSTNAME_KEYS.has(k)) {
-        const trimmed = val.trim();
-        if (trimmed && !/:\/\//.test(trimmed) && normalizeHost(trimmed) !== currentHost) {
-          reasons.add('references another computer');
-        }
-      }
-      if (hasForeignHomePath(val, homeSig)) {
-        reasons.add('references another user home path');
-      }
-    } else if (val && typeof val === 'object') {
-      for (const r of inspectAuthJson(val, currentHost, homeSig, depth + 1)) reasons.add(r);
-    }
-  }
-  return [...reasons];
-}
-
 function displayPath(file, home) {
   if (home && file.startsWith(home + path.sep)) return `~${file.slice(home.length)}`;
-  return file;
+  return path.basename(file);
 }
 
 /**
@@ -497,7 +435,6 @@ function displayPath(file, home) {
 export function checkCopiedAuth(agent, {
   home = os.homedir(),
   env = process.env,
-  hostname = os.hostname(),
   platform = process.platform,
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
 } = {}) {
@@ -506,13 +443,12 @@ export function checkCopiedAuth(agent, {
 
   for (const envName of CONFIG_DIR_ENVS[agent] || []) {
     const dir = getEnvInsensitive(env, envName);
-    if (dir && SYNCED_DIR_RE.test(dir)) {
+    let canonical = dir;
+    try { if (dir) canonical = fs.realpathSync(dir); } catch { /* missing directory */ }
+    if (dir && (isSyncedPath(dir) || isSyncedPath(canonical))) {
       warnings.push({ file: envName, reason: 'points inside a cloud-synced or shared folder' });
     }
   }
-
-  const currentHost = normalizeHost(hostname);
-  const homeSig = currentHomeSignature(home);
 
   for (const { file, dedicated } of authFilesFor(agent, { home, env })) {
     if (seen.has(file)) continue;
@@ -531,7 +467,7 @@ export function checkCopiedAuth(agent, {
     if (lstat.isSymbolicLink()) {
       let target = '';
       try { target = fs.readlinkSync(file); } catch { /* ignore */ }
-      if (target && SYNCED_DIR_RE.test(target)) {
+      if (target && isSyncedPath(target)) {
         reasons.push('symlinked to a cloud-synced or shared folder');
       } else {
         reasons.push('symlinked auth file');
@@ -545,29 +481,16 @@ export function checkCopiedAuth(agent, {
 
     let real = file;
     try { real = fs.realpathSync(file); } catch { /* ignore */ }
-    if (SYNCED_DIR_RE.test(file) || SYNCED_DIR_RE.test(real)) {
+    if (isSyncedPath(file) || isSyncedPath(real)) {
       if (!reasons.some((r) => r.includes('synced'))) reasons.push('inside a cloud-synced or shared folder');
     }
 
-    if (stat && stat.isFile()) {
-      if (platform !== 'win32') {
-        if (typeof uid === 'number' && typeof stat.uid === 'number' && stat.uid !== uid) {
-          reasons.push('owned by another user');
-        }
-        if (dedicated && (stat.mode & 0o004) !== 0) {
-          reasons.push('world-readable permissions (may have been copied without preserving mode 0600)');
-        }
+    if (stat?.isFile() && platform !== 'win32') {
+      if (typeof uid === 'number' && typeof stat.uid === 'number' && stat.uid !== uid) {
+        reasons.push('owned by another user');
       }
-
-      if (file.endsWith('.json') && stat.size <= MAX_AUTH_JSON_BYTES) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-          for (const r of inspectAuthJson(parsed, currentHost, homeSig)) {
-            reasons.push(r);
-          }
-        } catch {
-          // ignore unreadable or non-JSON auth files
-        }
+      if (dedicated && (stat.mode & 0o004) !== 0) {
+        reasons.push('world-readable permissions (expected mode 0600)');
       }
     }
 

@@ -2917,31 +2917,31 @@ test('doctor: Headless sign-in warns on CI and cloud environments', async () => 
   assert.match(envRow.detail, /not allowed in CI or the cloud/);
 });
 
-test('doctor: Headless sign-in warns when auth files look copied and never leaks secrets', async () => {
+test('doctor: Headless sign-in checks auth metadata without reading credentials', async (t) => {
   const { checkCopiedAuth } = await import('../src/signin-guard.js');
   const home = tmp('doc-copied-');
   const secret = 'SUPER_SECRET_TOKEN_DO_NOT_LEAK';
 
-  // 1. Clean 0600 auth file matching current hostname and home: no warnings.
   const codexDir = path.join(home, '.codex');
   fs.mkdirSync(codexDir, { recursive: true });
   const codexAuth = path.join(codexDir, 'auth.json');
-  fs.writeFileSync(codexAuth, JSON.stringify({ hostname: 'my-box', token: secret }), { mode: 0o600 });
-  if (process.platform !== 'win32') fs.chmodSync(codexAuth, 0o600);
-  assert.deepEqual(checkCopiedAuth('codex', { home, env: {}, hostname: 'my-box' }), []);
-
-  // 2. Foreign hostname + foreign home path in JSON -> warns, never leaks token.
-  fs.writeFileSync(codexAuth, JSON.stringify({
-    hostname: 'other-laptop',
-    profilePath: '/Users/someoneelse/.codex',
-    token: secret,
-  }), { mode: 0o600 });
-  if (process.platform !== 'win32') fs.chmodSync(codexAuth, 0o600);
-  const foreignWarnings = checkCopiedAuth('codex', { home, env: {}, hostname: 'my-box' });
-  assert.equal(foreignWarnings.length, 1);
-  assert.match(foreignWarnings[0].reason, /references another computer/);
-  assert.match(foreignWarnings[0].reason, /references another user home path/);
-  assert.doesNotMatch(JSON.stringify(foreignWarnings), new RegExp(secret));
+  assert.deepEqual(checkCopiedAuth('codex', { home, env: {} }), []);
+  for (const data of [
+    { hostname: 'my-box', token: secret },
+    { hostname: 'other-laptop', profilePath: '/Users/someoneelse/.codex', token: secret },
+  ]) {
+    fs.writeFileSync(codexAuth, JSON.stringify(data), { mode: 0o600 });
+    const read = t.mock.method(fs, 'readFileSync');
+    const open = t.mock.method(fs, 'openSync');
+    try {
+      assert.deepEqual(checkCopiedAuth('codex', { home, env: {} }), []);
+      assert.equal(read.mock.callCount(), 0);
+      assert.equal(open.mock.callCount(), 0);
+    } finally {
+      open.mock.restore();
+      read.mock.restore();
+    }
+  }
 
   // 3. World-readable dedicated credential file on POSIX -> warns.
   if (process.platform !== 'win32') {
@@ -2950,6 +2950,8 @@ test('doctor: Headless sign-in warns when auth files look copied and never leaks
     const permWarnings = checkCopiedAuth('codex', { home, env: {}, hostname: 'my-box', platform: 'linux' });
     assert.equal(permWarnings.length, 1);
     assert.match(permWarnings[0].reason, /world-readable/);
+    assert.match(checkCopiedAuth('codex', { home, env: {}, uid: process.getuid() + 1 })[0].reason, /owned by another user/);
+    assert.deepEqual(checkCopiedAuth('codex', { home, env: {}, uid: -1, platform: 'win32' }), []);
   }
 
   // 4. Symlinked auth file -> warns (on Unix where symlinks need no elevation).
@@ -2982,7 +2984,7 @@ test('doctor: Headless sign-in warns when auth files look copied and never leaks
   assert.doesNotMatch(text, new RegExp(secret));
   const grokRow = checks.find((c) => c.group === 'Headless sign-in' && c.label.includes('(grok)'));
   assert.equal(grokRow.status, 'fix');
-  assert.match(grokRow.detail, /auth file looks copied/);
+  assert.match(grokRow.detail, /unsafe auth storage/);
 });
 
 test('dispatch and canRun refuse jobs when an API-key env var is set or unattended switch is off', async () => {
