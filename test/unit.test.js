@@ -6351,6 +6351,64 @@ test('GH-349: settings help describes every setting, and loosening a shared prot
   assert.throws(() => s.setConfigSetting('pilot.metrics', 'true', { dir: os.tmpdir(), env: { HUB_CLOUD: '1' } }), /belongs to one computer/);
 });
 
+// GH-52 (AH-0282): fail loudly. What can't be reached is said plainly, with why, since when and
+// what waits on it, and the user's question is worded as an ask they can act on.
+test('outages: GitHub errors in plain words, outage text, and the one question sent to the user', async () => {
+  const { classifyGitHubError, outageId, outageSubject, formatOutages, formatWaiting, outageQuestion, signInFix, folderMissing, canRecordOutages } = await import('../src/outages.js');
+  assert.match(classifyGitHubError('gh: To get started with GitHub CLI, please run:  gh auth login').reason, /isn't signed in/);
+  assert.match(classifyGitHubError('HTTP 401: Bad credentials (https://api.github.com/graphql)').fix, /gh auth login/);
+  assert.match(classifyGitHubError('error connecting to api.github.com').reason, /couldn't be reached/);
+  assert.match(classifyGitHubError('getaddrinfo ENOTFOUND api.github.com').reason, /couldn't be reached/);
+  assert.match(classifyGitHubError('The GitHub CLI (gh) is not installed. Run the Agent Hub installer.').reason, /not installed/);
+  assert.match(classifyGitHubError('API rate limit exceeded for user').reason, /rate limit/);
+  assert.equal(classifyGitHubError('HTTP 404: Not Found'), null, 'another failure is not "GitHub is out of reach"');
+
+  assert.equal(outageId({ kind: 'ai', agent: 'codex', computer: 'pc/1' }), 'ai~codex~pc%2F1', 'no slash in a database ID');
+  assert.throws(() => outageId({ kind: 'nope', computer: 'pc1' }), /Unknown outage kind/);
+  assert.equal(outageSubject({ kind: 'github', project: 'app', computer: 'pc1' }), 'GitHub for project "app" on pc1');
+  assert.equal(formatWaiting([{ id: 'AH-1', what: 'review' }, { id: 'AH-2', what: 'review' }, { id: 'AH-3', what: 'dev' }]), '2 reviews (AH-1, AH-2), 1 dev (AH-3)');
+
+  const since = new Date(NOW.getTime() - 3 * 3600e3);
+  const codex = { kind: 'ai', agent: 'codex', computer: 'pc1', reason: 'not signed in', fix: 'codex login --device-auth', since, lastSeen: NOW,
+    blocking: [{ id: 'AH-1', what: 'review' }, { id: 'AH-2', what: 'review' }, { id: 'AH-3', what: 'dev' }] };
+  const text = formatOutages([codex], NOW).join('\n');
+  assert.match(text, /^Can't work right now:/);
+  assert.match(text, /codex on pc1: not signed in, since .+ \(3h ago\)/);
+  assert.match(text, /waiting because of it: 2 reviews \(AH-1, AH-2\), 1 dev \(AH-3\)/);
+  assert.match(text, /fix: codex login --device-auth/);
+  assert.doesNotMatch(text, /last checked/, 'checked recently');
+  assert.match(formatOutages([{ ...codex, lastSeen: since }], NOW).join('\n'), /last checked 3h ago/);
+  assert.deepEqual(formatOutages([], NOW), [], 'nothing out: nothing shown');
+
+  const q = outageQuestion(codex);
+  assert.equal(q.title, "The hub can't use codex on pc1: not signed in");
+  assert.match(q.body, /Waiting because of it: 2 reviews/);
+  assert.match(q.body, /To fix it: codex login --device-auth/);
+  assert.match(q.body, /sends this once/);
+  assert.match(outageQuestion({ kind: 'all', computer: 'pc1', reason: 'codex: is out of usage; claude: not signed in', since }).title, /^No AI can take work on pc1/);
+
+  assert.match(signInFix('codex', {}), /^codex login --device-auth +\(check with: hub signin\)$/);
+  assert.match(signInFix('claude', { jobs: { runAs: 'hub-ai' } }), /^sudo -iu hub-ai {2}then {2}claude auth login --claudeai .*hub signin --user hub-ai/);
+  assert.equal(folderMissing('/w/p', () => false), true);
+  assert.equal(folderMissing('/w/p', () => true), false);
+  assert.equal(folderMissing(undefined, () => false), false, 'an unknown folder is a different reason');
+  assert.equal(canRecordOutages({ getProject() {} }), false, 'a stand-in hub records nothing');
+});
+
+test('nextJob: a project folder that is gone is a reason to wait, never a job that fails', async () => {
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const c = {
+    out: new Set(), order: ['codex'], reviewers: {}, loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/gone/p' }, missingFolder: (p) => p === 'p', live: () => false, stale: () => false,
+  };
+  const t = { id: 'AH-9', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {} };
+  assert.match(skipReason(t, c), /the folder of project "p" is missing on this computer \(\/gone\/p\); put it back or run {2}hub project move p <folder>/);
+  assert.equal(nextJob([t], c), null);
+  const waitingOn = new Map();
+  assert.equal(nextJob([t], { ...c, missingFolder: () => false, guard: () => 'not signed in', guardSkipped: new Map(), waitingOn }), null);
+  assert.deepEqual(waitingOn.get('AH-9'), { kind: 'work', agents: ['codex'] }, 'the AI it waited for is remembered');
+});
+
 test('GH-350: triage and test steps, the CI check, step done checks as a setting, and the prompts that use them', async () => {
   const w = await import('../src/task-workflows.js');
   const { gateFor } = await import('../src/store.js');

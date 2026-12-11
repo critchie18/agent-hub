@@ -44,6 +44,7 @@ import { labelRecalled } from './guard.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub, checkTaskCi } from './sync.js';
 import { prLinks } from './workflow.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
+import { formatOutages, listOutages } from './outages.js';
 
 export const HELP = renderHelp();
 
@@ -259,13 +260,29 @@ function fmtAgent(a, now) {
   const plan = a.plan ? `  [${a.plan}]` : '';
   if (a.status === 'out') {
     const until = a.until ? `until ${when(a.until)} (${relTime(a.until, now)})` : 'until further notice';
-    return `${a.name.padEnd(12)} OUT of usage ${until}${a.note ? ` - ${a.note}` : ''}${plan}`;
+    const since = a.outSince ? `since ${when(a.outSince)}, ` : '';
+    return `${a.name.padEnd(12)} OUT of usage ${since}${until}${a.note ? ` - ${a.note}` : ''}${plan}`;
   }
   if (a.localAvailability?.reason && !(a.status === 'never' && a.localAvailability.reason === 'not installed')) {
     return `${a.name}: ${a.localAvailability.reason}${plan}`;
   }
   if (a.status === 'never') return `${a.name.padEnd(12)} hasn't used the hub yet${plan}`;
   return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${plan}`;
+}
+
+/** GH-52: what the hub can't reach (every computer), or why it couldn't tell. */
+async function readOutages(h) {
+  try {
+    return { list: await listOutages(h) };
+  } catch (e) {
+    return { list: [], error: e.message };
+  }
+}
+
+function outageLines({ list, error }, now) {
+  if (error) return [`Couldn't check what the hub can't reach: ${error}`, ''];
+  const lines = formatOutages(list, now);
+  return lines.length ? [...lines, ''] : [];
 }
 
 function fmtHandoff(h, now) {
@@ -1329,6 +1346,7 @@ async function runCommand(argv, ctx, state = {}) {
       const blocked = Object.entries(usageBlocks);
       const reviewBlocks = agents.filter((agent) => agent.reviewBreaker?.open)
         .map((agent) => reviewBreakerReason(agent.name, agent.reviewBreaker));
+      const outages = await readOutages(hub());
       // AH-0219: the jobs holding each AI on this computer (not on the online hub, which runs none).
       let jobs = null;
       let jobLines = [];
@@ -1346,7 +1364,8 @@ async function runCommand(argv, ctx, state = {}) {
           jobLines = ['', 'Jobs on this computer', `  couldn't check: ${e.message}`];
         }
       }
-      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps }, [
+      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps, outages: outages.list }, [
+        ...outageLines(outages, now),
         fmtStatus({ ...s, agents }, now),
         formatHeartbeat(heartbeat),
         ...jobLines,
@@ -1484,9 +1503,10 @@ async function runCommand(argv, ctx, state = {}) {
         const pr = await hub().getProject(p);
         if (!pr?.loop) r.notes.push(`The automated loop is off for "${p}". Turn it on:  hub loop on`);
       }
-      const [queue, breakers] = await Promise.all([
+      const [queue, breakers, outages] = await Promise.all([
         explainQueue(hub(), { project: p, now, ...ctx.runnerOptions }),
         hub().reviewBreakers?.(),
+        readOutages(hub()),
       ]);
       const reviewBlocks = [...(breakers || [])].map(([agent, breaker]) => reviewBreakerReason(agent, breaker));
       const lines = [
@@ -1496,6 +1516,8 @@ async function runCommand(argv, ctx, state = {}) {
       ];
       const waiting = queue.filter((q) => q.why && q.why !== 'closed');
       if (waiting.length) lines.push('', 'Waiting:', ...waiting.map((q) => `  ${q.id}  ${q.title}: ${q.why}`));
+      const blocked = outageLines(outages, now);
+      if (blocked.length) lines.push('', ...blocked);
       return emit({ ...r, queue, reviewBlocks }, lines.join('\n'));
     }
 
@@ -2303,8 +2325,10 @@ async function runCommand(argv, ctx, state = {}) {
       }));
       const warnings = errors.map((warning) => `Warning: ${warning}`);
       if (values.json && warnings.length) (ctx.stderr || process.stderr).write(warnings.join('\n') + '\n');
+      const outages = await readOutages(hub());
+      const blocked = outageLines(outages, now);
       return emit(rows, [
-        ...rows.map((a) => fmtAgent(a, now)), '', PARALLEL_CAPS_LABEL, ...formatParallelCaps(config), ...warnings,
+        ...rows.map((a) => fmtAgent(a, now)), ...(blocked.length ? ['', ...blocked] : []), '', PARALLEL_CAPS_LABEL, ...formatParallelCaps(config), ...warnings,
       ].join('\n'));
     }
 

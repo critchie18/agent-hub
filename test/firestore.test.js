@@ -240,7 +240,7 @@ test('cli end to end', { skip }, async () => {
   assert.match(await cli('note', 'API', 'limits', '--body', 'Gemini free tier: N requests/day', '--tags', 'limits', '--agent', 'antigravity'), /^Saved note n-/);
   assert.match(await cli('search', 'limits'), /API limits {2}\[limits\]/);
   assert.match(await cli('out', 'claude', '--until', '2h', '--note', 'weekly cap'), /claude marked out of usage until .* \(in 2h\)/);
-  assert.match(await cli('agents'), /claude +OUT of usage until .* - weekly cap/);
+  assert.match(await cli('agents'), /claude +OUT of usage since .+, until .* - weekly cap/);
   assert.match(await cli('status'), /Last handoff:\n {2}claude, just now:/);
 
   const json = JSON.parse(await cli('status', '--json'));
@@ -3202,4 +3202,259 @@ test('GH-349: settings API: shared settings through hub config and the MCP tools
   } finally {
     if (prev === undefined) delete process.env.HUB_CLOUD; else process.env.HUB_CLOUD = prev;
   }
+});
+
+// GH-52 (AH-0282): fail loudly. A signed-out AI and an unreachable GitHub each produce a visible
+// reason and exactly one question for the user, never an empty result; both clear by themselves.
+async function outageSetup(prefix) {
+  const { tick } = await import('../src/daemon.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const { listOutages } = await import('../src/outages.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  const config = { projectFolders: { app: home }, maxJobs: 2, devRunner: 'codex' };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  const alivePids = new Set();
+  let nextPid = 900;
+  const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], ctx); return out.join('\n'); };
+  const questions = async () => (await h.listNotes({ type: 'question', limit: 50 })).filter((n) => n.tags?.includes('outage'));
+  const pass = (opts) => tick({
+    getHub: () => h, getGitHub: () => ({}), env: {}, computer: 'pc1', now, github: false,
+    dispatchJobs: (db, o) => dispatch(db, { ...o, config, env: {}, spawnFn, alive: (pid) => alivePids.has(pid), ...opts }),
+    ...opts?.tick,
+  });
+  const restore = () => { if (prevHome === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prevHome; };
+  return { h, home, cli, questions, pass, restore, listOutages };
+}
+
+test('fail loudly: a signed-out AI shows why, since when and the work it holds up, and the user is told once', { skip }, async () => {
+  const { h, cli, questions, pass, restore, listOutages } = await outageSetup('huboutage-ai-');
+  try {
+    await h.setLoop('app', true);
+    await gatesOff(h, 'app');
+    const t = await h.addTask({ title: 'Login page', project: 'app', phase: 'dev' });
+    let signedIn = false;
+    const runSignIn = async (program) => (program === 'codex' && !signedIn ? { code: 1, out: 'Not logged in' } : signedInRunner(program));
+    const opts = { canRun: (a) => a === 'codex', runSignIn };
+
+    const first = await pass(opts);
+    assert.equal(first.started.length, 0);
+    assert.ok(first.notes.some((n) => /codex can't run jobs on this computer: not signed in/.test(n)), first.notes.join('\n'));
+    let [o] = await listOutages(h);
+    assert.equal(o.kind, 'ai');
+    assert.equal(o.agent, 'codex');
+    assert.equal(o.reason, 'not signed in');
+    assert.deepEqual(o.blocking, [{ id: t.id, what: 'dev' }]);
+    assert.match(o.fix, /codex login --device-auth/);
+    assert.deepEqual(await questions(), [], 'not yet: a blip never notifies');
+
+    let status = await cli('status');
+    assert.match(status, /Can't work right now:\n {2}codex on pc1: not signed in, since .+ \(just now\)/);
+    assert.match(status, new RegExp(`waiting because of it: 1 dev \\(${t.id}\\)`));
+    assert.match(await cli('agents'), /codex on pc1: not signed in/);
+    assert.match(await cli('run'), /Can't work right now:/);
+
+    advance(0.1); // six minutes later, still signed out: told once
+    const second = await pass(opts);
+    assert.ok(second.notes.some((n) => /Told the user \(n-.+\): The hub can't use codex on pc1: not signed in/.test(n)), second.notes.join('\n'));
+    let qs = await questions();
+    assert.equal(qs.length, 1);
+    assert.match(qs[0].body, new RegExp(`Waiting because of it: 1 dev \\(${t.id}\\)`));
+    assert.equal((await h.getTask(t.id)).waitingOn, undefined, 'the question holds up no task');
+    advance(0.1);
+    await pass(opts);
+    advance(0.1);
+    await pass(opts);
+    assert.equal((await questions()).length, 1, 'not repeated every loop');
+    [o] = await listOutages(h);
+    assert.equal(o.notified, qs[0].id);
+    status = await cli('status');
+    assert.match(status, new RegExp(`you were told \\(${qs[0].id}\\)`));
+    assert.match(status, new RegExp(`Question ${qs[0].id}: The hub can't use codex on pc1`));
+
+    // Signed in again: the outage ends, the question is answered by the hub, and the work starts.
+    signedIn = true;
+    const fixed = await pass(opts);
+    assert.equal(fixed.started.length, 1);
+    assert.deepEqual(await listOutages(h), []);
+    qs = await questions();
+    assert.equal(qs[0].status, 'answered');
+    assert.equal(qs[0].answeredBy, 'hub');
+    assert.match(qs[0].answer, /^Fixed: the hub can use codex on pc1 again/);
+    assert.doesNotMatch(await cli('status'), /Can't work right now/);
+  } finally {
+    restore();
+  }
+});
+
+test('fail loudly: GitHub that cannot be read is shown and sent to the user once, then clears', { skip }, async () => {
+  const { linkProject } = await import('../src/sync.js');
+  const { h, cli, questions, pass, restore, listOutages } = await outageSetup('huboutage-gh-');
+  try {
+    await linkProject(h, 'app', 'me/app');
+    let reachable = false;
+    const sync = async () => {
+      if (!reachable) throw new Error('error connecting to api.github.com');
+      return { warnings: [] };
+    };
+    const opts = { canRun: () => false, tick: { github: true, projects: ['app'], sync } };
+    const first = await pass(opts);
+    assert.equal(first.heartbeat.ok, false);
+    let [o] = await listOutages(h);
+    assert.equal(o.kind, 'github');
+    assert.equal(o.reason, "GitHub couldn't be reached");
+    assert.match(await cli('status'), /GitHub for project "app" on pc1: GitHub couldn't be reached, since/);
+
+    for (let i = 0; i < 3; i++) {
+      advance(0.1);
+      await pass(opts);
+    }
+    const qs = await questions();
+    assert.equal(qs.length, 1, 'told once');
+    assert.equal(qs[0].title, 'The hub can\'t read GitHub for project "app" on pc1: GitHub couldn\'t be reached');
+    assert.equal(qs[0].project, 'app');
+
+    reachable = true;
+    await pass(opts);
+    assert.deepEqual(await listOutages(h), []);
+    assert.equal((await questions())[0].status, 'answered');
+
+    // Reading works but writing to GitHub fails with a sign-in error: still an outage.
+    let warnings = ['APP-0001: HTTP 401: Bad credentials (https://api.github.com/repos/me/app/issues)'];
+    const writes = { ...opts, tick: { ...opts.tick, sync: async () => ({ warnings }) } };
+    await pass(writes);
+    [o] = await listOutages(h);
+    assert.equal(o.reason, "the GitHub CLI (gh) isn't signed in, or its sign-in expired");
+    warnings = ['APP-0002 PR review: the pull request has no head commit'];
+    await pass(writes);
+    assert.deepEqual(await listOutages(h), [], 'a warning that is not about reaching GitHub clears it');
+  } finally {
+    restore();
+  }
+});
+
+test('fail loudly: every AI out at once is one outage with each reason, cleared when one is back', { skip }, async () => {
+  const { h, cli, pass, restore, listOutages } = await outageSetup('huboutage-all-');
+  try {
+    await h.setLoop('app', true);
+    await gatesOff(h, 'app');
+    const t = await h.addTask({ title: 'Signup page', project: 'app', phase: 'dev' });
+    await h.setOut({ agent: 'claude', until: new Date(clock.getTime() + 5 * 3600e3) });
+    await h.setOut({ agent: 'codex', until: new Date(clock.getTime() + 5 * 3600e3) });
+    const opts = { canRun: (a) => ['codex', 'claude'].includes(a), runSignIn: signedInRunner };
+    const first = await pass(opts);
+    assert.equal(first.started.length, 0);
+    const [o] = await listOutages(h);
+    assert.equal(o.kind, 'all');
+    assert.equal(o.reason, 'claude: is out of usage; codex: is out of usage');
+    assert.deepEqual(o.blocking, [{ id: t.id, what: 'dev' }]);
+    const status = await cli('status');
+    assert.match(status, /every AI on pc1: claude: is out of usage; codex: is out of usage, since/);
+    assert.match(status, /codex +OUT of usage since .+, until/);
+
+    await h.setBack({ agent: 'claude' });
+    const back = await pass(opts);
+    assert.equal(back.started.length, 1);
+    assert.deepEqual(await listOutages(h), []);
+  } finally {
+    restore();
+  }
+});
+
+test('fail loudly: a project folder that is gone is shown with the work it holds up, and clears when it is back', { skip }, async () => {
+  const { tick } = await import('../src/daemon.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const { listOutages } = await import('../src/outages.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'huboutage-dir-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const gone = path.join(home, 'moved-away');
+    const config = { projectFolders: { app: gone }, maxJobs: 2, devRunner: 'codex' };
+    await h.setLoop('app', true);
+    await gatesOff(h, 'app');
+    const t = await h.addTask({ title: 'Footer', project: 'app', phase: 'dev' });
+    const pass = () => tick({
+      getHub: () => h, getGitHub: () => ({}), env: {}, computer: 'pc1', now, github: false,
+      dispatchJobs: (db, o) => dispatch(db, { ...o, config, env: {}, canRun: (a) => a === 'codex', runSignIn: signedInRunner,
+        spawnFn: () => ({ pid: 4242, on() {}, unref() {} }), alive: () => true }),
+    });
+    assert.equal((await pass()).started.length, 0, 'no job is started in a folder that is gone');
+    const [o] = await listOutages(h);
+    assert.equal(o.kind, 'folder');
+    assert.equal(o.reason, `${gone} doesn't exist`);
+    assert.deepEqual(o.blocking, [{ id: t.id, what: 'dev' }]);
+    assert.match(o.fix, /hub project move app <folder>/);
+    fs.mkdirSync(gone);
+    assert.equal((await pass()).started.length, 1);
+    assert.deepEqual(await listOutages(h), []);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prevHome;
+  }
+});
+
+const toMs = (v) => (v?.toDate ? v.toDate() : new Date(v)).getTime();
+
+test('fail loudly: a pass that stops after sending the question never sends it twice', { skip }, async () => {
+  const { reportOutage, notifyOutages, listOutages, clearOutage } = await import('../src/outages.js');
+  const h = hub();
+  const qs = async () => (await h.listNotes({ type: 'question', limit: 50 })).filter((n) => n.tags?.includes('outage'));
+  await reportOutage(h, { kind: 'ai', agent: 'codex', computer: 'pc1', reason: 'not signed in', source: 'signin' });
+  advance(0.1);
+  const [o] = await listOutages(h);
+  const sent = await notifyOutages(h, { computer: 'pc1' });
+  assert.equal(sent.length, 1);
+  // As if that pass added the question but stopped before saving its ID on the outage.
+  await h.col('outages').doc(o.id).update({ notified: 'pending', pendingAt: clock });
+  assert.deepEqual(await notifyOutages(h, { computer: 'pc1' }), [], 'still pending: another pass may be sending');
+  advance(0.1);
+  assert.deepEqual(await notifyOutages(h, { computer: 'pc1' }), [], 'found by its key, not sent again');
+  const [after] = await listOutages(h);
+  assert.equal(after.notified, sent[0].note);
+  assert.equal((await qs()).length, 1);
+  // Two passes recovering a send that never made its question: only one claims it.
+  const { reportOutage: report2 } = await import('../src/outages.js');
+  await report2(h, { kind: 'github', project: 'app', computer: 'pc1', reason: "GitHub couldn't be reached" });
+  advance(0.1);
+  const [gh] = (await listOutages(h)).filter((x) => x.kind === 'github');
+  await h.col('outages').doc(gh.id).update({ notified: 'pending', pendingAt: new Date(clock.getTime() - 3 * 60e3) });
+  // Pass A claims the overdue send and is still writing the question when pass B, which listed the
+  // outages before A's claim, gets to it: B must see A's fresh claim and leave it alone.
+  const stale = await h.col('outages').get();
+  let finishA;
+  const holdA = new Promise((r) => { finishA = r; });
+  const hubA = hub();
+  const addA = hubA.addNote.bind(hubA);
+  hubA.addNote = async (...a) => { await holdA; return addA(...a); };
+  const passA = notifyOutages(hubA, { computer: 'pc1' });
+  for (let i = 0; i < 100 && toMs((await h.col('outages').doc(gh.id).get()).data().pendingAt) !== clock.getTime(); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const hubB = hub();
+  const colB = hubB.col.bind(hubB);
+  hubB.col = (name) => {
+    const c = colB(name);
+    if (name !== 'outages') return c;
+    return new Proxy(c, { get(target, prop) {
+      if (prop === 'get') return async () => stale;
+      const v = target[prop];
+      return typeof v === 'function' ? v.bind(target) : v;
+    } });
+  };
+  let bWrote = false;
+  hubB.addNote = async () => { bWrote = true; throw new Error('pass B must not send'); };
+  assert.deepEqual(await notifyOutages(hubB, { computer: 'pc1' }), []);
+  assert.equal(bWrote, false, 'one question, not two');
+  finishA();
+  assert.equal((await passA).length, 1);
+  // Cleared while still pending: the question is found by its key and answered.
+  await h.col('outages').doc(o.id).update({ notified: 'pending' });
+  await clearOutage(h, after);
+  assert.equal((await qs()).find((n) => n.id === sent[0].note).status, 'answered');
 });

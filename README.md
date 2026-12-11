@@ -606,6 +606,8 @@ hub daemon setup                 # print systemd, launchd and Task Scheduler ins
 
 The daemon is off by default. It runs with the local user's sign-ins and starts work only for projects that have enabled `hub loop`. It shares the computer's `maxJobs` limit with interactive commands. `hub pause` stops new jobs while sync, reaping and heartbeat updates continue. For login startup, follow the printed instructions for your platform.
 
+**When the hub can't work, it says so.** Each pass records what this computer can't reach: an AI that isn't signed in (or whose command won't start), GitHub (gh signed out, or GitHub unreachable), a project folder that is gone, or every AI at once (all out of usage or unreachable while work waits). `hub status`, `hub agents`, `hub run` and the online hub show each one under "Can't work right now", with the reason, since when, the work waiting because of it, and how to fix it. One that lasts five minutes is sent to you once, as a hub question (it shows under "For you"); the hub marks that question answered by itself when it works again. An AI that is only out of usage isn't sent on its own, because that ends by itself at the reset; it counts toward "every AI at once".
+
 ### When Claude runs out of usage
 
 Tell the hub who takes over, once: `hub agents order claude grok codex antigravity muse`.
