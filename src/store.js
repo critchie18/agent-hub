@@ -59,6 +59,7 @@ export const COLLECTIONS = {
   meta: 'meta',
   settings: 'settings',
   settingChanges: 'settingChanges',
+  outages: 'outages', // GH-52: what a computer can't reach (see src/outages.js)
 };
 
 export const TASK_KINDS = ['triage', 'research'];
@@ -233,7 +234,7 @@ export function tokenize(text) {
 export function fromDoc(doc) {
   const d = doc.data();
   const out = { id: doc.id, ...d };
-  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'lastSeen', 'at', 'editedAt', 'approvedAt', 'deployApprovedAt']) {
+  for (const k of ['createdAt', 'updatedAt', 'claimedAt', 'doneAt', 'until', 'outSince', 'lastSeen', 'at', 'editedAt', 'approvedAt', 'deployApprovedAt']) {
     if (k in out) out[k] = toDate(out[k]);
   }
   if (out.lastHandoff) out.lastHandoff = { ...out.lastHandoff, at: toDate(out.lastHandoff.at) };
@@ -558,6 +559,7 @@ export class Hub {
         tx.set(agentRef, {
           name: pausedRun.agent, status: 'out', until: until || null,
           note: `usage limit reached (noticed by the hub on ${taskId})`, updatedAt: now,
+          outSince: agent?.outSince && (current === 'open' || current > now) ? agent.outSince : now, // GH-52
         }, { merge: true });
       }
       const expectedId = run?.id || null;
@@ -2197,14 +2199,19 @@ export class Hub {
   async setOut({ agent, until = null, note = '' }) {
     agent = normalizeName(agent, 'agent name');
     ({ note } = this.guardText([{ key: 'note', where: 'The note', text: String(note || '') }]).values);
-    const data = { name: agent, status: 'out', until, note: String(note || ''), updatedAt: this.now() };
-    await this.col('agents').doc(agent).set(data, { merge: true });
+    const ref = this.col('agents').doc(agent);
+    const now = this.now();
+    // GH-52: when it ran out, so hub status and hub agents can say since when.
+    const cur = (await ref.get()).data();
+    const outSince = cur?.status === 'out' && cur.outSince && (!cur.until || toDate(cur.until) > now) ? cur.outSince : now;
+    const data = { name: agent, status: 'out', until, note: String(note || ''), outSince, updatedAt: now };
+    await ref.set(data, { merge: true });
     return data;
   }
 
   async setBack({ agent }) {
     agent = normalizeName(agent, 'agent name');
-    const data = { name: agent, status: 'available', until: null, note: '', updatedAt: this.now() };
+    const data = { name: agent, status: 'available', until: null, note: '', outSince: null, updatedAt: this.now() };
     await this.col('agents').doc(agent).set(data, { merge: true });
     return data;
   }
@@ -2214,7 +2221,7 @@ export class Hub {
     agent = normalizeName(agent, 'agent name');
     const now = this.now();
     await this.col('agents').doc(agent).set(
-      { name: agent, status: 'available', until: null, note: '', lastSeen: now, updatedAt: now },
+      { name: agent, status: 'available', until: null, note: '', outSince: null, lastSeen: now, updatedAt: now },
       { merge: true }
     );
   }

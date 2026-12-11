@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { folderMissing, recordDispatchOutages, signInFix, canRecordOutages } from './outages.js';
 import { restrictedGitHubMode } from './github-mode.js';
 import { phaseOf, reviewWork, preferredReviewer, compareTasks, taskStopReason, reviewBreakerReason, approvalReason, needsDeployApproval, hasAskRunGrant } from './store.js';
 import { canRun as canRunHere, RUNNERS, startJob, jobFiles, localSignInCheck } from './delegate.js';
@@ -13,7 +14,7 @@ import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
 import { toDate } from './time.js';
 import path from 'node:path';
-import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { RUNNER_ORDER, createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 import { readOriginUrl } from './gitread.js';
 import { jobSettings, jobSnapshot, packetRunsDir, runAsSetting, newRunId, canonicalFolder, writeReservation, updateReservation, removeReservation } from './jobs.js';
 import { DEFAULT_MAX_PARALLEL, parallelCapSettings } from './settings.js';
@@ -59,6 +60,8 @@ export function skipReason(t, c) {
   if (approval) return `waiting for the user to approve it (${approval})`;
   if (needsDeployApproval(t)) return `ready to deploy, waiting for your OK (hub task approve ${t.id} deploy)`;
   if (!c.folders[t.project]) return `this computer doesn't know the folder of project "${t.project}" (run any hub command in it once)`;
+  // GH-52: a recorded folder that is gone fails every job there, so say so instead of trying.
+  if (c.missingFolder?.(t.project)) return `the folder of project "${t.project}" is missing on this computer (${c.folders[t.project]}); put it back or run  hub project move ${t.project} <folder>`;
   if (t.waitingOn?.length) return `waiting for the user to answer ${t.waitingOn.join(', ')}`;
   const stopped = taskStopReason(t, c.limits || reviewLimits());
   if (stopped) return stopped;
@@ -134,6 +137,8 @@ export function nextJob(tasks, c) {
     if (!c.guardSkipped) return;
     const reasons = guardReasons(task, agents, type);
     if (reasons.length) c.guardSkipped.set(task.id, reasons.map(([agent, why]) => `${agent}: ${why}`).join('; '));
+    // GH-52: which AIs this task waited for, so an AI that can't be reached shows the work it holds up.
+    if (reasons.length) c.waitingOn?.set(task.id, { kind: type, agents: reasons.map(([agent]) => agent) });
   };
   const usageReasons = (task, agents, type) => [...new Set(agents)]
     .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !refusal(agent, task, type))
@@ -341,6 +346,11 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
+    // GH-52: what this pass learns about AIs and folders this computer can't reach.
+    const waitingOn = new Map();
+    const startFailures = new Map();
+    const startedAgents = new Set();
+    let lastRound = null;
     if (only) allowTask = only;
     const startLimit = only ? 1 : maxJobs;
     for (let round = 0; round < maxJobs + 3 && started.length < startLimit; round++) {
@@ -381,7 +391,8 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const route = safeRouteSettings(settings);
       const review = safeReviewSettings(settings);
       const roles = rolesSettings(hub.configWithShared ? await hub.configWithShared(settings) : settings);
-      const context = { roles, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
+      const missingFolder = (p) => folderMissing(folders[p]);
+      const context = { roles, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
       // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
       if ((usesUsage(routing) || rolesNeedUsage(roles.primary)) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
@@ -393,7 +404,8 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
           notes.push(`Couldn't read usage for routing: ${e.message}`);
         }
       }
-      const job = await selectJob(candidates, { ...context, usage, waiting, guardSkipped },
+      lastRound = { candidates, context: { ...context, usage }, settings };
+      const job = await selectJob(candidates, { ...context, usage, waiting, guardSkipped, waitingOn },
         { guard, checked, env, config: settings, check });
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
@@ -483,6 +495,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         }
         if (launch.status === 'failed') throw new Error(launch.reason);
         started.push({ task: task.id, agent, kind, reason, log: launch.log });
+        startedAgents.add(agent);
       } catch (e) {
         if (!unlock) unlock = await dispatchLock(hub, computer, Date.now() + 1500);
         if (unlock) {
@@ -493,12 +506,25 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
           }
         }
         if (maintenance) result.failed = true;
+        if (!/lease/i.test(e.message)) startFailures.set(agent, e.message);
         reasons.set(task.id, `couldn't start ${agent}: ${e.message}`);
         notes.push(`Couldn't start ${agent} on ${task.id}: ${e.message}`);
       }
       if (unlock) {
         await unlock();
         unlock = null;
+      }
+    }
+    // GH-52: the background pass (hub tick, hub daemon) records what this computer can't reach, so
+    // hub status and the user see it. Only a full pass knows enough to clear an outage, and only the
+    // hub's own pass records them: a command run inside an AI's sandbox can fail a sign-in check that works.
+    if (maintenance && !only && !project && lastRound && canRecordOutages(hub)) {
+      try {
+        notes.push(...await recordOutagesAfterPass(hub, {
+          computer, env, check, checked, guard, canRun: canRunFn, out, startFailures, startedAgents, waitingOn, lastRound, tried,
+        }));
+      } catch (e) {
+        notes.push(`Couldn't record what this computer can't reach: ${e.message}`);
       }
     }
     for (const [id, why] of waiting) {
@@ -521,6 +547,31 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
     }
   }
   return result;
+}
+
+/** GH-52: the outages a full background pass found (see recordDispatchOutages). */
+async function recordOutagesAfterPass(hub, { computer, env, check, checked, guard, canRun, out, startFailures, startedAgents, waitingOn, lastRound, tried }) {
+  const { candidates, context, settings } = lastRound;
+  const runner = (agent) => Object.hasOwn(RUNNERS, agent) && canRun(agent) && !guard(agent);
+  const jobKind = (t) => (t.review || phaseOf(t) === 'review' ? 'review' : t.returnedTo ? 'rework' : 'work');
+  const missing = new Map();
+  for (const t of candidates) {
+    if (!context.missingFolder(t.project) || !skipReason(t, context)?.startsWith('the folder of project')) continue;
+    const entry = missing.get(t.project) || { dir: context.folders[t.project], tasks: [] };
+    entry.tasks.push(t);
+    missing.set(t.project, entry);
+  }
+  // Work that wanted an AI and got none: not skipped for another reason, not waiting on capacity.
+  const waiting = candidates.filter((t) => !tried.has(t.id) && !context.reasons.has(t.id)).map((t) => ({ task: t, kind: jobKind(t) }));
+  const grokModel = (agent) => agent === 'grok' && /model/i.test(String(checked.get(agent) || ''));
+  return recordDispatchOutages(hub, {
+    computer, checked, startFailures, startedAgents, missing, waiting, out, tasks: candidates,
+    waitingOn: new Map([...waitingOn].filter(([id]) => !tried.has(id))), // a task that started isn't waiting
+    recheck: async (agent) => (runner(agent) ? runnerGuardBlock(agent, { env, config: settings, check }) : undefined),
+    runners: RUNNER_ORDER.filter(runner),
+    usageBlocked: (agent) => usageBlock(agent, context.routing, context.usage),
+    fixFor: (agent) => (grokModel(agent) ? 'choose a Grok model your plan includes:  hub config set agents.grok.model <model>' : signInFix(agent, settings)),
+  });
 }
 
 function reviewPacketWait(packet, now) {
@@ -574,7 +625,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   }
   const context = {
     roles: rolesSettings(hub.configWithShared ? await hub.configWithShared(config) : config),
-    folders, loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
+    folders, missingFolder: (p) => folderMissing(folders[p]), loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
     caps: parallelCapSettings(config).caps, reaping,
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
