@@ -482,6 +482,98 @@ t_node() { # Node.js LTS via nvm (just for you, no sudo). A system Node 20+ is k
     warn "Node.js isn't usable: $(node --version 2>&1 | head -2)"
     return 1
   fi
+  remove_old_nvm_nodes
+}
+
+# nvm keeps every Node.js version it installed, each with its own copies of the npm tools (Codex, cf,
+# hub). After an update, the older versions this installer set up (the ones that hold the hub
+# package) are removed, with the PATH lines it added for them, so no outdated copy of an AI tool
+# stays behind or on PATH. One that still has programs running from it is left, and this step fails
+# until it's gone (run again once they've stopped).
+remove_old_nvm_nodes() {
+  local keep d pids left=0 f
+  set +u
+  keep="$(nvm version default 2>/dev/null)"
+  set -u
+  case "$keep" in v[0-9]*) ;; *) return 0 ;; esac
+  for f in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+    forget_nvm_path_lines "$f" "$NVM_DIR" "$NVM_DIR/versions/node/$keep" || warn "Couldn't remove old Node.js PATH lines from $f."
+  done
+  drop_old_nvm_from_path "$NVM_DIR/versions/node/$keep/bin"
+  while IFS= read -r d; do
+    pids="$(pids_using "$d" | tr '\n' ' ')"
+    if [ -n "$pids" ]; then
+      warn "The older Node.js ${d##*/} holds outdated copies of the AI tools, but programs are still running from it (process ${pids% }). Stop them (a background hub: hub daemon stop), then run this again to remove it."
+      left=1; continue
+    fi
+    note "Removing the older Node.js ${d##*/} and the outdated tools in it ($(node_globals "$d"))."
+    set +u
+    nvm uninstall "${d##*/}" >/dev/null 2>&1
+    set -u
+    [ ! -e "$d" ] || { warn "Couldn't remove $d."; left=1; }
+  done < <(old_nvm_nodes "$NVM_DIR" "$keep")
+  [ "$left" = 0 ]
+}
+node_globals() { # $1 = a Node folder: the npm packages installed in it, apart from npm itself
+  local m sub out=""
+  for m in "$1"/lib/node_modules/*; do
+    [ -e "$m" ] || continue
+    case "${m##*/}" in
+      npm) ;;
+      @*) for sub in "$m"/*; do [ -e "$sub" ] && out="${out:+$out, }${m##*/}/${sub##*/}"; done ;;
+      *) out="${out:+$out, }${m##*/}" ;;
+    esac
+  done
+  printf '%s' "${out:-no other tools}"
+}
+old_nvm_nodes() { # $1 = NVM_DIR, $2 = the version to keep (vX.Y.Z): other versions that hold the hub package
+  local d
+  for d in "$1"/versions/node/v*; do
+    [ -d "$d" ] && [ "${d##*/}" != "$2" ] && [ -e "$d/lib/node_modules/agent-hub" ] && printf '%s\n' "$d"
+  done
+  return 0
+}
+pids_using() { # $1 = folder: the processes running a program from it (by their program or command line)
+  local p exe args
+  for p in /proc/[0-9]*; do
+    exe="$(readlink "$p/exe" 2>/dev/null)" || exe=""
+    args="$(tr '\0' ' ' 2>/dev/null <"$p/cmdline")" || args=""
+    case "$exe $args" in *"$1/"*) printf '%s\n' "${p#/proc/}" ;; esac
+  done
+  return 0
+}
+# Drops the PATH lines this installer added (add_to_path_files) for nvm Node folders other than $3.
+# Lines the person wrote themselves are left alone. The file keeps its owner and permissions.
+forget_nvm_path_lines() { # $1 = file, $2 = NVM_DIR, $3 = the Node folder to keep
+  local tmp
+  [ -f "$1" ] || return 0
+  tmp="$(mktemp)" || return 1
+  PRE="export PATH=\"$2/versions/node/" KEEP="export PATH=\"$3/bin:\$PATH\"" awk '
+    { line[NR] = $0 }
+    END {
+      pre = ENVIRON["PRE"]; keep = ENVIRON["KEEP"]; out = 0
+      for (i = 1; i <= NR; i++) {
+        if (line[i] == "# Added by the Agent Hub installer" && i < NR && index(line[i + 1], pre) == 1 &&
+            substr(line[i + 1], length(pre) + 1) ~ /^v[0-9][0-9.]*\/bin:\$PATH"$/ && line[i + 1] != keep) {
+          if (out > 0 && buf[out] == "") out-- # the blank line the installer wrote before it
+          i++
+          continue
+        }
+        buf[++out] = line[i]
+      }
+      for (i = 1; i <= out; i++) print buf[i]
+    }' "$1" >"$tmp" || { rm -f "$tmp"; return 1; }
+  cmp -s "$1" "$tmp" || cat "$tmp" >"$1" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+}
+drop_old_nvm_from_path() { # $1 = the nvm Node bin folder to keep; this run's PATH loses the others
+  local IFS=: d out=""
+  for d in $PATH; do
+    case "$d" in "$NVM_DIR"/versions/node/*) [ "$d" = "$1" ] || continue ;; esac
+    out="${out:+$out:}$d"
+  done
+  export PATH="$out"
+  hash -r
 }
 
 t_uv() {
@@ -503,8 +595,12 @@ t_codex() {
   local copies
   copies="$(type -ap codex | awk '!seen[$0]++')"
   if [ "$(printf '%s\n' "$copies" | grep -c .)" -gt 1 ]; then
-    warn "There is more than one copy of Codex; the one that runs is $(printf '%s\n' "$copies" | head -1)."
-    note "The up-to-date copy is in $(npm_global_prefix)/bin. If the version shown is older, remove the other copy."
+    # An extra copy can be outdated (missing security fixes) and run in place of this one.
+    warn "There is more than one copy of Codex, so this step fails until only one is left:"
+    local c
+    while IFS= read -r c; do note "  $c  ($("$c" --version </dev/null 2>/dev/null | head -1))"; done <<<"$copies"
+    note "This installer's copy is in $(npm_global_prefix)/bin. Remove the others (with whatever installed them), then run this again."
+    return 1
   fi
 }
 
