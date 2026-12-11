@@ -11,6 +11,7 @@ import { PassThrough } from 'node:stream';
 import { Hub, needsApproval } from '../src/store.js';
 import { run, setPersonProbeForTests } from '../src/cli.js';
 import { fakePrGitHub } from './helpers/fake-github.js';
+import { DEFAULT_HOLD_MINUTES } from '../src/usage-limit.js';
 
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
 // Tests never start real AI jobs.
@@ -1824,6 +1825,15 @@ test('Claude runs out of usage: warned near the limit, handed off when cut off, 
     await cli('out', 'claude');
     const s2 = await cli('start', '--agent', 'codex');
     assert.match(s2, new RegExp(`taking over this task from claude \\(it ran out of usage\\):\\n  ${t2.id}`));
+
+    // Cut off with no usage reading (a job's sign-in has no status line): out for the default hold,
+    // so the loop tries Claude again later. "Until further notice" would never end on its own.
+    fs.rmSync(path.join(home, 'claude-usage.json'), { force: true });
+    await h.setBack({ agent: 'claude' });
+    await hook('stop-failure', { error: 'rate_limit' });
+    const held = (await h.agents()).find((a) => a.name === 'claude');
+    assert.equal(held.status, 'out');
+    assert.equal(held.until.getTime(), clock.getTime() + DEFAULT_HOLD_MINUTES * 60_000);
   } finally {
     if (prev === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = prev;

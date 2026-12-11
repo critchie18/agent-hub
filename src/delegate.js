@@ -8,13 +8,14 @@ import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { nextStep, safeWorkflowSettings, stepLabel, stepText } from './task-workflows.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
-import { asJobUser, jobUser, jobUserHome, startAsJobUser } from './runas.js';
+import { asJobUser, jobFilesDir, jobUser, jobUserHome, startAsJobUser } from './runas.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
 import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 import { jobModel } from './models.js';
 import { reviewPromptLines } from './reports.js';
+import { findTop, gitDirs } from './gitread.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -220,6 +221,18 @@ export function antigravityBuildPermissions(config, { dir, file, home = os.homed
 const modelArgs = ({ model, effort }, effortFlag) => [...(model ? ['--model', model] : []), ...(effort ? [effortFlag, effort] : [])];
 const codexModelArgs = ({ model, effort }) => [...(model ? ['-m', model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : [])];
 
+/**
+ * Codex's workspace-write sandbox keeps a project's .git folder read-only (checked live, codex
+ * 0.177.1: "Read-only file system"), so a work job could not branch, commit or pull. Its own
+ * --add-dir flag makes a folder writable: name the project's git folders, as the other AIs' jobs
+ * may already write them. Reviews stay read-only.
+ */
+export function codexGitDirs(dir, { dirs = gitDirs } = {}) {
+  const found = dirs(findTop(dir) || dir);
+  if (!found) return [];
+  return [...new Set([found.gitDir, found.common])].flatMap((d) => ['--add-dir', d]);
+}
+
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
   // GH-352: each job's model and effort come from models.perAi (jobModel). Unset, Claude runs on
@@ -231,11 +244,16 @@ export const RUNNERS = {
     jobMatch: jobMatchers.claude,
     // Reads the runs folder (--add-dir), which holds the review packet too.
     readScope: 'outside-cwd',
-    args: ({ prompt, file, kind, config, task }) => {
+    args: ({ prompt, file, kind, config, task, home, packet }) => {
       const review = kind === 'review';
       const { model, effort } = jobModel('claude', task, kind, config);
+      // As jobs.runAs (home is the AI user's), the wrapper saves the instructions in that user's own job
+      // folder, and a review's pull request copy is in jobs.shareDir, not in this user's runs folder (AH-0266).
+      const base = home ? jobFilesDir(home) : path.dirname(file);
+      const copy = review && packet?.dir && !`${packet.dir}${path.sep}`.startsWith(`${base}${path.sep}`) ? [packet.dir] : [];
+      const dirs = [base, ...copy];
       return [
-        '-p', prompt, '--add-dir', path.dirname(file), ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
+        '-p', prompt, ...dirs.flatMap((d) => ['--add-dir', d]), ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
         '--permission-mode', review ? 'dontAsk' : 'acceptEdits',
         ...(review
           ? ['--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
@@ -254,7 +272,7 @@ export const RUNNERS = {
     args: ({ prompt, dir, kind, config, task }) => [
       ...(kind === 'review' ? ['--ask-for-approval', 'never'] : []),
       'exec', ...codexModelArgs(jobModel('codex', task, kind, config)), '--sandbox', kind === 'review' ? 'read-only' : 'workspace-write',
-      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : []),
+      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : codexGitDirs(dir)),
       '--skip-git-repo-check', '-C', dir, prompt,
     ],
   },

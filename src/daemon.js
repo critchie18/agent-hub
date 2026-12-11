@@ -172,10 +172,19 @@ export async function startDaemon(args) {
   });
 }
 
-/** Run in the foreground for a scheduler, or in the detached child started by hub. */
-export async function runDaemon(interval, pass) {
+/** How long one daemon pass may run. Longer means a call that never answers (a stalled network). */
+export const MAX_PASS_MS = 15 * 60_000;
+
+/**
+ * Run in the foreground for a scheduler, or in the detached child started by hub.
+ * A pass that runs longer than maxPassMs is stuck (a database or GitHub call that never answers):
+ * the daemon then gives up its place and exits with an error, so the service manager (systemd's
+ * Restart=on-failure, as the installer sets it up) starts a fresh one. AI jobs it started keep running.
+ */
+export async function runDaemon(interval, pass, { maxPassMs = MAX_PASS_MS, onStuck = () => process.exit(75), log = console.error } = {}) {
   const entry = { pid: process.pid, token: randomUUID(), interval };
   let ownsState = false;
+  let stuckPass = false;
   const controller = new AbortController();
   const onStop = () => controller.abort();
   const ownsEntry = () => readJson(daemonPath())?.token === entry.token;
@@ -203,10 +212,20 @@ export async function runDaemon(interval, pass) {
     process.on('SIGTERM', onStop);
     const running = () => !controller.signal.aborted && ownsEntry() && !fs.existsSync(stopPath(entry.token));
     while (running()) {
+      let timer;
+      const stuck = new Promise((resolve) => { timer = setTimeout(() => resolve(STUCK), maxPassMs); });
       try {
-        await pass();
+        const outcome = await Promise.race([pass(), stuck]);
+        if (outcome === STUCK) {
+          stuckPass = true;
+          const howLong = maxPassMs >= 60_000 ? `${Math.round(maxPassMs / 60_000)} minutes` : `${Math.round(maxPassMs / 1000)} seconds`;
+          log(`A daemon pass has run for ${howLong} without finishing (a database or GitHub call that never answered). Exiting so a fresh daemon starts (the service restarts it; a daemon started by hand needs hub daemon start).`);
+          break;
+        }
       } catch (e) {
-        console.error(e.message);
+        log(e.message);
+      } finally {
+        clearTimeout(timer);
       }
       for (let second = 0; second < interval && running(); second++) {
         await sleep(1000, undefined, { signal: controller.signal });
@@ -220,7 +239,10 @@ export async function runDaemon(interval, pass) {
     if (ownsState && ownsEntry()) fs.rmSync(daemonPath(), { force: true });
     if (ownsState) fs.rmSync(stopPath(entry.token), { force: true });
   }
+  // The stuck call still holds the process open (a child process or a socket), so end it here.
+  if (stuckPass) onStuck();
 }
+const STUCK = Symbol('stuck');
 
 export const SCHEDULER_INSTRUCTIONS = `Run the daemon under your own signed-in user account. Use absolute paths and make Node, gh and your AI CLIs available on the scheduler's PATH.
 
