@@ -11,6 +11,7 @@ import { HubError } from './errors.js';
 import { pidAlive } from './runs.js';
 import { syncProject } from './sync.js';
 import { classifyGitHubError, notifyOutages, recordGitHubOutage } from './outages.js';
+import { fileMonthlyReview } from './reports.js';
 
 export const DEFAULT_INTERVAL = 60;
 const heartbeatPath = () => path.join(hubDir(), 'heartbeat.json');
@@ -53,7 +54,7 @@ export function formatHeartbeat(heartbeat) {
 
 /** One local pass, using the same sync, dispatch and lease rules as interactive commands. */
 export async function tick({ getHub, getGitHub, projects = [], github = true, allowDispatch = true, env = process.env,
-  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch, liveViews = false, computer = os.hostname() } = {}) {
+  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch, fileReview = fileMonthlyReview, liveViews = false, computer = os.hostname() } = {}) {
   const notes = [];
   const synced = [];
   let result = { started: [], reaped: [] };
@@ -98,6 +99,15 @@ export async function tick({ getHub, getGitHub, projects = [], github = true, al
           await outage(() => recordGitHubOutage(hub, { project, computer, error: e }));
         }
       }
+    }
+    // GH-353: last month's workflow review, filed once for every computer when reports.monthlyReview is on.
+    try {
+      const filed = await fileReview(hub, { now: now(), config: hub.configWithShared ? await hub.configWithShared() : readConfig() });
+      if (filed?.task) notes.push(`Filed ${filed.task}, the monthly workflow review for ${filed.month}.`);
+      if (filed?.note) notes.push(filed.note);
+    } catch (e) {
+      ok = false;
+      notes.push(`Monthly workflow review: ${e.message}`);
     }
     const dispatchEnv = allowDispatch ? env : { ...env, HUB_NO_DISPATCH: '1' };
     const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env: dispatchEnv, maintenance: true, computer });

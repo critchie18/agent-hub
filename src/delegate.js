@@ -14,6 +14,7 @@ import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
 import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 import { jobModel } from './models.js';
+import { reviewPromptLines } from './reports.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -497,8 +498,15 @@ function packetLines(packet) {
   ];
 }
 
+/** GH-353: the monthly workflow review: read the report, suggest changes as questions, change nothing. */
+export function reportPrompt({ agent, task, dir }) {
+  const [intro, ...steps] = reviewPromptLines(task, agent);
+  return [intro, `Work in this folder: ${dir}`, ...steps, ...jobRules(agent, task), ...taskData(task)].filter(Boolean).join('\n');
+}
+
 export function promptFor({ agent, task, dir, kind = 'work', config, packet = null }) {
   if (kind === 'review') return reviewPrompt({ agent, task, dir, config, packet });
+  if (task.report) return reportPrompt({ agent, task, dir });
   if (task.askedBy && kind === 'work' && !task.workedBy?.[task.phase || 'dev'] && !(task.reviews && Object.keys(task.reviews).length)) return jobPrompt({ agent, task, dir });
   return phasePrompt({ agent, task, dir, kind, config });
 }

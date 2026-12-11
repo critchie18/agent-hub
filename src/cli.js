@@ -40,6 +40,7 @@ import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
 import { ROLE_STEPS, parseRoleSteps, roleStep, rolesSettings } from './roles.js';
 import { EFFORTS, formatModel, modelsSettings } from './models.js';
+import { buildWorkflowReport, formatWorkflowReport, parseMonth, previousMonth } from './reports.js';
 import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { labelRecalled } from './guard.js';
@@ -75,6 +76,7 @@ export const OPTIONS = {
   key: { type: 'string' },
   step: { type: 'string' },
   effort: { type: 'string' },
+  month: { type: 'string' },
   limit: { type: 'string' },
   winget: { type: 'string' },
   apt: { type: 'string' },
@@ -532,6 +534,23 @@ let defaultPersonProbe = null;
 export function setPersonProbeForTests(probe) {
   defaultPersonProbe = probe;
 }
+/**
+ * GH-353: the monthly workflow review only suggests changes. While its job runs (or an AI has it
+ * claimed), an AI can't change a shared setting: any AI while the job runs, since a job's hub
+ * commands can't always be told apart (a brokered job, or one that dropped HUB_RUN_ID), and the
+ * AI that claimed it. The person, in their own terminal, always can.
+ */
+async function refuseDuringReportJob(h, key, values, ctx) {
+  const ai = String(values.agent || process.env.HUB_AGENT || '').trim().toLowerCase();
+  if (!ctx.viaMcp && !ai && !process.env.HUB_RUN_ID) return;
+  for (const { task, live, agent } of await h.activeReportTasks()) {
+    if (live || (ai && agent === ai)) {
+      throw new HubError(`${task.id}, the monthly workflow review, is ${live ? `running (${agent || 'an AI'})` : `claimed by ${agent}`}. The review only suggests changes, so no AI changes ${key} or any other shared setting until it finishes. `
+        + 'Record the change as a question for the person instead: hub note "..." --type question' + (task.id ? ` --task ${task.id}` : '') + '.');
+    }
+  }
+}
+
 function refuseInsideJob(what, ctx) {
   if (process.env.HUB_RUN_ID) throw new HubError(`${what} is for a person; this runs inside a hub job (HUB_RUN_ID is set).`);
   const person = personSettings(readConfig());
@@ -969,6 +988,7 @@ async function runCommand(argv, ctx, state = {}) {
         const { config, changes } = action === 'get' ? await loadConfig() : { config: await hub().configWithShared(), changes: {} };
         if (action === 'get' && args.length === 2) setting = { ...getConfigSetting(key, config), ...(changes[key] && { lastChanged: changes[key] }) };
         else if ((action === 'set' && args.length === 3) || (action === 'unset' && args.length === 2)) {
+          await refuseDuringReportJob(hub(), key, values, ctx);
           const next = checkSharedSetting(key, action === 'set' ? value : undefined, { ...writeOptions, config });
           const saved = await hub().setSharedSetting({ key, value: next, by, askedBy: values['asked-by'] || null, viaMcp: Boolean(ctx.viaMcp), note: values.note || '' });
           setting = { ...getConfigSetting(key, await hub().configWithShared()), previous: saved.previous, by: saved.by, ...(saved.askedBy && { askedBy: saved.askedBy }) };
@@ -1099,6 +1119,15 @@ async function runCommand(argv, ctx, state = {}) {
         return run(['config', 'set', 'models.perAi', JSON.stringify(perAi), ...passOn], ctx);
       }
       throw new HubError('Use hub model list, or hub model set <ai> <model|default> [--effort <level>] [--step <step>].');
+    }
+
+    case 'report': {
+      // GH-353: how each workflow did in a month, from task history. Uses no AI.
+      const sub = (args[0] || 'workflows').toLowerCase();
+      if (sub !== 'workflows') throw new HubError('Use hub report workflows [--month YYYY-MM] [--project <name>].');
+      const month = values.month ? parseMonth(values.month) : previousMonth(now);
+      const report = await buildWorkflowReport(hub(), { month, project: values.project ? String(values.project).trim().toLowerCase() : null });
+      return emit(report, formatWorkflowReport(report));
     }
 
     case 'doctor': {
