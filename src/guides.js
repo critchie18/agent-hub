@@ -11,7 +11,8 @@ export const TOPICS = {
 ${PROCESS_RULE}
 
 1. Create or claim a hub task. Follow its phase and role.
-   Phases: planning -> spec -> design -> dev -> review -> runbook -> deploy -> done.
+   Phases: triage -> planning -> spec -> design -> dev -> test -> review -> runbook -> deploy -> done.
+   Each task's workflow says which of them it goes through (hub workflow list, hub workflow steps).
 2. Record phase work in the hub. A different AI reviews it with hub task review
    before it moves on (review gates are on unless the user turned them off).
 3. Commit on a task branch with the task ID in the subject and the Agent trailer.

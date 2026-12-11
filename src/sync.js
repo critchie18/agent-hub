@@ -4,6 +4,7 @@ import { toDate } from './time.js';
 import { phaseOf, PHASES, approvalReason } from './store.js';
 import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIATIONS } from './github.js';
 import { prLinks, safePilotSettings, safeReviewSettings } from './workflow.js';
+import { ciState, safeWorkflowSettings } from './task-workflows.js';
 
 /**
  * Keeps a project's tasks and its GitHub issues in step.
@@ -334,6 +335,68 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
 }
 
 /**
+ * GH-350: reads the automatic tests (CI) on a task's linked pull request (its head commit's check
+ * runs and commit statuses) and records them on the task (hub.recordCi). Returns the task with ci,
+ * or null when it links no pull request.
+ */
+export async function checkTaskCi(hub, gh, task) {
+  const links = prLinks(task);
+  if (!links.length) return null;
+  // Codex review of PR 358: every linked pull request's tests count. One result covers them all:
+  // failing if any fails, else running if any runs, else none if one has no tests, else passing.
+  const results = [];
+  for (const link of links) results.push(await prCiState(gh, link));
+  const many = results.length > 1;
+  const named = (r, list) => list.map((x) => (many ? `#${r.link.number} ${x}` : x));
+  const rank = { failing: 3, pending: 2, none: 1, passing: 0 };
+  const worst = results.reduce((a, r) => (rank[r.state.state] > rank[a] ? r.state.state : a), 'passing');
+  return hub.recordCi({
+    taskId: task.id,
+    ci: {
+      pr: links.map((l) => l.url).join(' '),
+      sha: results.map((r) => r.sha).join(','),
+      state: worst,
+      failing: results.flatMap((r) => named(r, r.state.failing)),
+      pending: results.flatMap((r) => named(r, r.state.pending)),
+      total: results.reduce((n, r) => n + r.state.total, 0),
+      ...(many ? { none: results.filter((r) => r.state.state === 'none').map((r) => r.link.url) } : {}),
+    },
+  });
+}
+
+/** The automatic tests on one pull request's head commit: { link, sha, state }. */
+async function prCiState(gh, link) {
+  const pr = gh.pullRequest ? await gh.pullRequest(link.repo, link.number) : await gh.api('GET', `repos/${link.repo}/pulls/${link.number}`);
+  const sha = pr?.head?.sha;
+  if (!sha) throw new HubError(`GitHub didn't say which commit ${link.url} is at.`);
+  const cr = gh.commitCheckRuns
+    ? await gh.commitCheckRuns(link.repo, sha)
+    : await gh.api('GET', `repos/${link.repo}/commits/${sha}/check-runs?per_page=100`);
+  const st = gh.commitStatus
+    ? await gh.commitStatus(link.repo, sha)
+    : await gh.api('GET', `repos/${link.repo}/commits/${sha}/status?per_page=100`);
+  const statuses = st?.statuses || [];
+  const state = ciState(cr?.check_runs || [], statuses);
+  // GitHub's combined state covers every commit status, also ones past the first page.
+  const combined = String(st?.state || '').toLowerCase();
+  if (statuses.length && ['failure', 'error'].includes(combined) && state.state !== 'failing') {
+    state.state = 'failing';
+    state.failing.push('a commit status the hub couldn\'t read (GitHub says the statuses failed)');
+  }
+  // Only the first 100 check runs and statuses come back; more than that still running or failing isn't "passing".
+  const unread = [
+    [Number(cr?.total_count) - (cr?.check_runs || []).length, 'checks'],
+    [Number(st?.total_count) - statuses.length, 'commit statuses'],
+  ].filter(([n]) => n > 0);
+  if (state.state === 'passing' && (unread.length || (statuses.length && combined === 'pending'))) {
+    state.state = 'pending';
+    for (const [n, what] of unread) state.pending.push(`${n} more ${what} the hub couldn't read`);
+    if (!unread.length) state.pending.push('a commit status GitHub still shows as pending');
+  }
+  return { link, sha, state };
+}
+
+/**
  * Applies GitHub's side to the hub: new issues become tasks, closures/reopenings are applied,
  * people's comments are added to task history. Then pushes tasks that need it.
  * Returns a summary.
@@ -454,6 +517,35 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
           note: `auto-approved: @${issue.user?.login || 'someone'} (${associationOf(issue.author_association)})`,
         }, tx);
       });
+    }
+  }
+
+  // GH-350: the automatic tests on the pull requests of tasks in test or review, and of tasks
+  // whose passed review waits for them (ciHold). Read before the PR reviews below, so an accepted
+  // review moves the task on only once its tests are known to pass.
+  const shared = hub.configWithShared ? await hub.configWithShared(cfg) : cfg;
+  if (!safeWorkflowSettings(shared).requireCi) {
+    // Codex review of PR 358: with the check turned off, a passed review waiting for it moves on.
+    for (const t of await hub.openTasks(project)) {
+      if (!t.ciHold) continue;
+      try {
+        const res = await hub.releaseCiHold({ taskId: t.id });
+        if (res?.movedTo) touched.add(t.id);
+      } catch (e) {
+        summary.warnings.push(`${t.id} CI: ${e.message}`);
+      }
+    }
+  } else {
+    for (const t of await hub.openTasks(project)) {
+      if (!(['test', 'review'].includes(phaseOf(t)) || t.ciHold) || !prLinks(t).length) continue;
+      try {
+        const res = await checkTaskCi(hub, gh, t);
+        if (res?.ciChanged) summary.ci = (summary.ci || 0) + 1;
+        if (res?.ciChanged || res?.movedTo) touched.add(t.id);
+        for (const w of res?.warnings || []) summary.warnings.push(w);
+      } catch (e) {
+        summary.warnings.push(`${t.id} CI: ${e.message}`);
+      }
     }
   }
 

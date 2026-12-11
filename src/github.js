@@ -13,8 +13,8 @@ import { safeGuardSettings, scrubText } from './guard.js';
 
 export const PHASE_LABEL = (p) => `phase: ${p}`;
 export const LABELS = [
-  ...['planning', 'spec', 'design', 'dev', 'review', 'runbook', 'deploy', 'done', 'cancelled'].map((p) => ({
-    name: PHASE_LABEL(p), color: { planning: 'c5def5', spec: 'bfdadc', design: 'd4c5f9', dev: '0e8a16', review: 'fbca04', runbook: 'f9d0c4', deploy: 'b60205', done: 'cccccc', cancelled: 'eeeeee' }[p],
+  ...['triage', 'planning', 'spec', 'design', 'dev', 'test', 'review', 'runbook', 'deploy', 'done', 'cancelled'].map((p) => ({
+    name: PHASE_LABEL(p), color: { triage: 'ededed', planning: 'c5def5', spec: 'bfdadc', design: 'd4c5f9', dev: '0e8a16', test: '1d76db', review: 'fbca04', runbook: 'f9d0c4', deploy: 'b60205', done: 'cccccc', cancelled: 'eeeeee' }[p],
     description: `Agent Hub phase: ${p}`,
   })),
   { name: 'P0', color: 'b60205', description: 'Agent Hub priority: critical' },
@@ -201,7 +201,7 @@ export class GitHub {
   }
 
   commitStatus(repo, sha) {
-    return this.api('GET', `repos/${repo}/commits/${sha}/status`);
+    return this.api('GET', `repos/${repo}/commits/${sha}/status?per_page=100`);
   }
 
   async repoExists(repo) {
