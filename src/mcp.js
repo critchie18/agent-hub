@@ -138,6 +138,14 @@ export const TOOLS = [
     required: ['name'],
     cmd: (a) => argv(['workflow', 'remove', a.name], { 'asked-by': a.asked_by }),
   },
+  { name: 'hub_roles', description: 'Each AI\'s primary roles (the steps it is first choice for), the kinds of job it may take, and what happens when the first choice is busy.', props: {}, cmd: () => argv(['role', 'list']) },
+  {
+    name: 'hub_role_set',
+    description: 'Set one AI\'s primary roles when the user asks: the steps it is first choice for, from triage, research, plan, spec, design, code, test, review, runbook, deploy ([] for none). Roles are preferences, not locks.',
+    props: { ai: str('The AI: claude, codex, antigravity, grok or muse'), steps: list('Steps, e.g. ["plan", "spec"]'), asked_by: str('Who asked for the change') },
+    required: ['ai', 'steps'],
+    cmd: (a) => argv(['role', 'set', a.ai, (a.steps || []).length ? a.steps.join(',') : 'none'], { 'asked-by': a.asked_by }),
+  },
   {
     name: 'hub_settings_help',
     description: 'What every hub setting does: allowed values, default, current value, where it is kept, who may change it, and an example. Give key for one setting in full.',
@@ -265,7 +273,7 @@ export function toolList() {
 
 /** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
 const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer', 'hub_usage',
-  'hub_task_workflow', 'hub_task_skip', 'hub_task_ci', 'hub_workflow_list', 'hub_workflow_steps', 'hub_workflow_set', 'hub_workflow_remove', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
+  'hub_task_workflow', 'hub_task_skip', 'hub_task_ci', 'hub_workflow_list', 'hub_workflow_steps', 'hub_workflow_set', 'hub_workflow_remove', 'hub_roles', 'hub_role_set', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
 
 export async function callTool({ name, args = {}, run, ctx, agent, desktop = false }) {
   const tool = TOOLS.find((t) => t.name === name);

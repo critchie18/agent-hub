@@ -128,7 +128,7 @@ Tasks marked with `--cloud-build`, `route: "cloudBuild"`, or a matching label (`
 | --- | --- | --- | --- |
 | `review.crossVendor` | `true`, `false` | `true` | Local |
 
-Cross-vendor review stays required by default. Hub records `builder` and `builderVendor` on each task so local dispatch and `hub task review` verify that the reviewer belongs to a different vendor. Setting `review.crossVendor` to `false` through `hub config set` requires a person in an interactive terminal.
+Cross-vendor review stays required by default. Hub records `builder` and `builderVendor` on each task so local dispatch and `hub task review` verify that the reviewer belongs to a different vendor. Setting `review.crossVendor` to `false` through `hub config set` requires a person in an interactive terminal, and it only covers the work of steps other than code: code is always reviewed by a different company (fixed, GH-351).
 
 ## `review.acceptGithubReview`
 
@@ -286,3 +286,38 @@ What each step does, what it produces, and its done check. The AI doing a step i
 | review | Pass. Changes or fail send it back to code, then one re-review. |
 | runbook | The reviewer could follow it without asking questions. |
 | deploy | The person approved, it went live, and the runbook's checks pass. |
+
+## Roles (shared)
+
+Each AI has primary roles: the steps it is first choice for. Roles are preferences, never locks, so work still gets done when an AI is out of usage. They are separate from [`agents.<ai>.kinds`](#agentsaikinds), the stricter setting for the kinds of job an AI may never take. See the [roles plan](plans/GH-351-roles.md).
+
+How the hub picks the AI for a step:
+
+1. It drops any AI that may not take that kind of job (`agents.<ai>.kinds`).
+2. It drops any AI that is out of usage, or near the reserve set for it (the usage pausing from PR 342).
+3. For a review, it drops the AI that did the work, and for code reviews any AI from the same company (fixed).
+4. A project's own reviewer for a step (`hub task reviewers`) comes first. Then, of the AIs left, an AI with the step as a primary role goes first. If several have it, or none do, the one with the most usage left goes first. A `routing.prefer` list in a computer's `config.json` is still read, after the roles.
+5. If the first-choice AI is only busy with another job, the work waits for it ([`roles.whenBusy`](#roleswhenbusy)). If it can't take the job at all, the next AI gets it straight away.
+
+```sh
+hub role list
+hub role set antigravity plan,spec,design
+hub role set grok none
+hub config set roles.whenBusy next
+```
+
+## `roles.primary`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `roles.primary` | Object of AIs to lists of steps (`triage`, `research`, `plan`, `spec`, `design`, `code`, `test`, `review`, `runbook`, `deploy`): `{"claude": ["code"]}` | claude: code; antigravity: plan, spec, design; codex: review; grok: test, runbook; muse: triage, research | Shared | Anyone |
+
+An AI not listed keeps its default roles; give it `[]` (or `hub role set <ai> none`) for no primary role. `hub role set <ai> <steps>` changes one AI and keeps the others.
+
+## `roles.whenBusy`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `roles.whenBusy` | `wait`, `next` | `wait` | Shared | Anyone |
+
+When the first-choice AI for a step is only busy with another job: `wait` holds the step for it; `next` gives it to the next AI. An AI out of usage, near its reserve, or unable to run on this computer is always passed over at once.

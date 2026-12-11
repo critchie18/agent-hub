@@ -33,6 +33,7 @@ import {
   parseWorkflowSetting,
   safeWorkflowSettings,
 } from './task-workflows.js';
+import { DEFAULT_ROLES, DEFAULT_WHEN_BUSY, ROLE_STEPS, WHEN_BUSY, formatRoles, parseRoleSetting, rolesSettings } from './roles.js';
 
 /**
  * Canonical per-AI concurrency settings (AH-0164, AH-0222) and compatible settings registry hooks
@@ -126,7 +127,7 @@ const WORKFLOW_SCHEMA = [
     key: 'review.crossVendor', path: ['review', 'crossVendor'], type: 'boolean', default: DEFAULT_REVIEW.crossVendor,
     range: Object.freeze({ values: Object.freeze([true, false]) }),
     authorization: 'person-to-turn-off',
-    description: 'Require a reviewer from a different vendor than the task builder (default true; stays required).',
+    description: 'Require a reviewer from a different vendor than the author for the work of steps other than code (default true). Code is always reviewed by a different company, whatever this says.',
     docAnchor: 'reviewcrossvendor',
   },
   {
@@ -239,7 +240,33 @@ const SHARED_WORKFLOW_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA]);
+// GH-351: each AI's primary roles. Shared, like the workflows.
+const SHARED_ROLES_SCHEMA = [
+  {
+    key: 'roles.primary', path: ['roles', 'primary'], type: 'roles', default: DEFAULT_ROLES,
+    range: Object.freeze({ steps: ROLE_STEPS }),
+    authorization: 'any',
+    description: 'The steps each AI is first choice for (its primary roles).',
+    help: 'How the hub picks the AI for a step: it drops AIs that may not take that kind of job (agents.<ai>.kinds), AIs out of usage or near their reserve, '
+      + 'and for a review the AI that did the work (for code, any AI from the same company). Of the AIs left, one with the step as a primary role goes first; '
+      + 'if several have it, or none do, the one with the most usage left. Roles are preferences, never locks: work still gets done when an AI is out of usage. '
+      + 'An AI not listed keeps its default roles; give it [] for none. Set one AI\'s roles with hub role set <ai> <steps>. '
+      + `Defaults: ${formatRoles(DEFAULT_ROLES)}. A project's own reviewer for a step (hub task reviewers) still comes before roles, and routing.prefer in a computer's config.json comes after them.`,
+    example: 'hub role set antigravity plan,spec,design   (or all at once: hub config set roles.primary \'{"claude": ["code"], "codex": ["review"]}\')',
+    docAnchor: 'rolesprimary',
+  },
+  {
+    key: 'roles.whenBusy', path: ['roles', 'whenBusy'], type: 'enum', default: DEFAULT_WHEN_BUSY,
+    range: Object.freeze({ values: WHEN_BUSY }),
+    authorization: 'any',
+    description: 'When the first-choice AI for a step is only busy with another job: wait for it (wait, the default) or give the step to the next AI (next).',
+    help: 'An AI that is out of usage, near its reserve, or can\'t run on this computer is always passed over at once; this setting is only about one that is busy.',
+    example: 'hub config set roles.whenBusy next',
+    docAnchor: 'roleswhenbusy',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
+
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -273,7 +300,7 @@ export const RULES_REGISTER = Object.freeze([
   }),
   Object.freeze({
     id: 'cross-vendor-review',
-    rule: 'Reviews require a different vendor than the task builder (review.crossVendor, default true); linked GitHub PR reviews count only when review.acceptGithubReview is true, the vendor differs, and the PR is merged or approved',
+    rule: 'Code reviews always require a different vendor than the builder (fixed); other steps\' reviews do too unless review.crossVendor is turned off; linked GitHub PR reviews count only when review.acceptGithubReview is true, the vendor differs, and the PR is merged or approved',
     why: 'Keeps independent cross-vendor verification across both local and cloud-built tasks.',
     settingKey: 'review.crossVendor, review.acceptGithubReview',
     cli: 'hub config get|set|unset review.crossVendor|review.acceptGithubReview',
@@ -436,6 +463,12 @@ function pathSettingValue(schema, config) {
       },
     };
   }
+  if (group === 'roles') {
+    const r = rolesSettings(config);
+    const diagnostic = r.diagnostics.find((d) => d.key === schema.key);
+    const custom = section?.[name] !== undefined && section?.[name] !== null && !diagnostic;
+    return { value: name === 'primary' ? r.primary : r.whenBusy, source: custom ? 'custom' : 'default', ...(diagnostic && { diagnostic }) };
+  }
   if (group === 'workflows') {
     const w = safeWorkflowSettings(config);
     const diagnostic = w.diagnostics.find((d) => d.key === schema.key);
@@ -502,7 +535,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA];
+  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -926,7 +959,9 @@ function refuseLocalWrite(schema, env) {
 export function checkSharedSetting(key, rawValue, { ctx = {}, values = {}, env = process.env, config = {} } = {}) {
   const schema = resolveSchemaEntry(key);
   if (schema.scope !== 'shared') throw new HubError(`${schema.key} isn't a shared setting.`);
-  const [, name] = schema.path;
+  const [group, name] = schema.path;
+  // GH-351: roles are everyday settings (preferences, never locks): checked, open to anyone.
+  if (group === 'roles') return rawValue === undefined ? undefined : parseRoleSetting(name, rawValue);
   const current = safeWorkflowSettings(config);
   const unset = rawValue === undefined;
   const next = unset ? (Array.isArray(schema.default) ? [...schema.default] : structuredClone(schema.default)) : parseWorkflowSetting(name, rawValue, config);
@@ -971,6 +1006,7 @@ const AUTHORIZATION_TEXT = {
 
 function allowedText(schema) {
   if (schema.type === 'steps') return schema.range.values;
+  if (schema.type === 'roles') return `an object of AIs to lists of steps; steps: ${schema.range.steps.join(', ')}`;
   if (schema.type === 'workflows') return `an object of workflows, each {"description": "...", "steps": [...]}; steps: ${schema.range.steps.join(', ')}`;
   if (schema.type === 'kinds') return `a list of job kinds: ${schema.range.values.join(', ')}`;
   if (schema.type === 'boolean') return 'true or false';
