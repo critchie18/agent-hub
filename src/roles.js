@@ -123,6 +123,11 @@ export function primaryFor(step, primary) {
   return RUNNER_ORDER.filter((agent) => (primary?.[agent] || []).includes(step));
 }
 
+/** True when some step has more than one primary AI, so ranking them needs usage data. */
+export function rolesNeedUsage(primary) {
+  return ROLE_STEPS.some((step) => primaryFor(step, primary).length > 1);
+}
+
 /** "claude: code; antigravity: plan, spec, design; ..." */
 export function formatRoles(primary) {
   return RUNNER_ORDER.map((a) => `${a}: ${(primary?.[a] || []).join(', ') || '(none)'}`).join('; ');

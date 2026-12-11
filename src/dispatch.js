@@ -7,7 +7,7 @@ import { readAllUsage } from './usage.js';
 import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { DEFAULT_AGENT_KINDS, agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
-import { rolesSettings } from './roles.js';
+import { rolesNeedUsage, rolesSettings } from './roles.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
@@ -179,6 +179,8 @@ export function nextJob(tasks, c) {
       if (c.routing?.otherVendorReviewer === true) {
         otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
           .filter(({ agent }) => differentVendor(agent, info.authorVendor || info.author));
+        // roles.whenBusy applies here too: a busy first-choice primary reviewer holds the review.
+        if (waitsForBusy(t, otherVendors.filter(({ agent }) => agent && !excluded(agent) && agent !== info.author), 'review')) continue;
         const index = otherVendors.findIndex(({ agent }) => ok(agent));
         if (index >= 0) {
           const { agent, reason } = otherVendors[index];
@@ -381,7 +383,8 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const roles = rolesSettings(hub.configWithShared ? await hub.configWithShared(settings) : settings);
       const context = { roles, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
-      if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
+      // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
+      if ((usesUsage(routing) || rolesNeedUsage(roles.primary)) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
           const rows = await readUsage({ now, clock: () => hub.now(), config: settings });
           usage = routingUsage(rows, hub.now(), settings);
@@ -581,7 +584,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
   const local = !detectCiOrCloud(env).length;
-  if (local && usesUsage(context.routing) && candidates.some((t) => !skipReason(t, context))) {
+  if (local && (usesUsage(context.routing) || rolesNeedUsage(context.roles.primary)) && candidates.some((t) => !skipReason(t, context))) {
     try {
       const rows = await readUsage({ now, clock: () => hub.now(), config });
       context.usage = routingUsage(rows, hub.now(), config);

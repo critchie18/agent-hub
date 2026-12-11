@@ -1905,6 +1905,36 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
   assert.deepEqual(leased, [['P-0001', 'codex']]);
 });
 
+test('GH-351: dispatch reads usage when two AIs share a role, with no routing limits set', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const task = { id: 'P-0002', project: 'p', title: 'Update feature', status: 'todo', phase: 'dev' };
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => [task],
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['codex'],
+    liveRun: () => false,
+    getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
+    takeRun: async () => {},
+  };
+  let reads = 0;
+  const options = (roles) => ({
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() }, roles },
+    canRun: (agent) => agent === 'codex',
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
+    readUsage: async () => { reads += 1; throw new Error('usage unavailable'); },
+  });
+  const shared = await dispatch(hub, options({ primary: { claude: [], codex: ['code'], grok: ['code'] } }));
+  assert.equal(reads, 1);
+  assert.deepEqual(shared.notes, ["Couldn't read usage for routing: usage unavailable"]);
+  reads = 0;
+  delete task.run;
+  await dispatch(hub, options({ primary: { claude: [], codex: ['code'] } }));
+  assert.equal(reads, 0, 'one AI per step: no usage read needed');
+});
+
 test('Hub.liveRun without options: a lease on this computer with a start time is checked, not a crash (AH-0244)', async () => {
   const { procStartOf } = await import('../src/jobs.js');
   const now = new Date();
@@ -6559,4 +6589,15 @@ test('GH-351: primary roles pick the AI for a step; usage, kinds and the author 
   assert.equal(nextJob([planReview], { ...base, review: { crossVendor: false } }).agent, 'codex');
   // A project's own reviewer for the step still comes first.
   assert.equal(nextJob([t('rv4', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } })], { ...base, reviewers: { p: { dev: 'grok' } } }).agent, 'grok');
+  // whenBusy also holds a review under routing.otherVendorReviewer (Codex review on PR 367).
+  const codeReview = t('rv5', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } });
+  const otherVendor = { ...base, routing: { otherVendorReviewer: true }, running: [{ agent: 'codex', project: 'q', kind: 'review' }] };
+  const held = new Map();
+  assert.equal(nextJob([codeReview], { ...otherVendor, reasons: held }), null);
+  assert.match(held.get('rv5'), /waiting on codex/);
+  assert.notEqual(nextJob([codeReview], { ...otherVendor, roles: { ...base.roles, whenBusy: 'next' } }).agent, 'codex');
+  // Usage is read when two AIs share a role, even with no routing limits set (Codex review on PR 367).
+  const { rolesNeedUsage } = await import('../src/roles.js');
+  assert.equal(rolesNeedUsage(rolesSettings({}).primary), false);
+  assert.equal(rolesNeedUsage(rolesSettings({ roles: { primary: { grok: ['code'] } } }).primary), true);
 });
