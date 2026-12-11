@@ -6828,6 +6828,12 @@ test('GH-352: dispatch checks Grok against the shared models.perAi choice (Codex
 
 test('GH-353: the monthly workflow report counts each workflow from task history, using no AI', async () => {
   const { workflowReport, formatWorkflowReport, previousMonth, monthBounds, parseMonth, parseMonthlyReview, monthlyReviewProject } = await import('../src/reports.js');
+  const { workflowChange } = await import('../src/task-workflows.js');
+  const has = (steps) => ({ steps });
+  assert.equal(workflowChange(has(['dev', 'test', 'review']), ['triage', 'spec', 'dev', 'test', 'review']), 'up');
+  assert.equal(workflowChange(has(['triage', 'spec', 'dev', 'review']), ['dev', 'review']), 'down');
+  assert.equal(workflowChange(has(['dev', 'review', 'runbook?']), ['dev', 'review', 'runbook']), 'same');
+  assert.equal(workflowChange(has(['planning', 'dev', 'review']), ['spec', 'dev', 'review']), 'other');
   assert.equal(previousMonth(new Date('2026-12-01T00:00:01Z')), '2026-11');
   assert.equal(previousMonth(new Date('2027-01-15T12:00:00Z')), '2026-12');
   assert.deepEqual(monthBounds('2026-11'), { from: new Date('2026-11-01T00:00:00Z'), to: new Date('2026-12-01T00:00:00Z') });
@@ -6860,7 +6866,10 @@ test('GH-353: the monthly workflow report counts each workflow from task history
       { action: 'done', agent: 'claude', from: 'review', to: 'done' },
     ],
     'A-2': [
-      { action: 'workflow', agent: 'claude', from: 'quick-fix', to: 'standard' },
+      { action: 'workflow', agent: 'claude', from: 'quick-fix', to: 'standard', change: 'up' },
+      { action: 'workflow', agent: 'muse', from: 'standard', to: 'standard', change: 'same' },
+      { action: 'workflow', agent: 'muse', from: 'standard', to: 'quick-fix', change: 'down' },
+      { action: 'workflow', agent: 'muse', from: 'full', to: 'standard' },
       { action: 'skip', agent: 'claude', from: 'planning' },
       { action: 'handoff', agent: 'grok' },
       { action: 'review', agent: 'antigravity', verdict: 'fail' },
@@ -6871,7 +6880,7 @@ test('GH-353: the monthly workflow report counts each workflow from task history
   const report = workflowReport(tasks, events, { month: '2026-11' });
   assert.deepEqual(Object.keys(report.workflows), ['fast-track', 'none', 'standard'], 'A-5 closed in December is left out; a task with no workflow counts as none');
   assert.deepEqual(report.workflows.standard, {
-    finished: 2, cancelled: 0, reviews: 3, sentBack: 2, movedBack: 1, movedUp: 1, ciFailures: 2,
+    finished: 2, cancelled: 0, reviews: 3, sentBack: 2, movedBack: 1, movedUp: 1, madeLighter: 1, ciFailures: 2,
     skipped: { design: 1, plan: 1 }, turns: { muse: 1, claude: 2, codex: 2, grok: 1, antigravity: 1 }, medianHours: 15,
   });
   assert.equal(report.workflows['fast-track'].cancelled, 1);
@@ -6882,7 +6891,7 @@ test('GH-353: the monthly workflow report counts each workflow from task history
   const text = formatWorkflowReport(report);
   assert.match(text, /Workflow report for November 2026 \(UTC\): 4 tasks closed/);
   assert.match(text, /standard:\n  finished 2, cancelled 0, median 15 hours/);
-  assert.match(text, /sent back 2 \(changes or fail\); moved back to an earlier step 1 times; moved up to a bigger workflow 1 times; CI failures 2/);
+  assert.match(text, /sent back 2 \(changes or fail\); moved back to an earlier step 1 times; moved up to a bigger workflow 1 times; changed to a lighter one 1 times; CI failures 2/);
   assert.match(text, /AI turns .*: claude 2, codex 2/);
   assert.match(formatWorkflowReport(workflowReport([], {}, { month: '2026-11' })), /no tasks were finished or cancelled/);
 });
@@ -6933,6 +6942,23 @@ test('GH-353: the monthly review is filed once, as a research task the AI only s
   assert.match(t.details, /Roles \(roles\.primary/);
   assert.match(t.details, /Models \(models\.perAi/);
   assert.match(t.details, /standard: triage -> plan -> spec -> code/);
+
+  // Codex review of PR 381: once the task exists, a failure to record it never frees the month.
+  let failUpdate = true;
+  const realUpdate = hub.updateReport;
+  hub.updateReport = async (k, f) => { if (failUpdate) throw new Error('write failed'); return realUpdate(k, f); };
+  forgetFiledReportsForTests();
+  reports.delete('workflows-2026-11');
+  const partial = await fileMonthlyReview(hub, { now, config });
+  assert.equal(partial.task, 'AH-0900');
+  assert.match(partial.note, /couldn't record it on reports\/workflows-2026-11 \(write failed\); it won't be filed again/);
+  assert.ok(reports.has('workflows-2026-11'), 'the claim stays');
+  forgetFiledReportsForTests();
+  assert.equal(await fileMonthlyReview(hub, { now, config }), null);
+  assert.equal(added.length, 2, 'filed once more only because the test removed the first record');
+  failUpdate = false;
+  hub.updateReport = realUpdate;
+  added.pop();
 
   const before = reads.getReport;
   assert.equal(await fileMonthlyReview(hub, { now, config }), null, 'once a month');

@@ -19,6 +19,7 @@ import {
   effectiveSteps,
   formatSteps,
   isMoveUp,
+  workflowChange,
   normalizeStep,
   resolveWorkflow,
   safeWorkflowSettings,
@@ -905,7 +906,7 @@ export class Hub {
       const missed = effectiveSteps(next).find((p) => order(p) < order(from) && !reviewed(p));
       if (missed) Object.assign(update, { phase: missed, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, review: null, ...END_RUN });
       tx.update(ref, update);
-      this.logEvent(ref, { agent, role: 'workflow', action: 'workflow', from: task.workflow || null, to: name, note: note || formatSteps(steps) }, tx);
+      this.logEvent(ref, { agent, role: 'workflow', action: 'workflow', from: task.workflow || null, to: name, change: workflowChange(task, steps), note: note || formatSteps(steps) }, tx);
       if (missed) this.logEvent(ref, { agent, role: 'workflow', action: 'phase', from, to: missed, note: `back to ${stepLabel(missed)}, a step the ${task.workflow || 'old'} workflow didn't have` }, tx);
       return { ...task, ...update, from, movedUp: up, backTo: missed || null };
     });

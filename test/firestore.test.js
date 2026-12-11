@@ -3288,6 +3288,10 @@ test('GH-353: the monthly workflow review: report, setting, filed once, and AIs 
 
   // Two closed tasks in this month: a fast-track one cancelled, and a research one finished.
   const quick = await h.addTask({ title: 'Fix a typo in the guide', project: 'reports', workflow: 'fast-track', agent: 'claude' });
+  // A real move up is counted; picking the same workflow again is not (Codex review of PR 381).
+  await h.setWorkflow({ taskId: quick.id, workflow: 'quick-fix', agent: 'claude', note: 'needs a spec' });
+  await h.setWorkflow({ taskId: quick.id, workflow: 'quick-fix', agent: 'claude', note: 'same again' });
+  assert.deepEqual((await h.taskEvents(quick.id)).filter((e) => e.action === 'workflow').map((e) => e.change ?? null), [null, 'up', 'same']);
   await h.setPhase({ taskId: quick.id, phase: 'cancelled', agent: 'claude', note: 'not needed' });
   const research = await h.addTask({ title: 'Research plan limits', project: 'reports', kind: 'research', workflow: 'research', skip: ['triage'], skipWhy: 'test', phase: 'planning', agent: 'claude' });
   advance(2);
@@ -3295,12 +3299,12 @@ test('GH-353: the monthly workflow review: report, setting, filed once, and AIs 
 
   const report = await cli('report', 'workflows', '--month', month, '--project', 'reports');
   assert.match(report, /2 tasks closed/);
-  assert.match(report, /fast-track:\n  finished 0, cancelled 1/);
+  assert.match(report, /quick-fix:\n  finished 0, cancelled 1\n  reviews 0, sent back 0 \(changes or fail\); moved back to an earlier step 1 times; moved up to a bigger workflow 1 times; changed to a lighter one 0 times/, 'the move up sent it back to triage, a step it had not had');
   assert.match(report, /research:\n  finished 1, cancelled 0, median 2 hours[\s\S]*steps skipped: triage 1/);
-  assert.match(report, /AI turns .*: (muse 1, claude 1|claude 1, muse 1)/);
+  assert.match(report, /All workflows:[\s\S]*AI turns .*: claude 2, muse 1/);
   const viaTool = await tool('hub_report_workflows', { month });
   assert.equal(viaTool.isError, undefined, viaTool.content[0].text);
-  assert.match(viaTool.content[0].text, /fast-track/);
+  assert.match(viaTool.content[0].text, /quick-fix/);
   await assert.rejects(cli('report', 'workflows', '--month', '2026-13'), /YYYY-MM/);
 
   // The setting: off by default, with help; an AI may turn it on (an everyday setting).
@@ -3323,7 +3327,7 @@ test('GH-353: the monthly workflow review: report, setting, filed once, and AIs 
   assert.equal((await h.getReport(`workflows-${month}`)).task, filed.task);
   const task = await h.getTask(filed.task);
   assert.deepEqual([task.project, task.kind, task.workflow, task.phase, task.report], ['reports', 'research', 'research', 'planning', `workflows-${month}`]);
-  assert.match(task.details, /fast-track:\n  finished 0, cancelled 1/);
+  assert.match(task.details, /quick-fix:\n  finished 0, cancelled 1/);
   assert.match((await h.taskEvents(task.id)).map((e) => `${e.action} ${e.from || ''}`).join('|'), /skip triage/);
 
   // While an AI has it claimed, that AI can't change a shared setting; others and the person can.

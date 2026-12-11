@@ -104,7 +104,7 @@ export async function tick({ getHub, getGitHub, projects = [], github = true, al
     try {
       const filed = await fileReview(hub, { now: now(), config: hub.configWithShared ? await hub.configWithShared() : readConfig() });
       if (filed?.task) notes.push(`Filed ${filed.task}, the monthly workflow review for ${filed.month}.`);
-      else if (filed?.note) notes.push(filed.note);
+      if (filed?.note) notes.push(filed.note);
     } catch (e) {
       ok = false;
       notes.push(`Monthly workflow review: ${e.message}`);

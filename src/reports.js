@@ -90,7 +90,7 @@ const round1 = (n) => (n === null ? null : Math.round(n * 10) / 10);
 const bump = (obj, key, by = 1) => { obj[key] = (obj[key] || 0) + by; };
 
 function emptyRow() {
-  return { finished: 0, cancelled: 0, reviews: 0, sentBack: 0, movedBack: 0, movedUp: 0, ciFailures: 0, skipped: {}, turns: {}, hours: [] };
+  return { finished: 0, cancelled: 0, reviews: 0, sentBack: 0, movedBack: 0, movedUp: 0, madeLighter: 0, ciFailures: 0, skipped: {}, turns: {}, hours: [] };
 }
 
 /**
@@ -98,9 +98,9 @@ function emptyRow() {
  * history (`eventsById`: task id -> events, oldest first). Pure: no database, no AI.
  * Per workflow (a task with none counts as "none"): tasks finished and cancelled; reviews and how
  * many sent the work back (changes or fail); moves back to an earlier step; moves up to a bigger
- * workflow; CI failures (when pilot metrics recorded them); skipped steps; each AI's turns (a step
- * finished, a review, or a handoff: a rough measure of usage); and the median hours from created to
- * finished.
+ * workflow, and changes to a lighter one (triage may pick one); CI failures (when pilot metrics
+ * recorded them); skipped steps; each AI's turns (a step finished, a review, or a handoff: a rough
+ * measure of usage); and the median hours from created to finished.
  */
 export function workflowReport(tasks, eventsById = {}, { month } = {}) {
   const { from, to } = monthBounds(month);
@@ -124,8 +124,10 @@ export function workflowReport(tasks, eventsById = {}, { month } = {}) {
         if (e.verdict === 'changes' || e.verdict === 'fail') row.sentBack += 1;
       }
       if (e.action === 'phase' && e.to !== 'cancelled' && ORDER.indexOf(e.to) >= 0 && ORDER.indexOf(e.from) > ORDER.indexOf(e.to)) row.movedBack += 1;
-      // The workflow event written when the task was created has no "from"; a later one is a move up.
-      if (e.action === 'workflow' && Object.hasOwn(e, 'from')) row.movedUp += 1;
+      // A later choice of workflow records how it changed the steps (GH-353); the one written when
+      // the task was created, and older ones, don't, so they count as neither.
+      if (e.action === 'workflow' && e.change === 'up') row.movedUp += 1;
+      if (e.action === 'workflow' && e.change === 'down') row.madeLighter += 1;
       if (e.action === 'skip' && e.from) bump(row.skipped, stepLabel(e.from));
       if (TURN_ACTIONS.has(e.action) && AIS.includes(e.agent)) bump(row.turns, e.agent);
     }
@@ -135,7 +137,7 @@ export function workflowReport(tasks, eventsById = {}, { month } = {}) {
   for (const [name, row] of Object.entries(rows).sort(([a], [b]) => a.localeCompare(b))) {
     const { hours, ...rest } = row;
     workflows[name] = { ...rest, medianHours: round1(median(hours)) };
-    for (const k of ['finished', 'cancelled', 'reviews', 'sentBack', 'movedBack', 'movedUp', 'ciFailures']) totals[k] += row[k];
+    for (const k of ['finished', 'cancelled', 'reviews', 'sentBack', 'movedBack', 'movedUp', 'madeLighter', 'ciFailures']) totals[k] += row[k];
     for (const [k, n] of Object.entries(row.skipped)) bump(totals.skipped, k, n);
     for (const [k, n] of Object.entries(row.turns)) bump(totals.turns, k, n);
     totals.hours.push(...hours);
@@ -152,7 +154,7 @@ const listOf = (obj) => {
 function rowLines(row) {
   return [
     `  finished ${row.finished}, cancelled ${row.cancelled}${row.medianHours !== null ? `, median ${row.medianHours} hours from created to finished` : ''}`,
-    `  reviews ${row.reviews}, sent back ${row.sentBack} (changes or fail); moved back to an earlier step ${row.movedBack} times; moved up to a bigger workflow ${row.movedUp} times${row.ciFailures ? `; CI failures ${row.ciFailures}` : ''}`,
+    `  reviews ${row.reviews}, sent back ${row.sentBack} (changes or fail); moved back to an earlier step ${row.movedBack} times; moved up to a bigger workflow ${row.movedUp} times; changed to a lighter one ${row.madeLighter} times${row.ciFailures ? `; CI failures ${row.ciFailures}` : ''}`,
     `  steps skipped: ${listOf(row.skipped)}`,
     `  AI turns (a step finished, a review or a handoff; a rough measure of usage): ${listOf(row.turns)}`,
   ];
@@ -264,8 +266,9 @@ export async function fileMonthlyReview(hub, { now = new Date(), config } = {}) 
     await hub.updateReport(key, { skipped: 'no tasks closed' });
     return { month, note: `No tasks were closed in ${monthName(month)}, so no monthly workflow review was needed.` };
   }
+  let task;
   try {
-    const task = await hub.addTask({
+    task = await hub.addTask({
       title: `Monthly workflow review: ${monthName(month)}`,
       details: reviewTaskDetails(report, config),
       project,
@@ -280,11 +283,18 @@ export async function fileMonthlyReview(hub, { now = new Date(), config } = {}) 
       report: key,
       config,
     });
-    await hub.updateReport(key, { task: task.id });
-    return { month, task: task.id };
   } catch (e) {
+    // The task wasn't filed, so give the month back for the next pass to try again.
     filedHere.delete(key);
     await hub.dropReport(key).catch(() => {});
     throw e;
   }
+  // Once the task exists the claim stays, whatever happens next, so a month is never filed twice
+  // (Codex review of PR 381). Recording the task's ID on the claim is only for people reading it.
+  try {
+    await hub.updateReport(key, { task: task.id });
+  } catch (e) {
+    return { month, task: task.id, note: `Filed ${task.id}, but couldn't record it on reports/${key} (${e.message}); it won't be filed again.` };
+  }
+  return { month, task: task.id };
 }
