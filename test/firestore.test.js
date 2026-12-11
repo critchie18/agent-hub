@@ -2605,8 +2605,16 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
     assert.equal((await h.getTask(second.id)).askRun, undefined);
     assert.equal(Boolean((await h.getProject('site'))?.loop), false);
   } finally {
+    const { pidAlive } = await import('../src/runs.js');
+    const supPids = fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter((name) => name.startsWith('res-')).map((name) => {
+        try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))?.supervisor?.pid; } catch { return null; }
+      }).filter(Boolean)
+      : [];
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true }));
     for (const release of releases) fs.writeFileSync(release, '');
     if (fs.existsSync(dir)) await until(() => fs.readdirSync(dir).every((name) => !name.startsWith('res-')));
+    await until(() => supPids.every((pid) => !pidAlive(pid)));
   }
 });
 
@@ -2725,6 +2733,7 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
     await unlock();
     unlock = null;
     assert.equal((await start).status, 'started');
+    const supPid = readReservation('muse', fresh.runId)?.supervisor?.pid;
     await waitFor(() => fs.existsSync(path.join(home, 'r-contended-started')));
     await waitFor(() => !readReservation('muse', fresh.runId));
 
@@ -2732,8 +2741,11 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
     assert.notEqual((await launchSupervisor(expired, { env, config, packet: null })).status, 'started');
     await waitFor(() => !fs.existsSync(launchFile('muse', expired.runId)) && !readReservation('muse', expired.runId));
     assert.equal(fs.existsSync(path.join(home, 'r-expired-started')), false);
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true }));
+    if (supPid) await waitFor(() => !pidAlive(supPid));
   } finally {
     if (unlock) await unlock();
+    try { fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true })); } catch { /* best effort */ }
     if (savedHome === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = savedHome;
   }
