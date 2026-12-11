@@ -19,6 +19,7 @@ import {
   effectiveSteps,
   formatSteps,
   isMoveUp,
+  workflowChange,
   normalizeStep,
   resolveWorkflow,
   safeWorkflowSettings,
@@ -60,6 +61,7 @@ export const COLLECTIONS = {
   settings: 'settings',
   settingChanges: 'settingChanges',
   outages: 'outages', // GH-52: what a computer can't reach (see src/outages.js)
+  reports: 'reports', // GH-353: one record per monthly report filed (see src/reports.js)
 };
 
 export const TASK_KINDS = ['triage', 'research'];
@@ -651,7 +653,7 @@ export class Hub {
    * localPaths: the tasks.localPaths settings (default: read from config.json). mayRefuse false
    * (GitHub import) only ever warns. Warnings come back as localPathWarnings (AH-0203).
    */
-  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = undefined, assignee = null, askedBy = null, kind = null, askRun = false, size = null, labels = [], route = null, cloudBuild = null, builder = null, builderVendor = null, followUpOf = null, localPaths = undefined, mayRefuse = true, config = undefined, workflow = null, skip = [], skipWhy = '', goesLive = null }) {
+  async addTask({ title, details = '', project, priority = 2, agent = null, role = null, phase = undefined, assignee = null, askedBy = null, kind = null, askRun = false, size = null, labels = [], route = null, cloudBuild = null, builder = null, builderVendor = null, followUpOf = null, localPaths = undefined, mayRefuse = true, config = undefined, workflow = null, skip = [], skipWhy = '', goesLive = null, report = null }) {
     const cfg = await this.configWithShared(config);
     title = String(title || '').trim();
     if (!title) throw new HubError('A task needs a title, e.g. hub task new "Write the login page".');
@@ -674,7 +676,9 @@ export class Hub {
     if (kind !== null && !TASK_KINDS.includes(kind)) throw new HubError(`Unknown task kind "${kind}". Choose: ${TASK_KINDS.join(', ')}.`);
     const by0 = agent ? normalizeName(agent, 'agent name') : 'user';
     // GH-349: the task's workflow, copied onto it so later edits to the workflow don't change it.
-    const flow = this.chooseWorkflow({ workflow, labels: cleanLabels, title, details, kind, size: resolvedSize, skip, skipWhy, goesLive, by: by0 }, cfg);
+    // GH-353: a monthly review's details are a report that quotes the settings (forced topics
+    // included), so only its fixed title is checked against workflows.forced. It never has code.
+    const flow = this.chooseWorkflow({ workflow, labels: cleanLabels, title, details: report ? '' : details, kind, size: resolvedSize, skip, skipWhy, goesLive, by: by0 }, cfg);
     const resolvedPhase = startingPhaseForTask({ phase, size: resolvedSize, labels: cleanLabels, ...flow.fields }, cfg, 'planning');
     phase = checkPhase(resolvedPhase);
     const normalizedAssignee = assignee ? normalizeName(assignee, 'agent name') : null;
@@ -713,6 +717,7 @@ export class Hub {
       ...(finalBuilder ? { builder: finalBuilder } : {}),
       ...(finalBuilderVendor ? { builderVendor: finalBuilderVendor } : {}),
       ...(normalizedFollowUpOf ? { followUpOf: normalizedFollowUpOf } : {}),
+      ...(report ? { report: String(report) } : {}),
       ...(askRun && !['done', 'cancelled', 'review'].includes(phase) ? { askRun: { phase, runId: null } } : {}),
       ...flow.fields,
     };
@@ -901,7 +906,7 @@ export class Hub {
       const missed = effectiveSteps(next).find((p) => order(p) < order(from) && !reviewed(p));
       if (missed) Object.assign(update, { phase: missed, status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null, review: null, ...END_RUN });
       tx.update(ref, update);
-      this.logEvent(ref, { agent, role: 'workflow', action: 'workflow', from: task.workflow || null, to: name, note: note || formatSteps(steps) }, tx);
+      this.logEvent(ref, { agent, role: 'workflow', action: 'workflow', from: task.workflow || null, to: name, change: workflowChange(task, steps), note: note || formatSteps(steps) }, tx);
       if (missed) this.logEvent(ref, { agent, role: 'workflow', action: 'phase', from, to: missed, note: `back to ${stepLabel(missed)}, a step the ${task.workflow || 'old'} workflow didn't have` }, tx);
       return { ...task, ...update, from, movedUp: up, backTo: missed || null };
     });
@@ -1598,6 +1603,53 @@ export class Hub {
       if (a.status !== b.status) return a.status === 'claimed' ? -1 : 1;
       return compareTasks(a, b);
     });
+  }
+
+  /** GH-353: tasks closed (done or cancelled) from `from` up to `to`, by doneAt. */
+  async closedTasksBetween({ from, to, project = null }) {
+    const snap = await this.col('tasks').where('doneAt', '>=', from).where('doneAt', '<', to).get();
+    let tasks = snap.docs.map(fromDoc).filter((t) => t.status === 'done');
+    if (project) tasks = tasks.filter((t) => t.project === project);
+    return tasks;
+  }
+
+  /** GH-353: the record of a monthly report (reports/<key>), or null. */
+  async getReport(key) {
+    const snap = await this.col('reports').doc(key).get();
+    return snap.exists ? snap.data() : null;
+  }
+
+  /**
+   * GH-353: claims a monthly report once for every computer: true for the one call that created
+   * reports/<key>, false when another got there first.
+   */
+  async claimReport(key, fields = {}) {
+    try {
+      await this.col('reports').doc(key).create({ ...fields, claimedAt: this.now() });
+      return true;
+    } catch (e) {
+      if (e.code === 6 || /already exists/i.test(e.message)) return false;
+      throw e;
+    }
+  }
+
+  async updateReport(key, fields) {
+    await this.col('reports').doc(key).update({ ...fields, updatedAt: this.now() });
+  }
+
+  async dropReport(key) {
+    await this.col('reports').doc(key).delete();
+  }
+
+  /**
+   * GH-353: open monthly review tasks with a job running on them, or claimed: { task, live, agent }.
+   * While one runs, AIs can't change shared settings (the review only suggests).
+   */
+  async activeReportTasks() {
+    const now = this.now();
+    return (await this.openTasks()).filter((t) => t.report).map((t) => ({
+      task: t, live: Boolean(t.run && this.liveRun(t.run, now)), agent: t.run?.agent || t.claimedBy || null,
+    })).filter((r) => r.live || r.task.claimedBy);
   }
 
   async doneTasks({ project, limit = 20 } = {}) {

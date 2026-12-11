@@ -35,6 +35,7 @@ import {
 } from './task-workflows.js';
 import { DEFAULT_ROLES, DEFAULT_WHEN_BUSY, ROLE_STEPS, WHEN_BUSY, formatRoles, parseRoleSetting, rolesSettings } from './roles.js';
 import { DEFAULT_WHEN_LIMITED, EFFORTS, WHEN_LIMITED, modelsSettings, parseModelSetting } from './models.js';
+import { DEFAULT_MONTHLY_REVIEW, MAX_SUGGESTIONS, parseMonthlyReview } from './reports.js';
 
 /**
  * Canonical per-AI concurrency settings (AH-0164, AH-0222) and compatible settings registry hooks
@@ -294,7 +295,23 @@ const SHARED_MODELS_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA]);
+// GH-353: the monthly workflow review. Shared; off by default.
+const SHARED_REPORTS_SCHEMA = [
+  {
+    key: 'reports.monthlyReview', path: ['reports', 'monthlyReview'], type: 'text', default: DEFAULT_MONTHLY_REVIEW,
+    range: Object.freeze({ values: 'off, or the name of the project to file the review task in' }),
+    parse: parseMonthlyReview,
+    authorization: 'any',
+    description: 'Once a month, file a task for one AI to review how each workflow did last month and suggest changes as questions for the person (default off).',
+    help: 'On the first hub pass of each month (UTC), the hub builds a report of the month before from task history, using no AI: per workflow, tasks finished and cancelled, reviews that sent work back, moves back to an earlier step, moves up to a bigger workflow, steps skipped, median time taken, and each AI\'s turns as a rough measure of usage. '
+      + `It files one research task in this project with the report and the current workflows, roles and models. One AI reads it and records up to ${MAX_SUGGESTIONS} suggested changes to workflows, roles or models as questions for the person, with the command to run. `
+      + 'The AI never changes a setting itself: while that job runs, the hub refuses setting changes from AIs. Cost: one research job a month on one AI\'s plan; no job when no tasks closed. See any month\'s report without an AI: hub report workflows --month YYYY-MM.',
+    example: 'hub config set reports.monthlyReview agent-hub   (off again: hub config set reports.monthlyReview off)',
+    docAnchor: 'reportsmonthlyreview',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
+
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA, ...SHARED_REPORTS_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -343,6 +360,15 @@ export const RULES_REGISTER = Object.freeze([
     cli: 'hub model list|set, hub config get|set|unset models.perAi',
     enforcedIn: ['src/models.js', 'src/settings.js', 'src/delegate.js', 'src/doctor.js'],
     testRef: 'test/unit.test.js, test/firestore.test.js (GH-352)',
+  }),
+  Object.freeze({
+    id: 'review-only-suggests',
+    rule: 'The monthly workflow review only suggests changes, as questions for the person; AIs can\'t change shared settings while its job runs',
+    why: 'The person decides how workflows, roles and models change; one AI reading its own numbers must not retune the hub by itself.',
+    settingKey: 'reports.monthlyReview',
+    cli: 'hub report workflows, hub config get|set reports.monthlyReview',
+    enforcedIn: ['src/reports.js', 'src/cli.js', 'src/delegate.js'],
+    testRef: 'test/unit.test.js, test/firestore.test.js (GH-353)',
   }),
 ]);
 
@@ -578,7 +604,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA];
+  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA, ...SHARED_REPORTS_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -1007,6 +1033,8 @@ export function checkSharedSetting(key, rawValue, { ctx = {}, values = {}, env =
   if (group === 'roles') return rawValue === undefined ? undefined : parseRoleSetting(name, rawValue);
   // GH-352: models are everyday settings too; the check keeps each AI on its own company's plan models.
   if (group === 'models') return rawValue === undefined ? undefined : parseModelSetting(name, rawValue);
+  // GH-353: turning the monthly review on or off is an everyday setting; the review only suggests.
+  if (group === 'reports') return rawValue === undefined ? undefined : parseMonthlyReview(rawValue);
   const current = safeWorkflowSettings(config);
   const unset = rawValue === undefined;
   const next = unset ? (Array.isArray(schema.default) ? [...schema.default] : structuredClone(schema.default)) : parseWorkflowSetting(name, rawValue, config);

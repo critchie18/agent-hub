@@ -354,3 +354,25 @@ Steps are the role steps (`triage`, `research`, `plan`, `spec`, `design`, `code`
 | `models.whenLimited` | `next-ai`, `wait` | `next-ai` | Shared | Anyone |
 
 When the first-choice AI for a step (its [primary role](#rolesprimary)) is out of usage or near its reserve: `next-ai` gives the step to the next AI; `wait` holds the step until that AI's usage resets, which can take until its weekly reset. Usage limits belong to each AI's plan, not to one model, so the hub never switches an AI to another model to get past a limit, and never buys extra usage.
+
+## Monthly workflow review (shared)
+
+Once a month one AI reads how each workflow did and suggests changes to workflows, roles or models, as questions for the person. Off by default. See the [plan](plans/GH-353-monthly-review.md).
+
+- **The report uses no AI.** On the first hub pass (`hub tick` or the daemon) of each month, the hub builds a report of the month before (months are UTC) from task history: for each workflow, tasks finished and cancelled, reviews and how many sent the work back, moves back to an earlier step, moves up to a bigger workflow and changes to a lighter one, CI failures (when pilot metrics recorded them), steps skipped, the median time from created to finished, and each AI's turns (a step finished, a review or a handoff), a rough measure of usage. `hub report workflows [--month YYYY-MM] [--project <name>]` (or the `hub_report_workflows` tool) shows any month's, at no cost.
+- **One research job a month.** The hub files the report, with the current workflows, roles and models, as one research task (workflow `research`, starting at plan) in the project named here, once for every computer. Whichever AI takes research jobs reads it and records at most five suggestions, each as a question with the numbers behind it and the command you would run (`hub workflow set ...`, `hub role set ...`, `hub model set ...`). No files, commits or pull requests, and no review job. A month in which no task closed files nothing.
+- **It never changes a setting.** You decide. While the review job runs, the hub refuses shared-setting changes from every AI (and from the AI that claimed it); you, in your own terminal, can still change them.
+
+```sh
+hub config set reports.monthlyReview agent-hub
+hub report workflows --month 2026-11
+hub config set reports.monthlyReview off
+```
+
+## `reports.monthlyReview`
+
+| Key | Accepted values | Default | Scope | Who can change it |
+| --- | --- | --- | --- | --- |
+| `reports.monthlyReview` | `off`, or the name of the project to file the review task in | `off` | Shared | Anyone |
+
+Turning it on costs one research job a month on one AI's plan. If the project doesn't exist, or the `research` workflow (with a plan step) was removed, the hub files nothing and says why in the daemon's log.
