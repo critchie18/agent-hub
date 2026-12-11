@@ -76,6 +76,15 @@ On a server that runs AI jobs as a separate AI account (install.sh --server), th
 installer asks you to sign in to each AI as that account; "hub signin --user hub-ai"
 checks them there.
 
+Use each vendor's official CLI and your own local subscription. Hub asks the
+CLI for sign-in status and checks only credential-file metadata. If Doctor
+reports an unverified launcher, install the vendor CLI and check which command
+comes first on PATH. For a dedicated custom installation, add its absolute
+directory to agents.<agent>.installRoots in ~/.agent-hub/config.json.
+Hub sends whole tasks to Antigravity through agy. Never relay raw model calls
+from another agent loop through Antigravity, Claude Code, Codex, Grok Build,
+or Muse Code.
+
   App              How to sign in                          Account it uses
   ---------------  --------------------------------------  ----------------------
   Claude Code      claude auth login   (or just: claude)   your Claude plan

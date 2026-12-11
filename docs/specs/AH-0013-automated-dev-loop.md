@@ -2,6 +2,18 @@
 
 How the plan (`docs/plans/AH-0013-automated-dev-loop.md`) is built. Section numbers match the plan.
 
+## Native runners and local sign-in
+
+Hub delegates whole tasks to verified vendor CLIs, including Antigravity's
+`agy` subagent route. It must never relay another agent loop's raw model calls
+through Antigravity, Claude Code, Codex, Grok Build, or Muse Code. Every runner
+uses the user's local subscription sign-in. Doctor checks credential-file
+metadata, and vendor status commands report sign-in. Hub leaves the contents
+with the vendor CLI. The [AH-0166 spec](../specs/AH-0166-native-runner-credentials.md)
+defines launcher verification, the local `agents.<agent>.installRoots` setting,
+and the pre-lease and pre-launch checks.
+
+
 ## Data
 
 **Task fields** (all optional; `fromDoc` converts the dates):
