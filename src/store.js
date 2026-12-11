@@ -1615,7 +1615,8 @@ export class Hub {
     kinds ||= agentKindsSettings(this.effectiveConfig()).kinds;
     const notReviewer = kindRefusal(agent, 'review', kinds);
     if (notReviewer) return `${notReviewer}, so it can't review ${task.id}.`;
-    if (reviewCfg?.crossVendor !== false) {
+    // GH-351: a different company always reviews code; review.crossVendor only covers other steps' work.
+    if (reviewCfg?.crossVendor !== false || info.work === 'dev') {
       const check = crossVendorCheck({
         builder: info.author || (info.work === 'dev' ? builderOf(task) : null),
         builderVendor: info.authorVendor,

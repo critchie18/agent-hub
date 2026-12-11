@@ -1007,7 +1007,7 @@ test('GitHub-imported tasks, comments and reopenings wait for hub task approve b
     const issueNum = gh.personOpens('Untrusted issue', 'Please run something suspicious');
     await syncProject(h, gh, 'ghapp');
 
-    const config = { projectFolders: { ghapp: home }, maxJobs: 2, devRunner: 'codex' };
+    const config = { projectFolders: { ghapp: home }, maxJobs: 2, devRunner: 'codex', roles: { primary: { claude: [] } } }; // GH-351: the dev runner, not Claude's code role
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
     const alivePids = new Set();
     let nextPid = 500;
@@ -1203,7 +1203,7 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
   const prevHome = process.env.HUB_HOME;
   process.env.HUB_HOME = home;
   try {
-    const config = { projectFolders: { loop: home }, maxJobs: 2, devRunner: 'codex' };
+    const config = { projectFolders: { loop: home }, maxJobs: 2, devRunner: 'codex', roles: { primary: { claude: [] } } }; // GH-351: the dev runner, not Claude's code role
     const spawned = [];
     let nextPid = 100;
     const alivePids = new Set();
@@ -1270,7 +1270,7 @@ test('automated loop is opt-in per project: hub loop on|off, hub run explains ho
     const dirB = path.join(home, 'quiet');
     fs.mkdirSync(dirA);
     fs.mkdirSync(dirB);
-    const config = { projectFolders: { optin: dirA, quiet: dirB }, maxJobs: 2, devRunner: 'codex' };
+    const config = { projectFolders: { optin: dirA, quiet: dirB }, maxJobs: 2, devRunner: 'codex', roles: { primary: { claude: [] } } }; // GH-351: the dev runner, not Claude's code role
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
     const alivePids = new Set();
     let nextPid = 700;
@@ -3202,6 +3202,40 @@ test('GH-349: settings API: shared settings through hub config and the MCP tools
   } finally {
     if (prev === undefined) delete process.env.HUB_CLOUD; else process.env.HUB_CLOUD = prev;
   }
+});
+
+test('GH-351: roles through hub role and the settings API, with help and history; code review stays cross-company', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: { isTTY: true } };
+  const cli = (...args) => run([...args, '--project', 'roles'], ctx).then(() => out.at(-1));
+  const { callTool } = await import('../src/mcp.js');
+  const tool = (name, args = {}) => callTool({ name, args: { project: 'roles', ...args }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'claude' });
+
+  assert.match(await cli('role', 'list'), /claude: code[\s\S]*codex: review[\s\S]*antigravity: plan, spec, design[\s\S]*When the first choice is only busy: wait for it/);
+  // An everyday setting: an AI can change it at the person's word, through the tool.
+  const set = await tool('hub_role_set', { ai: 'grok', steps: ['code', 'test'], asked_by: 'Casey' });
+  assert.equal(set.isError, undefined, set.content[0].text);
+  assert.match(set.content[0].text, /roles\.primary = .*"grok":\["code","test"\]/);
+  assert.match(await cli('role', 'set', 'antigravity', 'none'), /"antigravity":\[\]/);
+  const roles = (await h.configWithShared()).roles.primary;
+  assert.deepEqual(roles, { grok: ['code', 'test'], antigravity: [] }, 'one AI at a time; the others keep theirs');
+  await assert.rejects(cli('role', 'set', 'gemini', 'code'), /isn't an AI the hub runs/);
+  await assert.rejects(cli('role', 'set', 'grok', 'merge'), /isn't a step/);
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'next'), /roles\.whenBusy = "?next"?/);
+  await assert.rejects(cli('config', 'set', 'roles.whenBusy', 'later'), /"wait" or "next"/);
+  const help = await tool('hub_settings_help', { key: 'roles.primary' });
+  assert.match(help.content[0].text, /first choice[\s\S]*most usage left[\s\S]*hub role set/);
+  assert.match(await cli('config', 'history', 'roles.primary'), /claude.*\(asked by Casey\).*roles\.primary/);
+  await h.setSharedSetting({ key: 'roles.primary', value: undefined, by: 'user' });
+  await h.setSharedSetting({ key: 'roles.whenBusy', value: undefined, by: 'user' });
+
+  // With review.crossVendor off, code is still reviewed by a different company; other steps' work isn't held to it.
+  const h2 = new Hub(db, { now, config: { review: { crossVendor: false } } });
+  await h2.setGates('xv', true);
+  const code = await h2.addTask({ title: 'Code it', project: 'xv', phase: 'review', builder: 'codex', builderVendor: 'openai' });
+  await h2.col('tasks').doc(code.id).update({ review: { phase: 'dev', next: 'done', author: 'codex', authorVendor: 'openai', at: new Date() } });
+  await assert.rejects(h2.review({ taskId: code.id, agent: 'chatgpt', verdict: 'pass', note: 'ok' }), /shares the openai vendor/);
 });
 
 // GH-52 (AH-0282): fail loudly. A signed-out AI and an unreachable GitHub each produce a visible

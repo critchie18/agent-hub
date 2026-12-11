@@ -38,6 +38,7 @@ import { restrictedGitHubMode, strictestGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
+import { ROLE_STEPS, parseRoleSteps, rolesSettings } from './roles.js';
 import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { labelRecalled } from './guard.js';
@@ -969,6 +970,33 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub === 'default') return setShared('workflows.default', needArg(args[1], 'hub workflow default standard'));
       throw new HubError('Use hub workflow list | show <name> | set <name> <steps> [--description "..."] | remove <name> | default <name>.');
+    }
+
+    case 'role': {
+      // GH-351: each AI's primary roles, a friendlier view of the shared roles.* settings.
+      const sub = (args[0] || 'list').toLowerCase();
+      const r = rolesSettings(await hub().configWithShared());
+      if (sub === 'list') {
+        const kinds = agentKindsSettings(readConfig()).kinds;
+        return emit({ primary: r.primary, whenBusy: r.whenBusy }, [
+          ...RUNNER_ORDER.map((a) => `${a}: ${(r.primary[a] || []).join(', ') || '(no primary role)'}   (may take: ${(kinds[a] || []).join(', ')})`),
+          '',
+          `When the first choice is only busy: ${r.whenBusy === 'wait' ? 'wait for it' : 'give the step to the next AI'} (roles.whenBusy)`,
+          'Roles are preferences: an AI out of usage, near its reserve, or not allowed the kind of job (agents.<ai>.kinds, on each computer) is passed over.',
+          'Fixed: a different company\'s AI reviews all code; only the person merges and approves deploys.',
+          `Change: hub role set <ai> <steps>   (steps: ${ROLE_STEPS.join(', ')}; "none" for no primary role; hub config help roles.primary)`,
+        ].join('\n'));
+      }
+      if (sub === 'set') {
+        const agent = needArg(args[1], 'hub role set antigravity plan,spec,design').toLowerCase();
+        if (!RUNNER_ORDER.includes(agent)) throw new HubError(`"${args[1]}" isn't an AI the hub runs (${RUNNER_ORDER.join(', ')}).`);
+        const steps = parseRoleSteps(needArg(args.slice(2).join(','), `hub role set ${agent} plan,spec`));
+        const section = (await hub().configWithShared())?.roles?.primary;
+        const saved = section && typeof section === 'object' && !Array.isArray(section) ? section : {};
+        return run(['config', 'set', 'roles.primary', JSON.stringify({ ...saved, [agent]: steps }),
+          ...(values.agent ? ['--agent', values.agent] : []), ...(values['asked-by'] ? ['--asked-by', values['asked-by']] : []), ...(values.note ? ['--note', values.note] : []), ...(values.json ? ['--json'] : [])], ctx);
+      }
+      throw new HubError('Use hub role list, or hub role set <ai> <steps>.');
     }
 
     case 'doctor': {

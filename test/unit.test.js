@@ -1474,7 +1474,9 @@ test('nextJob: who is started on what, within the limits', async () => {
   const base = (over = {}) => ({
     out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: { p: { planning: 'antigravity', spec: 'antigravity' } },
     loops: new Set(['p', 'q']), canRun: (a) => ['claude', 'codex', 'antigravity'].includes(a), running: [], maxJobs: 2, devRunner: 'codex',
-    folders: { p: '/w/p', q: '/w/q' }, live: (r) => Boolean(r?.live), stale: () => false, ...over,
+    folders: { p: '/w/p', q: '/w/q' }, live: (r) => Boolean(r?.live), stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' }, // GH-351: no primary roles here; roles have a test of their own
+    ...over,
   });
   const t = (id, over = {}) => ({ id, project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {}, ...over });
   const pick = (tasks, over) => { const j = nextJob(tasks, base(over)); return j && `${j.task.id}:${j.agent}:${j.kind}`; };
@@ -1523,9 +1525,10 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
     out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
     loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
     folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' }, // GH-351: these are routing.prefer and usage; roles have a test of their own
   };
   assert.equal(nextJob([task], context).agent, 'codex');
-  assert.equal(nextJob([task], { ...context, routing: {} }).agent, 'muse');
+  assert.equal(nextJob([task], { ...context, roles: undefined }).agent, 'muse', 'triage is Muse\'s primary role by default');
 
   const routing = { prefer: { triage: ['claude', 'muse'] }, maxUsedPercent: 90, reservePercent: { claude: 30 }, otherVendorReviewer: true };
   const observation = { observedAt: NOW };
@@ -1557,10 +1560,9 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   const busy = { ...context, running: [{ agent: 'claude', project: 'q', kind: 'review' }] };
   assert.equal(nextJob([review], busy), null);
   assert.equal(nextJob([review], { ...busy, routing: {} }), null);
-  // Muse is preferred for triage but never reviews (AH-0191), so another vendor's AI does.
+  // Muse never reviews (AH-0191), so another vendor's AI does.
   const fallback = nextJob([review], { ...busy, routing: { otherVendorReviewer: true } });
   assert.equal(fallback.agent, 'grok');
-  assert.match(fallback.reason, /skipped muse: muse takes only triage and research jobs \(agents\.muse\.kinds\), not review/);
   assert.equal(nextJob([review], { ...busy, routing: { otherVendorReviewer: true }, out: new Set(['grok']) }), null, 'even when Muse is the only AI left');
 
   for (const [author, sameVendor] of [['chatgpt', 'codex'], ['grok-bot', 'grok']]) {
@@ -1596,7 +1598,7 @@ test('GitHub approval: unapproved GitHub tasks, comments and reopenings are skip
   const { toolList } = await import('../src/mcp.js');
   const base = {
     out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']), canRun: () => true, running: [],
-    maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false, roles: { primary: {}, whenBusy: 'wait' },
   };
   const ghTask = { id: 'P-0001', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', createdBy: 'github', workedBy: {} };
   assert.equal(skipReason(ghTask, base), 'waiting for the user to approve it (came from GitHub)');
@@ -1901,6 +1903,36 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
   const degraded = await dispatch(hub, { ...options, readUsage: async () => { throw new Error('usage unavailable'); } });
   assert.deepEqual(degraded, { started: [], notes: ["Couldn't read usage for routing: usage unavailable"] });
   assert.deepEqual(leased, [['P-0001', 'codex']]);
+});
+
+test('GH-351: dispatch reads usage when two AIs share a role, with no routing limits set', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const task = { id: 'P-0002', project: 'p', title: 'Update feature', status: 'todo', phase: 'dev' };
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => [task],
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['codex'],
+    liveRun: () => false,
+    getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
+    takeRun: async () => {},
+  };
+  let reads = 0;
+  const options = (roles) => ({
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() }, roles },
+    canRun: (agent) => agent === 'codex',
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
+    readUsage: async () => { reads += 1; throw new Error('usage unavailable'); },
+  });
+  const shared = await dispatch(hub, options({ primary: { claude: [], codex: ['code'], grok: ['code'] } }));
+  assert.equal(reads, 1);
+  assert.deepEqual(shared.notes, ["Couldn't read usage for routing: usage unavailable"]);
+  reads = 0;
+  delete task.run;
+  await dispatch(hub, options({ primary: { claude: [], codex: ['code'] } }));
+  assert.equal(reads, 0, 'one AI per step: no usage read needed');
 });
 
 test('Hub.liveRun without options: a lease on this computer with a start time is checked, not a crash (AH-0244)', async () => {
@@ -3072,7 +3104,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   try {
     r2 = await dispatch(fallback.hub, {
       env: { OPENAI_API_KEY: 'sk-123' },
-      jobs: NO_JOBS, config: { projectFolders: { p: home }, devRunner: 'codex' },
+      jobs: NO_JOBS, config: { projectFolders: { p: home }, devRunner: 'codex', roles: { primary: { claude: [] } } },
       canRun: () => true,
       runSignIn: fakeRun([['claude auth status', { code: 0, out: '{"loggedIn":true,"subscriptionType":"pro"}' }]]),
       spawnFn: () => ({ pid: 99, on() {}, unref() {} }),
@@ -4456,7 +4488,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 29); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings
+    assert.equal((await cli()).settings.length, 31); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -4591,7 +4623,7 @@ test('AH-0252: defaults keep existing behavior unchanged across all new settings
     out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']),
     canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
     folders: { p: '/w/p' }, live: () => false, stale: () => false,
-    route: routeSettings({}), review: reviewSettings({}),
+    route: routeSettings({}), review: reviewSettings({}), roles: { primary: {}, whenBusy: 'wait' },
   });
   assert.equal(job?.agent, 'codex');
 
@@ -6159,6 +6191,7 @@ test('AH-0191: dispatch never gives Muse code, rework or reviews, even with ever
   const base = {
     out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
     canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' }, // GH-351: kinds, not roles
   };
   const others = new Set(['claude', 'codex', 'antigravity', 'grok']);
   const dev = { id: 'P-1', project: 'p', title: 'Build the page', phase: 'dev', status: 'todo' };
@@ -6175,7 +6208,7 @@ test('AH-0191: dispatch never gives Muse code, rework or reviews, even with ever
   nextJob([dev], { ...base, out: others, guardSkipped });
   assert.match(guardSkipped.get(dev.id), /muse: muse takes only triage and research jobs \(agents\.muse\.kinds\), not work/);
   assert.equal(nextJob([triage], { ...base, out: others }).agent, 'muse');
-  assert.equal(nextJob([triage], { ...base, routing: {} }).agent, 'muse', 'triage still prefers Muse');
+  assert.equal(nextJob([triage], { ...base, roles: undefined }).agent, 'muse', 'triage is Muse\'s primary role by default');
   // Work left for Muse (sent back to it, or assigned) goes to another AI instead of waiting for it.
   assert.equal(nextJob([returned], base).agent, 'codex');
   assert.equal(nextJob([assigned], base).agent, 'codex');
@@ -6400,6 +6433,7 @@ test('nextJob: a project folder that is gone is a reason to wait, never a job th
   const c = {
     out: new Set(), order: ['codex'], reviewers: {}, loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
     folders: { p: '/gone/p' }, missingFolder: (p) => p === 'p', live: () => false, stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' },
   };
   const t = { id: 'AH-9', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {} };
   assert.match(skipReason(t, c), /the folder of project "p" is missing on this computer \(\/gone\/p\); put it back or run {2}hub project move p <folder>/);
@@ -6550,4 +6584,79 @@ test('GH-350: checkTaskCi reads the pull request\'s head commit checks from GitH
   assert.match(ciRefusal({ ...two, ci: { ...both, pr: 'https://github.com/o/r/pull/5', state: 'passing' } }, 'test', 'review', settings), /haven't been checked yet/);
   assert.equal(ciRefusal({ ...two, ci: { ...both, state: 'passing', failing: [] } }, 'test', 'review', settings), null);
   assert.equal(await checkTaskCi(hub, gh, { id: 'AH-10', links: {} }), null);
+});
+
+test('GH-351: primary roles pick the AI for a step; usage, kinds and the author still come first; whenBusy', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { routingUsage } = await import('../src/routing.js');
+  const { DEFAULT_ROLES, parseRoles, parseRoleSteps, rolesSettings, jobStep } = await import('../src/roles.js');
+  // The setting: steps by job, aliases accepted, unknown AIs and steps refused, defaults per AI.
+  assert.deepEqual(parseRoleSteps('Plan, dev ,coding'), ['plan', 'code']);
+  assert.deepEqual(parseRoleSteps('none'), []);
+  assert.throws(() => parseRoleSteps('merge'), /isn't a step an AI can have as a role/);
+  assert.throws(() => parseRoles({ gemini: ['code'] }), /isn't an AI the hub runs/);
+  const r = rolesSettings({ roles: { primary: { grok: ['code'], claude: [] } } });
+  assert.deepEqual(r.primary.grok, ['code']);
+  assert.deepEqual(r.primary.claude, []);
+  assert.deepEqual(r.primary.codex, [...DEFAULT_ROLES.codex]);
+  assert.equal(r.whenBusy, 'wait');
+  assert.match(rolesSettings({ roles: { primary: 'x', whenBusy: 'soon' } }).diagnostics.map((d) => d.message).join(' '), /must be an object[\s\S]*"wait" or "next"/);
+  assert.equal(jobStep({ phase: 'planning', title: 'x' }), 'plan');
+  assert.equal(jobStep({ phase: 'dev' }, 'rework'), 'code');
+  assert.equal(jobStep({ phase: 'triage' }), 'triage');
+  assert.equal(jobStep({ phase: 'dev' }, 'review'), 'review');
+
+  const base = {
+    out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 3, devRunner: 'codex', folders: { p: '/w/p', q: '/w/q' }, live: () => false, stale: () => false,
+    roles: rolesSettings({}),
+  };
+  const t = (id, over = {}) => ({ id, project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {}, ...over });
+  // Each step goes to its first-choice AI by default.
+  assert.equal(nextJob([t('c')], base).agent, 'claude');
+  assert.match(nextJob([t('c')], base).reason, /primary role: code/);
+  assert.equal(nextJob([t('pl', { phase: 'planning', title: 'Plan the export' })], base).agent, 'antigravity');
+  assert.equal(nextJob([t('ts', { phase: 'test' })], base).agent, 'grok');
+  assert.equal(nextJob([t('tr', { phase: 'triage' })], base).agent, 'muse');
+  assert.equal(nextJob([t('rv', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } })], base).agent, 'codex');
+  // A setting, not a rule: change it and the step goes elsewhere.
+  assert.equal(nextJob([t('c')], { ...base, roles: rolesSettings({ roles: { primary: { claude: [], grok: ['code'] } } }) }).agent, 'grok');
+  // Two AIs with the role: the one with the most usage left.
+  const row = (agent, usedPercent) => ({ observedAt: NOW, agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }] });
+  const both = { ...base, roles: rolesSettings({ roles: { primary: { grok: ['code'] } } }), routing: {}, usage: routingUsage([row('claude', 60), row('grok', 10)], NOW) };
+  assert.equal(nextJob([t('c')], both).agent, 'grok');
+  // Out of usage, or near its reserve: passed over at once, whatever whenBusy says.
+  assert.equal(nextJob([t('c')], { ...base, out: new Set(['claude']) }).agent, 'codex');
+  const reserve = { ...base, routing: { reservePercent: { claude: 30 } }, usage: routingUsage([row('claude', 80)], NOW) };
+  assert.notEqual(nextJob([t('c')], reserve).agent, 'claude');
+  // Not allowed the kind of job: passed over (Muse never codes, even with the role).
+  assert.notEqual(nextJob([t('c')], { ...base, roles: rolesSettings({ roles: { primary: { claude: [], muse: ['code'] } } }) }).agent, 'muse');
+  // Busy with another job: wait for it (the default), or move on with whenBusy next.
+  const busy = { ...base, running: [{ agent: 'claude', project: 'q', kind: 'work' }] };
+  const reasons = new Map();
+  assert.equal(nextJob([t('c')], { ...busy, reasons }), null);
+  assert.match(reasons.get('c'), /waiting on claude/);
+  assert.equal(nextJob([t('c')], { ...busy, roles: { ...base.roles, whenBusy: 'next' } }).agent, 'codex');
+  // Code review: never the author, never the author's company, even with review.crossVendor off.
+  const ownReview = t('rv2', { phase: 'review', builder: 'codex', review: { phase: 'dev', author: 'codex' } });
+  const picked = nextJob([ownReview], { ...base, review: { crossVendor: false } });
+  assert.notEqual(picked.agent, 'codex');
+  const gptAuthor = t('rv3', { phase: 'review', builder: 'chatgpt', review: { phase: 'dev', author: 'chatgpt' } });
+  assert.notEqual(nextJob([gptAuthor], { ...base, review: { crossVendor: false } }).agent, 'codex', 'same company as the author');
+  // A plan review with review.crossVendor off may go to the same company (only code is fixed).
+  const planReview = t('pr', { phase: 'planning', title: 'Plan', review: { phase: 'planning', author: 'chatgpt' } });
+  assert.equal(nextJob([planReview], { ...base, review: { crossVendor: false } }).agent, 'codex');
+  // A project's own reviewer for the step still comes first.
+  assert.equal(nextJob([t('rv4', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } })], { ...base, reviewers: { p: { dev: 'grok' } } }).agent, 'grok');
+  // whenBusy also holds a review under routing.otherVendorReviewer (Codex review on PR 367).
+  const codeReview = t('rv5', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } });
+  const otherVendor = { ...base, routing: { otherVendorReviewer: true }, running: [{ agent: 'codex', project: 'q', kind: 'review' }] };
+  const held = new Map();
+  assert.equal(nextJob([codeReview], { ...otherVendor, reasons: held }), null);
+  assert.match(held.get('rv5'), /waiting on codex/);
+  assert.notEqual(nextJob([codeReview], { ...otherVendor, roles: { ...base.roles, whenBusy: 'next' } }).agent, 'codex');
+  // Usage is read when two AIs share a role, even with no routing limits set (Codex review on PR 367).
+  const { rolesNeedUsage } = await import('../src/roles.js');
+  assert.equal(rolesNeedUsage(rolesSettings({}).primary), false);
+  assert.equal(rolesNeedUsage(rolesSettings({ roles: { primary: { grok: ['code'] } } }).primary), true);
 });

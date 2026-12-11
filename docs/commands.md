@@ -93,6 +93,8 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub workflow set <name> <steps> [--description "..."]` | Add or change a workflow, e.g. hub workflow set hotfix code,review. Steps: plan, spec, design, code, review, runbook?, deploy?. A workflow with code always has review. |
 | `hub workflow remove <name>` | Remove a workflow (not the default, and not full while topics force it). |
 | `hub workflow default <name>` | The workflow a task follows when nobody picked one. |
+| `hub role list` | Each AI's primary roles (the steps it is first choice for), the kinds of job it may take, and roles.whenBusy. Also available as `hub role`. |
+| `hub role set <ai> <steps>` | Set an AI's primary roles, e.g. hub role set antigravity plan,spec,design ("none" for none). Roles are preferences: an AI out of usage is passed over. |
 
 ## Knowledge base
 

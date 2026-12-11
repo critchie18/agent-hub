@@ -79,6 +79,8 @@ export const COMMAND_GROUPS = [
     ['workflow set', '<name> <steps> [--description "..."]', 'Add or change a workflow, e.g. hub workflow set hotfix code,review. Steps: plan, spec, design, code, review, runbook?, deploy?. A workflow with code always has review.'],
     ['workflow remove', '<name>', 'Remove a workflow (not the default, and not full while topics force it).'],
     ['workflow default', '<name>', 'The workflow a task follows when nobody picked one.'],
+    ['role list', '', 'Each AI\'s primary roles (the steps it is first choice for), the kinds of job it may take, and roles.whenBusy.', { aliases: ['role'] }],
+    ['role set', '<ai> <steps>', 'Set an AI\'s primary roles, e.g. hub role set antigravity plan,spec,design ("none" for none). Roles are preferences: an AI out of usage is passed over.'],
   ]],
   ['Knowledge base', [
     ['note', '"title" [--body "..."] [--type <type>] [--tags a,b] [--source <url>] [--task <id>] [--global] [--confidence <level>] [--evidence "..."] [--method <method>] [--severity <level>] [--status <status>] [--replaces <note-id>]', 'Save a knowledge entry, such as a decision, finding, or question.'],

@@ -8,6 +8,7 @@ import { readAllUsage } from './usage.js';
 import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
 import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { DEFAULT_AGENT_KINDS, agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
+import { rolesNeedUsage, rolesSettings } from './roles.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
@@ -101,9 +102,18 @@ export function nextJob(tasks, c) {
   const guard = (a) => (c.guard ? c.guard(a) : null);
   // AH-0191: an AI never gets a job of a kind its agents.<ai>.kinds setting leaves out (Muse: triage, research).
   const kindBlock = (a, t, type) => kindRefusal(a, jobKindOf(t, type), c.kinds || DEFAULT_AGENT_KINDS);
-  const rank = (agents, t, excluded) => c.routing
-    ? rankAgents(agents, t, c.routing, c.usage, (a) => a !== excluded && Object.hasOwn(RUNNERS, a))
-    : agents.map((agent) => ({ agent, reason: 'fallback order' }));
+  // GH-351: primary roles (roles.primary) put the first-choice AIs for the step first.
+  const roles = c.roles || rolesSettings({});
+  const rank = (agents, t, excluded, type = 'work', ok = () => true) => rankAgents(agents, t, c.routing || {}, c.usage,
+    (a) => a !== excluded && Object.hasOwn(RUNNERS, a) && ok(a), { primary: roles.primary, type });
+  // roles.whenBusy "wait": a first-choice AI that could take the job but is busy holds it.
+  const waitsForBusy = (task, ranked, type) => {
+    if (roles.whenBusy !== 'wait') return false;
+    const first = ranked.find(({ agent }) => available(agent, task, type));
+    if (!first?.primary || !atCap(first.agent)) return false;
+    capacity(task, first.agent, type);
+    return true;
+  };
   const result = (task, agent, kind, reason, skipped = []) => {
     if (capacity(task, agent, kind)) return null;
     const window = c.usage?.get(agent);
@@ -151,7 +161,8 @@ export function nextJob(tasks, c) {
     const ph = phaseOf(t);
     if (t.review || ph === 'review') {
       const info = reviewWork(t);
-      const crossVendor = c.review?.crossVendor !== false;
+      // GH-351: a different company always reviews code; review.crossVendor only covers other steps' work.
+      const crossVendor = c.review?.crossVendor !== false || info.work === 'dev';
       const sameVendor = (a) => Boolean(crossVendor && a && crossVendorCheck({
         builder: info.author || (info.work === 'dev' ? builderOf(t) : null),
         builderVendor: info.authorVendor,
@@ -162,7 +173,7 @@ export function nextJob(tasks, c) {
       const ok = (a) => !excluded(a) && usable(a, t, 'review') && a !== info.author;
       const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       const chosen = excluded(configured) ? null : configured;
-      const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author);
+      const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author, 'review', (a) => !excluded(a));
       const considered = [chosen, ...candidates.map(({ agent }) => agent)];
       const interrupted = [...new Set([configured, ...order])]
         .filter((agent) => agent !== info.author && c.reviewBreakers?.has(agent))
@@ -173,6 +184,8 @@ export function nextJob(tasks, c) {
       if (c.routing?.otherVendorReviewer === true) {
         otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
           .filter(({ agent }) => differentVendor(agent, info.authorVendor || info.author));
+        // roles.whenBusy applies here too: a busy first-choice primary reviewer holds the review.
+        if (waitsForBusy(t, otherVendors.filter(({ agent }) => agent && !excluded(agent) && agent !== info.author), 'review')) continue;
         const index = otherVendors.findIndex(({ agent }) => ok(agent));
         if (index >= 0) {
           const { agent, reason } = otherVendors[index];
@@ -192,6 +205,7 @@ export function nextJob(tasks, c) {
         } else if (chosen !== info.author) explainCapacity(t, [chosen], 'review');
         continue;
       }
+      if (waitsForBusy(t, candidates.filter(({ agent }) => !excluded(agent) && agent !== info.author), 'review')) continue;
       const index = candidates.findIndex(({ agent }) => ok(agent));
       if (index >= 0) {
         const { agent, reason } = candidates[index];
@@ -218,8 +232,9 @@ export function nextJob(tasks, c) {
       if (guard(worker)) explainGuard(t, [worker], kind);
       continue;
     }
-    const candidates = rank([c.devRunner, ...order], t);
+    const candidates = rank([c.devRunner, ...order], t, undefined, kind);
     const considered = [worker, ...candidates.map(({ agent }) => agent)];
+    if (waitsForBusy(t, candidates, kind)) continue;
     const index = candidates.findIndex(({ agent }) => usable(agent, t, kind));
     if (index >= 0) {
       const { agent, reason } = candidates[index];
@@ -375,10 +390,12 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const reviewBreakers = await hub.reviewBreakers?.();
       const route = safeRouteSettings(settings);
       const review = safeReviewSettings(settings);
+      const roles = rolesSettings(hub.configWithShared ? await hub.configWithShared(settings) : settings);
       const missingFolder = (p) => folderMissing(folders[p]);
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
+      const context = { roles, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
-      if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
+      // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
+      if ((usesUsage(routing) || rolesNeedUsage(roles.primary)) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
           const rows = await readUsage({ now, clock: () => hub.now(), config: settings });
           usage = routingUsage(rows, hub.now(), settings);
@@ -607,6 +624,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reviewers[p] = pr?.reviewers || {};
   }
   const context = {
+    roles: rolesSettings(hub.configWithShared ? await hub.configWithShared(config) : config),
     folders, missingFolder: (p) => folderMissing(folders[p]), loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
     caps: parallelCapSettings(config).caps, reaping,
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
@@ -617,7 +635,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
   const local = !detectCiOrCloud(env).length;
-  if (local && usesUsage(context.routing) && candidates.some((t) => !skipReason(t, context))) {
+  if (local && (usesUsage(context.routing) || rolesNeedUsage(context.roles.primary)) && candidates.some((t) => !skipReason(t, context))) {
     try {
       const rows = await readUsage({ now, clock: () => hub.now(), config });
       context.usage = routingUsage(rows, hub.now(), config);

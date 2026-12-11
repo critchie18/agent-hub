@@ -1,6 +1,7 @@
 import { normalizeUsage } from './usage.js';
 import { usageWindowSettings } from './usage-windows.js';
 import { taskKind } from './agent-kinds.js';
+import { DEFAULT_ROLES, jobStep, primaryFor } from './roles.js';
 export { KNOWN_VENDORS, vendorOf, differentVendor } from './workflow.js';
 
 export { taskKind };
@@ -37,17 +38,27 @@ export function usageBlock(agent, routing, usage) {
   return null;
 }
 
-// Preferences are explicit priorities. Headroom orders the remaining candidates.
-export function rankAgents(agents, task, routing, usage, allowed) {
-  // GH-350: a task in the triage step is triage work, whatever its title says.
-  const kind = task.phase === 'triage' ? 'triage' : taskKind(task);
-  const prefer = routing.prefer?.[kind] ?? (kind === 'triage' || kind === 'research' ? ['muse'] : routing.prefer?.default);
-  const preferred = Array.isArray(prefer) ? prefer.filter((agent) => allowed(agent)) : [];
-  const fallback = agents.filter((agent) => !preferred.includes(agent));
+/**
+ * Orders the AIs that could take a job. GH-351: AIs with the job's step as a primary role
+ * (roles.primary) come first, the one with the most usage left first among them; then any
+ * routing.prefer list in a computer's config.json; then the rest, most usage left first.
+ * Each entry says why it is where it is, and primary: true marks a first-choice AI.
+ */
+export function rankAgents(agents, task, routing, usage, allowed, { primary = DEFAULT_ROLES, type = 'work' } = {}) {
+  const step = jobStep(task, type);
   const headroom = (agent) => usage?.get(agent)?.usedPercent ?? Infinity;
-  fallback.sort((a, b) => headroom(a) - headroom(b));
-  return [...new Set([...preferred, ...fallback])].map((agent) => ({
+  const byHeadroom = (list) => list.map((agent, i) => [agent, i]).sort((a, b) => (headroom(a[0]) - headroom(b[0])) || (a[1] - b[1])).map(([a]) => a);
+  const pool = [...new Set(agents.filter(Boolean))];
+  const roleAgents = byHeadroom(primaryFor(step, primary).filter((agent) => allowed(agent)));
+  // Topic preferences from before roles (routing.prefer) are still read, after the roles.
+  const kind = task.phase === 'triage' ? 'triage' : taskKind(task);
+  const prefer = routing?.prefer?.[kind] ?? routing?.prefer?.default;
+  const preferred = Array.isArray(prefer) ? prefer.filter((agent) => allowed(agent) && !roleAgents.includes(agent)) : [];
+  const rest = byHeadroom(pool.filter((agent) => !roleAgents.includes(agent) && !preferred.includes(agent)));
+  return [...new Set([...roleAgents, ...preferred, ...rest])].map((agent) => ({
     agent,
-    reason: preferred.includes(agent) ? `${kind} preference` : usage?.has(agent) ? 'available usage headroom' : 'fallback order',
+    primary: roleAgents.includes(agent),
+    reason: roleAgents.includes(agent) ? `primary role: ${step}`
+      : preferred.includes(agent) ? `${kind} preference` : usage?.has(agent) ? 'available usage headroom' : 'fallback order',
   }));
 }
