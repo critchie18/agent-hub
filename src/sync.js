@@ -303,6 +303,23 @@ export async function planLink(hub, gh, project, repo, { importIssues = true } =
 }
 
 /**
+ * Everything besides the PR itself that decides how a linked PR's reviews are evaluated: the review
+ * settings, whether CI is read for metrics, and the task's links, builder and phase. Saved with the
+ * PR bookmark so a change to any of them re-evaluates the PR on the next sync.
+ */
+export function prReviewPolicy(task, cfg) {
+  const { crossVendor, acceptGithubReview, githubReviewerVendors } = safeReviewSettings(cfg);
+  return JSON.stringify([
+    crossVendor, acceptGithubReview,
+    Object.entries(githubReviewerVendors || {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    Boolean(safePilotSettings(cfg).metrics),
+    prLinks(task).map((l) => `${l.repo}#${l.number}`).sort(),
+    task?.builder || null, task?.builderVendor || null, task?.workedBy?.dev || null,
+    phaseOf(task), task?.review?.phase || null, task?.review?.author || null,
+  ]);
+}
+
+/**
  * Reads a task's linked GitHub PR (reviews, merge state, and CI checks when pilot.metrics is on)
  * and applies cross-vendor review gate / pilot metrics via hub.recordGithubPrReview.
  */
@@ -312,7 +329,10 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
   if (!links.length) return null;
   const link = links[0];
   const pr = gh.pullRequest ? await gh.pullRequest(link.repo, link.number) : await gh.api('GET', `repos/${link.repo}/pulls/${link.number}`);
-  if (task.prBookmark && !task.ciHold && !prChangedFromBookmark(pr, task.prBookmark)) {
+  // Codex review of PR 386: the verdict also depends on review settings and on the task (its links,
+  // builder and phase), so a change to any of those re-evaluates the PR even when the PR is unchanged.
+  const policy = prReviewPolicy(task, cfg);
+  if (task.prBookmark && !task.ciHold && task.prBookmark.policy === policy && !prChangedFromBookmark(pr, task.prBookmark)) {
     return { accepted: Boolean(task.githubReview), skipped: true, reason: 'unchanged since saved PR bookmark', task };
   }
   const reviews = gh.pullRequestReviews
@@ -347,7 +367,7 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
     config: cfg,
   });
   if (typeof hub.col === 'function') {
-    await hub.col('tasks').doc(task.id).update({ prBookmark: buildPrBookmark(pr, reviews) }).catch(() => {});
+    await hub.col('tasks').doc(task.id).update({ prBookmark: { ...buildPrBookmark(pr, reviews), policy } }).catch(() => {});
   }
   return res;
 }

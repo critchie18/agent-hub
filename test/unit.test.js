@@ -6986,6 +6986,51 @@ test('GH-355: PR review comment marker passes scrubText untouched and postPendin
   });
   assert.equal(posted.length, 0);
   assert.deepEqual(res, [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: true, commentId: 77 }]);
+
+  // Codex review of PR 386: a first pass that posted but stopped before recording it leaves attempts
+  // at 0; the next pass still finds the marker instead of posting a second comment.
+  const again = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    attempts: 0,
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 0);
+  assert.equal(again[0].commentId, 77);
+  // With no matching comment yet, it posts once.
+  const fresh = await postPendingReviewToPrs({ ...gh, commentsSince: async () => [] }, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 1);
+  assert.equal(fresh[0].commentId, 88);
+});
+
+test('GH-355: a saved PR bookmark is re-evaluated when review settings or the task change, not only the PR (Codex review of PR 386)', async () => {
+  const { syncTaskGithubPrReview, prReviewPolicy } = await import('../src/sync.js');
+  const { buildPrBookmark } = await import('../src/review-runs.js');
+  const prUrl = 'https://github.com/org/repo/pull/9';
+  const pr = { html_url: prUrl, state: 'open', merged: false, updated_at: '2026-12-11T10:00:00Z', head: { sha: 'c'.repeat(40) } };
+  const reviews = [{ id: 5, user: { login: 'chatgpt-codex-connector[bot]' }, state: 'APPROVED', commit_id: 'c'.repeat(40), submitted_at: '2026-12-11T09:59:00Z' }];
+  let evaluated = 0;
+  const fakeHub = { recordGithubPrReview: async () => { evaluated += 1; return { accepted: false }; } };
+  const fakeGh = { pullRequest: async () => pr, pullRequestReviews: async () => reviews };
+  const task = { id: 'AH-77', project: 'p', phase: 'review', builder: 'antigravity', links: { pr: prUrl } };
+  const off = { review: { acceptGithubReview: false }, pilot: { metrics: true } };
+  const on = { review: { acceptGithubReview: true }, pilot: { metrics: true } };
+  const saved = { ...task, prBookmark: { ...buildPrBookmark(pr, reviews), policy: prReviewPolicy(task, off) } };
+
+  const same = await syncTaskGithubPrReview(fakeHub, fakeGh, saved, off);
+  assert.equal(same.skipped, true, 'nothing changed: skipped');
+  assert.equal(evaluated, 0);
+  await syncTaskGithubPrReview(fakeHub, fakeGh, saved, on);
+  assert.equal(evaluated, 1, 'turning on review.acceptGithubReview re-evaluates the unchanged PR');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, saved, { review: { acceptGithubReview: false, githubReviewerVendors: { someone: 'openai' } }, pilot: { metrics: true } });
+  assert.equal(evaluated, 2, 'changing review.githubReviewerVendors re-evaluates it');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, { ...saved, builder: 'claude' }, off);
+  assert.equal(evaluated, 3, 'a change to the task (its builder) re-evaluates it');
+  const legacy = { ...task, prBookmark: buildPrBookmark(pr, reviews) };
+  await syncTaskGithubPrReview(fakeHub, fakeGh, legacy, off);
+  assert.equal(evaluated, 4, 'a bookmark saved before this fix is re-evaluated once');
 });
 
 test('GH-355: sync bookmark helpers resume across multi-day pauses without repeating unchanged items or skipping same-second changes', async () => {

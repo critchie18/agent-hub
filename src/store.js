@@ -559,10 +559,14 @@ export class Hub {
       // GH-355: if the reviewer already saved its verdict and died mid-post, keep the staged verdict
       // open for its PR comment retry rather than counting an AI failure.
       if (failedRun.kind === 'review' && task.pendingReviewPost?.by === failedRun.agent) {
-        const attempts = Math.max(1, task.pendingReviewPost.attempts || 0);
+        // Codex review of PR 386: a verdict saved for later posting (HUB_GITHUB=defer, postingAt null)
+        // was never sent, so the job ending normally uses none of its post retries.
+        const wasPosting = Boolean(task.pendingReviewPost.postingAt);
+        const attempts = wasPosting ? Math.max(1, task.pendingReviewPost.attempts || 0) : (task.pendingReviewPost.attempts || 0);
+        const error = wasPosting ? (task.pendingReviewPost.error || why || 'job ended before GitHub post completed') : (task.pendingReviewPost.error || null);
         const update = {
           run: null,
-          pendingReviewPost: { ...task.pendingReviewPost, postingAt: null, attempts, error: task.pendingReviewPost.error || why || 'job ended before GitHub post completed' },
+          pendingReviewPost: { ...task.pendingReviewPost, postingAt: null, attempts, error },
           updatedAt: now,
         };
         if (task.status === 'claimed' && task.claimedBy === failedRun.agent) {

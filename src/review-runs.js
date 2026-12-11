@@ -274,8 +274,8 @@ export function formatPrReviewComment({ taskId, work, verdict, by, note = '', sh
 
 /**
  * Posts a staged review verdict comment to each target PR not yet marked posted.
- * On retry (attempts > 0), checks existing PR comments for the deterministic marker first so a lost
- * response never posts duplicate comments. Attaches partial progress (`err.prs`) on failure.
+ * Before each post, checks existing PR comments for the deterministic marker so a lost response or an
+ * interrupted earlier pass never posts a duplicate comment. Attaches partial progress (`err.prs`) on failure.
  */
 export async function postPendingReviewToPrs(gh, taskId, pending) {
   const { marker, body } = formatPrReviewComment({
@@ -291,7 +291,9 @@ export async function postPendingReviewToPrs(gh, taskId, pending) {
     const target = updated[i];
     if (target.posted) continue;
     try {
-      if ((pending.attempts || 0) > 0) {
+      // Codex review of PR 386: always look for the marker first. A pass that posted but stopped
+      // before recording it leaves attempts at 0, so checking only on retries could post twice.
+      {
         const existing = gh.commentsSince
           ? await gh.commentsSince(target.repo, target.number, null)
           : (gh.list ? await gh.list(`repos/${target.repo}/issues/${target.number}/comments?per_page=100`) : []);

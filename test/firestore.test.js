@@ -3879,6 +3879,41 @@ test('GH-355: review counts as done only after PR comment posts; failed post ret
   }
 });
 
+test('GH-355: a review job that ends normally after saving its verdict for later posting keeps every post retry (Codex review of PR 386)', { skip }, async (t) => {
+  const { reviewLimits } = await import('../src/config.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-defer-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+  const config = { projectFolders: { app: home }, review: { retries: 0 } };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  const limits = reviewLimits(config);
+  const task = await h.addTask({ title: 'Deferred post', project: 'app', phase: 'review' });
+  const { run } = await h.takeRun(task.id, { agent: 'codex', kind: 'review', computer: 'review-host', limits });
+  const prs = [{ url: 'https://github.com/me/repo/pull/7', repo: 'me/repo', number: 7 }];
+  // HUB_GITHUB=defer: the verdict is saved with no post in flight.
+  await h.stageReview({ taskId: task.id, agent: 'codex', verdict: 'pass', note: 'looks right', prs, posting: false, config });
+  assert.equal(await h.runFailed(task.id, run, 'job ended', undefined, limits), true);
+  const deferred = (await h.getTask(task.id)).pendingReviewPost;
+  assert.equal(deferred.attempts, 0, 'no GitHub post was tried, so none of the post budget is used');
+  assert.equal(deferred.error, null);
+  assert.ok(await h.claimPendingReviewPost(task.id, { maxAttempts: limits.reviewFailedRuns }), 'the background pass can still post it with review.retries 0');
+
+  // A job that dies while its own post is in flight does use one try.
+  const task2 = await h.addTask({ title: 'Interrupted post', project: 'app', phase: 'review' });
+  const run2 = (await h.takeRun(task2.id, { agent: 'codex', kind: 'review', computer: 'review-host', limits })).run;
+  await h.stageReview({ taskId: task2.id, agent: 'codex', verdict: 'pass', note: 'looks right', prs, posting: true, config });
+  assert.equal(await h.runFailed(task2.id, run2, 'killed mid-post', undefined, limits), true);
+  const interrupted = (await h.getTask(task2.id)).pendingReviewPost;
+  assert.equal(interrupted.attempts, 1);
+  assert.equal(interrupted.error, 'killed mid-post');
+});
+
 test('GH-355: a review job that ends early before recording a verdict retries on the same AI up to review.retries and blocks second AIs', { skip }, async () => {
   const { dispatch } = await import('../src/dispatch.js');
   const h = hub();
