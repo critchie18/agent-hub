@@ -2542,10 +2542,10 @@ export class Hub {
    * Adds a note identified by a stable key, or brings the existing one up to date (keeping the
    * old version). Returns { note, result: 'added' | 'updated' | 'unchanged' }.
    */
-  async upsertNote({ key, title, body = '', tags = [], type = 'reference', project = null, agent = 'agent-hub', confidence = null, evidence = null, method = null }) {
+  async upsertNote({ key, severity = null, taskIds = [], title, body = '', tags = [], type = 'reference', project = null, agent = 'agent-hub', confidence = null, evidence = null, method = null }) {
     const snap = await this.col('notes').where('key', '==', String(key)).limit(1).get();
     if (snap.empty) {
-      const note = await this.addNote({ key, title, body, tags, type, project, agent, confidence, evidence, method });
+      const note = await this.addNote({ key, severity, taskIds, title, body, tags, type, project, agent, confidence, evidence, method });
       return { note, result: 'added' };
     }
     const n = fromDoc(snap.docs[0]);

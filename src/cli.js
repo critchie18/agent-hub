@@ -20,7 +20,7 @@ import { protocolText, setupProject, KNOWN_AGENTS } from './protocol.js';
 import { defaultKeyPath, hubDir, writeConfig, readConfig, reviewLimits } from './config.js';
 import { readKey, checkGoogleLogin, connectionPlan } from './db.js';
 import { setupAgents, registerMcp, finishCodexMcp } from './agents.js';
-import { runDoctor, formatDoctor, taskMentionCheck } from './doctor.js';
+import { runDoctor, formatDoctor, appApprovalChecks, taskMentionCheck } from './doctor.js';
 import { localPathChecks, localPathReport, localPathSettings } from './local-paths.js';
 import { formatParallelCaps, getConfigSetting, listConfigSettings, PARALLEL_CAPS_LABEL, parallelCapSettings,
   requireInteractivePerson, setConfigSetting, unsetConfigSetting, isInteractivePerson, isSharedSetting, checkSharedSetting,
@@ -1279,10 +1279,13 @@ async function runCommand(argv, ctx, state = {}) {
           if (!history.has(id)) history.set(id, hub().taskEvents(id));
           return history.get(id);
         };
-        const [paths, mentions] = await Promise.allSettled([
+        const [paths, mentions, approvals] = await Promise.allSettled([
           openTasks.then((tasks) => withTimeout(localPathReport(tasks, events, localPathSettings(readConfig())), 60000)),
           openTasks.then((tasks) => withTimeout(taskMentionCheck(tasks, events), 60000)),
+          withTimeout(appApprovalChecks(hub()), 25000),
         ]);
+        if (approvals.status === 'fulfilled') checks.push(...approvals.value);
+        else checks.push({ group: 'GitHub', status: 'warn', label: 'AI approvals', detail: approvals.reason.message });
         if (paths.status === 'fulfilled') checks.push(...localPathChecks(paths.value));
         else checks.push({ group: 'Task files', status: 'fix', label: 'Check', detail: `couldn't check tasks for files on one computer: ${paths.reason.message}`, fix: 'fix the setting named above, or run hub doctor again' });
         if (mentions.status === 'rejected') checks.push({ group: 'Task notes', status: 'warn', label: 'GitHub @-mentions', detail: `couldn't check task notes: ${mentions.reason.message}` });

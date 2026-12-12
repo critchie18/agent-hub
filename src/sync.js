@@ -320,6 +320,41 @@ export function prReviewPolicy(task, cfg) {
   ]);
 }
 
+function appLogins(cfg) {
+  return new Set(Object.entries(cfg?.github?.apps || {}).map(([ai, app]) =>
+    (app.slug || `agent-hub-${ai}`).toLowerCase() + '[bot]'));
+}
+
+async function readReviews(gh, link) {
+  return gh.pullRequestReviews
+    ? gh.pullRequestReviews(link.repo, link.number)
+    : gh.list(`repos/${link.repo}/pulls/${link.number}/reviews?per_page=100`);
+}
+
+// Audit every linked PR independently of review credit, metrics and head changes.
+async function auditApprovals(hub, gh, task, links, bots) {
+  let primary;
+  for (const link of links) {
+    const reviews = await readReviews(gh, link);
+    const eligible = [];
+    for (const review of reviews) {
+      const login = review.user?.login?.toLowerCase();
+      if (review.state !== 'APPROVED' || !bots.has(login)) {
+        eligible.push(review);
+        continue;
+      }
+      await hub.upsertNote({
+        key: `app-approval:${task.id}:${link.repo}:${link.number}:${login}:${review.id ?? review.submitted_at}`,
+        title: `${login} approved PR #${link.number}. No AI approves on GitHub.`,
+        body: link.url, tags: ['app-approval'], project: task.project, taskIds: [task.id],
+        type: 'finding', severity: 'high', confidence: 'confirmed', evidence: review.html_url || link.url,
+      });
+    }
+    if (link === links[0]) primary = eligible;
+  }
+  return primary;
+}
+
 /**
  * Reads a task's linked GitHub PR (reviews, merge state, and CI checks when pilot.metrics is on)
  * and applies cross-vendor review gate / pilot metrics via hub.recordGithubPrReview.
@@ -328,17 +363,20 @@ export async function syncTaskGithubPrReview(hub, gh, task, config = undefined) 
   const cfg = config !== undefined ? config : readConfig();
   const links = prLinks(task);
   if (!links.length) return null;
+  const bots = appLogins(cfg);
+  if (bots.size && !safeReviewSettings(cfg).acceptGithubReview && !safePilotSettings(cfg).metrics) {
+    await auditApprovals(hub, gh, task, links, bots);
+    return null;
+  }
   const link = links[0];
   const pr = gh.pullRequest ? await gh.pullRequest(link.repo, link.number) : await gh.api('GET', `repos/${link.repo}/pulls/${link.number}`);
   // Codex review of PR 386: the verdict also depends on review settings and on the task (its links,
   // builder and phase), so a change to any of those re-evaluates the PR even when the PR is unchanged.
   const policy = prReviewPolicy(task, cfg);
-  if (task.prBookmark && !task.ciHold && task.prBookmark.policy === policy && !prChangedFromBookmark(pr, task.prBookmark)) {
+  if (!bots.size && task.prBookmark && !task.ciHold && task.prBookmark.policy === policy && !prChangedFromBookmark(pr, task.prBookmark)) {
     return { accepted: Boolean(task.githubReview), skipped: true, reason: 'unchanged since saved PR bookmark', task };
   }
-  const reviews = gh.pullRequestReviews
-    ? await gh.pullRequestReviews(link.repo, link.number)
-    : await gh.list(`repos/${link.repo}/pulls/${link.number}/reviews?per_page=100`);
+  const reviews = bots.size ? await auditApprovals(hub, gh, task, links, bots) : await readReviews(gh, link);
   let checkRuns = [];
   let statuses = [];
   if (safePilotSettings(cfg).metrics && pr?.head?.sha) {
@@ -716,8 +754,8 @@ export async function syncProject(hub, gh, project, { importIssues = true, autoA
     }
   }
 
-  // AH-0252: check linked GitHub PR reviews and pilot metrics when either setting is enabled.
-  const checkPrReviews = safeReviewSettings(cfg).acceptGithubReview || safePilotSettings(cfg).metrics;
+  // Configured apps also require approval audits when both optional features are off.
+  const checkPrReviews = appLogins(cfg).size > 0 || safeReviewSettings(cfg).acceptGithubReview || safePilotSettings(cfg).metrics;
   if (checkPrReviews) {
     for (const t of await hub.openTasks(project)) {
       if (CLOSED.includes(phaseOf(t)) || !prLinks(t).length) continue;
