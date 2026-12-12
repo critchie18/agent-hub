@@ -982,7 +982,7 @@ test('MCP: every AI tool installed gets hub tools under its own agent name; miss
   const { registerMcp } = await import('../src/agents.js');
   const calls = [];
   const run = async (cmd, args) => { calls.push([cmd, ...args].join(' ')); return cmd === 'grok' && args[1] === 'add' ? { code: 1, out: 'grok: not signed in\nmore' } : { code: 0, out: '' }; };
-  const results = await registerMcp({ env: {}, run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js', current: () => null });
+  const results = await registerMcp({ env: { CI: "true" }, run, has: (c) => c !== 'muse', node: '/n/node', script: '/h/bin/hub.js', current: () => null });
   assert.deepEqual(results.map((r) => r.result), ['added', 'added', 'added', 'failed: the vendor rejected MCP registration', 'not installed']);
   assert.deepEqual(calls, [
     'claude mcp add --scope user agent-hub -- /n/node /h/bin/hub.js mcp --agent claude',

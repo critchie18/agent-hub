@@ -7,7 +7,7 @@ import { PROCESS_RULE, writeInstructionFile } from './protocol.js';
 import { runCmd } from './doctor.js';
 import { readConfig } from './config.js';
 import { resolveRunner, vendorInvocation } from './native-runner.js';
-import { vendorPolicyBlock } from './signin-guard.js';
+import { apiKeyVarsSet } from './signin-guard.js';
 import { SERVER_NAME } from './mcp.js';
 import { ROOT } from './version.js';
 import { setupClaudeDesktop, writeSkillZip } from './desktop.js';
@@ -376,7 +376,8 @@ export async function registerMcp({
   const results = [];
   for (const c of MCP_CLIENTS) {
     const what = `${c.tool}: hub tools (MCP server "${SERVER_NAME}")`;
-    const blocked = vendorPolicyBlock(c.agent, env);
+    // Installer CI configures local MCP entries without signing in or invoking a model.
+    const blocked = apiKeyVarsSet(c.agent, env).length ? 'API key environment variable set' : null;
     const verified = run !== runCmd && has
       ? (has(c.cmd) ? { ok: true, executable: c.cmd, prefixArgs: [] } : { ok: false, reason: 'not installed' })
       : resolveRunner(c.agent, { env, config, home });

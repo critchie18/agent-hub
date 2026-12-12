@@ -35,6 +35,14 @@ const advance = (hours) => (clock = new Date(clock.getTime() + hours * 3600e3));
 const MUSE_TAKES_ANY_JOB = { muse: { kinds: ['triage', 'research', 'work', 'rework', 'review'] } };
 const gatesOff = (h, ...projects) => Promise.all(projects.map((p) => h.setGates(p, false, { by: 'user' })));
 
+// These jobs cross process boundaries, so use a real native fixture with a scoped install root.
+async function installMuseFixture(dir, mode) {
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const source = fileURLToPath(new URL('./helpers/muse-fixture.c', import.meta.url));
+  execFileSync('cc', ['-D' + mode, source, '-o', path.join(dir, 'muse')]);
+}
+
 async function signedInRunner(program) {
   const status = {
     claude: '{"loggedIn":true,"subscriptionType":"pro"}',
@@ -1593,7 +1601,7 @@ for (const mode of ['off', 'defer', undefined]) {
 test('knowledge base: an entry for each AI tool, with plans and account; re-running updates in place', { skip }, async () => {
   const h = hub();
   const out = [];
-  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, runnerOptions: { has: () => false } };
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, runnerOptions: { env: {}, has: () => false } };
   const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
   let text = await cli('kb', 'agents');
   assert.equal((text.match(/: added/g) || []).length, 5);
@@ -1840,12 +1848,12 @@ test('Claude runs out of usage: warned near the limit, handed off when cut off, 
   }
 });
 
-test('hub ask: a job for another AI; started in the background when it is on this computer, otherwise waiting for it', { skip: skip || (process.platform === 'win32' && 'uses a shell script stand-in') }, async () => {
+test('hub ask: a job for another AI; started in the background when it is on this computer, otherwise waiting for it', { skip: skip || (process.platform === 'win32' && 'uses a POSIX native fixture') }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hubask-'));
   const bin = path.join(home, 'bin');
   fs.mkdirSync(bin);
   // A stand-in for the muse command: records how it was started.
-  fs.writeFileSync(path.join(bin, 'muse'), `#!/bin/sh\nif [ "$1" = usage ]; then\n  echo "Allowance: 75% left"\n  exit 0\nfi\nprintf '%s\\n' "$PWD" "$@" > "${home}/muse-called.txt"\necho "pretend muse ran"\n`, { mode: 0o755 });
+  await installMuseFixture(bin, 'RECORD');
   const prev = { HUB_HOME: process.env.HUB_HOME, PATH: process.env.PATH, HUB_NO_DISPATCH: process.env.HUB_NO_DISPATCH };
   // This fixture supplies a fake local CLI, so exercise local dispatch even on a CI worker.
   const { detectCiOrCloud } = await import('../src/signin-guard.js');
@@ -1861,7 +1869,7 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     const dir = path.join(home, 'site');
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
-      projectFolders: { site: dir },
+      agents: { muse: { installRoots: [bin] } }, projectFolders: { site: dir },
       unattended: { claude: false, codex: false, antigravity: false, grok: false },
       jobs: { countProcesses: false, countUnregistered: false },
     }));
@@ -2550,7 +2558,7 @@ test('hub run <id> with the loop off: link a PR, then exactly one cross-vendor r
 });
 
 test('AH-0164: a queued ask starts after the supervisor releases a moved-on job, with the loop off', {
-  skip: skip || (process.platform === 'win32' && 'uses a shell script stand-in'),
+  skip: skip || (process.platform === 'win32' && 'uses a POSIX native fixture'),
 }, async () => {
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
@@ -2564,15 +2572,10 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
   const site = path.join(home, 'site');
   for (const dir of [bin, app, site]) fs.mkdirSync(dir);
   const releases = [app, site].map((dir) => path.join(dir, 'release'));
-  fs.writeFileSync(path.join(bin, 'muse'), [
-    '#!/bin/sh',
-    'if [ "$1" = usage ]; then echo "Allowance: 75% left"; exit 0; fi',
-    'printf "%s\\n" "$HUB_RUN_ID" >> started',
-    'i=0; while [ ! -f release ] && [ "$i" -lt 300 ]; do i=$((i+1)); sleep 0.05; done',
-  ].join('\n') + '\n', { mode: 0o755 });
+  await installMuseFixture(bin, 'WAIT');
   const settings = { countProcesses: false, countUnregistered: false };
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
-    projectFolders: { app, site }, maxJobs: 3, jobs: settings, agents: MUSE_TAKES_ANY_JOB,
+    projectFolders: { app, site }, maxJobs: 3, jobs: settings, agents: { muse: { ...MUSE_TAKES_ANY_JOB.muse, installRoots: [bin] } },
     unattended: { claude: false, codex: false, antigravity: false, grok: false },
   }));
   await gatesOff(h, 'app', 'site');
@@ -2703,7 +2706,7 @@ test('AH-0164: a failed start resets only its grant and a stale callback cannot 
 });
 
 test('AH-0164: a supervisor waits for startup lock contention and fences an expired launcher', {
-  skip: skip || (process.platform === 'win32' && 'uses a shell script stand-in'),
+  skip: skip || (process.platform === 'win32' && 'uses a POSIX native fixture'),
 }, async () => {
   const { setTimeout: delay } = await import('node:timers/promises');
   const { writeReservation, readReservation, launchFile } = await import('../src/jobs.js');
@@ -2713,8 +2716,8 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-supervisor-'));
   const savedHome = process.env.HUB_HOME;
   process.env.HUB_HOME = home;
-  fs.writeFileSync(path.join(home, 'muse'), '#!/bin/sh\nmkdir "$HUB_RUN_ID-started"\nsleep 0.1\n', { mode: 0o755 });
-  const config = { projectFolders: { startup: home }, jobs: { countUnregistered: false, countProcesses: false }, agents: MUSE_TAKES_ANY_JOB };
+  await installMuseFixture(home, 'MARK');
+  const config = { projectFolders: { startup: home }, jobs: { countUnregistered: false, countProcesses: false }, agents: { muse: { ...MUSE_TAKES_ANY_JOB.muse, installRoots: [home] } } };
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
   const env = { ...process.env, PATH: `${home}${path.delimiter}${process.env.PATH}` };
   const computer = os.hostname();
