@@ -24,6 +24,11 @@ export async function launchSupervisor(reservation, { env, config, packet, limit
   const file = launchFile(agent, runId);
   fs.writeFileSync(file, JSON.stringify({ config, packet, limits, selected }), { flag: 'wx', mode: 0o600 });
   const childEnv = { ...runnerEnv(agent, env, runId), HUB_HOME: hubDir() };
+  // Recheck the same Windows npm installation without forwarding npm settings to the vendor.
+  if (process.platform === 'win32' && agent === 'codex') {
+    const key = Object.keys(env).find((name) => name.toUpperCase() === 'NPM_CONFIG_PREFIX');
+    if (key) childEnv.NPM_CONFIG_PREFIX = env[key];
+  }
   for (const key of ['FIRESTORE_EMULATOR_HOST', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'HUB_CREDENTIALS', 'HUB_PROJECT_ID']) {
     if (env[key]) childEnv[key] = env[key];
   }

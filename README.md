@@ -571,6 +571,8 @@ the first PATH match and understands native standalone binaries, the documented
 Codex npm layout, Grok's managed binaries, and the reviewed Muse launchers.
 On POSIX, `~/.local/bin/grok` can link directly to the managed
 `$GROK_HOME/bin/grok` (by default `~/.grok/bin/grok`).
+Windows setup checks npm’s global prefix for Codex. If you use a custom prefix,
+keep `NPM_CONFIG_PREFIX` set or add the prefix to `agents.codex.installRoots`.
 Keep install roots out of cloud-synced folders and use a dedicated directory
 instead of a home directory or a shared bin. If Doctor reports a modified or
 unsupported launcher, reinstall with the vendor installer or update Hub for

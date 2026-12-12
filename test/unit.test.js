@@ -6724,8 +6724,16 @@ test('AH-0166 native runner layouts and first PATH match are verified without la
     const npm = resolveRunner('codex', codexOptions);
     assert.equal(npm.executable, node, platform);
     assert.deepEqual(npm.prefixArgs, [launcher]);
-    if (windows) add(bin, shim + 'echo modified\r\n');
-    else add(launcher, launcherBytes + '// modified\n');
+    if (windows) {
+      add(prefix);
+      const customEnv = { ...codexOptions.env, APPDATA: p.join(home, 'different-profile') };
+      const customNpm = { ...codexOptions, env: customEnv };
+      assert.equal(resolveRunner('codex', customNpm).ok, false);
+      customEnv.npm_config_prefix = prefix;
+      assert.deepEqual(resolveRunner('codex', customNpm).prefixArgs, [launcher]);
+      add(bin, shim + 'echo modified\r\n');
+      assert.equal(resolveRunner('codex', customNpm).ok, false);
+    } else add(launcher, launcherBytes + '// modified\n');
     assert.equal(resolveRunner('codex', codexOptions).reason, 'runner launcher is unsupported or modified');
 
     const grokHome = p.join(home, '.grok');

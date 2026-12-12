@@ -357,6 +357,11 @@ function layout(agent, file, roots, c) {
       if (configured) return { npm: configured.canonical };
       const prefixes = [];
       if (windows && appdata) prefixes.push(p.join(appdata, 'npm'));
+      // A custom npm prefix identifies only the checked package layout, never a standalone exe.
+      const npmPrefix = windows && get('NPM_CONFIG_PREFIX');
+      if (npmPrefix && matchesPrefix(npmPrefix) && !prefixes.some(matchesPrefix)) {
+        return { npm: installationRoot(npmPrefix, c).canonical };
+      }
       if (!windows) {
         prefixes.push(local, '/usr', '/usr/local', '/opt/homebrew', p.join(home, '.npm-global'));
         const nvm = get('NVM_DIR') || p.join(home, '.nvm');
