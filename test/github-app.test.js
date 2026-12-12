@@ -87,3 +87,21 @@ test('key file missing and invalid key', async () => {
   assert.ok(!invalid.message.includes('nope'));
   assert.equal(f.calls.length, 0);
 });
+
+test('T2.6 signs again after a rate limit wait longer than the JWT lifetime', async () => {
+  const reset = T0 / 1000 + 1200;
+  const f = fake([{ status: 403, headers: { 'x-ratelimit-reset': String(reset) } }, ok]);
+  let time = T0;
+  await mint(f, { now: () => time, sleep: async (ms) => { time += ms; } });
+  const claims = f.calls.map(({ opts }) => JSON.parse(Buffer.from(opts.headers.Authorization.split('.')[1], 'base64url')));
+  assert.equal(claims[0].iat, T0 / 1000 - 60);
+  assert.equal(claims[1].iat, reset - 60);
+});
+
+test('T2.1 rejects non-RSA keys before contacting GitHub', async () => {
+  const ec = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const f = fake([ok]);
+  await assert.rejects(mint(f, { readFile: () => ec.privateKey.export({ type: 'pkcs8', format: 'pem' }) }),
+    { code: 'invalid-key', message: 'Invalid private key for claude.' });
+  assert.equal(f.calls.length, 0);
+});

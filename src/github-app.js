@@ -22,6 +22,7 @@ export function signAppJwt({ appId, privateKey, now = () => Date.now(), ai = 'th
   let key;
   try {
     key = createPrivateKey(privateKey);
+    if (key.asymmetricKeyType !== 'rsa') throw new Error();
   } catch {
     throw new GithubAppError(`Invalid private key for ${ai}.`, 'invalid-key');
   }
@@ -60,10 +61,9 @@ export async function mintJobToken({
   readFile = readFileSync,
 }) {
   const pem = readKey(app.keyPath, ai, readFile);
-  const jwt = signAppJwt({ appId: app.appId, privateKey: pem, now, ai });
   const payload = JSON.stringify({ repositories: [repo.name], permissions: { ...PERMISSIONS } });
   const url = `${API}/app/installations/${encodeURIComponent(app.installationId)}/access_tokens`;
-  const request = () =>
+  const request = (jwt) =>
     fetchImpl(url, {
       method: 'POST',
       signal: AbortSignal.timeout(10000),
@@ -75,8 +75,10 @@ export async function mintJobToken({
   let rateRetried = false;
   for (;;) {
     let res;
+    // A rate-limit wait can outlast the JWT. Sign each attempt separately.
+    const jwt = signAppJwt({ appId: app.appId, privateKey: pem, now, ai });
     try {
-      res = await request();
+      res = await request(jwt);
     } catch {
       if (networkRetried) throw new GithubAppError(`Cannot reach GitHub for ${ai}.`, 'network');
       networkRetried = true;
