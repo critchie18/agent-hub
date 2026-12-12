@@ -186,7 +186,10 @@ export function nextJob(tasks, c) {
       const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       const chosen = excluded(configured) ? null : configured;
       const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author, 'review', (a) => !excluded(a));
-      const considered = [chosen, ...candidates.map(({ agent }) => agent)];
+      // AH-0191: an AI whose kinds leave out review is filtered above, but it must not vanish without a reason.
+      const kindSkipped = order.filter((a) => a !== info.author && !c.reviewBreakers?.has(a) && !sameVendor(a) && kindBlock(a, t, 'review'));
+      const skippedAhead = (agent) => kindSkipped.filter((a) => order.indexOf(a) < order.indexOf(agent));
+      const considered = [...kindSkipped, chosen, ...candidates.map(({ agent }) => agent)];
       const interrupted = [...new Set([configured, ...order])]
         .filter((agent) => agent !== info.author && c.reviewBreakers?.has(agent))
         .map((agent) => reviewBreakerReason(agent, c.reviewBreakers.get(agent)));
@@ -203,7 +206,7 @@ export function nextJob(tasks, c) {
         if (index >= 0) {
           const { agent, reason } = otherVendors[index];
           const job = result(t, agent, 'review', `different vendor from ${info.author}; ${reason}`,
-            otherVendors.slice(0, index).map((candidate) => candidate.agent));
+            [...skippedAhead(agent), ...otherVendors.slice(0, index).map((candidate) => candidate.agent)]);
           if (job) return job;
           continue;
 
@@ -213,7 +216,7 @@ export function nextJob(tasks, c) {
       // at all (out, not on this computer, did the work, guard-blocked, or just failed) does another AI.
       if (chosen && c.canRun(chosen) && !refusal(chosen, t, 'review') && chosen !== t.runFailures?.lastAgent && !blocked(chosen)) {
         if (ok(chosen)) {
-          const job = result(t, chosen, 'review', 'configured phase reviewer', otherVendors.map(({ agent }) => agent));
+          const job = result(t, chosen, 'review', 'configured phase reviewer', [...skippedAhead(chosen), ...otherVendors.map(({ agent }) => agent)]);
           if (job) return job;
         } else if (chosen !== info.author) explainCapacity(t, [chosen], 'review');
         continue;
@@ -223,7 +226,7 @@ export function nextJob(tasks, c) {
       const index = candidates.findIndex(({ agent }) => ok(agent));
       if (index >= 0) {
         const { agent, reason } = candidates[index];
-        const skipped = [...otherVendors.map((candidate) => candidate.agent), ...considered.slice(0, index + 1)];
+        const skipped = [...skippedAhead(agent), ...otherVendors.map((candidate) => candidate.agent), ...considered.slice(0, index + 1)];
         const job = result(t, agent, 'review', reason, skipped);
         if (job) return job;
         continue;

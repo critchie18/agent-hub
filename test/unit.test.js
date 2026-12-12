@@ -7055,3 +7055,82 @@ test('AH-0266 loop test findings: Claude reads its instructions in the AI user\'
   // Not a git folder: nothing extra.
   assert.deepEqual(codexGitDirs(tmp('hub-nogit-')), []);
 });
+
+test('AH-0191: dispatch always says why Muse was skipped, on every path (N2-N4, N10, N11, N15, N19)', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const base = {
+    out: new Set(), order: ['claude', 'muse', 'codex', 'antigravity', 'grok'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' },
+  };
+  const others = new Set(['claude', 'codex', 'antigravity', 'grok']);
+  const refusal = /muse takes only triage and research jobs \(agents\.muse\.kinds\), not /;
+  const dev = { id: 'P-1', project: 'p', title: 'Build the page', phase: 'dev', status: 'todo' };
+  const review = { id: 'P-3', project: 'p', title: 'Build it', phase: 'review', status: 'todo', builder: 'grok', review: { phase: 'dev', author: 'grok' } };
+  const researchTask = { id: 'P-6', project: 'p', title: 'Research pricing', phase: 'planning', status: 'todo' };
+
+  // N10: Muse ahead of Codex in the order, another AI wins: the reason names Muse's refusal.
+  const winner = nextJob([dev], { ...base, order: ['muse', 'codex', 'claude'], devRunner: 'muse' });
+  assert.notEqual(winner.agent, 'muse');
+  assert.match(winner.reason, /skipped muse: muse takes only triage and research jobs/);
+  // ... and with every other AI out: no job, and the reason is recorded.
+  const gs = new Map();
+  assert.equal(nextJob([dev], { ...base, out: others, guardSkipped: gs }), null);
+  assert.match(gs.get('P-1'), refusal);
+
+  // N15: the same for a review (Muse ahead in the order, then as the configured reviewer).
+  const rw = nextJob([review], { ...base, order: ['muse', 'codex', 'claude'] });
+  assert.equal(rw.agent, 'codex');
+  assert.match(rw.reason, /skipped muse: muse takes only triage and research jobs .* not review/);
+  const rw2 = nextJob([review], { ...base, reviewers: { p: { dev: 'muse' } } });
+  assert.notEqual(rw2.agent, 'muse');
+  const gs2 = new Map();
+  assert.equal(nextJob([review], { ...base, out: new Set([...others, 'grok']), guardSkipped: gs2 }), null);
+  assert.match(gs2.get('P-3'), refusal);
+  const rs3 = new Map();
+  assert.equal(nextJob([review], { ...base, out: others, reviewers: { p: { dev: 'muse' } }, reviewSkipped: rs3 }), null);
+  assert.match(rs3.get('P-3'), /skipped the configured reviewer: muse takes only/);
+
+  // N3: runbook and deploy-phase work never go to Muse.
+  for (const phase of ['runbook', 'deploy']) {
+    assert.equal(nextJob([{ ...dev, phase }], { ...base, out: others }), null, phase);
+  }
+  // N4: research still starts on Muse when all others are out, while a dev task waits.
+  assert.equal(nextJob([researchTask, dev], { ...base, out: others }).task.id, 'P-6');
+  assert.equal(nextJob([dev], { ...base, out: others }), null);
+
+  // N2: an empty list takes nothing.
+  const none = new Map();
+  assert.equal(nextJob([dev], { ...base, kinds: { codex: [], claude: [], antigravity: [], grok: [], muse: [] }, guardSkipped: none }), null);
+  assert.match(none.get('P-1'), /takes only no jobs/);
+
+  // N11: returned/assigned to Muse with every other AI out: no job and a reason.
+  for (const t of [{ ...dev, returnedTo: 'muse' }, { ...dev, assignee: 'muse' }]) {
+    const g = new Map();
+    assert.equal(nextJob([t], { ...base, out: others, guardSkipped: g }), null);
+    assert.match(g.get('P-1'), refusal);
+  }
+
+  // N19: no runner still yields the kinds refusal; marked out is skipped without a kinds line.
+  const g4 = new Map();
+  assert.equal(nextJob([dev], { ...base, out: others, canRun: (a) => a !== 'muse', guardSkipped: g4 }), null);
+  assert.match(g4.get('P-1'), refusal);
+  const g5 = new Map();
+  assert.equal(nextJob([dev], { ...base, out: new Set([...others, 'muse']), guardSkipped: g5 }), null);
+  assert.equal(g5.get('P-1'), undefined);
+});
+
+test('AH-0191: startJob refuses a job kind the AI does not take; no hard-coded Muse rule (N14, N12)', async () => {
+  const { startJob } = await import('../src/delegate.js');
+  const dir = tmp('kinds-start-');
+  const spawnFn = () => assert.fail('must not spawn');
+  const task = { id: 'P-1', project: 'p', title: 'Build', phase: 'dev', status: 'todo' };
+  for (const kind of ['work', 'review']) {
+    assert.throws(() => startJob({ agent: 'muse', task, dir, kind, spawnFn, config: {} }), /muse takes only triage and research jobs/);
+  }
+  for (const f of ['agent-kinds.js', 'dispatch.js']) {
+    const lines = fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8').split('\n')
+      .filter((l) => /'muse'/.test(l) && !/DEFAULT_ORDER|DEFAULT_AGENT_KINDS|agent === 'muse'/.test(l));
+    assert.deepEqual(lines, [], `${f} has no hard-coded Muse rule`);
+  }
+});
