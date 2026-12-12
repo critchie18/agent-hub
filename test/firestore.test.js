@@ -2717,6 +2717,7 @@ test('AH-0240: an MCP ask for an unmapped project without a folder attempts disp
     const callsAfterFirst = dispatchCalls;
     assert.ok(callsAfterFirst >= 1);
     const second = await ask('Unmapped opt-out', { run: false });
+    assert.notEqual(second.id, first.id, 'the opt-out ask is a second persisted task');
     assert.equal((await h.getTask(second.id)).project, 'unmapped');
     assert.equal(second.launch.status, 'task-only');
     assert.equal(second.launch.reason, 'immediate dispatch was not requested');
