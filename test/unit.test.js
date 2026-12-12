@@ -7096,6 +7096,18 @@ test('GH-392 project folders: missing ones are found; temp folders are never rec
   assert.equal(insideAny('/tmp/ah-rev-339/repo', ['/var/tmp', '/tmp']), true);
   assert.equal(insideAny('/tmpfoo/repo', ['/tmp']), false, 'a name that only starts the same');
   assert.equal(insideAny('/srv/agent-hub/projects/shop', ['/tmp', '/var/tmp']), false);
+  {
+    // Through a link both ways (macOS: /tmp is a link to /private/tmp), and a folder that's gone.
+    const realRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-real-'));
+    const link = `${realRoot}-link`;
+    fs.symlinkSync(realRoot, link, 'junction');
+    fs.mkdirSync(path.join(realRoot, 'repo'));
+    assert.equal(insideAny(path.join(realRoot, 'repo'), [link]), true, 'the real folder, the root named through a link');
+    assert.equal(insideAny(path.join(link, 'repo'), [realRoot]), true, 'the folder named through a link');
+    assert.equal(insideAny(path.join(link, 'gone', 'repo'), [link]), true, 'a folder that is gone, named the same way');
+    try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); }
+    fs.rmSync(realRoot, { recursive: true, force: true });
+  }
   // rememberFolder skips a git folder inside a temp folder, and records it otherwise.
   const repo = path.join(here, 'ws');
   fs.mkdirSync(repo);

@@ -590,14 +590,22 @@ export function tempFolders({ platform = process.platform, tmpdir = os.tmpdir() 
   return [...new Set([tmpdir, ...(platform === 'win32' ? [] : ['/tmp', '/var/tmp'])].filter(Boolean))];
 }
 
-/** True when `dir` is one of `roots` or inside one (links resolved where they exist). */
+/**
+ * True when `dir` is one of `roots` or inside one. Each is compared both as written and with its
+ * links resolved (on macOS /tmp is a link to /private/tmp, and a folder that's gone can't be resolved).
+ */
 export function insideAny(dir, roots) {
-  const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
-  const d = real(dir);
-  return roots.some((root) => {
-    const rel = path.relative(real(root), d);
-    return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
-  });
+  const forms = (p) => {
+    const out = [path.resolve(p)];
+    try { out.push(fs.realpathSync.native(p)); } catch { /* gone: as written only */ }
+    return out;
+  };
+  const inside = (d, r) => {
+    const rel = path.relative(r, d);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const ds = forms(dir);
+  return roots.some((root) => forms(root).some((r) => ds.some((d) => inside(d, r))));
 }
 
 /** Remembers where a project's folder is on this computer (only when the folder itself says which project). */
