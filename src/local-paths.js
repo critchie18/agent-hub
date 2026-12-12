@@ -36,19 +36,59 @@ export function stripCode(text) {
 }
 
 /**
- * The same path written with ~ for the home folder and / between parts, so
- * ~/x, $HOME/x, /home/casey/x and C:\Users\casey\x compare equal.
+ * AH-0261: steps 1-5 of normalizePath. Returns the path with home variables written as ~ and
+ * . / .. / repeated / segments collapsed, but absolute home roots (/home/x, C:/Users/x) not yet
+ * rewritten, plus whether the input was written in Windows form (decided before \ becomes /).
  */
-export function normalizePath(p) {
-  let s = String(p ?? '').trim().replace(/^file:\/\/(localhost)?/i, '').replace(/\\/g, '/');
-  if (/^\/[A-Za-z]:\//.test(s)) s = s.slice(1); // file:///C:/...
-  return s
+function collapsePath(p) {
+  let s = String(p ?? '').trim();
+  if (!s) return { s: '', isWindows: false };
+  s = s.replace(/^file:\/\/(localhost)?/i, '');
+  if (!s) return { s: '', isWindows: false };
+  const isUnc = /^\\\\[^\\/]+[\\/][^\\/]+/.test(s);
+  const isWindows = s.includes('\\') || /^\/?[A-Za-z]:(?:[\\/]|$)/.test(s) || /^%USERPROFILE%(?:[\\/]|$)/i.test(s);
+  s = s.replace(/\\/g, '/');
+  if (!isUnc && /^\/[A-Za-z]:(?:\/|$)/.test(s)) s = s.slice(1); // file:///C:/...
+  s = s
     .replace(/^\$\{HOME\}(?=\/|$)/, '~')
     .replace(/^\$HOME(?=\/|$)/, '~')
-    .replace(/^%USERPROFILE%(?=\/|$)/i, '~')
+    .replace(/^%USERPROFILE%(?=\/|$)/i, '~');
+  if (isUnc) {
+    const m = /^\/\/[^/]+\/[^/]+/.exec(s);
+    const rest = s.slice(m[0].length);
+    s = rest === '' ? m[0] : m[0] + path.posix.normalize(rest);
+  } else if (s === '~' || s.startsWith('~/')) {
+    if (s !== '~') {
+      const sub = s.slice(2).replace(/^\/+/, '');
+      if (sub === '') s = '~/';
+      else {
+        const norm = path.posix.normalize(sub);
+        s = norm === '.' ? '~' : norm === './' ? '~/' : `~/${norm}`;
+      }
+    }
+  } else if (/^[A-Za-z]:(?:\/|$)/.test(s)) {
+    const rest = s.slice(2);
+    if (rest !== '') s = s.slice(0, 2) + path.posix.normalize(rest);
+  } else {
+    s = path.posix.normalize(s);
+  }
+  return { s, isWindows };
+}
+
+/**
+ * The same path written with ~ for the home folder and / between parts, so
+ * ~/x, $HOME/x, /home/casey/x and C:\Users\casey\x compare equal. . and .. segments are collapsed
+ * (.. never climbs out of a drive or share; ~/.. stays visible so settings can refuse it), and case
+ * is folded only for paths written in Windows form; POSIX paths stay case-sensitive. Looks at the
+ * text only, never at process.platform.
+ */
+export function normalizePath(p) {
+  const { s: collapsed, isWindows } = collapsePath(p);
+  const s = collapsed
     .replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, '~')
     .replace(/^\/root(?=\/|$)/, '~')
     .replace(/^[A-Za-z]:\/Users\/[^/]+(?=\/|$)/i, '~');
+  return isWindows ? s.toLowerCase() : s;
 }
 
 function ignored(p, ignore) {
@@ -92,13 +132,14 @@ export function localPathSettings(config) {
     throw new HubError('tasks.localPathsIgnore in ~/.agent-hub/config.json must be a list of paths, e.g. ["~/.agent-hub/config.json"].');
   }
   for (const entry of ignore) {
-    const raw = normalizePath(entry);
-    const e = raw.startsWith('~') || raw.startsWith('/') ? path.posix.normalize(raw) : raw;
-    const lower = e.toLowerCase();
-    if (lower === '~' || lower === '/' || lower === RUNS_DIR || (lower.endsWith('/') && RUNS_PROBE.startsWith(lower))) {
+    const e = normalizePath(entry);
+    if (e === '~/..' || e.startsWith('~/../')) {
+      throw new HubError(`tasks.localPathsIgnore can't include "${entry}": it climbs above ~ with "..", which can resolve into another user's ~/.agent-hub/runs. Name specific paths under ~ or another folder without climbing above ~.`);
+    }
+    if (e === '~' || e === '/' || e === RUNS_DIR || (e.endsWith('/') && RUNS_PROBE.startsWith(e))) {
       throw new HubError(`tasks.localPathsIgnore can't include "${entry}": it covers ~/.agent-hub/runs, where hub's own run files live, which is the case this check exists for. Name specific files outside ~/.agent-hub/runs instead.`);
     }
-    if (lower.startsWith(`${RUNS_DIR}/`)) {
+    if (e.startsWith(`${RUNS_DIR}/`)) {
       throw new HubError(`tasks.localPathsIgnore can't include "${entry}": it is inside ~/.agent-hub/runs, where hub's own run files live, which is the case this check exists for. Put shared files in the repo or knowledge base instead.`);
     }
   }
@@ -188,7 +229,7 @@ function currentUser() {
  */
 export function oneComputerOnly(p, { user = currentUser() } = {}) {
   if (/^~\/\.agent-hub\/runs(?:\/|$)/.test(normalizePath(p))) return true;
-  const s = String(p ?? '').replace(/^file:\/\/(localhost)?/i, '').replace(/\\/g, '/').replace(/^\/(?=[A-Za-z]:\/)/, '');
+  const { s } = collapsePath(p);
   const owner = /^(?:\/home|\/Users|[A-Za-z]:\/Users)\/([^/]+)/i.exec(s)?.[1];
   return Boolean(owner) && owner.toLowerCase() !== String(user ?? '').toLowerCase();
 }
