@@ -5495,6 +5495,235 @@ test('AH-0262: Hub store clears task.githubReview when re-evaluation fails and w
   assert.equal(approvedC.task.githubReview.commit, shaC);
 });
 
+test('AH-0264: current-head COMMENTED review qualifies on a merged PR after an outdated approval without overriding rejections', async () => {
+  const { evaluateGithubPrReview, githubReviewSatisfiesGate } = await import('../src/workflow.js');
+  const { Hub, gateFor } = await import('../src/store.js');
+  const { FieldValue } = await import('firebase-admin/firestore');
+
+  const prUrl = 'https://github.com/org/repo/pull/264';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const task = {
+    id: 'AH-264', project: 'p', title: 'Commented review after outdated approval', phase: 'review', status: 'todo',
+    builder: 'claude-cloud', builderVendor: 'anthropic',
+    links: { pr: prUrl },
+  };
+  const onCfg = { review: { crossVendor: true, acceptGithubReview: true } };
+
+  // 1. Merged PR with outdated APPROVED on shaA and later COMMENTED on current head shaB -> accepted.
+  const mergedAfterOutdatedApproval = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Reviewed follow-up commit', submitted_at: '2026-12-08T11:30:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(mergedAfterOutdatedApproval.accepted, true);
+  assert.equal(mergedAfterOutdatedApproval.review.state, 'COMMENTED');
+  assert.equal(mergedAfterOutdatedApproval.review.approved, false);
+  assert.equal(mergedAfterOutdatedApproval.review.merged, true);
+  assert.equal(mergedAfterOutdatedApproval.review.commit, shaB);
+  assert.equal(mergedAfterOutdatedApproval.review.vendor, 'openai');
+  const reviewedTask = { ...task, githubReview: mergedAfterOutdatedApproval.review };
+  assert.equal(githubReviewSatisfiesGate(reviewedTask, onCfg), true);
+  assert.equal(gateFor(reviewedTask, 'done', onCfg), null);
+
+  // 2. Open (unmerged) PR with outdated APPROVED on shaA and later COMMENTED on shaB -> still rejected.
+  const openAfterOutdatedApproval = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Reviewed follow-up commit', submitted_at: '2026-12-08T11:30:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(openAfterOutdatedApproval.accepted, false);
+  assert.equal(openAfterOutdatedApproval.review, null);
+  assert.match(openAfterOutdatedApproval.reason, /commit does not match/);
+
+  // 3. Merged PR with current-head APPROVED on shaB and later COMMENTED on shaB -> keeps APPROVED.
+  const currentApprovalKept = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaB, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Small note', submitted_at: '2026-12-08T11:30:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(currentApprovalKept.accepted, true);
+  assert.equal(currentApprovalKept.review.state, 'APPROVED');
+  assert.equal(currentApprovalKept.review.approved, true);
+  assert.equal(currentApprovalKept.review.commit, shaB);
+
+  // 4. Outdated APPROVED on shaA + COMMENTED on shaB + later inline reply COMMENTED on shaA -> still accepted on shaB.
+  const replyOnOldCommitAfterHeadComment = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Reviewed head B', submitted_at: '2026-12-08T11:30:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaA, body: 'Reply on earlier thread', submitted_at: '2026-12-08T11:35:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(replyOnOldCommitAfterHeadComment.accepted, true);
+  assert.equal(replyOnOldCommitAfterHeadComment.review.state, 'COMMENTED');
+  assert.equal(replyOnOldCommitAfterHeadComment.review.commit, shaB);
+
+  // 5. Outdated APPROVED on shaA + COMMENTED on shaA (not head shaB) -> still rejected.
+  const staleCommentOnly = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaA, body: 'Old comment', submitted_at: '2026-12-08T11:30:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(staleCommentOnly.accepted, false);
+  assert.equal(staleCommentOnly.review, null);
+  assert.match(staleCommentOnly.reason, /commit does not match/);
+
+  // 6. Decisive rejections (CHANGES_REQUESTED / DISMISSED) still reject even with a later current-head COMMENTED review.
+  const changesThenComment = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaA, body: 'Needs fix', submitted_at: '2026-12-08T11:10:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Follow-up note', submitted_at: '2026-12-08T11:30:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(changesThenComment.accepted, false);
+  assert.equal(changesThenComment.review, null);
+  assert.match(changesThenComment.reason, /requested changes or was dismissed/i);
+
+  const dismissedThenComment = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'DISMISSED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Follow-up note', submitted_at: '2026-12-08T11:30:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(dismissedThenComment.accepted, false);
+  assert.equal(dismissedThenComment.review, null);
+  assert.match(dismissedThenComment.reason, /dismissed/i);
+
+  // Earlier COMMENTED on shaB before a decisive review cannot be resurrected after an outdated approval.
+  const commentBeforeChangesThenOldApproval = evaluateGithubPrReview({
+    task,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Initial look', submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'CHANGES_REQUESTED', commit_id: shaB, body: 'Found bug', submitted_at: '2026-12-08T11:10:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:20:00Z' },
+    ],
+    config: onCfg,
+  });
+  assert.equal(commentBeforeChangesThenOldApproval.accepted, false);
+  assert.equal(commentBeforeChangesThenOldApproval.review, null);
+
+  // 7. Hub store keeps (and updates) task.githubReview instead of revoking it on merge when head B has a COMMENTED review after approval on A.
+  const DELETE_SENTINEL = JSON.stringify(FieldValue.delete());
+  const docs = new Map();
+  const applyUpdate = (target, patch) => {
+    const next = structuredClone(target);
+    for (const [k, v] of Object.entries(patch)) {
+      const del = v && typeof v === 'object' && JSON.stringify(v) === DELETE_SENTINEL;
+      const parts = k.split('.');
+      let cur = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      const leaf = parts[parts.length - 1];
+      if (del) delete cur[leaf];
+      else cur[leaf] = structuredClone(v);
+    }
+    return next;
+  };
+  const makeRef = (pathKey) => ({
+    id: pathKey.split('/').pop(),
+    path: pathKey,
+    collection: (sub) => ({ doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${pathKey}/${sub}/${id}`) }),
+    async get() {
+      const data = docs.get(pathKey);
+      return { id: this.id, exists: data !== undefined, data: () => structuredClone(data) };
+    },
+    async create(data) { docs.set(pathKey, structuredClone(data)); },
+    async set(data, opts) {
+      const prev = opts?.merge && docs.has(pathKey) ? docs.get(pathKey) : {};
+      docs.set(pathKey, { ...structuredClone(prev), ...structuredClone(data) });
+    },
+    async update(patch) {
+      if (!docs.has(pathKey)) throw new Error(`missing ${pathKey}`);
+      docs.set(pathKey, applyUpdate(docs.get(pathKey), patch));
+    },
+  });
+  const fakeDb = {
+    collection: (name) => ({
+      doc: (id = `auto-${Math.random().toString(36).slice(2)}`) => makeRef(`${name}/${id}`),
+      where: () => ({ async get() { return { docs: [] }; } }),
+      async get() { return { docs: [] }; },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch),
+      };
+      return fn(tx);
+    },
+  };
+  const cfg = { review: { crossVendor: true, acceptGithubReview: true }, workflows: { default: 'none' } };
+  let clock = new Date('2026-12-08T11:00:00Z');
+  const h = new Hub(fakeDb, { now: () => clock, config: cfg, guard: { secrets: 'refuse', hiddenText: 'refuse' } });
+  await h.setGates('app', true);
+
+  const storedTask = await h.addTask({
+    title: 'Merged PR with follow-up comment review',
+    project: 'app',
+    phase: 'dev',
+    builder: 'claude-cloud',
+    builderVendor: 'anthropic',
+  });
+  await h.linkTask({ taskId: storedTask.id, kind: 'pr', url: prUrl, agent: 'claude-cloud' });
+  await h.recordCi({ taskId: storedTask.id, ci: { pr: prUrl, sha: shaA, state: 'passing', total: 1 } });
+
+  const approvedA = await h.recordGithubPrReview({
+    taskId: storedTask.id,
+    pr: { html_url: prUrl, merged: false, head: { sha: shaA } },
+    reviews: [{ user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' }],
+  });
+  assert.equal(approvedA.accepted, true);
+  assert.equal(approvedA.cleared, false);
+  assert.equal(approvedA.task.githubReview.commit, shaA);
+
+  clock = new Date('2026-12-08T12:00:00Z');
+  const mergedWithCommentB = await h.recordGithubPrReview({
+    taskId: storedTask.id,
+    pr: { html_url: prUrl, merged: true, merged_at: '2026-12-08T12:00:00Z', head: { sha: shaB } },
+    reviews: [
+      { user: { login: 'codex[bot]' }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-08T11:00:00Z' },
+      { user: { login: 'codex[bot]' }, state: 'COMMENTED', commit_id: shaB, body: 'Looks good on head B', submitted_at: '2026-12-08T11:30:00Z' },
+    ],
+  });
+  assert.equal(mergedWithCommentB.accepted, true);
+  assert.equal(mergedWithCommentB.cleared, false);
+  assert.equal(mergedWithCommentB.task.githubReview.state, 'COMMENTED');
+  assert.equal(mergedWithCommentB.task.githubReview.commit, shaB);
+  assert.equal(githubReviewSatisfiesGate(mergedWithCommentB.task, cfg), true);
+  assert.equal(gateFor(mergedWithCommentB.task, 'done', cfg), null);
+});
+
 
 test('AH-0241 broker: only job commands, always marked as a job, closed folder, end to end', { skip: process.platform === 'win32' }, async () => {
   const { requestProblem, jobEnv, socketFolderProblem, startBroker, brokerClient, JOB_COMMANDS } = await import('../src/broker.js');
