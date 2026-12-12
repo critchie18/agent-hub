@@ -51,8 +51,13 @@ Run transaction races against the emulator. No live subscription is needed.
    agent and current `task.run.id`. In the task transaction record the
    accepted action and resulting `phaseAfter` before clearing the lease.
    Test setPhase, gateMove (review queued even if phase unchanged), review,
-   done, CI hold and handoff. Only actual phase changes or done count as
-   transitions. A hold alone records no progress. Without a transition keep
+   done, CI hold and handoff. Record backward moves and cancellation
+   in phaseAfter, but count a completion only once per committed move to
+   a later workflow step or to done. Test review → dev and dev → cancelled
+   for zero completions. A gate submission or hold alone completes nothing.
+   An accepted stageReview saves the verdict and review run ID atomically
+   with pendingReviewPost. Staging alone leaves the phase unchanged.
+   Without a transition keep
    the starting phase when known. Reject mismatched attribution and ignore
    rolled-back actions. Start B before A exits, then deliver A's exit twice.
    Finalize A by its own ID once, preserving its action and phase. Assert B,
@@ -70,6 +75,7 @@ Run transaction races against the emulator. No live subscription is needed.
    | Accepted review verdict | review_pass / review_changes / review_fail | Review passed / Changes requested / Review failed |
    | Advanced, done or submitted to the review gate | advanced | Work submitted |
    | Explicit handoff | handoff | Work handed off |
+   | Leased review dropped or requeued before spawn | noop | Review dropped / Review requeued |
    | Launch rejected after lease, no child | launch_failed | Launch failed |
    | Confirmed usage pause or final vendor limit diagnostic | usage_limit | Usage limit reached |
    | Final CLI permission refusal | permission_blocked | Permission denied |
@@ -78,6 +84,13 @@ Run transaction races against the emulator. No live subscription is needed.
    | Other signal or nonzero exit | crashed | Process failed |
    | Zero exit with no recorded action | noop | No task progress |
    | Insufficient evidence | unknown | Outcome unknown |
+
+   Exercise dropQueuedReview and requeueReviewForCommit with and without
+   a lease. Without one create nothing. With one finalize in the release
+   transaction at release time, with null start, wait, duration and exit
+   code. Verify no open record, no launch failure and no duplicate on retry.
+   For each staged verdict test deferred posting and transient post failure
+   with zero and nonzero exits. Expect the matching review outcome in both.
 
 6. **Safe output.** Inspect locally only the final CLI diagnostic within
    the existing 4096-byte tail. Match existing vendor limit patterns and
@@ -113,7 +126,15 @@ Run transaction races against the emulator. No live subscription is needed.
    before and after finalization, duplicate notifications, two revisions,
    unrelated commits, pending CI and re-review after changes. Fill absent
    effect fields once by validated ID, never infer from current task head
-   or replace the first result. No other final fields may change.
+   or replace the first result. Carry the original review run ID, writer
+   submission ID and revision through posting retries. Only on successful
+   completePendingReview attach the writer link and any resulting forward
+   completion to the original review as delayed effects. Keep phaseAfter
+   frozen at release and count the completion once even if posting was
+   immediate. Test deferred completion after exit by a different worker,
+   duplicate completion and stale revision rejection. Expect one linked
+   pair and no extra run for posting, no link or completion for stale work.
+   No other final fields may change.
 
 ## What did it cost?
 
@@ -143,7 +164,13 @@ Run transaction races against the emulator. No live subscription is needed.
 11. **One contract.** Compare `hub report runs [--project NAME] [--from DATE]
     [--to DATE] [--history] [--json]` with `hub_report_runs` (folder,
     project, from, to, history). Resolve one authorized project from the
-    explicit name or folder. Use UTC calendar dates YYYY-MM-DD, inclusive
+    explicit name or folder. Require an existing projects/{name} document.
+    For a brokered job require the resolved name to match the project
+    bound to its run by the hub. Fail closed if that binding is absent.
+    A caller-supplied HUB_PROJECT cannot widen it. Test a job for A
+    requesting existing B by flag and MCP folder, including a spoofed
+    environment, and a missing project document. Expect “Project unavailable”
+    and zero jobRuns reads. Verify A succeeds. Use UTC calendar dates YYYY-MM-DD, inclusive
     from and exclusive to by leasedAt. Default to tomorrow UTC and seven
     days preceding to. Allow 1–31 days ending no later than tomorrow.
     Assert identical structured results (CLI JSON and MCP) and equivalent
@@ -183,13 +210,22 @@ Run transaction races against the emulator. No live subscription is needed.
 14. **Phase and burst calculations.** Group finals by phaseBefore. Sum
     known duration and queue milliseconds separately and show mean per
     observed interval. Divide summed eligible usage points including retries
-    by observed transitions out of that phase in the same agent/allowance/
-    window group. Label as a range estimate, show eligible run count,
+    separately for each agent/allowance/window by the same phase-wide
+    count of case 4 completions across all selected finals for that phase,
+    regardless of agent or usage availability. Include delayed effects
+    from case 8 by original lease date. Label as a range estimate, show eligible run count,
     and return null without eligible samples or completions. Test two
     attempts lasting 10 and 20 seconds, waits 2 and 4 seconds, deltas 1 and
     3 points and one completion. Expect means 15 and 3 seconds and 4 points
-    per completion. Remove completion and test missing times. For each task
-    scan all selected leases oldest first. Start a burst at the earliest
+    per completion. Remove completion and test missing times.
+    Test a spec writer spending 3 points on gateMove and a different
+    vendor spending 1 point on review_pass advancing spec to design.
+    Expect one spec completion and separate estimates of 3/1 and 1/1.
+    Before approval both estimates are null. Repeat with deferred posting.
+    Verify backward and cancelled moves alone yield null estimates.
+
+    For each task scan all selected leases oldest first.
+    Start a burst at the earliest
     lease with at least five attempts including itself within [start,start+1h).
     Emit task, first/last time and count, resume after that window. Test
     four, exactly five, an attempt exactly at one hour and two disjoint bursts.
@@ -199,7 +235,10 @@ Run transaction races against the emulator. No live subscription is needed.
 15. **Shared settings.** Register `runs.retentionDays` (integer 1–365,
     default 30), `runs.captureUsage`, `runs.captureTokens` and
     `runs.captureReason` (booleans default true) in SETTINGS_SCHEMA with
-    shared scope. Round-trip each through existing authorized settings paths.
+    shared scope and authorization: `person` for all four. Round-trip set
+    and unset as the person. For each key reject both operations via MCP,
+    brokered jobs, --agent or HUB_AGENT with the existing person-only
+    config error and verify unchanged stored values.
     Reject invalid values with “Retention must be 1 to 365 whole days” or
     “Expected true or false”. Test both bounds, fractions, strings and
     unauthorized writes. Snapshot capture flags at lease. Disabled fields
