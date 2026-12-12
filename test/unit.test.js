@@ -1946,6 +1946,45 @@ test('Hub.liveRun without options: a lease on this computer with a start time is
   assert.equal(hub.liveRun({ ...here, computer: 'another-computer' }, now), true, "another computer's lease: live until stale");
 });
 
+test('hub doctor counts one live local lease once in Jobs, with no check error (AH-0244)', async (t) => {
+  const { procStartOf, NO_JOBS } = await import('../src/jobs.js');
+  const now = new Date();
+  const home = tmp('hub-0244-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const procStart = procStartOf(process.pid);
+  if (process.platform === 'linux') assert.ok(procStart, 'Linux gives a process start token, so the hostname lookup is reached');
+  const real = new Hub(null, { now: () => now, staleHours: 6 });
+  const task = { id: 'AH-9244', title: 'live lease', status: 'dev', project: 'demo',
+    run: { agent: 'codex', pid: process.pid, startedAt: now, computer: os.hostname(), procStart } };
+  const hub = Object.assign(real, {
+    ping: async () => {}, openTasks: async () => [task], agentOrder: async () => [], configWithShared: async () => ({}),
+    taskEvents: async () => [],
+  });
+  const empty = path.join(home, 'empty');
+  fs.mkdirSync(empty);
+  const out = [];
+  const vars = { ...NO_ENV, HUB_HOME: home, HOME: home, USERPROFILE: home, PATH: empty, FIRESTORE_EMULATOR_HOST: 'localhost:1',
+    CI: 'true', CODEX_HOME: undefined, CLAUDE_CONFIG_DIR: undefined, APPDATA: undefined, LOCALAPPDATA: undefined,
+    HUB_CLOUD: undefined, HUB_CREDENTIALS: undefined, HUB_BROKERED: undefined, HUB_RUN_ID: undefined, HUB_AGENT: undefined };
+  let failure;
+  try {
+    await withEnvAsync(vars, () => run(['doctor', '--json'], {
+      cwd: home, now: () => now, print: (x) => out.push(x), getHub: () => hub, jobs: NO_JOBS, serverAiUser: () => '',
+    }));
+  } catch (e) { failure = e; }
+  const checks = JSON.parse(out.join('\n') || '[]');
+  const jobs = checks.filter((c) => c.group === 'Jobs');
+  const shown = `${failure ? `doctor threw: ${failure.message}\n` : ''}${JSON.stringify(jobs, null, 2)}`;
+  assert.ok(checks.some((c) => c.group === 'Hub' && c.label === 'Database' && c.status === 'ok' && /^connected/.test(c.detail)), shown);
+  const live = jobs.filter((c) => c.label === 'Live jobs');
+  assert.equal(live.length, 1, shown);
+  assert.equal(live[0].status, 'ok', shown);
+  assert.equal(live[0].detail, 'codex (AH-9244)', shown);
+  assert.deepEqual(jobs.filter((c) => c.status === 'fix'), [], shown);
+  assert.ok(!jobs.some((c) => /couldn't check live jobs/.test(c.detail || '')), shown);
+  assert.equal(failure, undefined, shown);
+});
+
 test('isLive: a lease is live while its process runs, briefly before it starts, and from another computer until stale', async () => {
   const { isLive, START_GRACE_MS } = await import('../src/runs.js');
   const at = new Date('2026-11-29T12:00:00Z');
