@@ -63,7 +63,7 @@ const approvedLabel = (value, pattern) => typeof value === 'string' && pattern.t
 const CODEX_PLAN = /^(?:free|go|plus|pro|team|business|enterprise|edu)$/i;
 const CODEX_MODEL = /^(?:gpt-\d{1,2}(?:\.\d{1,2}){0,2}(?: (?:pro|mini|nano|codex|spark)){0,3}|o[1-9](?: (?:mini|pro))?)$/i;
 const MUSE_PLAN = /^Muse Code (?:Everyday|Plus|Pro|Team|Enterprise) Usage$/i;
-const AGY_FAMILY = /^(Gemini|Claude|GPT-OSS)(?: Models?)?$/i;
+const AGY_FAMILY = /^(Gemini|Claude(?: and GPT)?|GPT-OSS)(?: Models?)?$/i;
 
 /** Claude: what hub's status line saved (claude-usage.json). */
 export function parseClaude(saved) {

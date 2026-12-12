@@ -103,7 +103,11 @@ function contextFor({ env = process.env, home, platform = process.platform, io =
   const windows = platform === 'win32';
   const p = windows ? path.win32 : path.posix;
   const get = (key) => envValue(env, key, windows);
-  const key = (file) => windows ? p.normalize(file).toLowerCase() : p.normalize(file);
+  const key = (file) => {
+    let normalized = p.normalize(file);
+    if (normalized.endsWith(p.sep) && normalized !== p.parse(normalized).root) normalized = normalized.slice(0, -1);
+    return windows ? normalized.toLowerCase() : normalized;
+  };
   const equal = (a, b) => key(a) === key(b);
   const inside = (dir, file) => {
     const rel = p.relative(key(dir), key(file));

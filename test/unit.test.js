@@ -2112,6 +2112,13 @@ test('usage: Antigravity (agy 1.5.22 output as observed) quota is remaining, so 
   assert.equal(parseAgy({ status: 'SUCCESS', command: { data: { groups: [out.command.data.groups[1]] } } }).reason, 'agy reported no quota in use yet');
 });
 
+test('usage: active Antigravity Claude and GPT windows keep their allowance label', () => {
+  const buckets = ['5h', 'weekly'].map(window => ({ window, remaining_fraction: 0, reset_time: '2026-12-08T22:27:47Z' }));
+  const groups = [{ name: 'Claude and GPT models', buckets }];
+  const u = parseAgy({ status: 'SUCCESS', command: { data: { groups } } }, NOW);
+  assert.deepEqual(u.windows.map(w => w.name), ['Claude and GPT 5-hour', 'Claude and GPT weekly']);
+});
+
 test('usage: Muse allowance (milliseconds, as observed from Muse Code 1.4.25), and its "no data" answer', () => {
   const u = parseMuse({ schemaVersion: 1, allowance: { tier: 'Muse Code Everyday Usage', window: { usedPercent: 9, resetsAtMs: 1793961242000 }, weekly: { usedPercent: 3, resetsAtMs: 1794182400000 }, asOfMs: 1793948472512 } });
   assert.deepEqual(u.windows.map((x) => [x.name, x.usedPercent, x.resetsAt.getTime()]), [['5-hour', 9, 1793961242000], ['weekly', 3, 1794182400000]]);
@@ -6682,6 +6689,10 @@ test('AH-0166 native runner layouts and first PATH match are verified without la
     const config = { agents: { codex: { installRoots: [custom] } } };
     const configured = { ...opts, config, env: { ...env, PATH: custom } };
     assert.equal(resolveRunner('codex', configured).ok, true);
+    add(home);
+    assert.equal(resolveRunner('codex', {
+      ...configured, home: home + p.sep, config: { agents: { codex: { installRoots: [custom, home] } } },
+    }).reason, 'invalid agents.codex.installRoots');
     for (const root of [home, p.parse(home).root, p.join(home, 'OneDrive', 'vendor'), 'relative', '']) {
       assert.equal(resolveRunner('codex', {
         ...configured, config: { agents: { codex: { installRoots: [custom, root] } } },
@@ -6698,7 +6709,9 @@ test('AH-0166 native runner layouts and first PATH match are verified without la
       ...configured, env: { ...env, PATH: ['shadow', custom].join(p.delimiter) },
     }).reason, 'runner location is unverified');
 
-    const prefix = windows ? p.join(appdata, 'npm') : p.join(home, '.local');
+    const nvm = p.join(home, 'custom-nvm');
+    const prefix = windows ? p.join(appdata, 'npm') : platform === 'linux'
+      ? p.join(nvm, 'versions', 'node', 'v22.0.0') : p.join(home, '.local');
     const modules = p.join(prefix, ...(!windows ? ['lib'] : []), 'node_modules');
     const codex = p.join(modules, '@openai', 'codex');
     const launcher = p.join(codex, 'bin', 'codex.js');
@@ -6710,7 +6723,7 @@ test('AH-0166 native runner layouts and first PATH match are verified without la
       '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', '',
       'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*', '',
     ].join('\r\n');
-    const bin = windows ? p.join(prefix, 'codex.cmd') : p.join(localBin, 'codex');
+    const bin = windows ? p.join(prefix, 'codex.cmd') : p.join(prefix, 'bin', 'codex');
     add(launcher, launcherBytes);
     add(p.join(codex, 'package.json'), JSON.stringify({ name: '@openai/codex', type: 'module', bin: { codex: 'bin/codex.js' } }));
     if (windows) add(bin, shim);
@@ -6721,6 +6734,17 @@ test('AH-0166 native runner layouts and first PATH match are verified without la
     add(p.join(dist, 'package.json'), '{"name":"@openai/codex"}');
     add(p.join(dist, 'vendor', 'x86_64-' + target, 'bin', 'codex' + exe), binary);
     const codexOptions = { ...opts, env: { ...env, PATH: p.dirname(bin) }, codexFingerprints: new Set([hash(launcherBytes)]) };
+    if (platform === 'linux') {
+      assert.equal(resolveRunner('codex', codexOptions).ok, false);
+      codexOptions.env.NVM_DIR = nvm;
+      if (process.platform !== 'win32') {
+        const { supervisorEnv } = await import('../src/supervisor-launch.js');
+        const { runnerEnv } = await import('../src/delegate.js');
+        const child = supervisorEnv('codex', codexOptions.env, 'r-test');
+        assert.deepEqual(resolveRunner('codex', { ...codexOptions, env: child }).prefixArgs, [launcher]);
+        assert.equal(Object.hasOwn(runnerEnv('codex', child), 'NVM_DIR'), false);
+      }
+    }
     const npm = resolveRunner('codex', codexOptions);
     assert.equal(npm.executable, node, platform);
     assert.deepEqual(npm.prefixArgs, [launcher]);

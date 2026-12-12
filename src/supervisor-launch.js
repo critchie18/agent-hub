@@ -18,13 +18,10 @@ export async function dispatchLock(hub, computer, deadline) {
   return null;
 }
 
-/** The parent only waits for startup. The supervisor owns the child and its slot thereafter. */
-export async function launchSupervisor(reservation, { env, config, packet, limits, selected }) {
-  const { agent, runId, reservedAt } = reservation;
-  const file = launchFile(agent, runId);
-  fs.writeFileSync(file, JSON.stringify({ config, packet, limits, selected }), { flag: 'wx', mode: 0o600 });
+// Keep installation hints for revalidation here. startJob filters the vendor environment again.
+export function supervisorEnv(agent, env, runId) {
   const childEnv = { ...runnerEnv(agent, env, runId), HUB_HOME: hubDir() };
-  // Recheck the same Windows npm installation without forwarding npm settings to the vendor.
+  if (process.platform !== 'win32' && agent === 'codex' && env.NVM_DIR) childEnv.NVM_DIR = env.NVM_DIR;
   if (process.platform === 'win32' && agent === 'codex') {
     const key = Object.keys(env).find((name) => name.toUpperCase() === 'NPM_CONFIG_PREFIX');
     if (key) childEnv.NPM_CONFIG_PREFIX = env[key];
@@ -32,6 +29,15 @@ export async function launchSupervisor(reservation, { env, config, packet, limit
   for (const key of ['FIRESTORE_EMULATOR_HOST', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'HUB_CREDENTIALS', 'HUB_PROJECT_ID']) {
     if (env[key]) childEnv[key] = env[key];
   }
+  return childEnv;
+}
+
+/** The parent only waits for startup. The supervisor owns the child and its slot thereafter. */
+export async function launchSupervisor(reservation, { env, config, packet, limits, selected }) {
+  const { agent, runId, reservedAt } = reservation;
+  const file = launchFile(agent, runId);
+  fs.writeFileSync(file, JSON.stringify({ config, packet, limits, selected }), { flag: 'wx', mode: 0o600 });
+  const childEnv = supervisorEnv(agent, env, runId);
   return new Promise((resolve) => {
     let child;
     try {
