@@ -2683,6 +2683,51 @@ test('AH-0164: two slots count across projects, a reduction waits, and MCP retur
   }
 });
 
+test('AH-0240: an MCP ask for an unmapped project without a folder attempts dispatch by default and stays task-only with run false', { skip }, async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-unmapped-'));
+  const savedHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const config = { projectFolders: {}, maxJobs: 4, agents: { codex: { maxParallel: 2 } },
+      jobs: { countUnregistered: false, countProcesses: false } };
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+    let spawns = 0;
+    let dispatchCalls = 0;
+    const dispatchOptions = {
+      now: now(), env: {}, config, canRun: (agent) => agent === 'codex', alive: () => false,
+      runSignIn: signedInRunner, spawnFn: () => { spawns++; return { pid: 900 }; },
+    };
+    const ctx = { getHub: () => h, dispatch: true, now,
+      dispatchJob: (db, opts) => { dispatchCalls++; return dispatch(db, { ...dispatchOptions, reasons: opts.reasons }); } };
+    const ask = async (job, extra) => {
+      const result = await callTool({ name: 'hub_ask', run, ctx, agent: 'muse',
+        args: { project: 'unmapped', agent: 'codex', job, ...extra } });
+      assert.ok(!result.isError, result.content[0].text);
+      return result.structuredContent;
+    };
+    const first = await ask('Unmapped default');
+    assert.equal((await h.getTask(first.id)).project, 'unmapped');
+    assert.equal(first.launch.status, 'queued');
+    assert.equal(first.launch.agent, 'codex');
+    assert.equal(first.launch.reason, 'this computer doesn\'t know the folder of project "unmapped" (run any hub command in it once)');
+    assert.equal(spawns, 0);
+    const callsAfterFirst = dispatchCalls;
+    assert.ok(callsAfterFirst >= 1);
+    const second = await ask('Unmapped opt-out', { run: false });
+    assert.equal((await h.getTask(second.id)).project, 'unmapped');
+    assert.equal(second.launch.status, 'task-only');
+    assert.equal(second.launch.reason, 'immediate dispatch was not requested');
+    assert.equal(dispatchCalls, callsAfterFirst);
+    assert.equal(spawns, 0);
+  } finally {
+    if (savedHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = savedHome;
+  }
+});
+
 test('AH-0164: a failed start resets only its grant and a stale callback cannot update a replacement lease', { skip }, async () => {
   const h = hub();
   const task = await h.addTask({ title: 'Queued grant', project: 'ask-grant', phase: 'dev', assignee: 'codex', askRun: true });
