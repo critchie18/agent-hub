@@ -13,6 +13,7 @@ import { ALLOWANCES, allowanceOf, modelsSettings, whenOutModel } from './models.
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
+import { inspectReviewPrs, isReviewPostingLive, postPendingReviewToPrs, reviewRunSettings } from './review-runs.js';
 import { toDate } from './time.js';
 import path from 'node:path';
 import { RUNNER_ORDER, createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
@@ -66,6 +67,11 @@ export function skipReason(t, c) {
   if (t.waitingOn?.length) return `waiting for the user to answer ${t.waitingOn.join(', ')}`;
   const stopped = taskStopReason(t, c.limits || reviewLimits());
   if (stopped) return stopped;
+  if (t.pendingReviewPost) {
+    return isReviewPostingLive(t.pendingReviewPost, c.now)
+      ? `waiting for ${t.pendingReviewPost.by}'s review verdict to finish posting to GitHub`
+      : `waiting to retry posting ${t.pendingReviewPost.by}'s review verdict to GitHub`;
+  }
   const packetWait = c.packetWait?.(t);
   if (packetWait) return packetWait;
   if (t.status === 'claimed' && !c.stale(t) && !c.out.has(t.claimedBy)) return `claimed by ${t.claimedBy}`;
@@ -137,7 +143,9 @@ export function nextJob(tasks, c) {
     for (const [name, why] of usageReasons(task, skipped, kind)) reasons.push(`skipped ${name}: ${why}`);
     return { task, agent, kind, reason: reasons.join('; ') };
   };
-  const available = (a, t, type) => Boolean(a) && !c.out.has(a) && c.canRun(a) && !guard(a) && !kindBlock(a, t, type) && a !== t.runFailures?.lastAgent && !blocked(a);
+  // GH-355: an interrupted review job is retried by the SAME AI (t.reviewRetry.agent), whereas work jobs switch AIs.
+  const allowFailedAgent = (a, t, type) => (type === 'review' && t.reviewRetry?.agent === a) || a !== t.runFailures?.lastAgent;
+  const available = (a, t, type) => Boolean(a) && !c.out.has(a) && c.canRun(a) && !guard(a) && !kindBlock(a, t, type) && allowFailedAgent(a, t, type) && !blocked(a);
   const usable = (agent, task, type) => available(agent, task, type) && !atCap(agent);
   const explainCapacity = (task, agents, kind) => {
     const agent = agents.find((name) => available(name, task, kind) && atCap(name));
@@ -145,7 +153,7 @@ export function nextJob(tasks, c) {
   };
   const refusal = (agent, task, type) => guard(agent) || kindBlock(agent, task, type);
   const guardReasons = (task, agents, type) => [...new Set(agents)]
-    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && refusal(agent, task, type))
+    .filter((agent) => agent && allowFailedAgent(agent, task, type) && !c.out.has(agent) && refusal(agent, task, type))
     .map((agent) => [agent, refusal(agent, task, type)]);
   const explainGuard = (task, agents, type) => {
     if (!c.guardSkipped) return;
@@ -155,7 +163,7 @@ export function nextJob(tasks, c) {
     if (reasons.length) c.waitingOn?.set(task.id, { kind: type, agents: reasons.map(([agent]) => agent) });
   };
   const usageReasons = (task, agents, type) => [...new Set(agents)]
-    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !refusal(agent, task, type))
+    .filter((agent) => agent && allowFailedAgent(agent, task, type) && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !refusal(agent, task, type))
     .map((agent) => [agent, blocked(agent)]);
   const explainUsage = (task, agents, type) => {
     if (!c.waiting) return;
@@ -190,6 +198,25 @@ export function nextJob(tasks, c) {
       const sameVendor = (a) => Boolean(crossVendor && a && companies(a).sameVendor);
       const excluded = (agent) => c.reviewBreakers?.has(agent) || sameVendor(agent) || Boolean(kindBlock(agent, t, 'review'));
       const ok = (a) => !excluded(a) && usable(a, t, 'review') && a !== info.author;
+      // GH-355: an interrupted review stays with the first AI for its retry; a second AI never takes it.
+      const retryAgent = t.reviewRetry?.agent;
+      if (retryAgent && retryAgent !== info.author && !excluded(retryAgent) && !c.out.has(retryAgent)) {
+        if (c.canRun(retryAgent) && !refusal(retryAgent, t, 'review') && !blocked(retryAgent)) {
+          if (ok(retryAgent)) {
+            const job = result(t, retryAgent, 'review', 'retrying interrupted review');
+            if (job) return job;
+          } else {
+            explainCapacity(t, [retryAgent], 'review');
+          }
+          continue;
+        }
+        explainUsage(t, [retryAgent], 'review');
+        explainGuard(t, [retryAgent], 'review');
+        if (!c.reasons?.has(t.id) && !c.waiting?.has(t.id) && !c.guardSkipped?.has(t.id)) {
+          c.reasons?.set(t.id, `waiting for ${retryAgent} to retry its interrupted review`);
+        }
+        continue;
+      }
       const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       const chosen = excluded(configured) ? null : configured;
       const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author, 'review', (a) => !excluded(a));
@@ -311,7 +338,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
   const disabled = env.HUB_NO_DISPATCH === '1';
   if (detectCiOrCloud(env).length || (disabled && !maintenance)) return result;
   if (read().paused && !maintenance) return { ...result, paused: true };
-  const limits = reviewLimits(read());
+  let limits = reviewLimits(read());
   let unlock;
   try {
     unlock = await dispatchLock(hub, computer, Date.now() + 1500);
@@ -319,6 +346,8 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       notes.push('Another dispatch is in progress on this computer.');
       return result;
     }
+    const sharedInit = hub.configWithShared ? await hub.configWithShared(read()) : read();
+    limits = reviewLimits(sharedInit);
     const liveOpts = { computer, ...(alive !== pidAlive && { alive }) };
     const live = (run) => hub.liveRun(run, now, liveOpts);
     const occupancy = (tasks, settings) => snapshot(tasks, settings, {
@@ -348,9 +377,17 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         }
         continue;
       }
+      if (t.pendingReviewPost) {
+        if (await hub.runFailed(t.id, t.run, reason, shouldReap, limits)) {
+          reaped.push(t.id);
+          notes.push(`${t.run.agent}'s review job on ${t.id} ended after saving its verdict; the hub will retry posting it to GitHub.`);
+        }
+        continue;
+      }
       if (await hub.runFailed(t.id, t.run, reason, shouldReap, limits)) {
         reaped.push(t.id);
-        const parked = (t.runFailures?.count || 0) + 1 >= limits.failedRuns;
+        const cap = t.run.kind === 'review' ? (limits.reviewFailedRuns ?? limits.failedRuns) : limits.failedRuns;
+        const parked = (t.runFailures?.count || 0) + 1 >= cap;
         notes.push(`${t.run.agent}'s job on ${t.id} ended without moving it on${parked ? '; the task reached its retry limit and is parked' : ''}.`);
       }
     }
@@ -360,6 +397,59 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       return result;
     }
     if (disabled) return result;
+
+    // GH-355: retry posting any saved review verdicts whose PR comment failed or was interrupted,
+    // without re-running the AI on the same commit.
+    if (githubMode !== 'off' && githubMode !== 'defer' && hub.claimPendingReviewPost) {
+      const pendingTasks = (reaped.length ? await hub.openTasks(undefined, { fresh: true }) : initialTasks)
+        .filter((t) => (!only || t.id === only) && (!project || t.project === project))
+        .filter((t) => t.pendingReviewPost && !initial.activeTasks.has(t.id) && !live(t.run))
+        .filter((t) => !isReviewPostingLive(t.pendingReviewPost, now))
+        .filter((t) => (t.pendingReviewPost.attempts || 0) < (limits.reviewFailedRuns ?? limits.failedRuns));
+      const runCfg = reviewRunSettings(sharedInit);
+      const pktCfg = reviewPacketSettings(settings);
+      const folders = settings.projectFolders || {};
+      for (const t of pendingTasks) {
+        const claimed = await hub.claimPendingReviewPost(t.id, { maxAttempts: limits.reviewFailedRuns ?? limits.failedRuns });
+        if (!claimed) continue;
+        try {
+          const proj = await hub.getProject(t.project);
+          const allowedRepos = pktCfg.allowedRepos || projectRepos(proj?.github?.repo ? String(proj.github.repo).toLowerCase() : null, folders[t.project]);
+          if (runCfg.checkPrBeforeStart && allowedRepos.length) {
+            const check = await inspectReviewPrs({
+              gh: github || (github = new GitHub()),
+              task: claimed.task,
+              allowedRepos,
+              work: claimed.pendingReviewPost.work || 'dev',
+              expectedSha: claimed.pendingReviewPost.sha,
+            });
+            if (check.outcome === 'drop' || check.outcome === 'already-reviewed') {
+              await hub.dropQueuedReview(t.id, null, check);
+              reaped.push(t.id);
+              reasons.set(t.id, check.reason);
+              notes.push(`${t.id}: ${check.reason}.`);
+              continue;
+            }
+            if (check.outcome === 'requeue') {
+              await hub.requeueReviewForCommit(t.id, null, check);
+              reaped.push(t.id);
+              tried.add(t.id);
+              reasons.set(t.id, check.reason);
+              notes.push(`${t.id}: ${check.reason}.`);
+              continue;
+            }
+          }
+          const postedPrs = await postPendingReviewToPrs(github || (github = new GitHub()), t.id, claimed.pendingReviewPost);
+          await hub.completePendingReview({ taskId: t.id, prs: postedPrs, config: sharedInit });
+          reaped.push(t.id);
+          notes.push(`Posted ${claimed.pendingReviewPost.by}'s review of ${t.id} to GitHub and marked it done.`);
+        } catch (e) {
+          const failed = await hub.failPendingReviewPost({ taskId: t.id, error: e.message, prs: e.prs, config: sharedInit });
+          reaped.push(t.id);
+          notes.push(`Couldn't post ${claimed.pendingReviewPost.by}'s review of ${t.id} to GitHub: ${e.message}${failed?.stopped ? '; the task reached its retry limit and is parked' : ''}.`);
+        }
+      }
+    }
 
     const maxJobs = Number(settings.maxJobs) || DEFAULT_MAX_JOBS;
     const devRunner = settings.devRunner || DEFAULT_DEV_RUNNER;
@@ -420,10 +510,11 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const review = safeReviewSettings(settings);
       const shared = hub.configWithShared ? await hub.configWithShared(settings) : settings;
       guardConfig = shared;
+      limits = reviewLimits(shared);
       const roles = rolesSettings(shared);
       const models = modelsSettings(shared);
       const missingFolder = (p) => folderMissing(folders[p]);
-      const context = { roles, models, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
+      const context = { now, roles, models, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
       // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
       if ((usesUsage(routing) || rolesNeedUsage(roles.primary) || usesAllowances(shared)) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
@@ -479,21 +570,88 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         await unlock();
         unlock = null;
       };
-      // A review of a task with a GitHub pull request gets a read-only copy of it first (AH-0190).
-      // If the copy can't be made, the review doesn't start: no AI usage is spent on a review that
-      // can't verify anything, and it isn't counted against the reviewer.
+      // A review of a task with a GitHub pull request checks the PR state first (GH-355) and gets a
+      // read-only copy of it (AH-0190). Merged/closed PRs drop the review; new commits re-queue it.
       let jobPacket = null;
       if (kind === 'review' && prLinks(leased).length) {
+        const allowedRepos = packet.allowedRepos || projectRepos(repos[task.project], folders[task.project]);
+        const runCfg = reviewRunSettings(shared);
+        let prefetched = null;
+        if (runCfg.checkPrBeforeStart && githubMode !== 'off') {
+          let check;
+          try {
+            check = await inspectReviewPrs({
+              gh: github || (github = new GitHub()),
+              task: leased,
+              allowedRepos,
+              work: reviewWork(leased).work,
+            });
+          } catch (e) {
+            const msg = e.message?.startsWith(PACKET_FAILURE) ? e.message : `${PACKET_FAILURE}: ${e.message}`;
+            await failBeforeSpawn(msg, false);
+            notes.push(`Didn't start ${agent}'s review of ${task.id}: ${msg}`);
+            continue;
+          }
+          if (check.outcome === 'drop' || check.outcome === 'already-reviewed') {
+            unlock ||= await dispatchLock(hub, computer, Date.now() + 1500);
+            if (unlock) {
+              await hub.dropQueuedReview(task.id, leased.run, check);
+              removeReservation(agent, runId);
+              await unlock();
+              unlock = null;
+            }
+            reasons.set(task.id, check.reason);
+            notes.push(`Didn't start ${agent}'s review of ${task.id}: ${check.reason}.`);
+            continue;
+          }
+          if (check.outcome === 'requeue') {
+            unlock ||= await dispatchLock(hub, computer, Date.now() + 1500);
+            if (unlock) {
+              await hub.requeueReviewForCommit(task.id, leased.run, check);
+              removeReservation(agent, runId);
+              await unlock();
+              unlock = null;
+            }
+            reasons.set(task.id, check.reason);
+            notes.push(`Didn't start ${agent}'s review of ${task.id}: ${check.reason}.`);
+            continue;
+          }
+          if (check.outcome === 'ok') {
+            prefetched = check.prefetched;
+            if (!leased.reviewQueue?.prs?.length && check.prs.length) {
+              await hub.pinReviewQueue(task.id, check.prs);
+              leased = { ...leased, reviewQueue: { prs: check.prs, at: now } };
+            }
+          }
+        }
         if (!packet.enabled) {
           jobPacket = { disabled: true };
         } else {
           try {
             const built = await buildReviewPacket({
               task: leased, agent, stamp: runId, runsDir: packetRunsDir(settings), shared: Boolean(runAsSetting(settings)),
-              gh: github || (github = new GitHub()), settings: packet, allowedRepos: projectRepos(repos[task.project], folders[task.project]),
+              gh: github || (github = new GitHub()), settings: packet, allowedRepos, prefetched,
             });
             jobPacket = { dir: built.dir, prs: built.prs };
           } catch (e) {
+            if (e.headMoved && runCfg.checkPrBeforeStart) {
+              const moved = e.headMoved;
+              const reasonText = `review re-queued for new commit ${moved.toSha.slice(0, 7)} on ${moved.repo}#${moved.number} (was queued for ${moved.fromSha.slice(0, 7)})`;
+              unlock ||= await dispatchLock(hub, computer, Date.now() + 1500);
+              if (unlock) {
+                await hub.requeueReviewForCommit(task.id, leased.run, {
+                  prs: [{ url: moved.url, repo: moved.repo, number: moved.number, sha: moved.toSha }],
+                  changed: { pr: moved.url, repo: moved.repo, number: moved.number, fromSha: moved.fromSha, toSha: moved.toSha },
+                  reason: reasonText,
+                });
+                removeReservation(agent, runId);
+                await unlock();
+                unlock = null;
+              }
+              reasons.set(task.id, reasonText);
+              notes.push(`Didn't start ${agent}'s review of ${task.id}: ${reasonText}.`);
+              continue;
+            }
             await failBeforeSpawn(e.message, false);
             notes.push(`Didn't start ${agent}'s review of ${task.id}: ${e.message}`);
             continue;
@@ -666,9 +824,15 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reaping.add(task.id);
     // A usage-limit exit is reaped as a pause (runPaused), which doesn't count as a failed run.
     const limited = task.run.pid && !alive(task.run.pid) && detectUsageLimit(readLogTail(task.run.log), now);
-    const runFailures = { count: (task.runFailures?.count || 0) + (limited ? 0 : 1), lastAgent: task.run.agent };
+    const kind = task.run.kind || 'work';
+    const count = (task.runFailures?.count || 0) + (limited ? 0 : 1);
+    const runFailures = { count, lastAgent: task.run.agent, kind };
+    const reviewRetry = !limited && kind === 'review' ? { agent: task.run.agent, count } : task.reviewRetry;
     const released = task.status === 'claimed' && task.claimedBy === task.run.agent ? { status: 'todo', claimedBy: null } : {};
-    return { ...task, ...released, run: null, runFailures };
+    if (task.pendingReviewPost) {
+      return { ...task, ...released, run: null, pendingReviewPost: { ...task.pendingReviewPost, postingAt: null } };
+    }
+    return { ...task, ...released, run: null, runFailures, ...(reviewRetry ? { reviewRetry } : {}) };
   };
   const loops = new Set();
   const reviewers = {};
@@ -679,6 +843,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reviewers[p] = pr?.reviewers || {};
   }
   const context = {
+    now,
     roles: rolesSettings(sharedConfig),
     models: modelsSettings(sharedConfig),
     folders, missingFolder: (p) => folderMissing(folders[p]), loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
@@ -686,7 +851,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     canRun: canRun || ((a) => canRunHere(a, { env, config })),
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
     maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
-    routing: config.routing, route: safeRouteSettings(config), review: safeReviewSettings(config), limits: reviewLimits(config), reviewBreakers,
+    routing: config.routing, route: safeRouteSettings(config), review: safeReviewSettings(config), limits: reviewLimits(sharedConfig), reviewBreakers,
     kinds: agentKindsSettings(config).kinds,
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
@@ -705,6 +870,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   const checked = new Map();
   const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);
   if (eligibleOnly && (!local || config.paused || env.HUB_NO_DISPATCH === '1')) return [];
+  const canRetryPendingPost = !['off', 'defer'].includes(restrictedGitHubMode(env.HUB_GITHUB));
   const queue = [];
   for (const t of candidates) {
     let why = skipReason(t, context);
@@ -716,7 +882,12 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
       job = await selectJob([t], { ...context, guardSkipped, reviewSkipped, reasons }, { guard, checked, env, config: sharedConfig, check });
       if (!job) why = reasons.get(t.id) || [reviewSkipped.get(t.id), guardSkipped.get(t.id)].filter(Boolean).join('; ') || null;
     }
-    if (!eligibleOnly || job) queue.push({ id: t.id, title: t.title, why });
+    const pendingPostEligible = Boolean(
+      eligibleOnly && canRetryPendingPost && t.pendingReviewPost && !scan.activeTasks.has(t.id) && !live(t.run)
+      && !isReviewPostingLive(t.pendingReviewPost, now)
+      && (t.pendingReviewPost.attempts || 0) < (context.limits.reviewFailedRuns ?? context.limits.failedRuns)
+    );
+    if (!eligibleOnly || job || pendingPostEligible) queue.push({ id: t.id, title: t.title, why });
   }
   return queue;
 }

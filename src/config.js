@@ -92,6 +92,9 @@ function countSetting(value, fallback, minimum, maximum) {
 
 export function reviewLimits(config) {
   const retries = countSetting(config?.maxRetries, 1, 0, Number.MAX_SAFE_INTEGER - 2);
+  const rawReviewRetries = config?.review && typeof config.review === 'object' && !Array.isArray(config.review)
+    ? config.review.retries : undefined;
+  const reviewRetries = countSetting(rawReviewRetries, retries, 0, 5);
   const breaker = countSetting(config?.reviewFailureBreaker, 3, 1, 1000);
-  return { failedRuns: retries + 1, failVerdicts: retries + 2, breaker };
+  return { failedRuns: retries + 1, reviewRetries, reviewFailedRuns: reviewRetries + 1, failVerdicts: retries + 2, breaker };
 }

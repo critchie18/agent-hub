@@ -2615,8 +2615,16 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
     assert.equal((await h.getTask(second.id)).askRun, undefined);
     assert.equal(Boolean((await h.getProject('site'))?.loop), false);
   } finally {
+    const { pidAlive } = await import('../src/runs.js');
+    const supPids = fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter((name) => name.startsWith('res-')).map((name) => {
+        try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))?.supervisor?.pid; } catch { return null; }
+      }).filter(Boolean)
+      : [];
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true }));
     for (const release of releases) fs.writeFileSync(release, '');
     if (fs.existsSync(dir)) await until(() => fs.readdirSync(dir).every((name) => !name.startsWith('res-')));
+    await until(() => supPids.every((pid) => !pidAlive(pid)));
   }
 });
 
@@ -2735,6 +2743,7 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
     await unlock();
     unlock = null;
     assert.equal((await start).status, 'started');
+    const supPid = readReservation('muse', fresh.runId)?.supervisor?.pid;
     await waitFor(() => fs.existsSync(path.join(home, 'r-contended-started')));
     await waitFor(() => !readReservation('muse', fresh.runId));
 
@@ -2742,8 +2751,11 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
     assert.notEqual((await launchSupervisor(expired, { env, config, packet: null })).status, 'started');
     await waitFor(() => !fs.existsSync(launchFile('muse', expired.runId)) && !readReservation('muse', expired.runId));
     assert.equal(fs.existsSync(path.join(home, 'r-expired-started')), false);
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true }));
+    if (supPid) await waitFor(() => !pidAlive(supPid));
   } finally {
     if (unlock) await unlock();
+    try { fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true })); } catch { /* best effort */ }
     if (savedHome === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = savedHome;
   }
@@ -3715,4 +3727,457 @@ test('fail loudly: a pass that stops after sending the question never sends it t
   await h.col('outages').doc(o.id).update({ notified: 'pending' });
   await clearOutage(h, after);
   assert.equal((await qs()).find((n) => n.id === sent[0].note).status, 'answered');
+});
+
+test('GH-355: pre-review PR check drops merged/closed PRs, re-queues pushed commits instead of running, never reviews the same commit twice, and shows why in hub status', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { linkProject } = await import('../src/sync.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-prcheck-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  const prs = new Map([
+    [7, { state: 'open', merged: false, headSha: '1'.repeat(40) }],
+    [8, { state: 'open', merged: false, headSha: '2'.repeat(40) }],
+    [9, { state: 'open', merged: false, headSha: '3'.repeat(40), moveMidCopyTo: null }],
+  ]);
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  let pulls9 = 0;
+  const gh = {
+    async pullRequest(repo, number) {
+      const p = prs.get(number);
+      assert.ok(p, `unexpected PR ${repo}#${number}`);
+      if (number === 9) pulls9 += 1;
+      const sha = number === 9 && p.moveMidCopyTo && pulls9 > 1 ? p.moveMidCopyTo : p.headSha;
+      return {
+        state: p.state,
+        merged: p.merged,
+        merged_at: p.merged ? '2026-11-28T10:05:00Z' : null,
+        title: `PR ${number}`,
+        body: 'details',
+        user: { login: 'dev' },
+        head: { sha, repo: { full_name: repo } },
+        base: { sha: '0'.repeat(40) },
+      };
+    },
+    async api(method, endpoint) {
+      const mPull = /repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(endpoint);
+      if (mPull) return this.pullRequest(mPull[1], Number(mPull[2]));
+      if (endpoint.includes('/check-runs')) return { total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] };
+      if (endpoint.includes('/status')) return { statuses: [] };
+      if (endpoint.includes('/contents/')) return { type: 'file', encoding: 'base64', content: b64('export const ok = true;\n') };
+      throw new Error(`unexpected api ${method} ${endpoint}`);
+    },
+    async list(endpoint) {
+      if (endpoint.includes('/files')) return [{ filename: 'src/ok.js', status: 'modified', additions: 1, deletions: 0 }];
+      return [];
+    },
+    async run() {
+      return 'diff --git a/src/ok.js b/src/ok.js\n+export const ok = true;\n';
+    },
+  };
+  const spawned = [];
+  let nextPid = 4100;
+  const alivePids = new Set();
+  const config = { maxJobs: 3, projectFolders: { app: home } };
+  const opts = {
+    env: {}, computer: 'pc1', config, github: gh, runSignIn: signedInRunner,
+    canRun: (a) => ['codex', 'claude'].includes(a),
+    alive: (pid) => alivePids.has(pid),
+    spawnFn: (cmd) => { const pid = ++nextPid; alivePids.add(pid); spawned.push({ cmd, pid }); return { pid, on() {}, unref() {} }; },
+  };
+  const out = [];
+  const ctx = { getHub: () => h, getGitHub: () => gh, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app', '--no-github'], ctx); return out.join('\n'); };
+  const cliGh = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], ctx); return out.join('\n'); };
+
+  try {
+    await linkProject(h, 'app', 'me/repo');
+    await h.setLoop('app', true);
+
+    // 1. Merged PR, 2. Closed PR, 3. PR pushed with a new commit after the review was queued.
+    const tMerged = await h.addTask({ title: 'Merged feature', project: 'app', phase: 'dev' });
+    const tClosed = await h.addTask({ title: 'Closed experiment', project: 'app', phase: 'dev' });
+    const tPushed = await h.addTask({ title: 'Active feature', project: 'app', phase: 'dev' });
+    await h.linkTask({ taskId: tMerged.id, kind: 'pr', url: 'https://github.com/me/repo/pull/7', agent: 'claude', queuedPrs: [{ url: 'https://github.com/me/repo/pull/7', repo: 'me/repo', number: 7, sha: '1'.repeat(40) }] });
+    await h.linkTask({ taskId: tClosed.id, kind: 'pr', url: 'https://github.com/me/repo/pull/8', agent: 'claude', queuedPrs: [{ url: 'https://github.com/me/repo/pull/8', repo: 'me/repo', number: 8, sha: '2'.repeat(40) }] });
+    await h.linkTask({ taskId: tPushed.id, kind: 'pr', url: 'https://github.com/me/repo/pull/9', agent: 'claude' });
+    await h.recordCi({ taskId: tMerged.id, ci: { pr: 'https://github.com/me/repo/pull/7', sha: '1'.repeat(40), state: 'passing', total: 1 } });
+    await h.recordCi({ taskId: tClosed.id, ci: { pr: 'https://github.com/me/repo/pull/8', sha: '2'.repeat(40), state: 'passing', total: 1 } });
+    // Queue via CLI with GitHub so refreshCi + readQueuedPrs record commit 3333333...
+    gh.ensureLabels = async () => {};
+    gh.createIssue = async (_r, { title }) => ({ number: 100, url: `https://github.com/me/repo/issues/100`, title });
+    gh.issueLabels = async () => [];
+    gh.addIssueLabels = async () => {};
+    gh.updateIssue = async () => {};
+    gh.comment = async () => ({ id: 1 });
+    await h.setPhase({ taskId: tMerged.id, phase: 'runbook', agent: 'claude' });
+    await h.setPhase({ taskId: tClosed.id, phase: 'runbook', agent: 'claude' });
+    await cliGh('task', 'phase', tPushed.id, 'runbook', '--agent', 'claude');
+    assert.equal((await h.getTask(tPushed.id)).reviewQueue.prs[0].sha, '3'.repeat(40));
+
+    // Before dispatch starts: PR #7 is merged, PR #8 is closed, and PR #9 gets a new commit 4444444.
+    prs.get(7).state = 'closed';
+    prs.get(7).merged = true;
+    prs.get(8).state = 'closed';
+    prs.get(9).headSha = '4'.repeat(40);
+
+    const pass1 = await dispatch(h, opts);
+    assert.equal(pass1.started.length, 0, 'none of the three reviews starts an AI on stale/closed/merged code');
+    assert.equal(spawned.length, 0);
+    assert.equal((await h.reviewBreakers()).size, 0, 'dropped/requeued reviews never count against a reviewer breaker');
+    assert.equal((await h.getTask(tMerged.id)).runFailures, null);
+    assert.equal((await h.getTask(tClosed.id)).runFailures, null);
+    assert.equal((await h.getTask(tPushed.id)).runFailures, null);
+
+    const status1 = await cli('status');
+    assert.match(status1, new RegExp(`${tMerged.id}.*review dropped: pull request me/repo#7 was already merged`));
+    assert.match(status1, new RegExp(`${tClosed.id}.*review dropped: pull request me/repo#8 was closed`));
+    assert.match(status1, new RegExp(`${tPushed.id}.*review re-queued for new commit 4444444 on me/repo#9 \\(was queued for 3333333\\)`));
+
+    // Mid-copy push on PR #9 also re-queues instead of counting a failed run.
+    pulls9 = 0;
+    prs.get(9).moveMidCopyTo = '5'.repeat(40);
+    const passMid = await dispatch(h, opts);
+    assert.equal(passMid.started.length, 0);
+    assert.equal((await h.getTask(tPushed.id)).runFailures, null);
+    prs.get(9).headSha = '5'.repeat(40);
+    prs.get(9).moveMidCopyTo = null;
+    assert.match(await cli('status'), /review re-queued for new commit 5555555 on me\/repo#9 \(was queued for 4444444\)/);
+
+    // Next pass with no new pushes: starts exactly once on commit 5555555.
+    const pass2 = await dispatch(h, opts);
+    assert.deepEqual(pass2.started.map((j) => [j.task, j.agent, j.kind]), [[tPushed.id, 'codex', 'review']]);
+    alivePids.clear();
+    await h.recordCi({ taskId: tPushed.id, ci: { pr: 'https://github.com/me/repo/pull/9', sha: '5'.repeat(40), state: 'passing', total: 1 } });
+    await h.review({ taskId: tPushed.id, agent: 'codex', verdict: 'pass', note: `Reviewed ${'5'.repeat(12)}`, reviewedSha: '5'.repeat(40) });
+    assert.equal((await h.getTask(tPushed.id)).phase, 'runbook');
+
+    // Moving back to dev and re-requesting a review without pushing a new commit drops the duplicate review of 5555555.
+    await h.setPhase({ taskId: tPushed.id, phase: 'dev', agent: 'claude' });
+    await h.recordCi({ taskId: tPushed.id, ci: { pr: 'https://github.com/me/repo/pull/9', sha: '5'.repeat(40), state: 'passing', total: 1 } });
+    await h.setPhase({ taskId: tPushed.id, phase: 'runbook', agent: 'claude', queuedPrs: [{ url: 'https://github.com/me/repo/pull/9', repo: 'me/repo', number: 9, sha: '5'.repeat(40) }] });
+    const passDup = await dispatch(h, opts);
+    assert.equal(passDup.started.length, 0, 'never reviews the exact same commit twice');
+    assert.match(await cli('status'), /commit 5555555 on me\/repo#9 was already reviewed by codex \(PASS\)/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('GH-355: review counts as done only after PR comment posts; failed post retries once without re-running the AI, blocks second AIs, and parks after review.retries', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { linkProject } = await import('../src/sync.js');
+  const { callTool } = await import('../src/mcp.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-post-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+
+  const prComments = [];
+  let failPrComment = true;
+  const gh = {
+    async ensureLabels() {},
+    async createIssue(_r, { title }) { return { number: 1, url: 'https://github.com/me/repo/issues/1', title }; },
+    async issueLabels() { return []; },
+    async addIssueLabels() {},
+    async removeIssueLabel() {},
+    async updateIssue() {},
+    async pullRequest() {
+      return { state: 'open', merged: false, head: { sha: 'a'.repeat(40), repo: { full_name: 'me/repo' } }, base: { sha: 'b'.repeat(40) } };
+    },
+    async commitCheckRuns() {
+      return { total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] };
+    },
+    async commitStatus() {
+      return { total_count: 0, statuses: [] };
+    },
+    async commentsSince(_repo, number) {
+      return number === 12 ? prComments : [];
+    },
+    async comment(_repo, number, body) {
+      if (number === 12) {
+        if (failPrComment) throw new Error('HTTP 502 Bad Gateway');
+        const c = { id: 900 + prComments.length, body, updated_at: now().toISOString() };
+        prComments.push(c);
+        return c;
+      }
+      return { id: 1 };
+    },
+  };
+
+  const spawned = [];
+  const config = { maxJobs: 2, projectFolders: { app: home } };
+  const opts = {
+    env: {}, computer: 'pc1', config, github: gh, runSignIn: signedInRunner,
+    canRun: (a) => ['codex', 'claude'].includes(a),
+    alive: () => false,
+    spawnFn: (cmd) => { spawned.push(cmd); return { pid: 5001, on() {}, unref() {} }; },
+  };
+  const out = [];
+  const ctx = { getHub: () => h, getGitHub: () => gh, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], ctx); return out.join('\n'); };
+
+  try {
+    // Built-in settings help is available for all three new shared review settings.
+    for (const key of ['review.checkPrBeforeStart', 'review.postToPr', 'review.retries']) {
+      const helpRes = await callTool({ name: 'hub_settings_help', args: { key }, run, ctx, agent: 'claude' });
+      assert.equal(helpRes.isError, undefined);
+      assert.match(helpRes.content[0].text, new RegExp(key.replace('.', '\\.')));
+    }
+
+    await linkProject(h, 'app', 'me/repo');
+    await h.setLoop('app', true);
+    const t = await h.addTask({ title: 'Payment webhook', project: 'app', phase: 'dev' });
+    await h.linkTask({
+      taskId: t.id, kind: 'pr', url: 'https://github.com/me/repo/pull/12', agent: 'claude',
+      queuedPrs: [{ url: 'https://github.com/me/repo/pull/12', repo: 'me/repo', number: 12, sha: 'a'.repeat(40) }],
+    });
+    await h.recordCi({ taskId: t.id, ci: { pr: 'https://github.com/me/repo/pull/12', sha: 'a'.repeat(40), state: 'passing', total: 1 } });
+    await h.setPhase({ taskId: t.id, phase: 'runbook', agent: 'claude' });
+
+    // Codex submits a review verdict, but posting the PR comment fails: review MUST stay open.
+    await assert.rejects(
+      cli('task', 'review', t.id, 'pass', '--agent', 'codex', '--note', 'Webhook signature verified'),
+      /Saved codex's review verdict in the hub, but couldn't post the comment to the pull request \(HTTP 502 Bad Gateway\)/,
+    );
+    const afterFail = await h.getTask(t.id);
+    assert.equal(afterFail.phase, 'dev', 'task did not move on to runbook before the PR comment posted');
+    assert.ok(afterFail.review, 'review gate is still open');
+    assert.equal(afterFail.reviews?.dev, undefined, 'verdict is not marked completed yet');
+    assert.equal(afterFail.pendingReviewPost.by, 'codex');
+    assert.equal(afterFail.pendingReviewPost.attempts, 1);
+
+    // hub status shows that the verdict is saved and waiting to post.
+    assert.match(await cli('status'), /review verdict by codex saved; waiting to post to pull request: HTTP 502 Bad Gateway/);
+
+    // A second AI cannot claim or pick up the task as "not done" while codex's verdict is waiting to post.
+    await assert.rejects(h.claim({ agent: 'grok', project: 'app', taskId: t.id }), /codex's review verdict.*waiting to post to GitHub/);
+    assert.equal(await h.claim({ agent: 'grok', project: 'app' }), null);
+
+    // GitHub recovers: the next dispatch pass posts the saved verdict comment WITHOUT spawning an AI review job!
+    failPrComment = false;
+    const retried = await dispatch(h, { ...opts, only: t.id });
+    assert.deepEqual(retried.started.filter((j) => j.kind === 'review'), [], 'the AI was not re-run on the same commit just to retry posting');
+    assert.ok(retried.notes.some((n) => n.includes(`Posted codex's review of ${t.id} to GitHub and marked it done`)), retried.notes.join('\n'));
+    assert.equal(prComments.length, 1);
+    assert.match(prComments[0].body, /Agent Hub review \(dev\):\*\* \*\*PASS\*\* by \*\*codex\*\*[\s\S]*Webhook signature verified/);
+
+    const completed = await h.getTask(t.id);
+    assert.equal(completed.phase, 'runbook', 'moved on once the PR comment was confirmed');
+    assert.equal(completed.review, null);
+    assert.equal(completed.pendingReviewPost, undefined);
+    assert.equal(completed.reviews.dev.verdict, 'pass');
+
+    // Second scenario: when the 1 retry (review.retries: 1) also fails, the task parks and shows why in hub status.
+    spawned.length = 0;
+    const t2 = await h.addTask({ title: 'Broken GitHub post', project: 'app', phase: 'dev' });
+    await h.linkTask({
+      taskId: t2.id, kind: 'pr', url: 'https://github.com/me/repo/pull/12', agent: 'claude',
+      queuedPrs: [{ url: 'https://github.com/me/repo/pull/12', repo: 'me/repo', number: 12, sha: 'a'.repeat(40) }],
+    });
+    await h.recordCi({ taskId: t2.id, ci: { pr: 'https://github.com/me/repo/pull/12', sha: 'a'.repeat(40), state: 'passing', total: 1 } });
+    await h.setPhase({ taskId: t2.id, phase: 'runbook', agent: 'claude' });
+    failPrComment = true;
+    await assert.rejects(cli('task', 'review', t2.id, 'changes', '--agent', 'codex', '--note', 'Add timeout'));
+    await dispatch(h, { ...opts, only: t2.id }); // 1st retry (attempt #2 total) also fails
+    assert.equal(spawned.length, 0);
+    const parked = await h.getTask(t2.id);
+    assert.equal(parked.pendingReviewPost.attempts, 2);
+    assert.ok(parked.review, 'still not marked done when PR comment never posted');
+    assert.match(await cli('status'), new RegExp(`Stopped: ${t2.id}.*codex's review verdict couldn't be posted.*after 2 tries`));
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('GH-355: the replacement reviewer can claim a held retry once the first AI\'s review breaker opens (Codex review of PR 387)', { skip }, async () => {
+  const h = hub();
+  const t = await h.addTask({ title: 'Held retry', project: 'app', phase: 'dev' });
+  await h.setPhase({ taskId: t.id, phase: 'runbook', agent: 'claude' });
+  await h.col('tasks').doc(t.id).update({ reviewRetry: { agent: 'codex', count: 1, why: 'ended early', at: now() } });
+  await assert.rejects(h.claim({ agent: 'antigravity', project: 'app', taskId: t.id }), /queued to retry with codex/);
+  await h.col('agents').doc('codex').set({ name: 'codex', reviewBreaker: { open: true, tasks: [t.id] } }, { merge: true });
+  try {
+    const claimed = await h.claim({ agent: 'antigravity', project: 'app', taskId: t.id });
+    assert.equal(claimed.claimedBy, 'antigravity');
+  } finally {
+    await h.resetReviewBreaker('codex');
+  }
+});
+
+test('GH-355: a review job that ends normally after saving its verdict for later posting keeps every post retry (Codex review of PR 386)', { skip }, async (t) => {
+  const { reviewLimits } = await import('../src/config.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-defer-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+  const config = { projectFolders: { app: home }, review: { retries: 0 } };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  const limits = reviewLimits(config);
+  const task = await h.addTask({ title: 'Deferred post', project: 'app', phase: 'review' });
+  const { run } = await h.takeRun(task.id, { agent: 'codex', kind: 'review', computer: 'review-host', limits });
+  const prs = [{ url: 'https://github.com/me/repo/pull/7', repo: 'me/repo', number: 7 }];
+  // HUB_GITHUB=defer: the verdict is saved with no post in flight.
+  await h.stageReview({ taskId: task.id, agent: 'codex', verdict: 'pass', note: 'looks right', prs, posting: false, config });
+  assert.equal(await h.runFailed(task.id, run, 'job ended', undefined, limits), true);
+  const deferred = (await h.getTask(task.id)).pendingReviewPost;
+  assert.equal(deferred.attempts, 0, 'no GitHub post was tried, so none of the post budget is used');
+  assert.equal(deferred.error, null);
+  assert.ok(await h.claimPendingReviewPost(task.id, { maxAttempts: limits.reviewFailedRuns }), 'the background pass can still post it with review.retries 0');
+
+  // A job that dies while its own post is in flight does use one try.
+  const task2 = await h.addTask({ title: 'Interrupted post', project: 'app', phase: 'review' });
+  const run2 = (await h.takeRun(task2.id, { agent: 'codex', kind: 'review', computer: 'review-host', limits })).run;
+  await h.stageReview({ taskId: task2.id, agent: 'codex', verdict: 'pass', note: 'looks right', prs, posting: true, config });
+  assert.equal(await h.runFailed(task2.id, run2, 'killed mid-post', undefined, limits), true);
+  const interrupted = (await h.getTask(task2.id)).pendingReviewPost;
+  assert.equal(interrupted.attempts, 1);
+  assert.equal(interrupted.error, 'killed mid-post');
+});
+
+test('GH-355: a review job that ends early before recording a verdict retries on the same AI up to review.retries and blocks second AIs', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-retry-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  const alivePids = new Set();
+  let nextPid = 6100;
+  const startedRuns = [];
+  const config = { maxJobs: 2, projectFolders: { app: home } };
+  const opts = {
+    env: {}, computer: 'pc1', config,
+    runSignIn: async (program) => (program === 'agy' ? { code: 0, out: 'Account: user@gmail.com (Google AI Pro)' } : signedInRunner(program)),
+    canRun: (a) => ['codex', 'antigravity', 'claude'].includes(a),
+    alive: (pid) => alivePids.has(pid),
+    spawnFn: (cmd) => { const pid = ++nextPid; alivePids.add(pid); startedRuns.push({ cmd, pid }); return { pid, on() {}, unref() {} }; },
+  };
+  const out = [];
+  const personCtx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false, stdin: { isTTY: true } };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], personCtx); return out.join('\n'); };
+
+  try {
+    await h.setLoop('app', true);
+    const t = await h.addTask({ title: 'Retry review with same AI', project: 'app', phase: 'dev' });
+    await h.setPhase({ taskId: t.id, phase: 'runbook', agent: 'claude' });
+
+    // 1st run: codex starts the review.
+    const r1 = await dispatch(h, opts);
+    assert.deepEqual(r1.started.map((j) => [j.task, j.agent, j.kind]), [[t.id, 'codex', 'review']]);
+
+    // Codex's process exits early before recording any verdict.
+    alivePids.clear();
+    // Reap + retry pass: must retry once on codex (the SAME AI), NOT switch to antigravity!
+    const r2 = await dispatch(h, opts);
+    assert.deepEqual(r2.started.map((j) => [j.task, j.agent, j.kind]), [[t.id, 'codex', 'review']]);
+    assert.match(r2.started[0].reason, /retrying interrupted review/);
+
+    // While codex's retry is pending/running, antigravity cannot claim or steal it.
+    await assert.rejects(h.claim({ agent: 'antigravity', project: 'app', taskId: t.id }), /still running|queued to retry with codex/);
+    assert.equal(await h.claim({ agent: 'antigravity', project: 'app' }), null);
+
+    // Codex's retry ALSO exits early -> default review.retries is 1 (2 total runs), so it stops here.
+    alivePids.clear();
+    const r3 = await dispatch(h, opts);
+    assert.deepEqual(r3.started, [], 'stops after review.retries (default 1 retry)');
+    assert.match(await cli('status'), new RegExp(`Stopped: ${t.id}.*2 jobs in a row ended without moving it on \\(last: codex`));
+
+    // User raises review.retries to 2 via hub config set -> codex gets one more retry and finishes!
+    await cli('config', 'set', 'review.retries', '2');
+    const r4 = await dispatch(h, opts);
+    assert.deepEqual(r4.started.map((j) => [j.task, j.agent, j.kind]), [[t.id, 'codex', 'review']]);
+    await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'Completed on retry' });
+    assert.equal((await h.getTask(t.id)).phase, 'runbook');
+  } finally {
+    await h.setSharedSetting({ key: 'review.retries', value: undefined, by: 'user' });
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('GH-355: GitHub sync resumes from saved bookmarks across restarts, a 50-hour pause, bound old comments, and mid-batch failures without repeating or skipping work', { skip }, async () => {
+  const { linkProject, syncProject } = await import('../src/sync.js');
+  const { taskMarker } = await import('../src/github.js');
+  const h = hub();
+  await gatesOff(h, 'app');
+  const gh = new FakeGitHub(now);
+
+  await linkProject(h, 'app', 'me/app');
+  const i1 = gh.personOpens('Initial issue', 'Before pause');
+  const s1 = await syncProject(h, gh, 'app');
+  assert.equal(s1.imported.length, 1);
+  const b1 = (await h.getProject('app')).github.bookmarks.issues;
+  assert.ok(b1?.updatedAt, 'saved issue bookmark timestamp from GitHub');
+
+  // Immediate restart / re-sync: zero new items, zero comment re-reads once bookmarked.
+  const s1b = await syncProject(h, gh, 'app');
+  assert.deepEqual([s1b.imported.length, s1b.comments], [0, 0]);
+  const callsBeforeIdle = gh.calls.length;
+  const s1c = await syncProject(h, gh, 'app');
+  assert.deepEqual([s1c.imported.length, s1c.comments], [0, 0]);
+  assert.equal(gh.calls.length, callsBeforeIdle, 'unchanged bookmarked issues make zero extra comment/label calls');
+
+  // Simulate pausing the hub for 50 hours (more than 2 days), with work happening at +2h, +20h, and +48h.
+  advance(2);
+  const unboundTask = await h.addTask({ title: 'Pre-existing local task', project: 'app' });
+  // An issue opened at +2h with a comment at +2h that binds to unboundTask via marker:
+  const boundIssue = gh.personOpens('Bind me', `Details\n${taskMarker(unboundTask.id)}`, { login: 'hubuser' });
+  await gh.personComments(boundIssue, 'Comment from 48 hours before sync');
+
+  advance(18); // +20h
+  const gapIssue = gh.personOpens('Opened 30 hours before resume', 'During 2-day pause');
+  await gh.personComments(i1, 'Follow-up during 2-day pause');
+
+  advance(30); // +50h total pause!
+  const sAfterPause = await syncProject(h, gh, 'app');
+  assert.equal(sAfterPause.imported.length, 1, 'issue opened 30h ago during pause is imported');
+  assert.equal(sAfterPause.comments, 2, 'both the +2h comment on the bound issue and the +20h comment on #1 are recorded');
+  const boundEvents = await h.taskEvents(unboundTask.id);
+  assert.ok(boundEvents.some((e) => e.note.includes('Comment from 48 hours before sync')), 'newly bound issue never skips pre-existing comments');
+  assert.ok((await h.col('tasks').where('github.issue', '==', gapIssue).get()).size === 1);
+
+  // Mid-batch failure recovery: open 3 new issues; fail gh.comment on the 2nd issue AFTER addTask creates its task.
+  advance(1);
+  const batchA = gh.personOpens('Batch A', 'first');
+  advance(0.01);
+  const batchB = gh.personOpens('Batch B', 'second (crashes on tracking comment)');
+  advance(0.01);
+  const batchC = gh.personOpens('Batch C', 'third');
+
+  const origComment = gh.comment.bind(gh);
+  let crashedOnce = false;
+  gh.comment = async (repo, number, body, login) => {
+    if (number === batchB && !crashedOnce) {
+      crashedOnce = true;
+      throw new Error('network dropped mid-import');
+    }
+    return origComment(repo, number, body, login);
+  };
+
+  await assert.rejects(syncProject(h, gh, 'app'), /network dropped mid-import/);
+  // Bookmark advanced to Batch A, NOT past Batch B!
+  const midBookmark = (await h.getProject('app')).github.bookmarks.issues;
+  assert.equal(midBookmark.lastNumber, batchA);
+  const tasksForB1 = await h.col('tasks').where('github.issue', '==', batchB).get();
+  assert.equal(tasksForB1.size, 1, 'Batch B task was created once before crash');
+
+  // Resume sync: Batch A is not repeated, Batch B finishes its tracking comment without creating a 2nd task, and Batch C imports!
+  const sRecovered = await syncProject(h, gh, 'app');
+  assert.equal(sRecovered.imported.length, 1, 'only Batch C needs a new task; Batch A was bookmarked and Batch B recovered its task');
+  assert.equal((await h.col('tasks').where('github.issue', '==', batchA).get()).size, 1);
+  assert.equal((await h.col('tasks').where('github.issue', '==', batchB).get()).size, 1, 'no duplicate task created for Batch B');
+  assert.equal((await h.col('tasks').where('github.issue', '==', batchC).get()).size, 1);
+  const bTrackingComments = (gh.comments.get(batchB) || []).filter((c) => c.body.includes('Tracked in Agent Hub'));
+  assert.equal(bTrackingComments.length, 1, 'exactly one tracking comment on Batch B');
 });

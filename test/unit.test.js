@@ -1467,8 +1467,9 @@ test('review runners pass only the intended permissions to each fake CLI', async
 
 test('review limits validate config and preserve the existing defaults', async () => {
   const { reviewLimits } = await import('../src/config.js');
-  assert.deepEqual(reviewLimits(), { failedRuns: 2, failVerdicts: 3, breaker: 3 });
-  assert.deepEqual(reviewLimits({ maxRetries: 0, reviewFailureBreaker: 1 }), { failedRuns: 1, failVerdicts: 2, breaker: 1 });
+  assert.deepEqual(reviewLimits(), { failedRuns: 2, reviewRetries: 1, reviewFailedRuns: 2, failVerdicts: 3, breaker: 3 });
+  assert.deepEqual(reviewLimits({ maxRetries: 0, reviewFailureBreaker: 1 }), { failedRuns: 1, reviewRetries: 0, reviewFailedRuns: 1, failVerdicts: 2, breaker: 1 });
+  assert.deepEqual(reviewLimits({ maxRetries: 0, review: { retries: 2 }, reviewFailureBreaker: 1 }), { failedRuns: 1, reviewRetries: 2, reviewFailedRuns: 3, failVerdicts: 2, breaker: 1 });
   assert.deepEqual(reviewLimits({ maxRetries: '2', reviewFailureBreaker: -1 }), reviewLimits());
   assert.deepEqual(reviewLimits({ maxRetries: 1.5, reviewFailureBreaker: 1001 }), reviewLimits());
 });
@@ -4497,7 +4498,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 34); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models, 1 GH-353 monthly review
+    assert.equal((await cli()).settings.length, 37); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models, 3 GH-355 review settings, 1 GH-353 monthly review
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -6928,6 +6929,271 @@ test('GH-352: dispatch checks Grok against the shared models.perAi choice (Codex
   };
   await dispatch(hub, options);
   assert.deepEqual(leased, [['P-0003', 'grok']], 'grok-4.7 (the old default) is not needed once grok-4.8 is chosen');
+});
+
+test('GH-355: review.checkPrBeforeStart, review.postToPr and review.retries settings validate, fall back cleanly, and provide built-in help', async () => {
+  const { checkSharedSetting, settingsHelp, listConfigSettings } = await import('../src/settings.js');
+  const { parseReviewRunSetting, reviewRunSettings } = await import('../src/review-runs.js');
+
+  assert.equal(parseReviewRunSetting('checkPrBeforeStart', 'off'), false);
+  assert.equal(parseReviewRunSetting('checkPrBeforeStart', 'true'), true);
+  assert.equal(parseReviewRunSetting('postToPr', false), false);
+  assert.equal(parseReviewRunSetting('retries', '2'), 2);
+  assert.throws(() => parseReviewRunSetting('retries', -1), /0 to 5/);
+  assert.throws(() => parseReviewRunSetting('retries', 6), /0 to 5/);
+  assert.throws(() => parseReviewRunSetting('postToPr', 'maybe'), /true or false/);
+
+  const defaults = reviewRunSettings({});
+  assert.deepEqual(defaults, { checkPrBeforeStart: true, postToPr: true, retries: 1, diagnostics: [] });
+  assert.equal(reviewRunSettings({ maxRetries: 0 }).retries, 0, 'falls back to maxRetries when review.retries is unset');
+  assert.equal(reviewRunSettings({ maxRetries: 0, review: { retries: 3 } }).retries, 3, 'explicit review.retries overrides maxRetries');
+  const bad = reviewRunSettings({ review: { checkPrBeforeStart: 'nope', postToPr: 9, retries: 99 } });
+  assert.equal(bad.checkPrBeforeStart, true);
+  assert.equal(bad.postToPr, true);
+  assert.equal(bad.retries, 1);
+  assert.equal(bad.diagnostics.length, 3);
+
+  assert.equal(checkSharedSetting('review.retries', '0'), 0);
+  assert.equal(checkSharedSetting('review.postToPr', 'false'), false);
+  assert.equal(checkSharedSetting('review.checkPrBeforeStart', 'on'), true);
+
+  const listed = listConfigSettings({ review: { retries: 2 } }).settings;
+  assert.equal(listed.find((s) => s.key === 'review.retries').value, 2);
+  for (const key of ['review.checkPrBeforeStart', 'review.postToPr', 'review.retries']) {
+    const help = settingsHelp(listed, { key });
+    assert.equal(help.length, 1);
+    assert.match(help[0].kept, /shared by every computer/);
+    assert.ok(help[0].description.length > 20);
+  }
+});
+
+test('GH-355: inspectReviewPrs drops merged or closed PRs, re-queues pushed commits, and refuses duplicate commit reviews', async () => {
+  const { inspectReviewPrs } = await import('../src/review-runs.js');
+  const url = 'https://github.com/me/repo/pull/7';
+  const task = {
+    id: 'AH-0281',
+    links: { pr: url },
+    reviewQueue: { prs: [{ url, repo: 'me/repo', number: 7, sha: '1'.repeat(40) }] },
+  };
+  const ghFor = (pr) => ({ pullRequest: async () => pr });
+
+  const merged = await inspectReviewPrs({
+    gh: ghFor({ state: 'closed', merged: true, head: { sha: '1'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(merged.outcome, 'drop');
+  // Codex review of PR 387: a deploy or runbook review checks work after the merge, so it still runs.
+  for (const work of ['deploy', 'runbook']) {
+    const later = await inspectReviewPrs({
+      gh: ghFor({ state: 'closed', merged: true, head: { sha: '1'.repeat(40) } }),
+      task, allowedRepos: ['me/repo'], work,
+    });
+    assert.equal(later.outcome, 'ok', `a ${work} review of a merged PR is not dropped`);
+  }
+  assert.equal(merged.state, 'merged');
+  assert.match(merged.reason, /already merged/);
+
+  const closed = await inspectReviewPrs({
+    gh: ghFor({ state: 'closed', merged: false, head: { sha: '1'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(closed.outcome, 'drop');
+  assert.equal(closed.state, 'closed');
+  assert.match(closed.reason, /was closed/);
+
+  const pushed = await inspectReviewPrs({
+    gh: ghFor({ state: 'open', merged: false, head: { sha: '2'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(pushed.outcome, 'requeue');
+  assert.equal(pushed.changed.fromSha, '1'.repeat(40));
+  assert.equal(pushed.changed.toSha, '2'.repeat(40));
+  assert.match(pushed.reason, /re-queued for new commit 2222222.*was queued for 1111111/);
+
+  const already = await inspectReviewPrs({
+    gh: ghFor({ state: 'open', merged: false, head: { sha: '1'.repeat(40) } }),
+    task: { ...task, reviewedCommits: { dev: { ['1'.repeat(40)]: { by: 'codex', verdict: 'pass' } } } },
+    allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(already.outcome, 'already-reviewed');
+  assert.match(already.reason, /already reviewed by codex \(PASS\)/);
+
+  const ok = await inspectReviewPrs({
+    gh: ghFor({ state: 'open', merged: false, head: { sha: '1'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(ok.outcome, 'ok');
+  assert.ok(ok.prefetched.get('me/repo#7'));
+});
+
+test('GH-355: nextJob retries an interrupted review on the same AI, holds for it when busy, and blocks tasks waiting to post a saved review', async () => {
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const base = {
+    now: NOW,
+    out: new Set(),
+    order: ['claude', 'codex', 'antigravity', 'grok'],
+    reviewers: {},
+    loops: new Set(['p']),
+    canRun: () => true,
+    running: [],
+    maxJobs: 2,
+    devRunner: 'codex',
+    folders: { p: '/w/p' },
+    live: () => false,
+    stale: () => false,
+    roles: { primary: {}, whenBusy: 'next' },
+  };
+  const retrying = {
+    id: 'AH-1', project: 'p', status: 'todo', priority: 1, createdAt: NOW, phase: 'dev',
+    builder: 'claude', review: { phase: 'dev', next: 'runbook', author: 'claude' },
+    runFailures: { count: 1, lastAgent: 'codex', kind: 'review' },
+    reviewRetry: { agent: 'codex', count: 1 },
+  };
+  // Retried by codex (the same AI), not handed to antigravity or grok.
+  const picked = nextJob([retrying], base);
+  assert.equal(picked?.agent, 'codex');
+  assert.match(picked?.reason, /retrying interrupted review/);
+
+  // When codex is busy at maxParallel, a second AI still does not take it.
+  const reasons = new Map();
+  assert.equal(nextJob([retrying], { ...base, running: [{ agent: 'codex', project: 'other', kind: 'review' }], reasons }), null);
+  assert.match(reasons.get('AH-1'), /waiting on codex at maxParallel capacity/);
+
+  // Ordinary work jobs still switch to a different AI after a failure.
+  const workFail = {
+    id: 'AH-2', project: 'p', status: 'todo', priority: 1, createdAt: NOW, phase: 'dev',
+    runFailures: { count: 1, lastAgent: 'codex', kind: 'work' },
+  };
+  assert.notEqual(nextJob([workFail], base)?.agent, 'codex');
+
+  // A review whose verdict is saved in pendingReviewPost is never offered as a new review run.
+  const pendingPost = {
+    ...retrying, id: 'AH-3', runFailures: undefined, reviewRetry: undefined,
+    pendingReviewPost: { by: 'codex', verdict: 'pass', attempts: 1, postingAt: null },
+  };
+  assert.match(skipReason(pendingPost, base), /waiting to retry posting codex's review verdict to GitHub/);
+  assert.equal(nextJob([pendingPost], base), null);
+});
+
+test('GH-355: a retry held for its first reviewer opens to others once that AI is out of usage or its review breaker is open (Codex review of PR 387)', async () => {
+  const { retryHeldFor } = await import('../src/store.js');
+  const t = { id: 'AH-9', project: 'p', status: 'todo', priority: 1, createdAt: NOW, phase: 'review', builder: 'claude', reviewRetry: { agent: 'codex', count: 1 } };
+  assert.equal(retryHeldFor(t, 'antigravity'), true);
+  assert.equal(retryHeldFor(t, 'codex'), false, 'the first reviewer may always retry');
+  assert.equal(retryHeldFor(t, 'antigravity', new Set(['codex'])), false, 'codex out of usage');
+  assert.equal(retryHeldFor(t, 'antigravity', new Set(), new Set(['codex'])), false, "codex's review breaker is open");
+  const h = new Hub(null, { now: () => NOW, staleHours: 6 });
+  const kinds = { antigravity: ['triage', 'research', 'work', 'rework', 'review'] };
+  assert.equal(h.pickNext([t], 'antigravity', 'p', NOW, new Set(), {}, null, { kinds }), null, 'held for codex');
+  assert.equal(h.pickNext([t], 'antigravity', 'p', NOW, new Set(), {}, null, { kinds, breakers: new Set(['codex']) })?.id, 'AH-9', 'offered once codex\'s breaker is open');
+});
+
+test('GH-355: PR review comment marker passes scrubText untouched and postPendingReviewToPrs deduplicates on retry', async () => {
+  const { formatPrReviewComment, postPendingReviewToPrs } = await import('../src/review-runs.js');
+  const { scrubText } = await import('../src/guard.js');
+
+  const { marker, body } = formatPrReviewComment({
+    taskId: 'AH-0281', work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+  });
+  assert.equal(scrubText(body), body, 'guard leaves the deterministic agent-hub review marker intact');
+  assert.ok(body.includes(marker));
+
+  const posted = [];
+  const gh = {
+    commentsSince: async () => [{ id: 77, body }],
+    comment: async (_r, _n, b) => { posted.push(b); return { id: 88 }; },
+  };
+  // On retry (attempts: 1), existing comment with matching marker is detected without posting a duplicate!
+  const res = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    attempts: 1,
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 0);
+  assert.deepEqual(res, [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: true, commentId: 77 }]);
+
+  // Codex review of PR 386: a first pass that posted but stopped before recording it leaves attempts
+  // at 0; the next pass still finds the marker instead of posting a second comment.
+  const again = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    attempts: 0,
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 0);
+  assert.equal(again[0].commentId, 77);
+  // With no matching comment yet, it posts once.
+  const fresh = await postPendingReviewToPrs({ ...gh, commentsSince: async () => [] }, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 1);
+  assert.equal(fresh[0].commentId, 88);
+
+  // Codex review of PR 387: the same AI reviewing another phase at the same commit posts its own comment.
+  const runbook = formatPrReviewComment({ taskId: 'AH-0281', work: 'runbook', verdict: 'pass', by: 'codex', sha: 'abcdef1234567890' });
+  assert.notEqual(runbook.marker, marker, 'the phase is part of the marker');
+  const later = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'runbook', verdict: 'pass', by: 'codex', sha: 'abcdef1234567890',
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 2, 'the earlier dev comment does not stand in for the runbook verdict');
+  assert.equal(later[0].commentId, 88);
+});
+
+test('GH-355: a saved PR bookmark is re-evaluated when review settings or the task change, not only the PR (Codex review of PR 386)', async () => {
+  const { syncTaskGithubPrReview, prReviewPolicy } = await import('../src/sync.js');
+  const { buildPrBookmark } = await import('../src/review-runs.js');
+  const prUrl = 'https://github.com/org/repo/pull/9';
+  const pr = { html_url: prUrl, state: 'open', merged: false, updated_at: '2026-12-11T10:00:00Z', head: { sha: 'c'.repeat(40) } };
+  const reviews = [{ id: 5, user: { login: 'chatgpt-codex-connector[bot]' }, state: 'APPROVED', commit_id: 'c'.repeat(40), submitted_at: '2026-12-11T09:59:00Z' }];
+  let evaluated = 0;
+  const fakeHub = { recordGithubPrReview: async () => { evaluated += 1; return { accepted: false }; } };
+  const fakeGh = { pullRequest: async () => pr, pullRequestReviews: async () => reviews };
+  const task = { id: 'AH-77', project: 'p', phase: 'review', builder: 'antigravity', links: { pr: prUrl } };
+  const off = { review: { acceptGithubReview: false }, pilot: { metrics: true } };
+  const on = { review: { acceptGithubReview: true }, pilot: { metrics: true } };
+  const saved = { ...task, prBookmark: { ...buildPrBookmark(pr, reviews), policy: prReviewPolicy(task, off) } };
+
+  const same = await syncTaskGithubPrReview(fakeHub, fakeGh, saved, off);
+  assert.equal(same.skipped, true, 'nothing changed: skipped');
+  assert.equal(evaluated, 0);
+  await syncTaskGithubPrReview(fakeHub, fakeGh, saved, on);
+  assert.equal(evaluated, 1, 'turning on review.acceptGithubReview re-evaluates the unchanged PR');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, saved, { review: { acceptGithubReview: false, githubReviewerVendors: { someone: 'openai' } }, pilot: { metrics: true } });
+  assert.equal(evaluated, 2, 'changing review.githubReviewerVendors re-evaluates it');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, { ...saved, builder: 'claude' }, off);
+  assert.equal(evaluated, 3, 'a change to the task (its builder) re-evaluates it');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, { ...saved, workVendors: { dev: ['anthropic'] } }, off);
+  assert.equal(evaluated, 4, 'another company\'s model joining the code work re-evaluates it');
+  const legacy = { ...task, prBookmark: buildPrBookmark(pr, reviews) };
+  await syncTaskGithubPrReview(fakeHub, fakeGh, legacy, off);
+  assert.equal(evaluated, 5, 'a bookmark saved before this fix is re-evaluated once');
+});
+
+test('GH-355: sync bookmark helpers resume across multi-day pauses without repeating unchanged items or skipping same-second changes', async () => {
+  const { advanceIssueBookmark, commentBookmarkSince, filterIssuesFromBookmark, buildPrBookmark, prChangedFromBookmark } = await import('../src/review-runs.js');
+  const t0 = '2026-12-01T10:00:00Z';
+  const t2Days = '2026-12-03T14:30:00Z';
+  const i1 = { number: 1, updated_at: t0, state: 'open', comments: 0, labels: [{ name: 'P2' }] };
+  const i2 = { number: 2, updated_at: t0, state: 'open', comments: 1, labels: [] };
+
+  let bm = advanceIssueBookmark(null, i1);
+  bm = advanceIssueBookmark(bm, i2);
+  assert.deepEqual(filterIssuesFromBookmark([i1, i2], bm), [], 'unchanged items at bookmark timestamp are skipped');
+
+  // Same-second comment or close on i2, plus an issue after a 2-day pause, are both picked up in order.
+  const i2Commented = { ...i2, comments: 2 };
+  const i3AfterPause = { number: 3, updated_at: t2Days, state: 'open', comments: 0, labels: [] };
+  assert.deepEqual(filterIssuesFromBookmark([i3AfterPause, i1, i2Commented], bm).map((i) => i.number), [2, 3]);
+
+  assert.equal(commentBookmarkSince({ github: { commentsThrough: 0, commentsBookmarkAt: t0 } }), null, 'newly bound or unread issue starts from the beginning');
+  assert.equal(commentBookmarkSince({ github: { commentsThrough: 105, commentsBookmarkAt: t0 } }), t0);
+
+  const pr = { state: 'open', merged: false, updated_at: t0, head: { sha: 'abc' } };
+  const prBm = buildPrBookmark(pr, [{ id: 10 }]);
+  assert.equal(prChangedFromBookmark(pr, prBm), false);
+  assert.equal(prChangedFromBookmark({ ...pr, head: { sha: 'def' } }, prBm), true);
+  assert.equal(prChangedFromBookmark({ ...pr, state: 'closed' }, prBm), true);
 });
 
 test('GH-353: the monthly workflow report counts each workflow from task history, using no AI', async () => {
