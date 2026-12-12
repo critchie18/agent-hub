@@ -3,7 +3,7 @@ import { runtimeWait, saveRuntimeWait } from './dispatch-result.js';
 import { folderMissing, recordDispatchOutages, signInFix, canRecordOutages } from './outages.js';
 import { restrictedGitHubMode } from './github-mode.js';
 import { phaseOf, reviewWork, preferredReviewer, compareTasks, taskStopReason, reviewBreakerReason, approvalReason, needsDeployApproval, hasAskRunGrant } from './store.js';
-import { canRun as canRunHere, RUNNERS, startJob, jobFiles, localSignInCheck } from './delegate.js';
+import { canRun as canRunHere, RUNNERS, startJob, jobFiles, localSignInCheck, findingLaunch } from './delegate.js';
 import { hubDir, readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
 import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
@@ -328,7 +328,7 @@ export function projectRepos(linked, folder, origin = (dir) => readOriginUrl(dir
  */
 export async function dispatch(hub, { project = null, allowTask = null, only = null, now = hub.now(), env = process.env, computer = os.hostname(), config,
   canRun, spawnFn, alive = pidAlive, maintenance = false, readUsage = readAllUsage,
-  runSignIn, github = null, jobs = null, reasons = new Map() } = {}) {
+  runSignIn, github = null, jobs = null, reasons = new Map(), findingHost = null } = {}) {
   const started = [];
   const notes = [];
   const reaped = [];
@@ -476,11 +476,11 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       tried.add(task.id);
       // AH-0165 and a lease-bound read-only sandbox are prerequisites. Never
       // send lane work through the ordinary writable runner, even on retry.
-      if (job.lane) {
+      if (job.lane && (!findingHost?.policy || !findingHost?.launch)) {
         reasons.set(task.id, 'isolation unavailable');
         continue;
       }
-      if (started.length >= startLimit) {
+      if (!job.lane && started.filter((j) => !j.lane).length >= startLimit) {
         reasons.set(task.id, 'shared slots full');
         continue;
       }
@@ -488,7 +488,21 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const runId = newRunId(reservedAt);
       const folder = canonicalFolder(folders[task.project]);
       const files = jobFiles(task, agent, kind, runId);
+      let isolated;
+      if (job.lane) {
+        // This host is an internal dependency, never taken from config, task
+        // data or runner output. Policy lookup does not allocate resources.
+        try {
+          const policy = await findingHost.policy({ runId, taskId: task.id, folder });
+          isolated = findingLaunch(policy, { task, runId, file: files.file, config: shared });
+        } catch { /* missing proof is a wait */ }
+        if (!isolated) {
+          reasons.set(task.id, 'isolation unavailable');
+          continue;
+        }
+      }
       const reservation = writeReservation({
+        ...(isolated && { lane: true }),
         runId, agent, kind, computer, task: task.id, project: task.project, folder, githubMode,
         reservedAt, fake: Boolean(spawnFn), trackExit: Boolean(spawnFn && alive !== pidAlive), promptFile: files.file, log: files.log,
       });
@@ -497,7 +511,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         const onModel = allowances.second.get(agent);
         leased = await hub.takeRun(task.id, { id: runId, agent, kind, computer, githubMode, limits,
           ...(onModel && { model: onModel.model, vendor: onModel.vendor, allowance: onModel.allowance }),
-          expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
+          expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review), kind: task.kind ?? null, assignee: task.assignee ?? null, returnedTo: task.returnedTo ?? null } }, liveOpts);
       } catch (error) {
         // The database may have committed despite a lost response. Retain the
         // reservation until a later dispatch can reconcile an unresolved lease.
@@ -553,7 +567,12 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         const jobConfig = hub.configWithShared ? await hub.configWithShared(settings) : settings;
         const args = { agent, task: leased, dir: folder, kind, now, env, config: jobConfig, packet: jobPacket, runId };
         let launch;
-        if (spawnFn) {
+        if (isolated) {
+          // Like launchSupervisor, the host owns the process, reservation
+          // and exit handling, and verifies the current lease before spawn.
+          launch = await findingHost.launch(reservation, isolated, leased);
+          if (launch?.status !== 'started') throw new Error('isolated supervisor refused launch');
+        } else if (spawnFn) {
           const r = startJob({ ...args, spawnFn });
           if (!r.pid) throw new Error('no process id');
           updateReservation(agent, runId, { state: 'running', runner: { pid: r.pid }, log: r.log });
@@ -578,7 +597,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
           }
         }
         if (launch.status === 'failed') throw new Error(launch.reason);
-        started.push({ task: task.id, agent, kind, reason, log: launch.log });
+        started.push({ task: task.id, agent, kind, reason, log: launch.log, ...(isolated && { lane: true }) });
         startedAgents.add(agent);
       } catch (e) {
         if (!unlock) unlock = await dispatchLock(hub, computer, Date.now() + 1500);

@@ -280,6 +280,7 @@ export function writeReservation(entry, { dir = jobsDir() } = {}) {
     project: entry.project ?? null,
     agent: entry.agent,
     kind: entry.kind ?? 'work',
+    ...(entry.lane === true && { lane: true }),
     folder: entry.folder ? canonicalFolder(entry.folder) : null,
     githubMode: entry.githubMode ?? null,
     reservedAt: new Date(entry.reservedAt || Date.now()).toISOString(),
@@ -429,6 +430,7 @@ export function liveJobs({
   }
 
   const registered = new Set();
+  const lanes = new Set();
   let names = [];
   let dirReadError = null;
   try {
@@ -470,6 +472,7 @@ export function liveJobs({
     }
 
     if (computer && entry.computer !== computer) continue;
+    if (entry.lane === true && entry.agent === 'muse' && entry.kind === 'work') lanes.add(entry.runId);
 
     // Injected fake `spawnFn` test seam: uses `fakeAlive` (or `pidAlive`) without OS `procStart` mismatch.
     if (entry.fake) {
@@ -743,6 +746,8 @@ export function liveJobs({
     });
   }
 
+  for (const job of jobs) if (lanes.has(job.runId)) job.lane = true;
+
   // 2. Legacy `<agent>-<pid>.json` register (controlled by `settings.countProcesses`).
   if (settings.countProcesses && !dirReadError) {
     for (const name of names) {
@@ -979,7 +984,7 @@ export function jobStatusLines(scan, tasks, { computer, now = new Date(), isLive
     }
   }
   const headingBits = [];
-  if (Number.isInteger(maxJobs) && maxJobs > 0) headingBits.push(`${scan.jobs.length}/${maxJobs} maxJobs`);
+  if (Number.isInteger(maxJobs) && maxJobs > 0) headingBits.push(`${scan.jobs.filter((job) => !job.lane).length}/${maxJobs} maxJobs`);
   if (caps) {
     const counts = new Map();
     for (const j of scan.jobs) if (j.agent) counts.set(j.agent, (counts.get(j.agent) || 0) + 1);

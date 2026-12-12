@@ -284,6 +284,25 @@ function requireApprovals(task, { allowDeployReview = false, recordingDeploy = f
 
 // Only GitHub sync can apply the issue's external close/reopen without task approval.
 const GITHUB_ISSUE_STATE = Symbol('GitHub issue state');
+// Private to the supervisor path. CLI/MCP done arguments cannot supply evidence.
+const FINDING = Symbol('monitored finding');
+
+function verifiedFinding(task, cfg, evidence) {
+  const slots = cfg?.agents?.muse?.laneSlots ?? 1;
+  const steps = effectiveSteps(task);
+  return Number.isSafeInteger(slots) && slots > 0
+    && (cfg?.review?.closeReadOnlyFindings === undefined || cfg.review.closeReadOnlyFindings === true)
+    && TASK_KINDS.includes(task.kind) && phaseOf(task) === 'planning'
+    && !kindRefusal('muse', task.kind, agentKindsSettings(cfg).kinds)
+    && (!task.workflow || task.workflow === 'research') && (!steps || steps.at(-1) === 'planning')
+    && !task.review && !task.returnedTo && !task.ciHold && !task.waitingOn?.length
+    && !['pr', 'spec', 'runbook', 'deploy'].some((key) => task.links?.[key])
+    && evidence.checkoutReadOnly === true && evidence.configReadOnly === true
+    && evidence.shellDisabled === true && evidence.mcpReadOnly === true
+    && evidence.otherWritesDisabled === true && evidence.finished === true
+    && evidence.taskWrites === 0 && evidence.codeWrites === 0 && evidence.configWrites === 0
+    && evidence.findingsOnly === true && evidence.followUps === 0;
+}
 
 /** Fields that end a run lease and its failure count: any step that moves a task on clears them (AH-0013). */
 /** Whether a review note names every commit a PR copy pinned (12 or more hex characters, any case; AH-0190). */
@@ -342,7 +361,9 @@ export class Hub {
    * @param {FirebaseFirestore.Firestore} db
    * @param {{ now?: () => Date, staleHours?: number }} [opts]
    */
-  constructor(db, { now = () => new Date(), staleHours = DEFAULT_STALE_HOURS, guard = null, config = null } = {}) {
+  #findingMonitor;
+  constructor(db, { now = () => new Date(), staleHours = DEFAULT_STALE_HOURS, guard = null, config = null, findingMonitor = null } = {}) {
+    this.#findingMonitor = findingMonitor;
     this.db = db;
     this.now = now;
     this.staleMs = staleHours * 3600e3;
@@ -466,6 +487,7 @@ export class Hub {
       if (id && task.run?.id === id) return task;
       if (this.liveRun(task.run, now, liveOpts)) return null;
       if (expect && (task.status !== expect.status || phaseOf(task) !== expect.phase || Boolean(task.review) !== expect.review)) return null;
+      if (expect && ['kind', 'assignee', 'returnedTo'].some((key) => Object.hasOwn(expect, key) && expect[key] !== (task[key] ?? null))) return null;
       if (approvalReason(task) || needsDeployApproval(task) || task.waitingOn?.length || taskStopReason(task, limits)) return null;
       if (kind === 'review' && (await tx.get(this.col('agents').doc(agent))).data()?.reviewBreaker?.open) return null;
       // A job on another of the AI's allowances (Antigravity on its plan's Claude models) carries its
@@ -1763,6 +1785,7 @@ export class Hub {
     const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
       .filter((t) => !(route && isCloudBuildTask(t, route)))
       .filter((t) => !needsApproval(t) && !needsDeployApproval(t) && !(t.waitingOn?.length) && !(t.run && t.run.agent !== agent && this.liveRun(t.run, now)))
+      .filter((t) => needsReviewer(t) || !t.assignee || t.assignee === agent)
       .filter(mayTake)
       .filter((t) => !needsReviewer(t) || !this.reviewRestriction(t, agent, reviewers, out, now, review, kinds));
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
@@ -1869,7 +1892,7 @@ export class Hub {
    * the task is done by itself once the review passes; force skips the gate). Returns the task
    * plus warnings, and waitingReview when it's waiting.
    */
-  async done({ taskId, agent, summary = '', force = false, config = undefined }) {
+  async done({ taskId, agent, summary = '', force = false, config = undefined, [FINDING]: evidence }) {
     const cfg = await this.configWithShared(config);
     agent = normalizeName(agent, 'agent name');
     ({ summary } = this.guardText([{ key: 'summary', where: 'The summary', text: summary }]).values);
@@ -1881,6 +1904,12 @@ export class Hub {
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HubError(`There's no task "${taskId}".`);
       const task = fromDoc(snap);
+      if (evidence) {
+        if (task.status === 'done' && task.findingRun === evidence.runId) return task;
+        if (!task.run || task.run.id !== evidence.runId || task.run.agent !== 'muse'
+          || task.run.kind !== 'work' || task.run.computer !== evidence.computer
+          || !snap.updateTime.isEqual(evidence.version)) throw new HubError('Stale finding lease or task version.');
+      }
       if (task.status === 'done') throw new HubError(`Task ${task.id} was already marked done by ${task.doneBy}.`);
       requireApprovals(task);
       const proj = await tx.get(this.col('projects').doc(task.project));
@@ -1890,11 +1919,13 @@ export class Hub {
       // GH-349: a task with a workflow can't finish with steps still to do (unless the person forces it).
       if (this.stepMove(task, from, 'done', force, warnings) !== 'done') throw new HubError(`${task.id} can't finish yet.`);
       this.ciCheck(task, from, 'done', { force, settings: safeWorkflowSettings(cfg) });
-      const held = this.gateMove(tx, ref, task, { to: 'done', agent, role: task.claimedRole || PHASE_ROLES[from] || null, note: summary, now, force, gatesOn, warnings, verb: 'finish', summary, config: cfg });
+      const verified = evidence && verifiedFinding(task, cfg, evidence);
+      const held = !verified && this.gateMove(tx, ref, task, { to: 'done', agent, role: task.claimedRole || PHASE_ROLES[from] || null, note: summary, now, force, gatesOn, warnings, verb: 'finish', summary, config: cfg });
       if (held) return held;
       const workedBy = { ...(task.workedBy || {}) };
       if (!CLOSED_PHASES.includes(from)) workedBy[from] = agent;
       const update = { status: 'done', phase: 'done', doneBy: agent, doneAt: now, summary, updatedAt: now,
+        ...(verified && { findingRun: evidence.runId }),
         claimedBy: null, claimedAt: null, claimedRole: null, workedBy, review: null, ...END_RUN,
         ...(task.askRun ? { askRun: FieldValue.delete() } : {}) };
       const metrics = recordTaskMetrics(task, { phase: 'done' }, { config: cfg, now });
@@ -1906,6 +1937,15 @@ export class Hub {
       if (task.askRun) delete baseTask.askRun;
       return { ...baseTask, ...plain, from, warnings };
     });
+  }
+
+  // Only a trusted host monitor can supply the launch version and observed
+  // effects. No monitor is installed until the isolated runner is available.
+  async finishFinding(taskId, runId) {
+    const proof = await this.#findingMonitor?.result(taskId, runId);
+    if (!runId || !proof || proof.taskId !== taskId || proof.runId !== runId || !proof.version
+      || typeof proof.report !== 'string' || !proof.report.trim()) throw new HubError('Missing monitored finding.');
+    return this.done({ taskId, agent: 'muse', summary: proof.report, [FINDING]: proof });
   }
 
   /** Puts a claimed task back so another agent can take it. */

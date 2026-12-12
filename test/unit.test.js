@@ -7304,3 +7304,61 @@ test('GH-392 real command: hub project marks a missing folder and names the forg
   assert.equal(usage.status, 1);
   assert.match(usage.stderr, /Use: hub project forget <project>/);
 });
+
+test('AH-0161: dispatch and status agree on isolation and ordered waits without taking a lease', async () => {
+  const { dispatch, explainQueue } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const home = tmp('lane-queue-');
+  const task = { id: 'LAN-1', title: 'Compare', project: 'lane', status: 'todo', phase: 'planning', assignee: 'muse', priority: 1, kind: 'research' };
+  const tasks = [{ ...task, id: 'LAN-2', priority: 2, assignee: 'codex' }, task, { ...task, id: 'LAN-3', waitingOn: ['question'] }];
+  const hub = {
+    now: () => NOW, openTasks: async () => tasks, outAgents: async () => new Set(['codex']),
+    agentOrder: async () => ['codex', 'muse'], liveRun: () => false, getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {}, takeRun: async () => assert.fail('unexpected lease'),
+  };
+  const opts = {
+    env: {}, jobs: NO_JOBS, config: { projectFolders: { lane: home } }, canRun: () => true,
+    runSignIn: fakeRun([['muse usage', { code: 0, out: 'Allowance: 31% left' }]]),
+    readUsage: async () => [{ observedAt: NOW, agent: 'muse', status: 'ok', windows: [{ name: 'weekly', usedPercent: 69 }] }],
+    spawnFn: () => assert.fail('unexpected launch'),
+  };
+  const result = await dispatch(hub, opts);
+  assert.deepEqual(result.skipped, [
+    { task: 'LAN-1', reason: 'isolation unavailable' }, { task: 'LAN-2', reason: 'codex usage blocked (out of usage)' },
+  ]);
+  const queue = await explainQueue(hub, opts);
+  assert.deepEqual(queue.filter((q) => q.ready).map((q) => ({ task: q.id, reason: q.why })), result.skipped);
+});
+
+test('AH-0161: isolated launch requires host enforcement and explicit contributor policy', async () => {
+  const { findingLaunch } = await import('../src/delegate.js');
+  const opts = { task: { id: 'P-1', phase: 'planning', kind: 'research' }, file: 'report.md', config: {}, runId: 'r-p1' };
+  const policy = {
+    taskId: 'P-1', runId: 'r-p1', checkoutReadOnly: true, configReadOnly: true,
+    shellDisabled: true, mcpReadOnly: true, otherWritesDisabled: true,
+  };
+  assert.equal(findingLaunch(policy, opts), null);
+  for (const visibility of ['public', 'private', undefined]) {
+    for (const contributorMode of ['on', 'off']) {
+      const p = { ...policy, visibility, contributorMode };
+      const result = findingLaunch(p, opts);
+      assert.deepEqual(result.args, ['exec', '--prompt-file', 'report.md', '--disable-write', '--disable-shell',
+        '--contributor-mode', visibility === 'public' ? contributorMode : 'off']);
+      assert.deepEqual(result.tools, ['hub_task_show', 'hub_search', 'hub_memory', 'hub_show']);
+      for (const key of Object.keys(policy)) assert.equal(findingLaunch({ ...p, [key]: false }, opts), null);
+    }
+  }
+});
+
+test('AH-0161: reservation retains the isolated lane until release', async () => {
+  const { writeReservation, updateReservation, removeReservation, jobSnapshot } = await import('../src/jobs.js');
+  const dir = tmp('lane-reservation-');
+  const runId = 'r-isolated';
+  const snapshot = () => jobSnapshot({ dir, settings: { countProcesses: false, countUnregistered: false }, fakeAlive: () => true });
+  writeReservation({ runId, task: 'P-1', agent: 'muse', lane: true, kind: 'work', project: 'p', fake: true, trackExit: true }, { dir });
+  assert.equal(snapshot().jobs[0].lane, true);
+  updateReservation('muse', runId, { state: 'running', runner: { pid: 321 } }, { dir });
+  assert.equal(snapshot().jobs[0].lane, true);
+  removeReservation('muse', runId, { dir });
+  assert.equal(snapshot().jobs.length, 0);
+});

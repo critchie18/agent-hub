@@ -3712,3 +3712,34 @@ test('fail loudly: a pass that stops after sending the question never sends it t
   await clearOutage(h, after);
   assert.equal((await qs()).find((n) => n.id === sent[0].note).status, 'answered');
 });
+
+test('AH-0161: final findings require host evidence tied to this unchanged lease', { skip }, async () => {
+  let proof;
+  const h = new Hub(db, { now, findingMonitor: { result: async () => proof } });
+  const start = async (kind, changes = {}) => {
+    const t = await h.addTask({ title: 'Compare alternatives', project: 'findings', kind, phase: 'planning' });
+    const runId = 'r-' + t.id;
+    await h.takeRun(t.id, { id: runId, agent: 'muse', computer: 'local', kind: 'work' });
+    proof = {
+      taskId: t.id, runId, computer: 'local', version: (await h.col('tasks').doc(t.id).get()).updateTime,
+      report: 'Observed two alternatives.', checkoutReadOnly: true, configReadOnly: true, shellDisabled: true,
+      mcpReadOnly: true, otherWritesDisabled: true, finished: true, taskWrites: 0, codeWrites: 0,
+      configWrites: 0, findingsOnly: true, followUps: 0, ...changes,
+    };
+    return [t.id, runId];
+  };
+  for (const kind of ['triage', 'research']) {
+    const args = await start(kind);
+    await assert.rejects(hub().finishFinding(...args), /Missing monitored/);
+    const results = await Promise.all([h.finishFinding(...args), h.finishFinding(...args)]);
+    assert.ok(results.every((r) => r.status === 'done' && r.summary === proof.report));
+    assert.equal((await h.taskEvents(args[0])).filter((e) => e.action === 'done').length, 1);
+  }
+  for (const changes of [{ taskWrites: 1 }, { codeWrites: 1 }, { configWrites: 1 }, { followUps: 1 }, { mcpReadOnly: false }]) {
+    const args = await start('research', changes);
+    assert.equal((await h.finishFinding(...args)).waitingReview, true);
+  }
+  const args = await start('research');
+  await h.col('tasks').doc(args[0]).update({ priority: 1 });
+  await assert.rejects(h.finishFinding(...args), /Stale finding/);
+});

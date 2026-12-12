@@ -624,3 +624,20 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   else child.unref?.();
   return { pid: child.pid, log, file, computer: os.hostname() };
 }
+
+// An isolated supervisor must supply both the contributor policy and OS
+// enforcement. A workspace argument or Muse flags alone cannot isolate Git,
+// config files or other MCP servers. Never use the normal work command here.
+export function findingLaunch(policy, { task, config, file, runId }) {
+  if (!runId || !policy || policy.runId !== runId || policy.taskId !== task.id
+    || !['on', 'off'].includes(policy.contributorMode)
+    || policy.checkoutReadOnly !== true || policy.configReadOnly !== true
+    || policy.shellDisabled !== true || policy.mcpReadOnly !== true || policy.otherWritesDisabled !== true) return null;
+  const mode = policy.visibility === 'public' ? policy.contributorMode : 'off';
+  const tools = ['hub_task_show', 'hub_search', 'hub_memory', 'hub_show'].filter((tool) => READ_ONLY.has(tool));
+  return {
+    runId, taskId: task.id, tools, command: 'muse',
+    args: ['exec', ...modelArgs(jobModel('muse', task, 'work', config), '--reasoning-effort'),
+      '--prompt-file', file, '--disable-write', '--disable-shell', '--contributor-mode', mode],
+  };
+}
