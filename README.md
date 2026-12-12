@@ -391,10 +391,10 @@ The loop switch is yours, so by default only a person can use `hub run <id>`. It
 They are refused when `--agent` or `HUB_AGENT` is set, or through MCP. An AI could unset `HUB_AGENT`, so hub also checks its processes (AH-0232) and refuses when:
 - `HUB_RUN_ID` is set (every hub job has it);
 - an AI's job process or hub's job supervisor started this command (through any number of shells), or leads its session or process group;
-- on Linux, hub runs inside a sandbox: a user namespace or a nested PID namespace, such as Codex's command sandbox. Other processes are hidden there, so hub can't tell;
+- on Linux, hub runs inside a sandbox: a user namespace (`/proc/self/uid_map`), a nested PID namespace (`NSpid` in `/proc/self/status`, refused if missing or unreadable), or a PID 1 that isn't `systemd` or `init` (`/proc/1/comm`, a heuristic that catches a fresh `/proc` mounted inside a PID namespace), such as Codex's command sandbox. Other processes are hidden there, so hub can't tell. A privileged sandbox (root, PID namespace and fresh `/proc`, no user namespace, PID 1 named `systemd`) isn't caught; AH-0241 covers that. macOS (Seatbelt) is not verified yet: it has no sandbox check;
 - hub can't read the process list (it fails closed).
 
-Commands you run in your own terminal, or through a remote shell such as `runuser` or `ssh`, aren't affected. Setting: `{ "person": { "checkProcesses": true } }` (default `true`). Set it to `false` only on a computer where hub runs in a container on purpose (rootless containers and Flatpak terminals use a user namespace); `hub doctor` shows it as something to fix.
+Commands you run in your own terminal, or through a remote shell such as `runuser` or `ssh`, aren't affected. Setting: `{ "person": { "checkProcesses": true } }` (default `true`). Set it to `false` only on a computer where hub runs in a container on purpose (rootless containers and Flatpak terminals use a user namespace), or Linux uses another init (`openrc-init`, `runit`, `s6-svscan`, `tini`) or mounts `/proc` with `hidepid=2`; `hub doctor` shows it as something to fix.
 
 Limits:
 - A job that deliberately leaves both its process tree and its session isn't caught. Only giving each AI its own account would close that (AH-0241).

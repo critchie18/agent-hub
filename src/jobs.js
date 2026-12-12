@@ -1174,11 +1174,22 @@ export function inSandbox({ proc = '/proc', platform = process.platform } = {}) 
   if (platform !== 'linux') return { sandbox: false, why: null };
   let file = path.join(proc, 'self', 'uid_map');
   try {
+    // 1. A user namespace (Codex's bwrap: "1000 0 1").
     const map = fs.readFileSync(file, 'utf8').trim().split(/\s+/).join(' ');
     if (map !== '0 0 4294967295') return { sandbox: true, why: `a user namespace (uid_map "${map}")` };
+    // 2. A nested PID namespace without a fresh /proc (NSpid lists one PID per level). Horizontal whitespace only,
+    // so an empty "NSpid:" can't capture the next line.
     file = path.join(proc, 'self', 'status');
-    const ns = /^NSpid:\s*(.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1]?.trim();
-    if (ns && ns.split(/\s+/).length > 1) return { sandbox: true, why: `a nested PID namespace (NSpid "${ns.split(/\s+/).join(' ')}")` };
+    const status = fs.readFileSync(file, 'utf8');
+    const line = /^NSpid:[ \t]*(.*)$/m.exec(status);
+    if (!line) return { sandbox: true, why: `${file} has no NSpid line` };
+    const pids = line[1].trim().split(/[ \t]+/).filter(Boolean);
+    if (!pids.length || pids.some((x) => !/^[1-9]\d*$/.test(x))) return { sandbox: true, why: `${file} has an invalid NSpid line ("${line[1].trim()}")` };
+    if (pids.length > 1) return { sandbox: true, why: `a nested PID namespace (NSpid "${pids.join(' ')}")` };
+    // 3. Heuristic: with a fresh /proc the namespace's PID 1 is bwrap or the command, not the host's init.
+    file = path.join(proc, '1', 'comm');
+    const comm = fs.readFileSync(file, 'utf8').trim();
+    if (comm !== 'systemd' && comm !== 'init') return { sandbox: true, why: `PID 1 is "${comm}", not systemd or init (heuristic for a fresh /proc PID namespace)` };
     return { sandbox: false, why: null };
   } catch (e) {
     return { sandbox: true, why: `${file} can't be read (${e.code || e.message})` };
