@@ -17,3 +17,11 @@ Live config changes, new vendor usage collection, and the underlying builder ran
 ## Tests
 
 Reproduce the AH-0160 queue with fake usage, runners, and leases. Verify research and triage can run with shared slots full and a writer active, a second Muse job waits, and the lane leaves shared capacity available. Cover both CLI and MCP creation, direct closure under review gates, explicit assignments and reviewer direction, usage thresholds and resume, exclusion from every automatic builder and reviewer path, and matching wait reasons in dispatch and status. Run `npm test`, the Firestore emulator suite, and PR CI.
+
+## Feasibility and risks
+
+- Checked the AH-0013 loop plan, `src/dispatch.js` and `src/routing.js`. Extend the existing capacity, folder and usage reasons so a blocked assignee can see why the job waits.
+- Checked `src/agent-kinds.js` and `src/settings.js`. Muse already defaults to triage and research. A title can imply research, so require an explicit kind and enforced read-only access before granting a shared-checkout exception. If isolation fails, wait and report why. If task, code or config changes cannot be ruled out, require review.
+- Checked the Muse entry in `docs/compliance/vendor-terms-log.md` (2026-12-11). Keep local signed-in `muse exec`, explicit contributor mode and subscription limits. The extra slot can consume the allowance faster, so retain the per-AI cap and stop at the usage limit. No API billing or overage.
+
+**Go** for specification under these constraints.
