@@ -1,6 +1,6 @@
 // Runs against the local Firestore emulator: npm run test:emulator
 // (skipped automatically when the emulator isn't running).
-import { test, before, beforeEach } from 'node:test';
+import { after, test, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,6 +16,11 @@ import { DEFAULT_HOLD_MINUTES } from '../src/usage-limit.js';
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
 // Tests never start real AI jobs.
 process.env.HUB_NO_DISPATCH = '1';
+// Dispatch writes reservations even with a fake runner. Never use the caller's register.
+const suiteHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-suite-'));
+process.env.HUB_HOME = suiteHome;
+delete process.env.HUB_BROKER; // CLI fixtures must stay local to the suite.
+after(() => fs.rmSync(suiteHome, { recursive: true, force: true, maxRetries: 3 }));
 // Inside a hub job HUB_AGENT names the AI; the tests run as a person unless a test sets it (AH-0206).
 delete process.env.HUB_AGENT;
 delete process.env.HUB_RUN_ID; // AH-0232
@@ -2469,10 +2474,11 @@ test('a review that could not start because its PR could not be read does not co
 // ---- AH-0219: one job per AI counts live processes ----
 test('dispatch: a Codex job that moved its task on but still runs blocks the next Codex job until it ends', { skip }, async () => {
   const { dispatch } = await import('../src/dispatch.js');
-  const { liveJobs, recordJob } = await import('../src/jobs.js');
+  const { liveJobs, recordJob, jobStatusLines } = await import('../src/jobs.js');
   const h = hub();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-livejobs-'));
   const dir = path.join(home, 'jobs');
+  await gatesOff(h, 'lj');
   await h.setLoop('lj', true);
   const a = await h.addTask({ title: 'First', project: 'lj', phase: 'dev', priority: 1 });
   const b = await h.addTask({ title: 'Second', project: 'lj', phase: 'dev' });
@@ -2480,7 +2486,8 @@ test('dispatch: a Codex job that moved its task on but still runs blocks the nex
   const startOf = (pid) => (procs.some((p) => p.pid === pid) ? `s${pid}` : null);
   const jobs = { scan: (settings) => liveJobs({ settings, dir, list: () => procs, startOf }), record: (e) => recordJob(e, { dir, startOf }) };
   let nextPid = 500;
-  const spawnFn = () => {
+  const spawnFn = (_file, _args, options) => {
+    assert.equal(options.detached, true);
     const pid = ++nextPid;
     procs.push({ pid, ppid: 1, pgid: pid, sid: pid, start: `s${pid}`, argv: ['codex', 'exec', '--sandbox', 'workspace-write'] });
     return { pid, unref() {}, on() {} };
@@ -2498,6 +2505,9 @@ test('dispatch: a Codex job that moved its task on but still runs blocks the nex
   assert.equal((await h.getTask(a.id)).run, null, 'the lease ended');
   r = await dispatch(h, opts);
   assert.deepEqual(r.started, [], 'codex is still running, so it gets no second job');
+
+  assert.match(jobStatusLines(jobs.scan(), await h.openTasks(), { now: now() }).join('\n'),
+    /lingering: its task moved on to review/);
 
   // Its process ends: codex gets the next job, and the dead entry is removed.
   procs = [];
@@ -2567,6 +2577,7 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
   fs.writeFileSync(path.join(bin, 'muse'), [
     '#!/bin/sh',
     'if [ "$1" = usage ]; then echo "Allowance: 75% left"; exit 0; fi',
+    'echo runner-output',
     'printf "%s\\n" "$HUB_RUN_ID" >> started',
     'i=0; while [ ! -f release ] && [ "$i" -lt 300 ]; do i=$((i+1)); sleep 0.05; done',
   ].join('\n') + '\n', { mode: 0o755 });
@@ -2600,6 +2611,17 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
     const firstRun = (await h.getTask(first.id)).run;
     assert.equal(fs.readFileSync(path.join(app, 'started'), 'utf8').trim(), firstRun.id);
     assert.notEqual(firstRun.id, env.HUB_RUN_ID);
+    assert.match(fs.readFileSync(firstRun.log, 'utf8'), /runner-output/);
+    // The CLI has exited. Both remaining processes must lead independent sessions.
+    if (process.platform === 'linux') {
+      const identity = (pid) => {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        return stat.slice(stat.lastIndexOf(')') + 2).split(' ').slice(1, 4).map(Number);
+      };
+      const [supervisor, group, session] = identity(firstRun.pid);
+      assert.deepEqual([group, session], [firstRun.pid, firstRun.pid]);
+      assert.deepEqual(identity(supervisor).slice(1), [supervisor, supervisor]);
+    }
     assert.equal((await h.getTask(first.id)).askRun, undefined);
 
     await h.done({ taskId: first.id, agent: 'muse', summary: 'Moved the task on while the process still runs' });

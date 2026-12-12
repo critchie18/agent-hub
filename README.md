@@ -411,7 +411,7 @@ hub config unset agents.codex.maxParallel
 
 Set a cap of 2 from a person's interactive terminal. Lowering it leaves admitted jobs running and blocks new starts until usage drops below the cap. `hub status` shows occupied slots, and `hub doctor` explains malformed settings or unreadable job records.
 
-Agent Hub also counts live legacy leases and jobs from the pre-upgrade register. `jobs.countProcesses` controls legacy register counting. `jobs.countUnregistered` controls discovery of other headless CLI processes by this user. Both default to `true`. New reservations always count. See [settings](docs/settings.md) for the configuration details.
+Agent Hub also counts live legacy leases and jobs from the pre-upgrade register. `jobs.countProcesses` controls legacy register counting. `jobs.countUnregistered` controls discovery of other headless CLI processes by this user. Both default to `true`. New reservations always count. Only a person should turn either off, from their own terminal: with a check off, a job whose task has moved on can keep running while the next job of the same AI starts, so two sessions can overlap on one subscription. `hub doctor` flags a check that is off. See [settings](docs/settings.md) for the configuration details.
 
 The count is per computer. Until jobs are counted across computers (AH-0177), **run the loop on one computer only**: `hub status` warns when another computer is running the same AI.
 
