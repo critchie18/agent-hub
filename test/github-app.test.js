@@ -1,3 +1,4 @@
+import { HubError } from '../src/errors.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, createVerify } from 'node:crypto';
@@ -55,6 +56,7 @@ test('T2.6 error messages, retries and delays, with no secret in them', async ()
     const f = fake(responses);
     const err = await mint(f, extra).then(() => null, (e) => e);
     assert.ok(err instanceof GithubAppError);
+    assert.ok(err instanceof HubError);
     assert.ok(!/ghs_|BEGIN|eyJ/.test(err.message), err.message);
     return { err, f };
   };
@@ -64,7 +66,8 @@ test('T2.6 error messages, retries and delays, with no secret in them', async ()
   assert.equal(x.err.message, `claude's app isn't installed on agent-hub.`);
   x = await bad([{ status: 422 }]);
   assert.equal(x.err.message, 'App permissions insufficient for agent-hub.');
-  x = await bad([{ status: 403, headers: { 'x-ratelimit-reset': String(T0 / 1000 + 30) } }, { status: 403 }]);
+  const limited = { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(T0 / 1000 + 30) } };
+  x = await bad([limited, limited]);
   assert.equal(x.err.message, 'GitHub rate limit for claude.');
   assert.deepEqual(x.f.sleeps, [30000]);
   assert.equal(x.f.calls.length, 2);
@@ -104,4 +107,27 @@ test('T2.1 rejects non-RSA keys before contacting GitHub', async () => {
   await assert.rejects(mint(f, { readFile: () => ec.privateKey.export({ type: 'pkcs8', format: 'pem' }) }),
     { code: 'invalid-key', message: 'Invalid private key for claude.' });
   assert.equal(f.calls.length, 0);
+});
+
+test('T2.6 forbidden requests fail immediately even with a future quota reset', async () => {
+  for (const headers of [{}, { 'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': String(T0 / 1000 + 3600) }]) {
+    const f = fake([{ status: 403, headers }, ok]);
+    await assert.rejects(mint(f), { code: 'http', message: "GitHub answered 403 for claude's app." });
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.sleeps, []);
+  }
+});
+
+test('T2.6 Retry-After takes precedence over quota reset, with a minute fallback', async () => {
+  const quota = { 'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': String(T0 / 1000 + 3600) };
+  for (const [status, headers, delay] of [
+    [403, { ...quota, 'retry-after': '5' }, 5000],
+    [429, { ...quota, 'retry-after': new Date(T0 + 7000).toUTCString() }, 7000],
+    [429, {}, 60000],
+  ]) {
+    const f = fake([{ status, headers }, ok]);
+    await mint(f);
+    assert.deepEqual(f.sleeps, [delay]);
+    assert.equal(f.calls.length, 2);
+  }
 });

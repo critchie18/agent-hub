@@ -1,6 +1,7 @@
 // AH-0284 Step 2a: mint a short-lived GitHub App installation token for one AI (spec B2.1, B2.6).
 // Runs only in the hub process on the operator account. Uses node:crypto and fetch: no SDK, no package.
 import { createSign, createPrivateKey } from 'node:crypto';
+import { HubError } from './errors.js';
 import { readFileSync } from 'node:fs';
 
 // The only permissions a job token can ever carry. There is deliberately no argument to change them (T2.3).
@@ -9,12 +10,30 @@ const API = 'https://api.github.com';
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 
-export class GithubAppError extends Error {
+export class GithubAppError extends HubError {
   constructor(message, code) {
     super(message);
     this.name = 'GithubAppError';
     this.code = code;
   }
+}
+
+function rateLimitDelay({ status, headers }, now) {
+  if (status !== 403 && status !== 429) return null;
+  const remaining = headers?.get('x-ratelimit-remaining');
+  const reset = headers?.get('x-ratelimit-reset');
+  const retry = headers?.get('retry-after');
+  const exhausted = remaining === '0' || (remaining == null && reset != null);
+  if (status === 403 && retry == null && !exhausted) {
+    return null;
+  }
+  if (retry != null) {
+    if (/^\d+$/.test(retry)) return Number(retry) * 1000;
+    const date = Date.parse(retry);
+    if (Number.isFinite(date)) return Math.max(0, date - now());
+  }
+  const seconds = Number(reset);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.max(0, seconds * 1000 - now()) : 60000;
 }
 
 /** Signs an RS256 JWT for the app: iat now-60s, exp now+9 min, iss appId. */
@@ -49,7 +68,7 @@ function readKey(keyPath, ai, readFile) {
 /**
  * Mints an installation token limited to one repository and contents + pull_requests write.
  * app: { appId, installationId, keyPath }. Returns { token, expiresAt }. Messages never contain the token or key.
- * Retries: network failure once after 2 s; 403 rate limit once after the reset time.
+ * Retries: network failure once after 2 s; rate limit once after Retry-After or the reset time.
  */
 export async function mintJobToken({
   ai,
@@ -94,11 +113,10 @@ export async function mintJobToken({
     if (res.status === 401) throw new GithubAppError(`GitHub did not accept ${ai}'s app key. Make a new private key and run "hub github app-key ${ai}".`, 'unauthorized');
     if (res.status === 404) throw new GithubAppError(`${ai}'s app isn't installed on ${repo.name}.`, 'not-installed');
     if (res.status === 422) throw new GithubAppError(`App permissions insufficient for ${repo.name}.`, 'permissions');
-    if (res.status === 403 || res.status === 429) {
+    const wait = rateLimitDelay(res, now);
+    if (wait !== null) {
       if (rateRetried) throw new GithubAppError(`GitHub rate limit for ${ai}.`, 'rate-limit');
       rateRetried = true;
-      const reset = Number(res.headers?.get?.('x-ratelimit-reset'));
-      const wait = Number.isFinite(reset) && reset > 0 ? Math.max(0, reset * 1000 - now()) : 60000;
       await sleep(wait);
       continue;
     }
