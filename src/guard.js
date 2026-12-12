@@ -388,3 +388,14 @@ export function labelRecalled(text) {
   if (!body.trim()) return body;
   return body.startsWith(DATA_LABEL) ? body : `${DATA_LABEL}\n\n${body}`;
 }
+
+// Job files include recalled data that may predate the storage guard. Never
+// delegate app credentials, even when storage redaction is disabled.
+export function checkJobInstructions(text) {
+  const normalized = normalizeForScan(text);
+  if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY/.test(normalized)
+      || /\bghs_[A-Za-z0-9]{30,}\b/.test(normalized)
+      || /\beyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/.test(normalized)) {
+    throw new HubError('Job instructions contain a possible private key, GitHub installation token or signed JWT.');
+  }
+}

@@ -2,7 +2,9 @@
 // Runs only in the hub process on the operator account. Uses node:crypto and fetch: no SDK, no package.
 import { createSign, createPrivateKey } from 'node:crypto';
 import { HubError } from './errors.js';
-import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { hubDir } from './config.js';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 
 // The only permissions a job token can ever carry. There is deliberately no argument to change them (T2.3).
 const PERMISSIONS = Object.freeze({ contents: 'write', pull_requests: 'write' });
@@ -57,6 +59,24 @@ export function signAppJwt({ appId, privateKey, now = () => Date.now(), ai = 'th
   }
 }
 
+// Only read keys from the operator's private key directory. Check the opened
+// descriptor so swapping a file between validation and read cannot redirect it.
+function readOperatorKey(file) {
+  const folder = path.resolve(hubDir(), 'github-apps');
+  if (!process.getuid || !constants.O_NOFOLLOW || path.dirname(file) !== folder) throw new Error();
+  const owned = (stat, mode) => stat.uid === process.getuid() && (stat.mode & 0o7777) === mode;
+  const dir = lstatSync(folder);
+  if (!dir.isDirectory() || !owned(dir, 0o700)) throw new Error();
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const key = fstatSync(fd);
+    if (!key.isFile() || !owned(key, 0o600)) throw new Error();
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readKey(keyPath, ai, readFile) {
   try {
     return readFile(keyPath, 'utf8');
@@ -77,7 +97,7 @@ export async function mintJobToken({
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  readFile = readFileSync,
+  readFile = readOperatorKey,
 }) {
   const pem = readKey(app.keyPath, ai, readFile);
   const payload = JSON.stringify({ repositories: [repo.name], permissions: { ...PERMISSIONS } });

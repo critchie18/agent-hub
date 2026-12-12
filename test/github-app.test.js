@@ -4,6 +4,11 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, createVerify } from 'node:crypto';
 import { mintJobToken, signAppJwt, GithubAppError } from '../src/github-app.js';
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { startJob } from '../src/delegate.js';
+
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const pem = privateKey.export({ type: 'pkcs1', format: 'pem' });
 const app = { appId: 123, installationId: 456, keyPath: '/fake/claude.pem' };
@@ -22,7 +27,7 @@ function fake(responses) {
   };
   return { calls, sleeps, fetchImpl, sleep: async (ms) => { sleeps.push(ms); }, now: () => T0 };
 }
-const ok = { status: 201, json: { token: 'ghs_SECRETTOKEN', expires_at: '2026-12-12T17:00:00Z' } };
+const ok = { status: 201, json: { token: 'ghs_' + 'Ab3'.repeat(12), expires_at: '2026-12-12T17:00:00Z' } };
 const mint = (f, extra = {}) => mintJobToken({ ai: 'claude', app, repo, readFile, ...f, ...extra });
 
 test('T2.1 JWT is RS256, has iss, lifetime <= 10 min, verifies with the public key', () => {
@@ -41,7 +46,7 @@ test('T2.1 JWT is RS256, has iss, lifetime <= 10 min, verifies with the public k
 test('T2.2/T2.3 token request names one repository and exactly contents + pull_requests write', async () => {
   const f = fake([ok]);
   const r = await mint(f);
-  assert.equal(r.token, 'ghs_SECRETTOKEN');
+  assert.equal(r.token, ok.json.token);
   assert.equal(r.expiresAt, '2026-12-12T17:00:00Z');
   assert.equal(f.calls[0].url, 'https://api.github.com/app/installations/456/access_tokens');
   assert.deepEqual(JSON.parse(f.calls[0].opts.body), { repositories: ['agent-hub'], permissions: { contents: 'write', pull_requests: 'write' } });
@@ -77,7 +82,7 @@ test('T2.6 error messages, retries and delays, with no secret in them', async ()
   assert.equal(x.f.calls.length, 2);
   // one retry then success
   const f = fake([new Error('blip'), ok]);
-  assert.equal((await mint(f)).token, 'ghs_SECRETTOKEN');
+  assert.equal((await mint(f)).token, ok.json.token);
   assert.deepEqual(f.sleeps, [2000]);
 });
 
@@ -130,4 +135,75 @@ test('T2.6 Retry-After takes precedence over quota reset, with a minute fallback
     assert.deepEqual(f.sleeps, [delay]);
     assert.equal(f.calls.length, 2);
   }
+});
+
+function temporaryHome(t) {
+  const previous = process.env.HUB_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-app-'));
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  return home;
+}
+
+test('T2.12 mint requires a private operator directory and regular key file', { skip: !process.getuid }, async (t) => {
+  const folder = path.join(temporaryHome(t), 'github-apps');
+  fs.mkdirSync(folder, { mode: 0o700 });
+  const keyPath = path.join(folder, 'claude.pem');
+  fs.writeFileSync(keyPath, pem, { mode: 0o600 });
+  const f = fake([ok]);
+  const attempt = (file = keyPath) => mint(f, { app: { ...app, keyPath: file }, readFile: undefined });
+  const outside = path.join(path.dirname(folder), 'outside.pem');
+  fs.writeFileSync(outside, pem, { mode: 0o600 });
+  await assert.rejects(attempt(outside), { code: 'key-unreadable' });
+  fs.renameSync(folder, folder + '.real');
+  fs.symlinkSync(folder + '.real', folder);
+  await assert.rejects(attempt(), { code: 'key-unreadable' });
+  fs.unlinkSync(folder);
+  fs.renameSync(folder + '.real', folder);
+  fs.chmodSync(folder, 0o755);
+  await assert.rejects(attempt(), { code: 'key-unreadable' });
+  fs.chmodSync(folder, 0o700);
+  fs.chmodSync(keyPath, 0o644);
+  await assert.rejects(attempt(), { code: 'key-unreadable' });
+  fs.chmodSync(keyPath, 0o600);
+  fs.renameSync(keyPath, keyPath + '.real');
+  fs.symlinkSync(keyPath + '.real', keyPath);
+  await assert.rejects(attempt(), { code: 'key-unreadable' });
+  assert.equal(f.calls.length, 0);
+  fs.unlinkSync(keyPath);
+  fs.renameSync(keyPath + '.real', keyPath);
+  assert.equal((await attempt()).token, ok.json.token);
+});
+
+test('T2.16 refuse credentials before writing instructions or starting a runner', (t) => {
+  const dir = temporaryHome(t);
+  for (const details of [pem, ok.json.token, signAppJwt({ appId: 123, privateKey: pem })]) {
+    const task = { id: 'AH-0284', title: 'Job', phase: 'dev', askedBy: 'claude', details };
+    assert.throws(() => startJob({
+      agent: 'codex', task, dir, config: { guard: { secrets: 'off' } },
+      spawnFn: () => assert.fail('started'),
+    }), { message: 'Job instructions contain a possible private key, GitHub installation token or signed JWT.' });
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'runs')), []);
+  }
+});
+
+test('T2.16 allow identifiers and short dotted strings in recalled job text', (t) => {
+  const dir = temporaryHome(t);
+  const task = {
+    id: 'AH-0284', title: 'Job', phase: 'dev', askedBy: 'claude',
+    details: 'Rename ghs_installation_token_fixture',
+    lastReview: { note: 'Check eyJabc.def.ghi' },
+  };
+  const { pid, file } = startJob({
+    agent: 'codex', task, dir, config: { guard: { secrets: 'off' } },
+    spawnFn: () => ({ pid: 123 }),
+  });
+  assert.equal(pid, 123);
+  const instructions = fs.readFileSync(file, 'utf8');
+  assert.ok(instructions.includes(task.details));
+  assert.ok(instructions.includes(task.lastReview.note));
 });
