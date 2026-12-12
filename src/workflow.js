@@ -535,6 +535,12 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
 
   const merged = Boolean(pr?.merged || pr?.merged_at);
   const headSha = typeof pr?.head?.sha === 'string' ? pr.head.sha.trim() : '';
+  const normalizedHead = headSha.toLowerCase();
+  const matchesHead = (rev) => {
+    if (!normalizedHead) return false;
+    const commit = typeof rev?.commit_id === 'string' ? rev.commit_id.trim() : '';
+    return Boolean(commit && commit.toLowerCase() === normalizedHead);
+  };
   const ordered = [...reviews].filter((r) => r && typeof r === 'object').sort((a, b) => {
     const ta = Date.parse(a.submitted_at || a.at || '') || 0;
     const tb = Date.parse(b.submitted_at || b.at || '') || 0;
@@ -542,7 +548,8 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
   });
 
   // Track each reviewer's latest decisive review (APPROVED / CHANGES_REQUESTED / DISMISSED)
-  // and latest COMMENTED review; ignore unsubmitted PENDING reviews.
+  // and latest COMMENTED review (plus latest current-head COMMENTED after the latest decisive
+  // review); ignore unsubmitted PENDING reviews.
   const byReviewer = new Map();
   for (const rev of ordered) {
     const login = String(rev.user?.login || rev.by || rev.author || '').trim().toLowerCase();
@@ -550,12 +557,15 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
     const state = String(rev.state || '').trim().toUpperCase();
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(state)) continue;
     const vendor = githubReviewerVendor(rev, reviewCfg);
-    const entry = byReviewer.get(login) || { login, vendor: null, decisive: null, commented: null };
+    const entry = byReviewer.get(login) || { login, vendor: null, decisive: null, commented: null, headCommented: null };
     if (vendor) entry.vendor = vendor;
     if (state === 'COMMENTED') {
-      entry.commented = { rev, state, vendor };
+      const commented = { rev, state, vendor };
+      entry.commented = commented;
+      if (matchesHead(rev)) entry.headCommented = commented;
     } else {
       entry.decisive = { rev, state, vendor };
+      entry.headCommented = null;
     }
     byReviewer.set(login, entry);
   }
@@ -569,7 +579,16 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
   let qualifyingReview = null;
 
   for (const entry of byReviewer.values()) {
-    const chosen = entry.decisive || entry.commented;
+    // Keep decisive rejections (CHANGES_REQUESTED / DISMISSED), but on a merged PR let a
+    // current-head COMMENTED review qualify when the reviewer's earlier approval is outdated.
+    const fallbackCommented = merged
+      && entry.decisive?.state === 'APPROVED'
+      && headSha
+      && !matchesHead(entry.decisive.rev)
+      && entry.headCommented
+      ? entry.headCommented
+      : null;
+    const chosen = fallbackCommented || entry.decisive || entry.headCommented || entry.commented;
     if (!chosen) continue;
     const { rev, state } = chosen;
     const vendor = chosen.vendor || entry.vendor;
@@ -598,11 +617,11 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
         continue;
       }
       const reviewCommit = typeof rev.commit_id === 'string' ? rev.commit_id.trim() : '';
-      if (!reviewCommit || reviewCommit.toLowerCase() !== headSha.toLowerCase()) {
+      if (!reviewCommit || reviewCommit.toLowerCase() !== normalizedHead) {
         sawOutdatedCommit = true;
         continue;
       }
-      if (!qualifyingReview) {
+      if (!qualifyingReview || (approved && !qualifyingReview.approved)) {
         qualifyingReview = {
           pr: matchingLink.url,
           by: rev.user?.login || rev.by || entry.login,
