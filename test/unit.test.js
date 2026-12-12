@@ -1403,6 +1403,10 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
   assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
   assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
+  // An asked Antigravity job runs on the build profile too, so it gets the command list (AH-0308 on pvm-ai:
+  // a chained "git status -sb && git branch ..." was refused and ended the job).
+  assert.match(jobPrompt({ agent: 'antigravity', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /Your shell is limited\. Run only these commands, one per call[\s\S]*contain ; & \|/);
+  assert.doesNotMatch(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /Your shell is limited/);
 });
 
 test('review runners pass only the intended permissions to each fake CLI', async (t) => {
@@ -1967,7 +1971,7 @@ test('rememberFolder: only a folder that says which project it is', async () => 
   fs.mkdirSync(repo);
   execFileSync('git', ['init', '-q'], { cwd: repo });
   let saved = { maxJobs: 2 };
-  const io = { read: () => saved, write: (c) => (saved = c), env: {} };
+  const io = { read: () => saved, write: (c) => (saved = c), env: {}, temp: [] }; // the test's folders are in the temp folder, which GH-392 never records
   assert.equal(rememberFolder({}, repo, io), 'my-shop');
   assert.equal(fs.realpathSync.native(saved.projectFolders['my-shop']).toLowerCase(), fs.realpathSync.native(repo).toLowerCase());
   assert.equal(saved.maxJobs, 2, 'other settings stay');
@@ -3703,12 +3707,17 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
   const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
   const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
   for (const cmd of ['git commit -F C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\m.txt', 'git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
-    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
+    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt',
+    // Issue #399: flags that only start like --all, and an a that is a message or file name.
+    'git commit --allow-empty -m x', 'git commit -m x --allow-empty', 'git commit --allow-empty-message --allow-empty -F /tmp/m.txt',
+    'git commit --amend -F /tmp/m.txt', 'git commit -m add', 'git commit -ma', 'git commit -Fa.txt', 'git commit -m x --no-all', 'git commit -S -F /tmp/m.txt',
+    'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
     'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
     assert.ok(ok(cmd), `allowed: ${cmd}`);
   }
   for (const cmd of ['git add .', 'git add -A', 'git add -v -A', 'git add --all', 'git add -u', 'git add src -- .', 'git add :/', 'git add AGENTS.md',
     'git add docs/CLAUDE.md', 'git commit -a -m x', 'git commit -am x', 'git commit -m x -a', 'git commit --all -m x',
+    'git commit -a', 'git commit --all', 'git commit -m x --all', 'git commit -m x --all -v', 'git commit --all=x', 'git commit -va -m x', 'git commit -sam x', 'git commit -qsa', 'git commit -F /tmp/m.txt -pa',
     'git push origin main', 'git push -u origin AH-1:main', 'git push origin AH-1 --force', 'git push -f origin AH-1', 'git push origin +AH-1',
     'git push origin --delete AH-1', 'git push origin HEAD', 'git push upstream AH-1', 'git reset --hard HEAD~1', 'git clean -fdx', 'git rebase main',
     'git merge main', 'git remote set-url origin x', 'git -c core.sshCommand=x push origin AH-1', 'gh pr merge 1', 'gh api repos/x',
@@ -6670,7 +6679,8 @@ test('GH-352: a model and effort for each AI, per step; own-company plan models 
     { claude: { model: 'sonnet', effort: 'medium', steps: { plan: { model: 'opus' }, review: { model: 'opus', effort: 'high' } } } });
   assert.deepEqual(m.parseModels({ codex: { model: 'default', effort: 'default' } }), {});
   // Refused: other companies' models, models that can bill beyond the plan, the tool's auto choice, unknown AIs, steps and efforts.
-  assert.throws(() => m.parseModels({ antigravity: 'claude-opus-5-5-high' }), /only Google models[\s\S]*gemini-\*/);
+  assert.throws(() => m.parseModels({ antigravity: 'claude-opus-5-5-high' }), /second allowance[\s\S]*hub model set antigravity claude-opus-5-5-high --when-out/);
+  assert.throws(() => m.parseModels({ antigravity: 'gpt-6.2-sol' }), /only Google models[\s\S]*gemini-\*/);
   assert.throws(() => m.parseModels({ grok: 'auto-smart' }), /only xAI models/);
   assert.throws(() => m.parseModels({ grok: 'claude-opus-5' }), /only xAI models/);
   assert.throws(() => m.parseModels({ codex: 'gemini-4-neon-high' }), /only OpenAI models/);
@@ -6722,6 +6732,100 @@ test('GH-352: a model and effort for each AI, per step; own-company plan models 
   assert.deepEqual(m.MODEL_LISTS.muse.parse('muse: local session messaging disabled: session logging is required\nmuse-wonder-1.0\nmuse-spark-1.3\n'), ['muse-wonder-1.0', 'muse-spark-1.3']);
   assert.deepEqual(m.MODEL_LISTS.codex.parse('{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}'), ['gpt-6.2-sol']);
   assert.equal(m.MODEL_LISTS.codex.parse('not json'), null);
+});
+
+test('Antigravity whenOut: its plan\'s Claude allowance is used while Gemini is used up, and that work counts as Anthropic\'s for reviews', async () => {
+  const m = await import('../src/models.js');
+  const { applyAllowances } = await import('../src/routing.js');
+  const { crossVendorCheck, workVendorsOf } = await import('../src/workflow.js');
+  const { RUNNERS } = await import('../src/delegate.js');
+  // The setting: only Antigravity has a second allowance, only its plan's Claude models, never per step.
+  assert.deepEqual(m.parseModels({ antigravity: { model: 'gemini-4-neon-high', whenOut: 'Claude-Opus-5-5-High' } }), { antigravity: { model: 'gemini-4-neon-high', whenOut: 'claude-opus-5-5-high' } });
+  assert.deepEqual(m.parseModels({ antigravity: { whenOut: 'default' } }), {});
+  assert.throws(() => m.parseModels({ codex: { whenOut: 'claude-opus-5-5-high' } }), /Only antigravity has a second allowance/);
+  assert.throws(() => m.parseModels({ antigravity: { whenOut: 'gemini-4-neon-high' } }), /whenOut must be one of the Claude models/);
+  assert.throws(() => m.parseModels({ antigravity: { whenOut: 'gpt-oss-120b' } }), /whenOut must be one of the Claude models/);
+  assert.throws(() => m.parseModels({ antigravity: { steps: { review: { whenOut: 'claude-opus-5-5-high' } } } }), /has "whenOut"; use model, effort\./);
+  const config = { models: { perAi: { antigravity: { model: 'gemini-4-neon-high', effort: 'high', whenOut: 'claude-opus-5-5-high' } } } };
+  assert.deepEqual(m.whenOutModel('antigravity', config), { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic' });
+  assert.equal(m.whenOutModel('antigravity', {}), null);
+  assert.deepEqual(m.chosenModels('antigravity', config), ['gemini-4-neon-high', 'claude-opus-5-5-high'], 'hub doctor checks it against agy models');
+  assert.match(m.formatModel('antigravity', config), /when its Gemini allowance is used up: claude-opus-5-5-high \(from its Claude allowance; reviewed as Anthropic's work\)/);
+  assert.equal(m.allowanceOf('antigravity', null).id, 'gemini');
+  assert.equal(m.allowanceOf('codex', 'gpt-6.2-sol'), null);
+
+  // The job: a run dispatch started on the second allowance carries the model; no --effort with it.
+  const onClaude = { id: 'T-1', phase: 'dev', run: { agent: 'antigravity', model: 'claude-opus-5-5-high', vendor: 'anthropic', allowance: 'claude' } };
+  assert.deepEqual(m.jobModel('antigravity', onClaude, 'work', config), { model: 'claude-opus-5-5-high', effort: null });
+  assert.deepEqual(m.jobModel('antigravity', { ...onClaude, run: { agent: 'antigravity' } }, 'work', config), { model: 'gemini-4-neon-high', effort: 'high' });
+  assert.deepEqual(m.jobModel('antigravity', { ...onClaude, run: { agent: 'antigravity', model: 'gpt-6.2-sol' } }, 'work', config), { model: 'gemini-4-neon-high', effort: 'high' }, 'a run model that isn\'t a whenOut model is ignored');
+  const agy = RUNNERS.antigravity.args({ prompt: 'P', kind: 'work', dir: '/w', file: '/r/f.md', config, task: onClaude, home: '/home/x', env: {} });
+  assert.deepEqual(agy.slice(0, 4), ['-p', 'P', '--model', 'claude-opus-5-5-high']);
+  assert.ok(!agy.includes('--effort'));
+
+  // Routing: Gemini first; the Claude allowance only while Gemini is used up, and only with whenOut set.
+  const now = new Date(NOW);
+  const later = new Date(now.getTime() + 3600_000);
+  const reading = (gemini, claude) => new Map([['antigravity', { name: 'x', usedPercent: Math.max(gemini, claude ?? 0), windows: [
+    { name: 'Gemini 5-hour', usedPercent: gemini, resetsAt: later },
+    ...(claude === undefined ? [] : [{ name: 'Claude and GPT 5-hour', usedPercent: claude, resetsAt: later }]),
+  ] }]]);
+  const routing = { maxUsedPercent: 90 };
+  let r = applyAllowances({ usage: reading(40, 95), out: new Set(), routing, config, now });
+  assert.equal(r.second.size, 0, 'Gemini has room: Gemini');
+  assert.equal(r.usage.get('antigravity').name, 'Gemini 5-hour', 'a full Claude allowance doesn\'t hold back Gemini jobs');
+  r = applyAllowances({ usage: reading(95), out: new Set(), routing, config, now });
+  assert.deepEqual({ ...r.second.get('antigravity'), reason: undefined }, { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic', reason: undefined });
+  assert.match(r.second.get('antigravity').reason, /Gemini 5-hour is 95% used/);
+  assert.equal(r.usage.get('antigravity').usedPercent, 0, 'an allowance not used yet counts as unused');
+  r = applyAllowances({ usage: reading(95, 30), out: new Set(), routing, config, now });
+  assert.equal(r.usage.get('antigravity').name, 'Claude and GPT 5-hour');
+  r = applyAllowances({ usage: reading(95, 95), out: new Set(), routing, config, now });
+  assert.equal(r.second.size, 0);
+  assert.ok(r.usage.get('antigravity').windows.some((w) => w.name === 'Gemini 5-hour'), 'both used up: its reading says why');
+  r = applyAllowances({ usage: reading(95), out: new Set(), routing, config: {}, now });
+  assert.equal(r.second.size, 0, 'no whenOut: never another model');
+  // A hold the hub recorded when a job hit Google's limit (before usage shows it).
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: later }]]), now });
+  assert.equal(r.second.get('antigravity')?.model, 'claude-opus-5-5-high');
+  assert.match(r.second.get('antigravity').reason, /its Gemini allowance is used up until/);
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: later, claude: later }]]), now });
+  assert.ok(r.out.has('antigravity'), 'both held: out');
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config: {}, allowanceOut: new Map([['antigravity', { gemini: later }]]), now });
+  assert.ok(r.out.has('antigravity'), 'Gemini held and no whenOut: out');
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: now }]]), now: later });
+  assert.equal(r.second.size, 0, 'a hold that has reset is over');
+
+  // Reviews: a task's work done on Claude's models counts as Anthropic's.
+  const task = { builder: 'antigravity', builderVendor: 'google', workVendors: { dev: ['anthropic'] } };
+  assert.deepEqual(workVendorsOf(task, 'review'), ['anthropic'], 'the code steps share one list');
+  assert.equal(crossVendorCheck({ builder: 'antigravity', builderVendor: 'google', builderVendors: workVendorsOf(task, 'dev'), reviewer: 'claude' }).sameVendor, true);
+  assert.equal(crossVendorCheck({ builder: 'antigravity', builderVendor: 'google', builderVendors: workVendorsOf(task, 'dev'), reviewer: 'codex' }).differentVendor, true);
+  assert.equal(crossVendorCheck({ builder: 'claude', reviewer: 'antigravity', reviewerVendor: 'anthropic' }).sameVendor, true, 'Antigravity on Claude reviews as Anthropic');
+  assert.equal(crossVendorCheck({ builder: 'codex', reviewer: 'antigravity', reviewerVendor: 'anthropic' }).differentVendor, true);
+});
+
+test('Antigravity whenOut: dispatch gives Claude\'s code review to an AI of another company when Antigravity would run on Claude', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { rolesSettings } = await import('../src/roles.js');
+  const base = {
+    out: new Set(['codex']), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 3, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: rolesSettings({ roles: { primary: { antigravity: ['review'] } } }),
+  };
+  const review = { id: 'r', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } };
+  assert.equal(nextJob([review], base).agent, 'antigravity', 'on Gemini, Antigravity may review Claude\'s code');
+  const second = new Map([['antigravity', { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic', reason: 'Gemini 5-hour is 95% used' }]]);
+  const job = nextJob([review], { ...base, second });
+  assert.notEqual(job?.agent, 'antigravity', 'on Claude it may not');
+  assert.notEqual(job?.agent, 'claude');
+  // Code Antigravity wrote on Claude: Claude doesn't review it; a third company does.
+  const agyCode = { ...review, id: 'a', builder: 'antigravity', builderVendor: 'google', workVendors: { dev: ['anthropic'] }, review: { phase: 'dev', author: 'antigravity', authorVendor: 'google' } };
+  const picked = nextJob([agyCode], { ...base, out: new Set(['codex', 'grok', 'muse']) });
+  assert.equal(picked, null, 'only Claude is left, and it may not review that code');
+  // A work job on the second allowance says why.
+  const work = { id: 'w', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', assignee: 'antigravity', workedBy: {} };
+  assert.match(nextJob([work], { ...base, second }).reason, /on claude-opus-5-5-high, because Gemini 5-hour is 95% used/);
 });
 
 test('GH-352: models.whenLimited wait holds a step for its out-of-usage first choice; next-ai moves on', async () => {
@@ -7054,4 +7158,81 @@ test('AH-0266 loop test findings: Claude reads its instructions in the AI user\'
   assert.deepEqual(codexGitDirs(wt), ['--add-dir', own, '--add-dir', path.join(repo, '.git')]);
   // Not a git folder: nothing extra.
   assert.deepEqual(codexGitDirs(tmp('hub-nogit-')), []);
+});
+
+test('GH-392 hub project forget: removes only this computer\'s entry, keeps the folder, refuses while a job runs', async () => {
+  const { forgetProjectFolder } = await import('../src/cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-forget-'));
+  const kept = path.join(root, 'shop');
+  fs.mkdirSync(kept);
+  let config = { maxJobs: 2, projectFolders: { ws: path.join(root, 'gone', 'ws'), repo: path.join(root, 'gone', 'repo'), shop: kept } };
+  const held = [];
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  await assert.rejects(forgetProjectFolder('nope', io), /no folder for project "nope".*hub project/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, reservations: () => [{ project: 'ws', runId: 'r1' }, { project: 'shop', runId: 'r2' }] }), /running or starting here \(r1\)/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, reservations: () => { throw new Error("Couldn't read job reservation"); } }), /Couldn't read job reservation/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, lock: async () => null }), /starting jobs on this computer/);
+  assert.ok(config.projectFolders.ws, 'nothing changed by a refusal');
+  // A job for another project doesn't stop it.
+  assert.deepEqual(await forgetProjectFolder('ws', { ...io, reservations: () => [{ project: 'shop', runId: 'r2' }] }), { project: 'ws', folder: path.join(root, 'gone', 'ws'), folderExists: false });
+  assert.deepEqual(await forgetProjectFolder('REPO', io), { project: 'repo', folder: path.join(root, 'gone', 'repo'), folderExists: false }, 'names are normalized like everywhere else');
+  assert.deepEqual(config, { maxJobs: 2, projectFolders: { shop: kept } }, 'other projects and settings stay');
+  // A folder that's still there is never touched; the result says it's still there.
+  assert.deepEqual(await forgetProjectFolder('shop', io), { project: 'shop', folder: kept, folderExists: true });
+  assert.ok(fs.existsSync(kept));
+  assert.deepEqual(config.projectFolders, {});
+  // The dispatch lock is held for every attempt that got it, and always released.
+  assert.equal(held.filter((h) => h === 'lock').length, held.filter((h) => h === 'unlock').length);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('GH-392 project folders: missing ones are found; temp folders are never recorded', async () => {
+  const { missingProjectFolders, rememberFolder, tempFolders, insideAny } = await import('../src/cli.js');
+  const { execFileSync } = await import('node:child_process');
+  const here = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-missing-'));
+  assert.deepEqual(missingProjectFolders({ b: path.join(here, 'gone'), a: here, c: '' }), [['b', path.join(here, 'gone')]]);
+  assert.deepEqual(missingProjectFolders(), []);
+  // Temp folders: the system's, plus /tmp and /var/tmp off Windows.
+  assert.deepEqual(tempFolders({ platform: 'linux', tmpdir: '/tmp' }), ['/tmp', '/var/tmp']);
+  assert.deepEqual(tempFolders({ platform: 'linux', tmpdir: '/run/user/1000/tmp' }), ['/run/user/1000/tmp', '/tmp', '/var/tmp']);
+  assert.deepEqual(tempFolders({ platform: 'win32', tmpdir: 'C:\\Temp' }), ['C:\\Temp']);
+  assert.equal(insideAny('/tmp', ['/tmp']), true);
+  assert.equal(insideAny('/tmp/ah-rev-339/repo', ['/var/tmp', '/tmp']), true);
+  assert.equal(insideAny('/tmpfoo/repo', ['/tmp']), false, 'a name that only starts the same');
+  assert.equal(insideAny('/srv/agent-hub/projects/shop', ['/tmp', '/var/tmp']), false);
+  {
+    // Through a link both ways (macOS: /tmp is a link to /private/tmp), and a folder that's gone.
+    const realRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-real-'));
+    const link = `${realRoot}-link`;
+    fs.symlinkSync(realRoot, link, 'junction');
+    fs.mkdirSync(path.join(realRoot, 'repo'));
+    assert.equal(insideAny(path.join(realRoot, 'repo'), [link]), true, 'the real folder, the root named through a link');
+    assert.equal(insideAny(path.join(link, 'repo'), [realRoot]), true, 'the folder named through a link');
+    assert.equal(insideAny(path.join(link, 'gone', 'repo'), [link]), true, 'a folder that is gone, named the same way');
+    try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); }
+    fs.rmSync(realRoot, { recursive: true, force: true });
+  }
+  // rememberFolder skips a git folder inside a temp folder, and records it otherwise.
+  const repo = path.join(here, 'ws');
+  fs.mkdirSync(repo);
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  let saved = {};
+  const io = { read: () => saved, write: (c) => (saved = c), env: {} };
+  assert.equal(rememberFolder({}, repo, { ...io, temp: [here] }), null);
+  assert.deepEqual(saved, {}, 'nothing recorded');
+  assert.equal(rememberFolder({}, repo, { ...io, temp: [] }), 'ws');
+  fs.rmSync(here, { recursive: true, force: true });
+});
+
+test('GH-392 real command: hub project marks a missing folder and names the forget command', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-home-'));
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { ws: path.join(home, 'gone', 'ws'), shop: home } }));
+  const r = hubCmd(['project'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' }, home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /ws {2}\S+ws {2}\(folder missing\)/);
+  assert.doesNotMatch(r.stdout, /shop.*folder missing/);
+  assert.match(r.stdout, /hub project forget <project>/);
+  const usage = hubCmd(['project', 'forget'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' }, home);
+  assert.equal(usage.status, 1);
+  assert.match(usage.stderr, /Use: hub project forget <project>/);
 });
