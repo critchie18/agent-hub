@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,6 +18,11 @@ import { fakePrGitHub } from './helpers/fake-github.js';
 const NOW = new Date(2026, 10, 28, 10, 0, 0); // Sat 28 Nov 2026, 10:00 local
 // Tests never start real AI jobs (the hub command started below inherits this).
 process.env.HUB_NO_DISPATCH = '1';
+// Dispatch writes reservations even with a fake runner. Never use the caller's register.
+const suiteHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-suite-'));
+process.env.HUB_HOME = suiteHome;
+delete process.env.HUB_BROKER; // CLI fixtures must stay local to the suite.
+after(() => fs.rmSync(suiteHome, { recursive: true, force: true, maxRetries: 3 }));
 // Inside a hub job HUB_AGENT names the AI; the tests run as a person unless a test sets it (AH-0206).
 delete process.env.HUB_AGENT;
 // Likewise for the process checks of person-only commands (AH-0232): tests run as a person unless a test says otherwise.
@@ -4059,11 +4064,45 @@ test('jobs: each runner\'s own launch command matches its jobMatch; other comman
   assert.deepEqual(splitCommandLine('"C:\\Program Files\\codex.exe" exec --json'), ['C:\\Program Files\\codex.exe', 'exec', '--json']);
 });
 
-test('jobs: settings', () => {
-  assert.deepEqual(jobSettings(null), { countProcesses: true, countUnregistered: true });
-  assert.deepEqual(jobSettings({ jobs: { countUnregistered: false } }), { countProcesses: true, countUnregistered: false });
-  assert.throws(() => jobSettings({ jobs: { countProcesses: 'no' } }), /jobs\.countProcesses .* true or false/);
-  assert.throws(() => jobSettings({ jobs: [] }), /"jobs" setting/);
+test('jobs: a lease, both registers and a process tree occupy one slot even days after handoff', async (t) => {
+  const { jobSnapshot, writeReservation } = await import('../src/jobs.js');
+  const dir = tmp('hub-overlap-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const startedAt = new Date('2026-12-06T21:55:00Z');
+  const now = new Date('2026-12-10T21:55:00Z');
+  const job = { task: 'AH-1', project: 'p', agent: 'codex', kind: 'work' };
+  const run = { id: 'r-original', agent: job.agent, pid: 70, startedAt };
+  recordJob({ ...job, pid: run.pid, startedAt }, { dir, startOf: () => 's70' });
+  writeReservation({ ...job, runId: run.id, reservedAt: startedAt, state: 'running',
+    runner: { pid: run.pid, procStart: 's70' } }, { dir });
+  const list = () => [proc(70, ['codex', 'exec']), proc(71, ['codex', 'exec'], { ppid: 70, pgid: 70, sid: 70 })];
+  for (const current of [run, null, { ...run, id: 'r-replacement' }]) {
+    const tasks = [{ id: job.task, project: job.project, phase: 'dev', run: current }];
+    const snapshot = jobSnapshot({ dir, now, tasks, list, liveLease: (lease) => lease === run });
+    assert.equal(snapshot.jobs.length, 1);
+    assert.equal(snapshot.jobs[0].runId, run.id);
+    if (current !== run) assert.match(jobStatusLines(snapshot, tasks, { now }).join('\n'), /lingering: its task moved on to dev/);
+  }
+});
+
+test('jobs: switches control only their own source', (t) => {
+  const dir = tmp('hub-sources-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  recordJob({ agent: 'codex', task: 'AH-1', pid: 60, startedAt: new Date() }, { dir, startOf: () => 's60' });
+  const scan = (jobs) => {
+    const settings = jobSettings({ jobs });
+    const result = liveJobs({ dir, settings, state: () => 'alive', startOf: () => 's60',
+      list: () => [proc(60, ['worker']), proc(61, ['codex', 'exec', 'manual'])] });
+    for (const key of Object.keys(settings).filter((k) => !settings[k])) {
+      assert.ok(jobDoctorChecks(result, settings).some((c) => c.status === 'fix' && c.label === `jobs.${key}`));
+    }
+    return result.jobs.map((j) => j.pid).sort();
+  };
+  for (const value of [undefined, null, true]) {
+    assert.deepEqual(scan({ countProcesses: value, countUnregistered: value }), [60, 61]);
+  }
+  assert.deepEqual(scan({ countProcesses: false }), [61]);
+  assert.deepEqual(scan({ countUnregistered: false }), [60]);
 });
 
 test('jobs: the register, the process scan, and failing closed', async (t) => {
@@ -4077,6 +4116,8 @@ test('jobs: the register, the process scan, and failing closed', async (t) => {
   assert.equal(entry.procStart, 's740995');
   assert.equal(fs.statSync(path.join(dir, 'codex-740995.json')).mode & 0o777, process.platform === 'win32' ? fs.statSync(path.join(dir, 'codex-740995.json')).mode & 0o777 : 0o600);
   assert.throws(() => recordJob({ agent: 'codex', pid: 740995, startedAt: new Date() }, { dir, startOf: () => 'x' }), /EEXIST/);
+
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'codex-740995.json'), 'utf8')), entry);
 
   // Released but still running (AH-0183): the entry's process lives, so codex is busy.
   let r = scan([proc(740995, ['codex', 'exec', '--sandbox', 'workspace-write'])]);
@@ -4124,9 +4165,14 @@ test('jobs: the register, the process scan, and failing closed', async (t) => {
   assert.match(r.problems[0], /grok counts as busy: the job register file grok-40\.json can't be read/);
   fs.rmSync(path.join(dir, 'grok-40.json'));
   fs.writeFileSync(path.join(dir, 'odd.json'), 'x');
-  assert.match(scan([]).allBusy, /odd\.json can't be read/);
+  const checkGlobalFailure = (result, reason) => {
+    assert.match(jobStatusLines(result, []).join('\n'), /every AI counts as busy/);
+    assert.ok(jobDoctorChecks(result, jobSettings(null)).some((c) => c.status === 'fix' && reason.test(c.detail)));
+  };
+  checkGlobalFailure(scan([]), /odd\.json can't be read/);
   fs.rmSync(path.join(dir, 'odd.json'));
   r = liveJobs({ dir, list: () => { throw new Error('EACCES'); } });
+  checkGlobalFailure(r, /EACCES/);
   assert.match(r.allBusy, /couldn't list this computer's processes \(EACCES\), so every AI counts as busy/);
   // Without the scan, the process checks decide; EPERM counts as alive, other errors as unknown (busy).
   write('muse', 50);
@@ -4139,7 +4185,13 @@ test('jobs: the register, the process scan, and failing closed', async (t) => {
   assert.deepEqual(r.jobs.map((j) => j.agent), ['muse']);
   r = liveJobs({ dir, settings: { countProcesses: true, countUnregistered: false }, state: () => 'unknown', startOf: () => 's50' });
   assert.match(r.jobs[0].why, /can't tell whether process 50 is running/);
-  fs.rmSync(path.join(dir, 'muse-50.json'));
+  assert.ok(jobDoctorChecks(r, jobSettings(null)).some((c) => /can't tell whether process 50 is running/.test(c.detail)));
+
+  const probes = [];
+  r = liveJobs({ dir, settings: jobSettings({ jobs: { countUnregistered: false } }),
+    state: (pid) => { probes.push(pid); return 'dead'; } });
+  assert.deepEqual(r.jobs, []);
+  assert.deepEqual(probes, process.platform === 'win32' ? [50] : [50, -50]);
 
   // Settings off.
   write('codex', 60);
@@ -4166,6 +4218,17 @@ test('jobs: dispatch gives a busy AI nothing while its released job still runs, 
   const jobs = (list, allBusy = null) => ({ scan: () => ({ jobs: list, problems: allBusy ? [allBusy] : [], allBusy }), record: (e) => recorded.push(e) });
   const options = { env: {}, config: { maxJobs: 2, projectFolders: { p: os.tmpdir() } }, canRun: (a) => a === 'codex', runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
     spawnFn: (...a) => { started.push(a); return { pid: 9 }; } };
+  const invalid = async (value, message) => {
+    const result = await dispatch(hub, { ...options, config: { ...options.config, jobs: value } });
+    assert.deepEqual(result.notes, [`The hub couldn't start the next AI job: ${message}`]);
+    assert.equal(started.length, 0);
+  };
+  await invalid([], 'The "jobs" setting in ~/.agent-hub/config.json must be an object, e.g. { "countProcesses": true }.');
+  for (const key of ['countProcesses', 'countUnregistered']) {
+    for (const value of ['no', 1]) {
+      await invalid({ [key]: value }, `jobs.${key} in ~/.agent-hub/config.json must be true or false (default true), not ${JSON.stringify(value)}.`);
+    }
+  }
   let r = await dispatch(hub, { ...options, jobs: jobs([lingering]) });
   assert.deepEqual(r.started, [], 'codex is still running AH-0183, so it gets nothing');
   assert.equal(started.length, 0);
@@ -4193,6 +4256,8 @@ test('jobs: status lines and doctor checks', () => {
   assert.match(text, /codex: AH-0183, process 740995, running 15 min \(lingering: its task moved on to review\)/);
   assert.match(text, /codex: no task, process 260390, .*unregistered/);
   assert.match(text, /grok is also running on box \(AH-0300\)\. Each computer counts only its own jobs until AH-0177, so run the loop on one computer\./);
+  assert.doesNotMatch(jobStatusLines(scan, tasks, { isLive: () => false }).join('\n'), /running on box/);
+  assert.match(jobStatusLines(scan, []).join('\n'), /lingering: its task is closed/);
   const checks = jobDoctorChecks(scan, { countProcesses: true, countUnregistered: false });
   assert.ok(checks.some((c) => c.label === 'jobs.countUnregistered' && c.status === 'fix'));
   assert.ok(checks.some((c) => c.label === 'codex' && /2 live jobs at once/.test(c.detail)));
