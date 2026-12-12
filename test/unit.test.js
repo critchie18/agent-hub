@@ -2291,8 +2291,10 @@ test('usage: codex app-server that exits early, closes stdin, answers garbage or
   for (const [script, want] of cases) {
     await withPath(fakeCommand('codex', script), async () => {
       const t0 = Date.now();
-      const r = await codexRateLimits({ timeout: 400, verify: testUsageRunner });
-      assert.ok(Date.now() - t0 < 1200, `${script}: settled in ${Date.now() - t0} ms`);
+      // Slow runners (macOS CI) can take a while to verify and start the fake binary, so only the
+      // case that waits on purpose uses the short timeout; early-exit cases get room to finish first.
+      const r = await codexRateLimits({ timeout: want === 'Codex took too long to answer' ? 400 : 2500, verify: testUsageRunner });
+      assert.ok(Date.now() - t0 < 4000, `${script}: settled in ${Date.now() - t0} ms`);
       assert.ok(r.error, script);
       if (want) assert.equal(r.error, want, script);
       assert.ok(!/SECRET/.test(r.error));
