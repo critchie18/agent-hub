@@ -16,7 +16,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/unit.test.js test/guard.test.js test/firestore.test.js test/installers-grok.test.js test/installers-node.test.js",
+    "test": "node --test test/unit.test.js test/guard.test.js test/github-rules.test.js test/firestore.test.js test/installers-grok.test.js test/installers-node.test.js",
     "test:emulator": "firebase emulators:exec --only firestore --project demo-agent-hub \"node --test test/unit.test.js test/guard.test.js test/firestore.test.js\""
   },
   "dependencies": {

@@ -9,6 +9,7 @@ import { claudeDesktopConfigFiles } from './desktop.js';
 import { readConfig } from './config.js';
 import { MODEL_LISTS, chosenModels } from './models.js';
 import { githubHandles } from './github-mentions.js';
+import { githubRulesChecks, makeGithubApi, parseGithubRemote } from './github-rules.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
 import { listConfigSettings, parallelCapSettings } from './settings.js';
@@ -167,6 +168,7 @@ export async function runDoctor({
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
   modelConfig = null, // async () => the config with shared settings (models.perAi); GH-352
   jobAccountReady = (cfg) => !runAsBlock(cfg), // jobs.runAs is set up (AH-0241)
+  githubApi = null, // async (path) => { status, json }; tests replace GitHub (AH-0284)
 } = {}) {
   const leftOut = leftOutByChoice(env);
   const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
@@ -516,6 +518,18 @@ export async function runDoctor({
     })());
   }
 
+  // ---- GitHub ----
+  jobs.push((async () => {
+    // AH-0284 step 1: does GitHub itself stop anyone but the owner merging? Read-only GETs.
+    let repo = null;
+    try { repo = parseGithubRemote(findTop(cwd) ? readOriginUrl(cwd) : ''); } catch { /* not a repository */ }
+    if (!repo || ciCloud.length) return null;
+    let signedIn = false;
+    if (!githubApi && has('gh')) signedIn = (await run('gh', ['auth', 'status'])).code === 0;
+    const api = githubApi || makeGithubApi({ run, signedIn });
+    return githubRulesChecks({ repo, api, signedIn: githubApi ? true : signedIn });
+  })());
+
   // ---- This folder ----
   jobs.push((async () => {
     const G = `This folder (${project})`;
@@ -558,7 +572,7 @@ export async function runDoctor({
     })());
   }
 
-  const checks = (await Promise.all(jobs)).filter(Boolean);
+  const checks = (await Promise.all(jobs)).flat().filter(Boolean);
   const { settings, errors } = usageWindowSettings(resolvedConfig);
   checks.push(...Object.entries(settings).map(([agent, entry]) => ({
     ...info(USAGE_WINDOWS_LABEL, agent, formatUsageWindows(entry)), usageWindows: entry,
