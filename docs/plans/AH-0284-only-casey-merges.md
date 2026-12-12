@@ -51,7 +51,9 @@ Apps, one per tool that writes code: **Claude**, **Codex**, **Antigravity** (one
 
 App permissions (repository): Contents read and write, Pull requests read and write, Commit statuses read and write (step 4), Issues read, Metadata read (always on). **Not** Administration (rulesets), **not** Workflows (as AH-0241 step 7 decided for the AI account's token), no account permissions, no webhook.
 
-What an app can still do, and why it's fine: push task branches, open and update pull requests, comment, post a review (including "approve", which counts for nothing because no approvals are required and the app can't merge), set a commit status. It cannot merge (Restrict updates), turn on auto-merge (off for the repository, and a merge would be refused anyway), or change rulesets (no Administration permission).
+What an app can still do: push task branches, open and update pull requests, comment, set a commit status. It cannot merge (Restrict updates), turn on auto-merge (off for the repository, and a merge would be refused anyway), or change rulesets (no Administration permission).
+
+GitHub would also let an app with Pull requests write post an approving review. That stays forbidden: the hub's rule that no AI approves a pull request on GitHub, and that reviews are recorded with `hub task review`, doesn't change with the new identities. Step 2 keeps it in every job's instructions and adds approving reviews to each runner's deny rules alongside the merge commands (`gh pr review --approve`, `gh pr review -a`, and `gh api` calls to `pulls/*/reviews` with `event=APPROVE`, as AH-0167 step 3 does for merges). Because approvals then carry the app's name, the hub's GitHub sync also checks: an approving review from any of the hub's apps is reported in `hub doctor` and logged as a finding on the task. GitHub can't refuse the approval itself, since an app's review permission covers comments and approvals together.
 
 Known limit: all AIs share one Linux account on pvm-ai (AH-0241, Casey's decision), so a job could read another running job's token. Identities therefore say which AI the hub *gave* the work to; they are not proof against a misbehaving AI pretending to be another. None of them can merge either way.
 
@@ -74,7 +76,7 @@ Each step is its own pull request, written by one AI and reviewed by an AI from 
 3. **Casey: create the apps** (draft steps below; the final ones ship with step 2). `hub github apps` prints, for each AI, a link that fills in GitHub's "new app" form ([URL parameters](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-using-url-parameters)): name, `public=false`, `webhook_active=false`, the permissions above. Casey clicks Create, generates a private key, installs the app on this repository only, and runs `hub github app-key <ai>` on pvm-ai as the operator, pasting the key. The hub stores it at mode 600 in the operator's folder, checks it by making a token, and prints the bot name.
 4. **Code: reviews under the reviewer's identity.** When an AI's review passes in the hub, the hub posts the `hub/cross-review` commit status on the reviewed commit with that reviewer's app, so the pull request page shows which AI reviewed which commit. This is AH-0114's status, built on these identities, not a second mechanism.
 5. **Code, then Casey: take Casey's sign-in off the AI account.** The installer stops asking for a fine-grained token for the AI account once `github.identity` is `apps`, and removes it with `gh auth logout` (it already does this for unusable sign-ins). `hub doctor` warns while the AI account still has a sign-in as Casey. Casey then deletes that token in GitHub (Settings, Developer settings, Fine-grained tokens).
-6. **Proof on pvm-ai** (with the loop paused): one test job per app pushes a branch and opens a pull request (must show the bot as author); the same token tries to merge it, to turn on auto-merge and to read the rulesets' bypass list or edit a ruleset (all must fail); Casey merges a normal pull request with no bypass box. Results go in the task's notes.
+6. **Proof on pvm-ai** (with the loop paused): one test job per app pushes a branch and opens a pull request (must show the bot as author); the job's attempt to approve it is refused by its runner's deny rules; the same token tries to merge it, to turn on auto-merge and to read the rulesets' bypass list or edit a ruleset (all must fail); Casey merges a normal pull request with no bypass box. Results go in the task's notes.
 
 ## Casey's steps for step 1 (can be done now)
 
@@ -116,7 +118,7 @@ Anthropic's Workload Authorization Grant (announced 2026-12-08) gives each agent
 
 - A pull request opened by a hub job shows the AI's app as author, not Casey (step 6).
 - Nothing but Casey can merge into `main`: an app token's merge is refused by GitHub (step 6). Casey's merges still need `CI`. (Replaces "needs Casey's approval" and "a push after approval needs a fresh approval", for the reasons above: no one else can merge, so there is no approval to go stale.)
-- No AI identity can merge, approve on Casey's behalf in a way that counts, turn on auto-merge or change rulesets (step 6).
+- No AI identity can merge, turn on auto-merge or change rulesets (step 6). Approving on GitHub stays forbidden for every AI: refused by the runners' deny rules, and any approval from a hub app is reported by `hub doctor` (steps 2 and 6).
 - `hub doctor` reports each AI's GitHub identity and warns when `main` has no "Restrict updates" rule, when anything but Casey can bypass it, when auto-merge is on, or when the AI account still signs in as Casey (steps 1, 2, 5).
 - GitHub's row in the vendor-terms log is filled in, with a dated entry (this plan).
 
