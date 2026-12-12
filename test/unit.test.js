@@ -3703,12 +3703,17 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
   const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
   const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
   for (const cmd of ['git commit -F C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\m.txt', 'git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
-    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
+    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt',
+    // Issue #399: flags that only start like --all, and an a that is a message or file name.
+    'git commit --allow-empty -m x', 'git commit -m x --allow-empty', 'git commit --allow-empty-message --allow-empty -F /tmp/m.txt',
+    'git commit --amend -F /tmp/m.txt', 'git commit -m add', 'git commit -ma', 'git commit -Fa.txt', 'git commit -m x --no-all', 'git commit -S -F /tmp/m.txt',
+    'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
     'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
     assert.ok(ok(cmd), `allowed: ${cmd}`);
   }
   for (const cmd of ['git add .', 'git add -A', 'git add -v -A', 'git add --all', 'git add -u', 'git add src -- .', 'git add :/', 'git add AGENTS.md',
     'git add docs/CLAUDE.md', 'git commit -a -m x', 'git commit -am x', 'git commit -m x -a', 'git commit --all -m x',
+    'git commit -a', 'git commit --all', 'git commit -m x --all', 'git commit -m x --all -v', 'git commit --all=x', 'git commit -va -m x', 'git commit -sam x', 'git commit -qsa', 'git commit -F /tmp/m.txt -pa',
     'git push origin main', 'git push -u origin AH-1:main', 'git push origin AH-1 --force', 'git push -f origin AH-1', 'git push origin +AH-1',
     'git push origin --delete AH-1', 'git push origin HEAD', 'git push upstream AH-1', 'git reset --hard HEAD~1', 'git clean -fdx', 'git rebase main',
     'git merge main', 'git remote set-url origin x', 'git -c core.sshCommand=x push origin AH-1', 'gh pr merge 1', 'gh api repos/x',
