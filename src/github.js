@@ -1,3 +1,4 @@
+import { ghEnv } from './gh-env.js';
 import { spawn } from 'node:child_process';
 import { readConfig } from './config.js';
 import { HubError } from './errors.js';
@@ -43,10 +44,11 @@ export const GH_TIMEOUT_MS = 2 * 60_000;
 export function ghRunner({ timeoutMs = GH_TIMEOUT_MS, exe: exeOverride } = {}) {
   return (args, input) =>
     new Promise((resolve, reject) => {
-      const exe = exeOverride || which('gh') || 'gh';
+      const env = exeOverride ? process.env : ghEnv();
+      const exe = exeOverride || which('gh', env) || 'gh';
       let child;
       try {
-        child = spawn(exe, args, { windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } });
+        child = spawn(exe, args, { windowsHide: true, env: { ...env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } });
       } catch (e) {
         reject(new HubError(`Couldn't run the GitHub CLI (gh): ${e.message}`));
         return;
