@@ -190,7 +190,7 @@ export const TOOLS = [
   },
   {
     name: 'hub_ask',
-    description: 'Send a job to another AI when the user asks (e.g. "ask muse to create a web page"). It becomes a task for that AI; if that AI is installed on this computer and you pass folder, it starts on it right away in the background. Otherwise it gets the job the next time it starts.',
+    description: 'Send a job to another AI when the user asks (e.g. "ask muse to create a web page"). It becomes a task for that AI. Unless you pass run: false, the hub also tries to start it right away in the background (folder is optional): it starts only if that AI is installed here, this computer knows the project\'s folder, and capacity, usage and review rules allow it. The result says whether it started, queued or is task-only. Otherwise the AI gets the job the next time it starts.',
     props: {
       agent: oneOf(['claude', 'codex', 'antigravity', 'grok', 'muse', 'grok-bot', 'chatgpt'], 'Which AI should do it (grok = Grok Build on this computer, grok-bot = the Grok Bot app)'),
       job: str('What to do, in a sentence'), details: str('More detail: what done looks like, files, constraints'),
