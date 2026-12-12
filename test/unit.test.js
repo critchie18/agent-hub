@@ -4324,22 +4324,42 @@ test('jobs: Linux /proc text keeps the raw start tick and shows a start time (AH
 
 test('person-only commands: refused inside a hub job or a sandbox, whatever HUB_AGENT says (AH-0232)', async (t) => {
   const { inSandbox, insideHubJob, isSupervisor, personSettings, jobMatchers: matchers } = await import('../src/jobs.js');
-  // inSandbox reads /proc/self/uid_map and the NSpid line of /proc/self/status (Linux only).
-  const fake = (uidMap, nspid) => {
+  // inSandbox reads /proc/self/uid_map, the NSpid line of /proc/self/status and /proc/1/comm (Linux only).
+  // `status` replaces the whole status file when given; null leaves a file out.
+  const fake = (uidMap, nspid, comm = 'systemd\n', status) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ns-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     fs.mkdirSync(path.join(dir, 'self'));
+    fs.mkdirSync(path.join(dir, '1'));
     if (uidMap !== null) fs.writeFileSync(path.join(dir, 'self', 'uid_map'), uidMap);
-    if (nspid !== null) fs.writeFileSync(path.join(dir, 'self', 'status'), `Name:\tnode\nNSpid:\t${nspid}\nNSpgid:\t1\n`);
+    if (status !== undefined) { if (status !== null) fs.writeFileSync(path.join(dir, 'self', 'status'), status); }
+    else if (nspid !== null) fs.writeFileSync(path.join(dir, 'self', 'status'), `Name:\tnode\nNSpid:\t${nspid}\nNSpgid:\t1\n`);
+    if (comm !== null) fs.writeFileSync(path.join(dir, '1', 'comm'), comm);
     return dir;
   };
   const host = '         0          0 4294967295\n';
-  assert.deepEqual(inSandbox({ proc: fake(host, '896839'), platform: 'linux' }), { sandbox: false, why: null }, 'the gateway operator shell');
-  // Measured by Grok on pvm-ai inside bwrap with Codex's flags (fresh /proc): uid_map "1000 0 1", one NSpid value.
-  assert.match(inSandbox({ proc: fake('      1000          0          1\n', '3'), platform: 'linux' }).why, /user namespace \(uid_map "1000 0 1"\)/);
-  assert.match(inSandbox({ proc: fake(host, '896851\t4'), platform: 'linux' }).why, /nested PID namespace \(NSpid "896851 4"\)/, 'bwrap --unshare-pid without a fresh /proc');
-  assert.match(inSandbox({ proc: fake(null, '3'), platform: 'linux' }).why, /uid_map can't be read \(ENOENT\)/);
-  assert.match(inSandbox({ proc: fake(host, null), platform: 'linux' }).why, /status can't be read/);
+  const lin = (...args) => inSandbox({ proc: fake(...args), platform: 'linux' });
+  assert.deepEqual(lin(host, '896839'), { sandbox: false, why: null }, 'the gateway operator shell (systemd)');
+  assert.deepEqual(lin(host, '896839', 'init\n'), { sandbox: false, why: null }, 'init as PID 1');
+  // Codex's flags (bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid --unshare-ipc --new-session --as-pid-1),
+  // measured by Grok on pvm-ai: uid_map "1000 0 1", one NSpid value (a fresh /proc shows only the inner namespace).
+  assert.match(lin('      1000          0          1\n', '3').why, /user namespace \(uid_map "1000 0 1"\)/);
+  assert.match(lin('', '896839').why, /user namespace/);
+  assert.match(lin('0 1000 1\n1 100000 65536\n', '896839').why, /user namespace/);
+  assert.match(lin(null, '3').why, /uid_map can't be read \(ENOENT\)/);
+  // bwrap --unshare-pid without --proc, measured by Grok: NSpid "896851 4".
+  assert.match(lin(host, '896851\t4').why, /nested PID namespace \(NSpid "896851 4"\)/);
+  assert.match(lin(host, null, 'systemd\n', 'Name:\tnode\nPid:\t896839\nNSpgid:\t1\n').why, /has no NSpid line/);
+  assert.match(lin(host, null, 'systemd\n', 'Name:\tnode\nNSpid:\nNSpgid:\t1\n').why, /status has an invalid NSpid line \(""\)/, 'an empty NSpid must not capture the next line');
+  assert.match(lin(host, 'abc').why, /status has an invalid NSpid line \("abc"\)/);
+  assert.match(lin(host, null).why, /status can't be read/);
+  // A fresh /proc: PID 1 is bwrap or the command, not the host's init (a heuristic).
+  assert.match(lin(host, '3', 'bwrap\n').why, /PID 1 is "bwrap", not systemd or init \(heuristic/);
+  assert.match(lin(host, '3', 'bash\n').why, /PID 1 is "bash", not systemd or init/);
+  assert.match(lin(host, '896839', 'runit\n').why, /PID 1 is "runit", not systemd or init/, 'documented false positive: another init');
+  assert.match(lin(host, '896839', '\n').why, /PID 1 is "", not systemd or init/);
+  assert.match(lin(host, '896839', null).why, /comm can't be read/);
+  assert.match(lin('      1000          0          1\n', '3', 'sh\n').why, /user namespace/, 'the combined Codex sandbox');
   assert.deepEqual(inSandbox({ proc: '/nowhere', platform: 'darwin' }), { sandbox: false, why: null });
   assert.deepEqual(inSandbox({ proc: '/nowhere', platform: 'win32' }), { sandbox: false, why: null });
 

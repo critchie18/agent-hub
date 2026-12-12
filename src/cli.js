@@ -567,7 +567,7 @@ function refuseInsideJob(what, ctx) {
     if (uid !== person.operatorUid) throw new HubError(`${what} is for a person; this runs as user ID ${uid}, not the operator's (person.operatorUid ${person.operatorUid}).`);
   }
   if (!person.checkProcesses) return;
-  const off = 'If that is wrong on this computer (for example hub runs in a container on purpose), set person.checkProcesses to false in ~/.agent-hub/config.json.';
+  const off = 'If that is wrong on this computer (for example hub runs in a container on purpose, or Linux uses an init other than systemd/init), set person.checkProcesses to false in ~/.agent-hub/config.json.';
   const sb = probe.sandbox();
   if (sb.sandbox) throw new HubError(`${what} is for a person; hub is running inside a sandbox (${sb.why}), so it can't tell whether this is an AI's job. ${off}`);
   const j = probe.job();
