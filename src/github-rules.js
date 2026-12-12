@@ -9,7 +9,7 @@ const mk = (status, label, detail, fix) => ({ group: G, status, label, detail, .
 
 /** owner/name from a GitHub remote URL, or null. */
 export function parseGithubRemote(url) {
-  const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url || '').trim());
+  const m = /(?:^|[@/])github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url || '').trim());
   return m ? { owner: m[1], name: m[2] } : null;
 }
 
