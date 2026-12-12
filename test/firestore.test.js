@@ -3995,6 +3995,21 @@ test('GH-355: review counts as done only after PR comment posts; failed post ret
   }
 });
 
+test('GH-355: the replacement reviewer can claim a held retry once the first AI\'s review breaker opens (Codex review of PR 387)', { skip }, async () => {
+  const h = hub();
+  const t = await h.addTask({ title: 'Held retry', project: 'app', phase: 'dev' });
+  await h.setPhase({ taskId: t.id, phase: 'runbook', agent: 'claude' });
+  await h.col('tasks').doc(t.id).update({ reviewRetry: { agent: 'codex', count: 1, why: 'ended early', at: now() } });
+  await assert.rejects(h.claim({ agent: 'antigravity', project: 'app', taskId: t.id }), /queued to retry with codex/);
+  await h.col('agents').doc('codex').set({ name: 'codex', reviewBreaker: { open: true, tasks: [t.id] } }, { merge: true });
+  try {
+    const claimed = await h.claim({ agent: 'antigravity', project: 'app', taskId: t.id });
+    assert.equal(claimed.claimedBy, 'antigravity');
+  } finally {
+    await h.resetReviewBreaker('codex');
+  }
+});
+
 test('GH-355: a review job that ends normally after saving its verdict for later posting keeps every post retry (Codex review of PR 386)', { skip }, async (t) => {
   const { reviewLimits } = await import('../src/config.js');
   const h = hub();

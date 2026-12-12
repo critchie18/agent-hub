@@ -7075,6 +7075,19 @@ test('GH-355: nextJob retries an interrupted review on the same AI, holds for it
   assert.equal(nextJob([pendingPost], base), null);
 });
 
+test('GH-355: a retry held for its first reviewer opens to others once that AI is out of usage or its review breaker is open (Codex review of PR 387)', async () => {
+  const { retryHeldFor } = await import('../src/store.js');
+  const t = { id: 'AH-9', project: 'p', status: 'todo', priority: 1, createdAt: NOW, phase: 'review', builder: 'claude', reviewRetry: { agent: 'codex', count: 1 } };
+  assert.equal(retryHeldFor(t, 'antigravity'), true);
+  assert.equal(retryHeldFor(t, 'codex'), false, 'the first reviewer may always retry');
+  assert.equal(retryHeldFor(t, 'antigravity', new Set(['codex'])), false, 'codex out of usage');
+  assert.equal(retryHeldFor(t, 'antigravity', new Set(), new Set(['codex'])), false, "codex's review breaker is open");
+  const h = new Hub(null, { now: () => NOW, staleHours: 6 });
+  const kinds = { antigravity: ['triage', 'research', 'work', 'rework', 'review'] };
+  assert.equal(h.pickNext([t], 'antigravity', 'p', NOW, new Set(), {}, null, { kinds }), null, 'held for codex');
+  assert.equal(h.pickNext([t], 'antigravity', 'p', NOW, new Set(), {}, null, { kinds, breakers: new Set(['codex']) })?.id, 'AH-9', 'offered once codex\'s breaker is open');
+});
+
 test('GH-355: PR review comment marker passes scrubText untouched and postPendingReviewToPrs deduplicates on retry', async () => {
   const { formatPrReviewComment, postPendingReviewToPrs } = await import('../src/review-runs.js');
   const { scrubText } = await import('../src/guard.js');

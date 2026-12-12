@@ -93,6 +93,16 @@ export function reviewedPhase(phase) {
   return phase === 'review' ? 'dev' : phase;
 }
 
+/**
+ * GH-355: a review that ended early waits to retry with the AI that started it, unless that AI is
+ * out of usage or its review breaker is open (Codex review of PR 387: the same exception takeRun
+ * makes, so the replacement reviewer the hub starts can also claim the task).
+ */
+export function retryHeldFor(task, agent, out = new Set(), breakers = new Set()) {
+  const first = task?.reviewRetry?.agent;
+  return Boolean(first && first !== agent && !out.has(first) && !breakers.has(first));
+}
+
 export function reviewWork(task) {
   const work = task.review?.phase || reviewedPhase(phaseOf(task));
   const author = task.review?.author || task.workedBy?.[work] || (work === 'dev' ? builderOf(task) : null) || null;
@@ -2107,7 +2117,7 @@ export class Hub {
   }
 
   /** Picks what `agent` should work on next from a list of open tasks. */
-  pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}, role = null, { route = null, review = null, kinds = null } = {}) {
+  pickNext(tasks, agent, project, now = this.now(), out = new Set(), reviewers = {}, role = null, { route = null, review = null, kinds = null, breakers = new Set() } = {}) {
     const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review' || role === 'reviewer';
     kinds ||= agentKindsSettings(this.effectiveConfig()).kinds;
     // AH-0191: never offered a job of a kind this AI's agents.<ai>.kinds leaves out.
@@ -2118,7 +2128,7 @@ export class Hub {
     const heldReview = (t) => Boolean(
       t.reviewDropped
       || t.pendingReviewPost
-      || (needsReviewer(t) && t.reviewRetry?.agent && t.reviewRetry.agent !== agent && !out.has(t.reviewRetry.agent))
+      || (needsReviewer(t) && retryHeldFor(t, agent, out, breakers))
     );
     // Not offered: an unapproved task from GitHub, a deploy waiting for the user's OK, another AI's live lease, cloud-build tasks, or one waiting on the user.
     const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
@@ -2165,6 +2175,7 @@ export class Hub {
     agent = normalizeName(agent, 'agent name');
     const now = this.now();
     const out = await this.outAgents(now);
+    const breakers = new Set((await this.reviewBreakers()).keys());
     return this.db.runTransaction(async (tx) => {
       let ref;
       let task;
@@ -2182,7 +2193,7 @@ export class Hub {
           throw new HubError(`${task.pendingReviewPost.by}'s review verdict on ${task.id} is already recorded and waiting to post to GitHub.`);
         }
         if (task.review || phaseOf(task) === 'review' || role === 'reviewer') {
-          if (task.reviewRetry?.agent && task.reviewRetry.agent !== agent && !out.has(task.reviewRetry.agent) && !force) {
+          if (retryHeldFor(task, agent, out, breakers) && !force) {
             throw new HubError(`${task.reviewRetry.agent}'s review of ${task.id} ended early and is queued to retry with ${task.reviewRetry.agent}.`);
           }
           const reviewers = await this.reviewerMap(tx, task.project);
@@ -2204,7 +2215,7 @@ export class Hub {
       } else {
         const snap = await tx.get(this.col('tasks').where('status', 'in', OPEN));
         const reviewers = await this.reviewerMap(tx, project);
-        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out, reviewers, role, { route: routeCfg, review: reviewCfg, kinds });
+        task = this.pickNext(snap.docs.map(fromDoc), agent, project, now, out, reviewers, role, { route: routeCfg, review: reviewCfg, kinds, breakers });
         if (!task) return null;
         ref = this.col('tasks').doc(task.id);
       }
