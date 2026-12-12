@@ -39,8 +39,8 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 
 | Command | Description |
 | --- | --- |
-| `hub task new "title" [--details "..."] [--priority 0\|1\|2\|3] [--phase <phase>] [--kind triage] [--workflow <name>] [--skip plan,spec] [--skip-why "..."] [--goes-live\|--no-goes-live] [--size <size>] [--labels a,b] [--cloud-build] [--builder <ai>] [--follow-up-of <id>] [--role <role>]` | Create a task. It follows a workflow (hub workflow list): the one asked for, else the default, and always full for the topics in workflows.forced. It starts at its first step. Also available as `hub add`, `hub task add`. |
-| `hub ask <ai> "job" [--details "..."] [--kind triage] [--priority 0\|1\|2\|3] [--phase <phase>] [--no-run]` | Assign a job to another AI and request a local start unless --no-run is set. |
+| `hub task new "title" [--details "..."] [--priority 0\|1\|2\|3] [--phase <phase>] [--kind triage\|research] [--workflow <name>] [--skip plan,spec] [--skip-why "..."] [--goes-live\|--no-goes-live] [--size <size>] [--labels a,b] [--cloud-build] [--builder <ai>] [--follow-up-of <id>] [--role <role>]` | Create a task. It follows a workflow (hub workflow list): the one asked for, else the default, and always full for the topics in workflows.forced. It starts at its first step. Also available as `hub add`, `hub task add`. |
+| `hub ask <ai> "job" [--details "..."] [--kind triage\|research] [--priority 0\|1\|2\|3] [--phase <phase>] [--no-run]` | Pin a job to one AI. For example, hub ask muse "Compare options" --kind research. Isolated work waits if protection is unavailable. |
 | `hub task board [--all]` | List tasks by phase. Also available as `hub task`, `hub task list`. |
 | `hub task show <id>` | Show a task's details, links, and history. |
 | `hub show <task-or-note-id>` | Show a task or knowledge entry in full. |
@@ -71,7 +71,7 @@ Use `--project <name>` to select a project, `--agent <name>` or `HUB_AGENT` to i
 | `hub loop status` | Show whether the project loop is enabled and whether this computer is paused. Also available as `hub loop`. |
 | `hub loop on` | Enable automatic jobs for this project. |
 | `hub loop off` | Disable new automatic jobs for this project. |
-| `hub run [--all]` | Start eligible queued jobs and show why other tasks are waiting. |
+| `hub run [--all]` | Start eligible jobs and explain waits, e.g. AH-0160 waits — shared slots full. |
 | `hub run <id>` | Start just the named task, even with the project loop off. **Person only by default, unless run.agentsMayStartOne is enabled.** |
 | `hub deployed <id> "what went live" --agent <name>` | Record a deployment for the task and show it in hub status. |
 | `hub pause ["why"]` | Pause new jobs on this computer while running jobs finish. |

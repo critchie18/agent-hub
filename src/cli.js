@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { JOB_KINDS, agentKindsSettings, kindRefusal, taskKind, taskKindRefusal } from './agent-kinds.js';
+import { JOB_KINDS, agentKindsSettings, kindRefusal, taskKindRefusal } from './agent-kinds.js';
 import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason, gatesEnabled } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
@@ -837,8 +837,13 @@ function dispatchAfterCommand(ctx, mode, now = (ctx.now || (() => new Date()))()
   return (ctx.dispatchJob || dispatch)(ctx.getHub(), { ...ctx.runnerOptions, env: githubDispatchEnv(mode, ctx.runnerOptions?.env), now, reasons });
 }
 
-function dispatchLines({ started, notes }) {
+function waitLines(skipped = []) {
+  return skipped.map(({ task, reason }) => `${task} waits — ${reason}`);
+}
+
+function dispatchLines({ started, notes, skipped }) {
   return [
+    ...waitLines(skipped),
     ...started.map((j) => `Started ${j.agent} on ${j.kind === 'review' ? 'the review of ' : j.kind === 'rework' ? 'the changes to ' : ''}${j.task} in the background (log: ${j.log}).`),
     ...notes.map((n) => `Note: ${n}`),
   ];
@@ -1496,6 +1501,7 @@ async function runCommand(argv, ctx, state = {}) {
     }
 
     case 'status': {
+      state.handledDispatch = true;
       const s = await hub().status(project());
       // A person's own look (not an AI's, not through MCP, not a job the hub started) moves "since you last looked".
       const person = !values.agent && !process.env.HUB_AGENT && !ctx.viaMcp;
@@ -1525,10 +1531,16 @@ async function runCommand(argv, ctx, state = {}) {
       // AH-0219: the jobs holding each AI on this computer (not on the online hub, which runs none).
       let jobs = null;
       let jobLines = [];
+      let skipped = [];
       if (process.env.HUB_CLOUD !== '1') {
         try {
           const h = hub();
           const tasks = await h.openTasks();
+          if (tasks.length && !config.paused && h.agentOrder) {
+            const queue = await explainQueue(h, { now, ...ctx.runnerOptions });
+            skipped = queue.filter((q) => q.ready && tasks.some((t) => t.id === q.id && t.project === project()))
+              .map((q) => ({ task: q.id, reason: q.why }));
+          }
           const isLive = (run) => h.liveRun(run, now);
           jobs = localJobSnapshot(ctx, config, tasks, now);
           jobLines = jobStatusLines(jobs, tasks, { computer: os.hostname(), now, isLive, caps: parallelCaps.caps,
@@ -1539,11 +1551,12 @@ async function runCommand(argv, ctx, state = {}) {
           jobLines = ['', 'Jobs on this computer', `  couldn't check: ${e.message}`];
         }
       }
-      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps, outages: outages.list }, [
+      return emit({ ...s, skipped, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps, outages: outages.list }, [
         ...outageLines(outages, now),
         fmtStatus({ ...s, agents }, now),
         formatHeartbeat(heartbeat),
         ...jobLines,
+        ...waitLines(skipped),
         ...parallelCaps.errors.map((warning) => `Warning: ${warning}`),
         ...(localBlocks.length ? ['', 'Local runner restrictions', ...localBlocks.map(([agent, row]) => `  ${agent}: ${row.reason}`)] : []),
         ...(blocked.length ? ['', 'Usage pauses', ...blocked.map(([agent, reason]) => `  ${agent} — ${reason}`)] : []),
@@ -1618,6 +1631,7 @@ async function runCommand(argv, ctx, state = {}) {
         return emit(result, [
           `Tick finished. Synced ${result.synced.length} project(s), reaped ${result.reaped.length} run(s), started ${result.started.length} job(s).`,
           ...(result.paused ? ['Dispatch is paused on this computer.'] : []),
+          ...waitLines(result.skipped),
           ...result.started.map((job) => `Started ${job.agent} on ${job.task} (${job.kind}). Log: ${job.log}`),
           ...result.notes.map((note) => `Note: ${note}`),
           formatHeartbeat(result.heartbeat),
@@ -1679,6 +1693,7 @@ async function runCommand(argv, ctx, state = {}) {
           why = queue.find((q) => q.id === task.id)?.why || (r.notes.length ? null : 'nothing to start for it right now (hub status lists live jobs)');
         }
         const lines = [
+          ...waitLines(r.skipped),
           ...r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`),
           ...(r.started.length ? [] : [`${task.id} didn't start${why ? `: ${why}` : ''}.`]),
           ...r.notes.map((n) => `Note: ${n}`),
@@ -1700,11 +1715,12 @@ async function runCommand(argv, ctx, state = {}) {
       ]);
       const reviewBlocks = [...(breakers || [])].map(([agent, breaker]) => reviewBreakerReason(agent, breaker));
       const lines = [
+        ...waitLines(r.skipped),
         ...(r.started.length ? r.started.map((j) => `Started ${j.agent} on ${j.task} (${j.kind}) — ${j.reason}; log: ${j.log}`) : ['Nothing new to start.']),
         ...r.notes.map((n) => `Note: ${n}`),
         ...reviewBlocks,
       ];
-      const waiting = queue.filter((q) => q.why && q.why !== 'closed');
+      const waiting = queue.filter((q) => !r.skipped?.some((row) => row.task === q.id) && q.why && q.why !== 'closed');
       if (waiting.length) lines.push('', 'Waiting:', ...waiting.map((q) => `  ${q.id}  ${q.title}: ${q.why}`));
       const blocked = outageLines(outages, now);
       if (blocked.length) lines.push('', ...blocked);
@@ -1733,22 +1749,22 @@ async function runCommand(argv, ctx, state = {}) {
     case 'ask': {
       // Send a job to another AI: a task for it, started right away if it's on this computer.
       const aliases = { agy: 'antigravity', gemini: 'antigravity', 'claude-code': 'claude', 'grokbot': 'grok-bot', openai: 'codex' };
-      const raw = normalizeName(needArg(args[0], 'hub ask muse "create a web page"'), 'AI name');
+      const raw = normalizeName(needArg(args[0], 'hub ask muse "Compare options" --kind research'), 'AI name');
       const target = aliases[raw] || raw;
       const job = needArg(args.slice(1).join(' ').trim(), `hub ask ${target} "what to do"`);
       const from = values.agent || process.env.HUB_AGENT || 'user';
       const immediate = !values['no-run'] && Object.hasOwn(RUNNERS, target);
       // Triage and research are planning work; anything else starts in dev, as before.
       const asked = { title: job, kind: values.kind };
-      const phase = values.phase || (['triage', 'research'].includes(taskKind(asked)) ? 'planning' : 'dev');
+      const phase = values.phase || (['triage', 'research'].includes(values.kind) ? 'planning' : 'dev');
       // AH-0191: a job of a kind the AI's agents.<ai>.kinds leaves out is refused, not queued for it.
       const refused = taskKindRefusal(target, { ...asked, phase }, 'work', readConfig());
       if (refused) {
-        throw new HubError(`${refused}. Ask another AI, or the person can change what ${target} takes: hub config set agents.${target}.kinds <kinds> (in a terminal).`);
+        throw new HubError(refused);
       }
       const t = await hub().addTask({
         title: job, details: values.details, project: project(), priority: values.priority ?? 2,
-        kind: values.kind ?? (phase === 'planning' && ['triage', 'research'].includes(taskKind(asked)) ? taskKind(asked) : undefined),
+        kind: values.kind,
         agent: from, role: 'requester', phase, assignee: target, askedBy: from, askRun: immediate,
       });
       state.handledDispatch = true;
@@ -1984,7 +2000,7 @@ async function runCommand(argv, ctx, state = {}) {
           // AH-0191: an AI whose agents.<ai>.kinds leaves out review can't be a phase's reviewer.
           const who = String(m[2] || '').trim().toLowerCase();
           const refused = who && kindRefusal(who, 'review', agentKindsSettings(readConfig()).kinds);
-          if (refused) throw new HubError(`${refused}, so it can't be the ${m[1].toLowerCase()} reviewer.`);
+          if (refused) throw new HubError(refused);
         }
         const r = await hub().setReviewers(p, map);
         return emit({ project: p, reviewers: r }, `Who reviews each phase's work in "${p}":\n${fmt(r)}\n` +

@@ -37,13 +37,13 @@ A pure function, so it's unit tested without a database.
 - **Output:** `{ task, agent, kind }` or null.
 
 The rules, in order:
-1. If running jobs number `maxJobs` or more, nothing is started.
+1. Check shared capacity for ordinary jobs. Continue scanning for independent work.
 2. A task is skipped if it has a live lease, `waitingOn` isn't empty, `runFailures.count >= 2`, a `failCount` of 3 or more, it's claimed and not stale, or it's in another project with no known folder.
 3. **Reviews** (`review` is set, or the phase is `review`): the chosen reviewer for that phase if it's usable. Otherwise the first usable AI in `order`. An AI is usable if it isn't the author, isn't out, `canRun` is true, and it is below its configured per-AI cap.
 4. **Rework** (`returnedTo` is set): `returnedTo` if usable, otherwise as for work.
-5. **Work:** the assignee if usable, then `devRunner`, then `order`.
+5. **Work:** a pinned job waits for its assignee. Otherwise rank eligible candidates.
 
-In rules 3 to 5, the AI in `runFailures.lastAgent` is skipped, so a retry after a failed or refused run goes to a different AI.
+For unpinned jobs, the AI in `runFailures.lastAgent` is skipped, so a retry after a failed or refused run goes to a different AI.
 
 **Which prompt:** a task with `askedBy` set (from `hub ask`; the field is added there) gets `jobPrompt` in its first work phase. Everything else gets `phasePrompt` or `reviewPrompt`.
 6. A writing job (work or rework) is skipped when a writing job is already running in the same project folder.
@@ -57,7 +57,7 @@ Tasks are taken by `compareTasks` order. Claimed tasks are left alone unless sta
 3. It always loads all open tasks, so that `running` (this computer's live leases), the job limit, the per-AI cap and one writer per folder are counted across every project. Only then does it narrow the candidates to `project`, if given, and to projects with a known folder. It loads `out`, `order` and the reviewers, and calls `nextJob`.
 4. Under the per-computer dispatch lock, it writes a local reservation and takes a task lease carrying the reservation's ID. The lease transaction rechecks task state.
 5. A detached Hub supervisor verifies the lease, spawns the native runner, and updates the matching lease and reservation. It releases the reservation after all tracked job processes exit. A queued ask can use its one-time grant to start with the loop off.
-6. It repeats from step 3 until `nextJob` returns null or `maxJobs` is reached.
+6. It repeats from step 3 until all remaining candidates have a reason to wait.
 7. It returns the jobs started, for the calling command to print (`Started codex on the review of AH-0003 (log: ...)`).
 
 Errors inside dispatch are caught and become notes, so the calling command always succeeds.
@@ -123,3 +123,11 @@ The deploy review checks the same things against the live service.
   - A pass in the review phase moves to runbook.
   - A question linked to a task pauses it until it's answered.
 - **CLI:** `task review ... fail` prints that the author's rework started (fake spawn), and `hub ask` goes through dispatch.
+
+## AH-0161 scheduling and queue output
+
+`hub ask muse "Compare options" --kind research` pins a planning job. Explicit triage and research tasks use the research workflow by default. A title alone grants no special eligibility. All selectors respect `agents.<ai>.kinds`. Pins wait through usage, sign-in and capacity limits. Unpinned rework can move to another eligible AI. Reviews still require independence.
+
+`agents.muse.laneSlots` defaults to one per computer. Zero restores shared scheduling. Only explicit triage and research work in triage or planning may use an independent slot. The AI cap and owner reserve still apply. While AH-0165 and protected execution are unavailable, the lane waits before acquiring a lease. Review remains required without verified evidence even with `review.closeReadOnlyFindings` enabled.
+
+Dispatch returns `skipped` in queue order. Run, tick, daemon, post-command output and status show waits alongside starts, for example `AH-0160 waits — shared slots full`. Status simulates capacity without launching work. See the [precedence and verification rules](../specs/AH-0161-muse-dispatch.md).

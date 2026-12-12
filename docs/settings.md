@@ -48,9 +48,24 @@ hub config set agents.muse.kinds triage,research
 hub config unset agents.muse.kinds
 ```
 
-The kinds of job the hub gives each AI (AH-0191). A `triage` or `research` job is a triage or research task (`--kind triage|research`, or the word in its title) in the planning phase; `work` is any other phase's work, including code, runbooks and deploys; `rework` is work a review sent back; `review` is reviewing another AI's work. The hub never starts, offers or accepts a job of another kind from that AI: dispatch and `hub run`, `hub start` and `hub claim`, `hub ask`, `hub task reviewers` and `hub task review` all check it, and `hub run` says when an AI was skipped because of it. Work left for an AI that may not take it (sent back to it, or assigned to it) goes to another AI.
+The kinds of job the hub gives each AI (AH-0191). A `triage` or `research` job is a triage or research task with an explicit `--kind triage|research` in planning. The triage step itself counts as triage; `work` is any other phase's work, including code, runbooks and deploys; `rework` is work a review sent back; `review` is reviewing another AI's work. The hub never starts, offers or accepts a job of another kind from that AI: dispatch and `hub run`, `hub start` and `hub claim`, `hub ask`, `hub task reviewers` and `hub task review` all check it, and `hub run` says when an AI was skipped because of it. An explicit assignment waits for its AI. Returned work without a pin can move to another eligible AI.
 
 Narrowing an AI's kinds is open to anyone. Giving an AI a kind of job it doesn't have now, including unsetting back to a wider default, needs a person's local interactive terminal and is never allowed inside an AI's hub job. An invalid value uses the default. Changes save a backup and an audit entry like the other settings.
+
+## `agents.muse.laneSlots`
+
+This local setting defaults to 1 across projects on a computer. Use a non-negative safe integer. Zero uses ordinary shared scheduling. A person at a terminal must set values above 1. Invalid file values produce a warning and use 1.
+
+Only explicitly typed triage or research work at triage or planning qualifies. A protected run would use a lane slot and count toward `agents.muse.maxParallel` while leaving shared slots and the project writer available. Until AH-0165 and lease-bound read-only enforcement are available the lane reports `isolation unavailable` before taking a lease. Example command and output (AH-0161)
+
+```sh
+hub ask muse "Compare options" --kind research
+# AH-0160 waits — isolation unavailable
+```
+
+## `review.closeReadOnlyFindings`
+
+Local boolean, default true. Only a person at a terminal can enable it or reset false to the default. Only a verified final planning report with no changes qualifies. Without verified isolation the normal review gates apply, including for reports marked clean by an AI.
 
 ## `guard.secrets`
 

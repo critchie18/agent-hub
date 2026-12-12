@@ -190,15 +190,16 @@ export const TOOLS = [
   },
   {
     name: 'hub_ask',
-    description: 'Send a job to another AI when the user asks (e.g. "ask muse to create a web page"). It becomes a task for that AI; if that AI is installed on this computer and you pass folder, it starts on it right away in the background. Otherwise it gets the job the next time it starts.',
+    description: 'Send a job to another AI when the user asks (e.g. "ask codex to create a web page"). It becomes a task for that AI; if that AI is installed on this computer and you pass folder, it starts on it right away in the background. Otherwise it gets the job the next time it starts.',
     props: {
       agent: oneOf(['claude', 'codex', 'antigravity', 'grok', 'muse', 'grok-bot', 'chatgpt'], 'Which AI should do it (grok = Grok Build on this computer, grok-bot = the Grok Bot app)'),
       job: str('What to do, in a sentence'), details: str('More detail: what done looks like, files, constraints'),
       priority: { type: 'integer', enum: [0, 1, 2, 3], description: '0 critical, 1 high, 2 normal, 3 low' }, run: bool('Start it now if possible (default true)'),
       kind: oneOf(TASK_KINDS, 'Mark triage or research work (notes, not code)'),
+      phase: oneOf(PHASES, 'Starting phase (planning for explicit triage or research, otherwise dev)'),
     },
     required: ['agent', 'job'],
-    cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, kind: a.kind, 'no-run': a.run === false }),
+    cmd: (a) => argv(['ask', a.agent, a.job], { details: a.details, priority: a.priority, kind: a.kind, phase: a.phase, 'no-run': a.run === false }),
   },
   { name: 'hub_task_board', description: 'Tasks by phase.', props: { all: bool('All projects') }, cmd: (a) => argv(['task', 'board'], { all: a.all }) },
   { name: 'hub_tasks', description: 'The to-do list (or finished tasks with done: true).', props: { done: bool('Finished tasks instead'), all: bool('All projects') }, cmd: (a) => argv(['tasks'], { done: a.done, all: a.all }) },
