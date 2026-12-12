@@ -104,12 +104,10 @@ test('T1.7 and T1.10 404, 403 and network errors are info, and the cloud line ap
     assert.deepEqual(checks.filter((c) => c.status !== 'info'), []);
     assert.equal(checks.filter((c) => CLOUD.test(c.detail)).length, 1);
   }
-  const limited = fake(routesWith());
   const rl = { ...routesWith(), [`${base}/rules/branches/main`]: { status: 403, json: null } };
   const checks = await githubRulesChecks({ repo, api: fake(rl), signedIn: false });
   assert.deepEqual(names(checks), []);
   assert.equal(checks.filter((c) => CLOUD.test(c.detail)).length, 1);
-  assert.ok(limited);
 });
 
 test('makeGithubApi parses gh api -i output and the unauthenticated fetch', async () => {
@@ -136,6 +134,8 @@ test('T1.8 doctor puts the checks under GitHub, in the JSON-shaped list, without
   const gh = checks.filter((c) => c.group === 'GitHub');
   assert.ok(gh.some((c) => c.status === 'warn' && /Restrict updates/.test(c.detail)));
   assert.ok(gh.some((c) => CLOUD.test(c.detail)));
+  const groups = checks.map((c) => c.group).filter((g, i, a) => g !== a[i - 1]);
+  assert.equal(new Set(groups).size, groups.length, 'each group appears once');
 });
 
 test('T1.9 checks later ruleset pages even after a full page of disabled rulesets', async () => {
@@ -147,4 +147,37 @@ test('T1.9 checks later ruleset pages even after a full page of disabled ruleset
   }));
   const checks = await githubRulesChecks({ repo, api: fake(routes), signedIn: true });
   assert.match(names(checks).join(), /Late can be bypassed by Team 42/);
+});
+
+test('fnmatch include and exclude patterns, and non-branch rulesets', async () => {
+  const bypass = [{ actor_type: 'Team', actor_id: 3, bypass_mode: 'always' }];
+  const run = async (rs) => names(await githubRulesChecks({ repo, api: fake(routesWith({ rulesets: [rs] })), signedIn: true }));
+  for (const inc of ['refs/heads/m*', 'refs/heads/*', 'refs/heads/ma?n', 'refs/heads/[lm]ain', 'refs/heads/{dev,main}', 'refs/heads/**', '**/main']) {
+    assert.deepEqual(await run(ruleset(1, 'R', { include: [inc], bypass })), ['R can be bypassed by Team 3'], inc);
+  }
+  assert.deepEqual(await run(ruleset(1, 'R', { include: ['refs/heads/dev*'], bypass })), []);
+  const all = ruleset(1, 'R', { include: ['~ALL'], bypass });
+  assert.deepEqual(await run({ ...all, conditions: { ref_name: { include: ['~ALL'], exclude: ['refs/heads/m*'] } } }), []);
+  assert.deepEqual(await run({ ...all, target: 'tag' }), []);
+});
+
+test('parseGithubRemote rejects look-alike hosts', () => {
+  assert.equal(parseGithubRemote('https://notgithub.com/casey/hub'), null);
+  assert.deepEqual(parseGithubRemote('ssh://git@github.com/casey/hub.git'), { owner: 'casey', name: 'hub' });
+});
+
+test('makeGithubApi handles CRLF, redirects and missing headers', async () => {
+  const mk = (out, code = 0) => makeGithubApi({ run: async () => ({ code, out }), signedIn: true })('/x');
+  assert.deepEqual(await mk('HTTP/2.0 200 OK\r\nA: b\r\n\r\n{"a":1}'), { status: 200, json: { a: 1 } });
+  assert.deepEqual(await mk('HTTP/1.1 301 Moved\nLocation: y\n\nHTTP/2.0 200 OK\n\n{"a":2}'), { status: 200, json: { a: 2 } });
+  assert.deepEqual(await mk('{"a":3}'), { status: 200, json: { a: 3 } });
+  assert.equal((await mk('HTTP/2.0 404 Not Found\n\n{"message":"x"}', 1)).status, 404);
+});
+
+test('403 on the admin list is info, not a warning', async () => {
+  const routes = routesWith({ rulesets: [ruleset(1, 'R', { bypass: [admin('always')] })] });
+  routes[`${base}/collaborators?permission=admin&per_page=100&page=1`] = { status: 403, json: null };
+  const checks = await githubRulesChecks({ repo, api: fake(routes), signedIn: true });
+  assert.deepEqual(names(checks), []);
+  assert.ok(checks.some((c) => c.status === 'info' && /Bypass list not checked/.test(c.detail)));
 });

@@ -227,16 +227,6 @@ export async function runDoctor({
       : fix(G, 'GitHub', 'not signed in (the AIs can\'t push your work)', 'gh auth login --web   then   gh auth setup-git');
   })());
   jobs.push((async () => {
-    // AH-0284 step 1: does GitHub itself stop anyone but the owner merging? Read-only GETs.
-    let repo = null;
-    try { repo = parseGithubRemote(findTop(cwd) ? readOriginUrl(cwd) : ''); } catch { /* not a repository */ }
-    if (!repo || ciCloud.length) return null;
-    let signedIn = false;
-    if (!githubApi && has('gh')) signedIn = (await run('gh', ['auth', 'status'])).code === 0;
-    const api = githubApi || makeGithubApi({ run, signedIn });
-    return githubRulesChecks({ repo, api, signedIn: githubApi ? true : signedIn });
-  })());
-  jobs.push((async () => {
     const G = 'Hub';
     if (!has('cloudflare')) {
       return leftOut.includes('cf')
@@ -527,6 +517,18 @@ export async function runDoctor({
       return fix(G, 'Antigravity plugins', 'Conductor is missing', 'run the Agent Hub installer again');
     })());
   }
+
+  // ---- GitHub ----
+  jobs.push((async () => {
+    // AH-0284 step 1: does GitHub itself stop anyone but the owner merging? Read-only GETs.
+    let repo = null;
+    try { repo = parseGithubRemote(findTop(cwd) ? readOriginUrl(cwd) : ''); } catch { /* not a repository */ }
+    if (!repo || ciCloud.length) return null;
+    let signedIn = false;
+    if (!githubApi && has('gh')) signedIn = (await run('gh', ['auth', 'status'])).code === 0;
+    const api = githubApi || makeGithubApi({ run, signedIn });
+    return githubRulesChecks({ repo, api, signedIn: githubApi ? true : signedIn });
+  })());
 
   // ---- This folder ----
   jobs.push((async () => {

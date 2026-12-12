@@ -13,6 +13,33 @@ export function parseGithubRemote(url) {
   return m ? { owner: m[1], name: m[2] } : null;
 }
 
+/** GitHub ref-name patterns are fnmatch globs: * stays in one path part, ** crosses /, ?, [..] and braces. */
+export function fnmatchRef(pattern, ref) {
+  let re = '';
+  let depth = 0;
+  const p = String(pattern);
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '*') {
+      if (p[i + 1] === '*') {
+        i += 1;
+        if (p[i + 1] === '/') { i += 1; re += '(?:.*/)?'; } else re += '.*';
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else if (c === '[' && p.indexOf(']', i + 2) !== -1) {
+      const end = p.indexOf(']', i + 2);
+      let cls = p.slice(i + 1, end).replace(/\\/g, '\\\\');
+      if (cls[0] === '!') cls = `^${cls.slice(1)}`;
+      re += `[${cls}]`;
+      i = end;
+    } else if (c === '{') { depth += 1; re += '(?:'; }
+    else if (c === '}' && depth) { depth -= 1; re += ')'; }
+    else if (c === ',' && depth) re += '|';
+    else re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  try { return new RegExp(`^${re}$`).test(ref); } catch { return false; }
+}
+
 /**
  * The default way to read GitHub: through `gh api` when gh is signed in (so private repositories and
  * ruleset details work), otherwise an unauthenticated request. Returns { status, json }.
@@ -21,9 +48,17 @@ export function makeGithubApi({ run, signedIn, fetchImpl = globalThis.fetch }) {
   return async (path) => {
     if (signedIn) {
       const r = await run('gh', ['api', '-i', '-H', 'Accept: application/vnd.github+json', path]);
-      const m = /^HTTP\/[\d.]+\s+(\d{3})/m.exec(r.out);
-      const status = m ? Number(m[1]) : (r.code === 0 ? 200 : 0);
-      const body = r.out.slice(r.out.search(/\r?\n\r?\n/) + 2).trim();
+      let status = r.code === 0 ? 200 : 0;
+      let rest = String(r.out || '');
+      // gh -i can print several header blocks (a redirect, then the answer): the last one counts.
+      for (;;) {
+        const m = /^\s*HTTP\/[\d.]+\s+(\d{3})/.exec(rest);
+        if (!m) break;
+        status = Number(m[1]);
+        const sep = /\r?\n\r?\n/.exec(rest);
+        rest = sep ? rest.slice(sep.index + sep[0].length) : '';
+      }
+      const body = rest.trim();
       let json = null;
       try { json = JSON.parse(body); } catch { /* not JSON */ }
       return { status, json };
@@ -38,9 +73,12 @@ export function makeGithubApi({ run, signedIn, fetchImpl = globalThis.fetch }) {
 const reason = (status) => (status === 403 ? 'GitHub refused the request (403, possibly a rate limit)' : status === 404 ? 'GitHub says not found (404: private repository or no access)' : status === 0 ? 'GitHub could not be reached' : `GitHub answered ${status}`);
 
 function targetsDefault(ruleset, branch) {
+  if (ruleset?.target && ruleset.target !== 'branch') return false;
+  if (ruleset?.enforcement && ruleset.enforcement !== 'active') return false;
   const inc = ruleset?.conditions?.ref_name?.include || [];
   const exc = ruleset?.conditions?.ref_name?.exclude || [];
-  const hits = (list) => list.some((p) => p === '~DEFAULT_BRANCH' || p === '~ALL' || p === `refs/heads/${branch}`);
+  const ref = `refs/heads/${branch}`;
+  const hits = (list) => list.some((p) => p === '~DEFAULT_BRANCH' || p === '~ALL' || fnmatchRef(p, ref));
   return hits(inc) && !hits(exc);
 }
 
@@ -98,6 +136,7 @@ async function bypassChecks({ base, branch, ownerLogin, ownerId, get }) {
   let checked = 0;
   for (const summary of summaries) {
     if (summary.enforcement && summary.enforcement !== 'active') continue;
+    if (summary.target && summary.target !== 'branch') continue;
     const detail = await get(`${base}/rulesets/${summary.id}`);
     if (detail.status !== 200 || !detail.json) { incomplete = true; continue; }
     const rs = detail.json;
