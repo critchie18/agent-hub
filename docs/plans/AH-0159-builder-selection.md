@@ -18,3 +18,11 @@ The [#158 settings panel and shared settings storage](https://github.com/critchi
 ## Tests
 
 Use fake runners, usage, and clocks to cover all modes, tie-breaking, explicit assignments, busy and usage-blocked rework, invalid config, legacy caps, both quota boundaries, projected cost, stale and reset windows, and same-family exclusion even across different CLIs. Verify dispatch and queue reasons agree and unknown usage produces a wait. Run `npm test` and the PR's CI.
+
+## Feasibility and risks
+
+- Checked the AH-0013 spec, `src/dispatch.js` and `src/routing.js`. Dispatch already passes usage and job kind to the ranker, which applies reserve caps. The main risk is that primary roles reorder builders or hold rework for a busy AI. Test conflicting preferences in all three modes.
+- Checked `src/settings.js` and `docs/settings.md`. Keep `agents.<ai>.kinds` binding. For automatic builder selection, let the selected mode determine order after eligibility checks. Preserve role preferences for reviewers. Show the limiting window and retry time when cached data delays work.
+- Checked the December 11 vendor status in `docs/compliance/vendor-terms-log.md`. Only the choice among already permitted local CLI jobs changes. Keep each user's existing sign-in, concurrency limits and usage checks. Stop at plan limits with no paid fallback.
+
+**Go** to specification using the existing dispatch and usage paths.
