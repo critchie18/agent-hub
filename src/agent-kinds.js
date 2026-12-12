@@ -40,8 +40,8 @@ export function taskKind(task) {
 
 /**
  * The kind of job (one of JOB_KINDS) that working on `task` is. jobType is the dispatch job's type:
- * 'review', 'rework' or 'work'. Triage and research count only in the planning phase: a task in any
- * other phase has code, a runbook or a deploy as its work.
+ * 'review', 'rework' or 'work'. The triage step is triage work. In planning only an
+ * explicit kind grants triage or research eligibility.
  */
 export function jobKindOf(task, jobType = 'work') {
   if (jobType === 'review') return 'review';

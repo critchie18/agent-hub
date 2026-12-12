@@ -3743,3 +3743,19 @@ test('AH-0161: final findings require host evidence tied to this unchanged lease
   await h.col('tasks').doc(args[0]).update({ priority: 1 });
   await assert.rejects(h.finishFinding(...args), /Stale finding/);
 });
+
+test('AH-0161: ask stores only explicit kinds and accepts an MCP phase override', { skip }, async () => {
+  const { callTool } = await import('../src/mcp.js');
+  const h = hub();
+  const ctx = { getHub: () => h, print: () => {}, cwd: os.tmpdir(), now, dispatch: false };
+  const cli = (...args) => run([...args, '--project', 'explicit', '--agent', 'codex', '--no-github'], ctx);
+  await cli('ask', 'claude', 'Research docs', '--no-run');
+  await cli('ask', 'muse', 'Compare options', '--kind', 'research', '--no-run');
+  await assert.rejects(cli('ask', 'muse', 'Research docs', '--no-run'), /not work\. Hand it off/);
+  await assert.rejects(cli('ask', 'claude', 'Check docs', '--kind', 'docs', '--no-run'), /Unknown task kind/);
+  const result = await callTool({ name: 'hub_ask', args: { project: 'explicit', agent: 'claude',
+    job: 'Compare proposals', kind: 'research', phase: 'triage', run: false }, run, ctx, agent: 'codex' });
+  assert.ok(!result.isError, result.content[0].text);
+  const rows = (await h.col('tasks').where('project', '==', 'explicit').get()).docs.map((d) => d.data());
+  assert.deepEqual(rows.map((r) => [r.kind, r.phase]), [[undefined, 'dev'], ['research', 'planning'], ['research', 'triage']]);
+});

@@ -61,7 +61,7 @@ export const TOOLS = [
       title: str('Short title'),
       details: str('What needs doing, in a few lines'),
       priority: { type: 'integer', enum: [0, 1, 2, 3], description: '0 critical, 1 high, 2 normal, 3 low' },
-      phase: oneOf(PHASES, 'Starting phase (default from phases.bySize if configured, else planning)'),
+      phase: oneOf(PHASES, 'Starting phase (first workflow step, otherwise size-based or planning)'),
       kind: oneOf(TASK_KINDS, 'Mark triage or research work (notes, not code)'),
       size: str('Task size for phases.bySize, e.g. small or large'),
       labels: list('Labels, e.g. ["size:small", "cloud-build"]'),
@@ -190,7 +190,7 @@ export const TOOLS = [
   },
   {
     name: 'hub_ask',
-    description: 'Send a job to another AI when the user asks (e.g. "ask codex to create a web page"). It becomes a task for that AI; if that AI is installed on this computer and you pass folder, it starts on it right away in the background. Otherwise it gets the job the next time it starts.',
+    description: 'Send a job to another AI when the user asks (e.g. "ask codex to create a web page"). The job stays assigned to that AI and waits when blocked. Specify kind for triage or research.',
     props: {
       agent: oneOf(['claude', 'codex', 'antigravity', 'grok', 'muse', 'grok-bot', 'chatgpt'], 'Which AI should do it (grok = Grok Build on this computer, grok-bot = the Grok Bot app)'),
       job: str('What to do, in a sentence'), details: str('More detail: what done looks like, files, constraints'),

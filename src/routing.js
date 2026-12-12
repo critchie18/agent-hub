@@ -25,7 +25,24 @@ export function routingUsage(rows, now, config) {
   return usage;
 }
 
-export function usageBlock(agent, routing, usage, type) {
+// AH-0159 uses top-level defaults with a partial override on each AI.
+// routing.reservePercent and maxUsedPercent remain independent restrictions.
+export function usageThresholds(agent, config) {
+  let review = 80;
+  let remove = 90;
+  for (const [scope, settings] of [['global', config], [`agents.${agent}`, config?.agents?.[agent]]]) {
+    if (settings?.reviewOnlyAtPercent !== undefined) review = settings.reviewOnlyAtPercent;
+    if (settings?.removeAtPercent !== undefined) remove = settings.removeAtPercent;
+    if (!percent(review) || !percent(remove) || review >= remove) {
+      return { error: `${scope} requires 0 <= reviewOnlyAtPercent < removeAtPercent <= 100` };
+    }
+  }
+  return { review, remove };
+}
+
+export function usageBlock(agent, routing, usage, type, config) {
+  const thresholds = type && usageThresholds(agent, config);
+  if (thresholds?.error) return thresholds.error;
   const reading = usage?.get(agent);
   if (!reading) return null;
   const max = routing?.maxUsedPercent;
@@ -36,10 +53,7 @@ export function usageBlock(agent, routing, usage, type) {
     }
     if (percent(max) && usedPercent > max) return `${name} is ${usedPercent}% used, above the ${max}% threshold`;
     if (type) {
-      const policy = routing?.agents?.[agent];
-      const review = policy?.reviewOnlyAtPercent ?? routing?.reviewOnlyAtPercent ?? 80;
-      const remove = policy?.removeAtPercent ?? routing?.removeAtPercent ?? 90;
-      if (!percent(review) || !percent(remove) || review >= remove) return 'invalid usage thresholds';
+      const { review, remove } = thresholds;
       if (usedPercent >= remove) return `${name} is ${usedPercent}% used, removal threshold ${remove}%`;
       if (type !== 'review' && usedPercent >= review) return `${name} is ${usedPercent}% used, review only at ${review}%`;
     }

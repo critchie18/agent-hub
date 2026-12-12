@@ -102,11 +102,12 @@ export function nextJob(tasks, c) {
     return reason;
   };
   const order = c.order?.length ? c.order : DEFAULT_ORDER;
-  const blocked = (a, type) => usageBlock(a, c.routing, c.usage, type);
+  const blocked = (a, type) => usageBlock(a, c.routing, c.usage, type, c.config ?? c);
   const unavailable = (a, t, type) => {
     const why = c.out.has(a) ? 'out of usage' : blocked(a, type);
     if (why) return `${a} usage blocked (${why})`;
-    const cause = guard(a) || (!c.canRun(a) ? 'not installed' : a === t.runFailures?.lastAgent && t.runFailures.why !== 'usage limit reached' && !t.assignee ? 'previous run failed' : null);
+    const failed = !t.assignee && a === t.runFailures?.lastAgent && t.runFailures.why !== 'usage limit reached';
+    const cause = guard(a) || (!c.canRun(a) ? 'not installed' : failed ? 'previous run failed' : null);
     return cause ? `${a} unavailable (${cause})` : null;
   };
   const guard = (a) => (c.guard ? c.guard(a) : null);
@@ -276,14 +277,15 @@ export function nextJob(tasks, c) {
       continue;
     }
     if (worker && usable(worker, t, kind)) return result(t, worker, kind, 'returned for rework');
-    const pool = c.builderSelection === 'order' ? order : [c.devRunner, ...order];
+    const pool = ['order', 'headroom'].includes(c.builderSelection) ? order : [c.devRunner, ...order];
     const candidates = rank(pool, t, undefined, kind);
-    if (['order', 'fixed'].includes(c.builderSelection)) {
+    if (['order', 'fixed', 'headroom'].includes(c.builderSelection)) {
       const position = (a) => pool.includes(a) ? pool.indexOf(a) : Infinity;
-      candidates.sort((a, b) => position(a.agent) - position(b.agent));
+      const used = (a) => c.builderSelection === 'headroom' ? c.usage?.get(a)?.usedPercent ?? Infinity : 0;
+      candidates.sort((a, b) => used(a.agent) - used(b.agent) || position(a.agent) - position(b.agent));
     }
     const considered = [worker, ...candidates.map(({ agent }) => agent)];
-    if (waitsForLimit(t, candidates, kind) || waitsForBusy(t, candidates, kind)) continue;
+    if (!t.returnedTo && (waitsForLimit(t, candidates, kind) || waitsForBusy(t, candidates, kind))) continue;
     const index = candidates.findIndex(({ agent }) => usable(agent, t, kind));
     if (index >= 0) {
       const { agent, reason } = candidates[index];
@@ -298,6 +300,13 @@ export function nextJob(tasks, c) {
     explainGuard(t, considered, kind);
   }
   return null;
+}
+
+function needsUsage(config, roles, tasks) {
+  const thresholds = (settings) => settings?.reviewOnlyAtPercent !== undefined || settings?.removeAtPercent !== undefined;
+  return usesUsage(config?.routing) || rolesNeedUsage(roles.primary) || usesAllowances(config)
+    || thresholds(config) || Object.values(config?.agents || {}).some(thresholds)
+    || config?.builderSelection === 'headroom' || tasks.some((t) => t.kind || t.assignee);
 }
 
 // Resolve sign-in only for contenders that already pass the synchronous scheduler.
@@ -453,10 +462,10 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const models = modelsSettings(shared);
       const missingFolder = (p) => folderMissing(folders[p]);
       const slots = laneSlots(settings, (msg) => { if (!notes.includes(msg)) notes.push(msg); });
-      const context = { ready, unavailableTasks: new Set(), laneSlots: slots, builderSelection: settings.builderSelection, roles, models, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
+      const context = { config: settings, ready, unavailableTasks: new Set(), laneSlots: slots, builderSelection: settings.builderSelection, roles, models, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
       // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
-      if ((usesUsage(routing) || rolesNeedUsage(roles.primary) || usesAllowances(shared) || candidates.some((t) => t.kind || t.assignee)) && !usage && candidates.some((task) => !skipReason(task, context))) {
+      if (!usage && needsUsage(shared, roles, candidates) && candidates.some((task) => !skipReason(task, context))) {
         try {
           const rows = await readUsage({ now, clock: () => hub.now(), config: settings });
           usage = routingUsage(rows, hub.now(), settings);
@@ -592,7 +601,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
             launch = { status: 'started', log: files.log };
           } else {
             reasons.set(task.id, 'launch failed (unconfirmed start)');
-            notes.push(`Couldn't confirm the start of ${agent} on ${task.id}: ${launch.reason}.`);
+            notes.push(`Couldn't confirm the start of ${agent} on ${task.id}.`);
             continue;
           }
         }
@@ -604,14 +613,14 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         if (unlock) {
           const current = occupancy(await hub.openTasks(undefined, { fresh: true }), read()).jobs.find((entry) => entry.runId === runId);
           if (!current || current.state === 'reserved') {
-            await hub.runFailed(task.id, leased.run, `couldn't start: ${e.message}`, undefined, limits, { preSpawn: true });
+            await hub.runFailed(task.id, leased.run, "couldn't start: runner error", undefined, limits, { preSpawn: true });
             removeReservation(agent, runId);
           }
         }
         if (maintenance) result.failed = true;
-        if (!/lease/i.test(e.message)) startFailures.set(agent, e.message);
+        if (!/lease/i.test(e.message)) startFailures.set(agent, 'runner error');
         reasons.set(task.id, 'launch failed (runner error)');
-        notes.push(`Couldn't start ${agent} on ${task.id}: ${e.message}`);
+        notes.push(`Couldn't start ${agent} on ${task.id}: runner error`);
       }
       if (unlock) {
         await unlock();
@@ -755,7 +764,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reviewers[p] = pr?.reviewers || {};
   }
   const context = {
-    laneSlots: laneSlots(config), builderSelection: config.builderSelection,
+    config, laneSlots: laneSlots(config), builderSelection: config.builderSelection,
     roles: rolesSettings(sharedConfig),
     models: modelsSettings(sharedConfig),
     folders, missingFolder: (p) => folderMissing(folders[p]), loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
@@ -768,7 +777,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
   const local = !detectCiOrCloud(env).length;
-  if (local && (usesUsage(context.routing) || rolesNeedUsage(context.roles.primary) || usesAllowances(sharedConfig) || candidates.some((t) => t.kind || t.assignee)) && candidates.some((t) => !skipReason(t, context))) {
+  if (local && needsUsage(sharedConfig, context.roles, candidates) && candidates.some((t) => !skipReason(t, context))) {
     try {
       const rows = await readUsage({ now, clock: () => hub.now(), config });
       context.usage = routingUsage(rows, hub.now(), config);

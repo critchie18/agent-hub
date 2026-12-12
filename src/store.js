@@ -1232,6 +1232,8 @@ export class Hub {
     const cfg = this.effectiveConfig(config);
     const reviewCfg = safeReviewSettings(cfg);
     agent = normalizeName(agent, 'agent name');
+    const refused = kindRefusal(agent, 'review', agentKindsSettings(cfg).kinds);
+    if (refused) throw new HubError(refused);
     ({ note } = this.guardText([{ key: 'note', where: 'The review note', text: note }]).values);
     verdict = String(verdict || '').trim().toLowerCase();
     if (verdict === 'pass-with-changes') verdict = 'changes';

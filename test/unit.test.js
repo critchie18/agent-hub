@@ -7186,7 +7186,9 @@ test('AH-0161: lane capacity, pin precedence and owner thresholds', async () => 
   wait({ out: new Set(['muse']) }, /^muse usage blocked/);
   wait({ canRun: () => false }, /^muse unavailable/);
   wait({ routing: { reservePercent: { muse: 40 } } }, /40% reserve/);
-  wait({ routing: { reviewOnlyAtPercent: 65 } }, /review only at 65%/);
+  wait({ reviewOnlyAtPercent: 65 }, /review only at 65%/);
+  wait({ agents: { muse: { reviewOnlyAtPercent: 65 } } }, /review only at 65%/);
+  wait({ reviewOnlyAtPercent: 70, agents: { muse: { removeAtPercent: 65 } } }, /agents.muse requires/);
   const running = [{ lane: true, agent: 'muse', project: 'p' }];
   wait({ running }, /^muse lane full$/);
   wait({ running, laneSlots: 2 }, /^muse busy$/);
@@ -7361,4 +7363,65 @@ test('AH-0161: reservation retains the isolated lane until release', async () =>
   assert.equal(snapshot().jobs[0].lane, true);
   removeReservation('muse', runId, { dir });
   assert.equal(snapshot().jobs.length, 0);
+});
+
+test('AH-0161: protected host uses a separate slot even with an active writer, then holds its lane', async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS, updateReservation } = await import('../src/jobs.js');
+  const dir = tmp('lane-dispatch-');
+  const before = process.env.HUB_HOME;
+  process.env.HUB_HOME = dir;
+  t.after(() => {
+    if (before === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = before;
+  });
+  const task = { project: 'p', title: 'Compare options', phase: 'planning', kind: 'research', status: 'todo', assignee: 'muse' };
+  const tasks = [
+    { ...task, id: 'P-1', priority: 0, run: { agent: 'codex', kind: 'work', pid: 42 } },
+    { ...task, id: 'P-2', priority: 1 }, { ...task, id: 'P-3', priority: 2 },
+  ];
+  const hub = {
+    now: () => NOW, openTasks: async () => tasks, outAgents: async () => new Set(), agentOrder: async () => ['muse'],
+    liveRun: Boolean, getProject: async () => ({ loop: true }), takeDispatchLock: async () => () => {},
+    takeRun: async (id, run) => {
+      const row = tasks.find((r) => r.id === id);
+      row.run = { ...run, pid: 43 };
+      return row;
+    },
+  };
+  const result = await dispatch(hub, {
+    env: {}, jobs: NO_JOBS, config: { maxJobs: 1, projectFolders: { p: dir } }, canRun: () => true,
+    runSignIn: fakeRun([['muse usage', { code: 0, out: 'Allowance: 31% left' }]]), readUsage: async () => [],
+    spawnFn: () => assert.fail('ordinary runner invoked'),
+    findingHost: {
+      policy: ({ runId, taskId }) => ({ runId, taskId, contributorMode: 'off', checkoutReadOnly: true,
+        configReadOnly: true, shellDisabled: true, mcpReadOnly: true, otherWritesDisabled: true }),
+      launch: (reservation, command, leased) => {
+        assert.equal(command.runId, leased.run.id);
+        updateReservation('muse', reservation.runId, { state: 'running', runner: { pid: leased.run.pid } });
+        return { status: 'started', log: 'fake' };
+      },
+    },
+  });
+  assert.deepEqual(result.started.map((j) => j.task), ['P-2'], result.notes.join('\n'));
+  assert.deepEqual(result.skipped, [{ task: 'P-3', reason: 'muse lane full' }]);
+});
+
+test('AH-0161: runtime wait survives status reads, expires on phase change and clears on retry', async (t) => {
+  const { runtimeWait, saveRuntimeWait } = await import('../src/dispatch-result.js');
+  const before = process.env.HUB_HOME;
+  process.env.HUB_HOME = tmp('queue-result-');
+  t.after(() => {
+    if (before === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = before;
+  });
+  const task = { id: 'P-1', project: 'p', phase: 'planning', assignee: 'codex' };
+  for (const reason of ['lease unavailable', 'launch failed (runner error)']) {
+    saveRuntimeWait(task, 'here', reason);
+    for (let i = 0; i < 2; i++) assert.equal(runtimeWait(task, 'here'), reason);
+    assert.equal(runtimeWait(task, 'elsewhere'), null);
+    assert.equal(runtimeWait({ ...task, phase: 'spec' }, 'here'), null);
+    saveRuntimeWait(task, 'here', null);
+    assert.equal(runtimeWait(task, 'here'), null);
+  }
 });
