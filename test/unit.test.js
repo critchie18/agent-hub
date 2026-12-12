@@ -4339,18 +4339,23 @@ test('person-only commands: refused inside a hub job or a sandbox, whatever HUB_
   };
   const host = '         0          0 4294967295\n';
   const lin = (...args) => inSandbox({ proc: fake(...args), platform: 'linux' });
+  // Host: cat /proc/self/uid_map; grep ^NSpid: /proc/self/status; cat /proc/1/comm
   assert.deepEqual(lin(host, '896839'), { sandbox: false, why: null }, 'the gateway operator shell (systemd)');
   assert.deepEqual(lin(host, '896839', 'init\n'), { sandbox: false, why: null }, 'init as PID 1');
-  // Codex's flags (bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid --unshare-ipc --new-session --as-pid-1),
+  // Reproduce: bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid --unshare-ipc --new-session --as-pid-1 -- sh -c 'cat /proc/self/uid_map; grep ^NSpid: /proc/self/status; cat /proc/1/comm'
   // measured by Grok on pvm-ai: uid_map "1000 0 1", one NSpid value (a fresh /proc shows only the inner namespace).
   assert.match(lin('      1000          0          1\n', '3').why, /user namespace \(uid_map "1000 0 1"\)/);
   assert.match(lin('', '896839').why, /user namespace/);
   assert.match(lin('0 1000 1\n1 100000 65536\n', '896839').why, /user namespace/);
   assert.match(lin(null, '3').why, /uid_map can't be read \(ENOENT\)/);
+  // Reproduce: bwrap --ro-bind / / --unshare-pid -- sh -c 'cat /proc/self/uid_map; grep ^NSpid: /proc/self/status; cat /proc/1/comm'
   // bwrap --unshare-pid without --proc, measured by Grok: NSpid "896851 4".
   assert.match(lin(host, '896851\t4').why, /nested PID namespace \(NSpid "896851 4"\)/);
   assert.match(lin(host, null, 'systemd\n', 'Name:\tnode\nPid:\t896839\nNSpgid:\t1\n').why, /has no NSpid line/);
   assert.match(lin(host, null, 'systemd\n', 'Name:\tnode\nNSpid:\nNSpgid:\t1\n').why, /status has an invalid NSpid line \(""\)/, 'an empty NSpid must not capture the next line');
+  for (const invalid of ['0', '-1', '3 abc', '1 0']) {
+    assert.match(lin(host, invalid).why, /invalid NSpid line/, invalid);
+  }
   assert.match(lin(host, 'abc').why, /status has an invalid NSpid line \("abc"\)/);
   assert.match(lin(host, null).why, /status can't be read/);
   // A fresh /proc: PID 1 is bwrap or the command, not the host's init (a heuristic).
