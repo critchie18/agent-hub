@@ -6,6 +6,7 @@ import { toDate } from './time.js';
 import { isLive } from './runs.js';
 import { procStartOf } from './jobs.js';
 import { readConfig, reviewLimits } from './config.js';
+import { DEFAULT_HOLD_MINUTES } from './usage-limit.js';
 import { agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
 import { checkLocalPaths, localPathSettings } from './local-paths.js';
 import { guardFields, safeGuardSettings, scrubText } from './guard.js';
@@ -32,6 +33,7 @@ import {
 import {
   builderOf,
   builderVendorOf,
+  workVendorsOf,
   cloudBuildInfo,
   countCiFailures,
   crossVendorCheck,
@@ -97,7 +99,18 @@ export function reviewWork(task) {
   const authorVendor = task.review?.authorVendor
     || (work === 'dev' ? builderVendorOf(task) : (author ? vendorOf(author) : null))
     || null;
-  return { work, author, authorVendor };
+  // Other companies whose models did this work too (Antigravity on its plan's Claude models).
+  const authorVendors = workVendorsOf(task, work);
+  return { work, author, authorVendor, authorVendors };
+}
+
+/**
+ * The company a review by `agent` counts as: the company of the model its job runs on (run.vendor,
+ * set when dispatch starts it on another company's model), else the AI's own.
+ */
+export function reviewerVendorOf(task, agent) {
+  const run = task?.run;
+  return (run?.agent === agent && run.vendor) ? String(run.vendor).trim().toLowerCase() : vendorOf(agent);
 }
 
 /**
@@ -482,7 +495,7 @@ export class Hub {
    * Takes a run lease on a task for the job about to start: only if no other live lease is on it and
    * it's still in the state dispatch saw (status and phase). Returns the task, or null if it changed.
    */
-  async takeRun(taskId, { id = null, agent, kind, computer, expect, githubMode, limits = reviewLimits(readConfig()) }, liveOpts = {}) {
+  async takeRun(taskId, { id = null, agent, kind, computer, expect, githubMode, limits = reviewLimits(readConfig()), model = null, vendor = null, allowance = null }, liveOpts = {}) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
@@ -503,11 +516,23 @@ export class Hub {
           if (!retryOut && !retryDoc?.reviewBreaker?.open) return null;
         }
       }
-      const run = { ...(id ? { id } : {}), agent, kind, computer, pid: null, log: null, startedAt: now, ...(githubMode && { githubMode }) };
+      // A job on another of the AI's allowances (Antigravity on its plan's Claude models) carries its
+      // model and that model's company. Work it does counts as that company's too (task.workVendors),
+      // so the review goes to a different company from both; a review by it counts as that company's.
+      const onModel = model && vendor ? { model: String(model), vendor: String(vendor).toLowerCase(), ...(allowance && { allowance: String(allowance) }) } : {};
+      const run = { ...(id ? { id } : {}), agent, kind, computer, pid: null, log: null, startedAt: now, ...(githubMode && { githubMode }), ...onModel };
       const bindAsk = Boolean(id && kind === 'work' && hasAskRunGrant(task));
       const askRun = bindAsk ? { ...task.askRun, runId: id } : task.askRun;
-      tx.update(ref, { run, ...(bindAsk ? { askRun } : {}), updatedAt: now });
-      return { ...task, run, ...(bindAsk ? { askRun } : {}) };
+      const workPatch = {};
+      if (onModel.vendor && kind !== 'review' && onModel.vendor !== vendorOf(agent)) {
+        const ph = phaseOf(task);
+        const key = CODE_PHASES.includes(ph) ? 'dev' : ph;
+        const list = workVendorsOf(task, key);
+        if (!list.includes(onModel.vendor)) workPatch[`workVendors.${key}`] = [...list, onModel.vendor];
+      }
+      tx.update(ref, { run, ...(bindAsk ? { askRun } : {}), ...workPatch, updatedAt: now });
+      const workVendors = Object.keys(workPatch).length ? { ...(task.workVendors || {}), ...Object.fromEntries(Object.entries(workPatch).map(([k, v]) => [k.slice('workVendors.'.length), v])) } : task.workVendors;
+      return { ...task, run, ...(bindAsk ? { askRun } : {}), ...(workVendors ? { workVendors } : {}) };
     });
   }
 
@@ -613,7 +638,7 @@ export class Hub {
    * left are released so another AI can take the task, and no failed run is counted, so the task is
    * never parked for it and the AI's review breaker doesn't move.
    */
-  async runPaused(taskId, run, { why = '', until = null } = {}, stillFailed = () => true) {
+  async runPaused(taskId, run, { why = '', until = null, allowance = null } = {}, stillFailed = () => true) {
     const ref = this.col('tasks').doc(taskId);
     const now = this.now();
     return this.db.runTransaction(async (tx) => {
@@ -626,7 +651,13 @@ export class Hub {
       const agent = (await tx.get(agentRef)).data();
       const current = agent?.status === 'out' ? (agent.until ? toDate(agent.until) : 'open') : null;
       const keep = current === 'open' || (current && until && current > until);
-      if (!keep) {
+      if (allowance) {
+        // An AI with a second allowance to use (models.perAi.<ai>.whenOut): only this allowance is
+        // used up, so only it is held; dispatch moves the AI's jobs to the other one meanwhile.
+        const held = agent?.allowanceOut?.[allowance.id] ? toDate(agent.allowanceOut[allowance.id]) : null;
+        const at = held && until && held > until ? held : (until || new Date(now.getTime() + DEFAULT_HOLD_MINUTES * 60_000));
+        tx.set(agentRef, { name: pausedRun.agent, allowanceOut: { [allowance.id]: at }, updatedAt: now }, { merge: true });
+      } else if (!keep) {
         tx.set(agentRef, {
           name: pausedRun.agent, status: 'out', until: until || null,
           note: `usage limit reached (noticed by the hub on ${taskId})`, updatedAt: now,
@@ -647,9 +678,10 @@ export class Hub {
       if (task.status === 'claimed' && task.claimedBy === pausedRun.agent) Object.assign(update, { status: 'todo', claimedBy: null, claimedAt: null, claimedRole: null });
       tx.update(ref, update);
       const back = until ? ` until ${until.toISOString()}` : '';
+      const what = allowance ? `its ${allowance.label} allowance is used up${back}` : `it is out${back}`;
       this.logEvent(ref, {
         agent: 'hub', role: null, action: 'note',
-        note: `${pausedRun.agent} hit its usage limit during its ${pausedRun.kind || 'work'} job, so it is out${back}; the task goes to another AI (not counted as a failed run)${why ? `. Its last words: ${String(why).slice(0, 200)}` : ''}`,
+        note: `${pausedRun.agent} hit its usage limit during its ${pausedRun.kind || 'work'} job, so ${what}; the task goes to another AI (not counted as a failed run)${why ? `. Its last words: ${String(why).slice(0, 200)}` : ''}`,
       }, tx);
       return true;
     });
@@ -2026,11 +2058,15 @@ export class Hub {
       const check = crossVendorCheck({
         builder: info.author || (info.work === 'dev' ? builderOf(task) : null),
         builderVendor: info.authorVendor,
+        builderVendors: info.authorVendors,
         reviewer: agent,
+        reviewerVendor: reviewerVendorOf(task, agent),
         customMap: reviewCfg?.githubReviewerVendors,
       });
       if (check.sameVendor) {
-        return `${agent} shares the ${check.reviewerVendor} vendor with ${info.author || builderOf(task) || 'the builder'} on ${task.id}, so a reviewer from a different vendor is required.`;
+        const onModel = task.run?.agent === agent && task.run.model ? ` (on ${task.run.model})` : '';
+        const viaModel = check.builderVendor !== check.reviewerVendor ? ` (some of that work was done on ${check.reviewerVendor}'s models)` : '';
+        return `${agent}${onModel} shares the ${check.reviewerVendor} vendor with ${info.author || builderOf(task) || 'the builder'} on ${task.id}${viaModel}, so a reviewer from a different vendor is required.`;
       }
     }
     const chosen = preferredReviewer(info, reviewers[task.project], out, kinds);
@@ -2534,6 +2570,20 @@ export class Hub {
     return new Set(docs.map(fromDoc).filter((a) => !a.until || toDate(a.until) > now).map((a) => a.name));
   }
 
+  /**
+   * The allowances of an AI's plan the hub saw used up and that haven't reset yet:
+   * Map of AI -> { <allowance id>: Date }, such as antigravity -> { gemini: <reset> }.
+   */
+  async allowancesOut(now = this.now()) {
+    const docs = this.liveDocs('agents') || (await this.col('agents').get()).docs;
+    const out = new Map();
+    for (const a of docs.map(fromDoc)) {
+      const held = Object.entries(a.allowanceOut || {}).map(([id, at]) => [id, toDate(at)]).filter(([, at]) => at && at > now);
+      if (held.length) out.set(a.name, Object.fromEntries(held));
+    }
+    return out;
+  }
+
   /** The first agent in the fallback order after `agent` that isn't out of usage. */
   async nextAgent(agent) {
     const [order, out] = await Promise.all([this.agentOrder(), this.outAgents()]);
@@ -2640,7 +2690,7 @@ export class Hub {
   async setBack({ agent }) {
     agent = normalizeName(agent, 'agent name');
     const data = { name: agent, status: 'available', until: null, note: '', outSince: null, updatedAt: this.now() };
-    await this.col('agents').doc(agent).set(data, { merge: true });
+    await this.col('agents').doc(agent).set({ ...data, allowanceOut: FieldValue.delete() }, { merge: true });
     return data;
   }
 

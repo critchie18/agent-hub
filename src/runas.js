@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import path from 'node:path';
 import { JOB_WRAPPER, brokerSocketSetting, runAsSetting } from './jobs.js';
 import { restrictedGitHubMode } from './github-mode.js';
 
@@ -8,6 +9,13 @@ import { restrictedGitHubMode } from './github-mode.js';
  * runAsBlock in jobs.js says whether that is set up.
  */
 export const WRAPPER = JOB_WRAPPER;
+
+/**
+ * The folder in the AI user's home where the wrapper (scripts/hub-job, jobs="$home/.hub-jobs") saves
+ * each job's instructions. A runner whose file tools need a folder named (Claude's --add-dir) names this one.
+ */
+export const JOB_FILES_DIR = '.hub-jobs';
+export const jobFilesDir = (home) => path.join(home, JOB_FILES_DIR);
 
 /** The user AI jobs run as, or "" for the user running hub (or when the setting is wrong: runAsBlock stops jobs then). */
 export function jobUser(config) {

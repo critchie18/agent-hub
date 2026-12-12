@@ -3,7 +3,7 @@ import { readConfig, reviewLimits } from './config.js';
 import { toDate } from './time.js';
 import { phaseOf, PHASES, approvalReason } from './store.js';
 import { PHASE_LABEL, taskMarker, EVENT_MARKER, TASK_MARKER_RE, TRUSTED_ASSOCIATIONS } from './github.js';
-import { prLinks, safePilotSettings, safeReviewSettings } from './workflow.js';
+import { prLinks, safePilotSettings, safeReviewSettings, workVendorsOf } from './workflow.js';
 import { ciState, safeWorkflowSettings } from './task-workflows.js';
 import {
   advanceIssueBookmark,
@@ -315,6 +315,7 @@ export function prReviewPolicy(task, cfg) {
     Boolean(safePilotSettings(cfg).metrics),
     prLinks(task).map((l) => `${l.repo}#${l.number}`).sort(),
     task?.builder || null, task?.builderVendor || null, task?.workedBy?.dev || null,
+    workVendorsOf(task, 'dev').sort(),
     phaseOf(task), task?.review?.phase || null, task?.review?.author || null,
   ]);
 }

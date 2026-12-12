@@ -350,7 +350,8 @@ When the first-choice AI for a step is only busy with another job: `wait` holds 
 
 Which model, and how much effort, each AI uses for hub jobs: one choice for all of an AI's jobs, and optionally a different one for single steps (for example Opus for plan and review, Sonnet for code). See the [models plan](plans/GH-352-models.md).
 
-- **Only the AI's own plan models.** Each AI uses only its own company's models that its own subscription plan includes: `sonnet`, `opus`, `haiku` (or a full `claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*` name) for Claude; `gpt-*` for Codex; `gemini-*` for Antigravity; `grok-*` for Grok; `muse-*` for Muse. Antigravity and Grok's cursor.com sign-in also offer other companies' models; the hub refuses them, so that a review by a different AI is really by a different company. Claude's Fable and 1M-context models are refused because they can use paid usage credits instead of the plan.
+- **Only the AI's own plan models.** Each AI uses only its own company's models that its own subscription plan includes: `sonnet`, `opus`, `haiku` (or a full `claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*` name) for Claude; `gpt-*` for Codex; `gemini-*` for Antigravity; `grok-*` for Grok; `muse-*` for Muse. Antigravity and Grok's cursor.com sign-in also offer other companies' models; the hub refuses them as an AI's model, so that a review by a different AI is really by a different company. Claude's Fable and 1M-context models are refused because they can use paid usage credits instead of the plan.
+- **Antigravity's Claude allowance.** Antigravity's plan has two separate allowances: one for Google's Gemini models and one for the Claude models it offers (`agy usage` calls it "Claude and GPT models"). `whenOut` names one of those Claude models (`claude-opus-*` or `claude-sonnet-*`, as `agy models` lists them). Antigravity jobs use it while the Gemini allowance is used up (past `routing.maxUsedPercent`, or a job hit Google's limit) and go back to Gemini once it resets (Casey, 2026-12-11). Work done on it counts as Anthropic's when the hub picks a reviewer, so a different company still reviews all code: Claude Code doesn't review that work, and Antigravity on Claude doesn't review Claude Code's work. Antigravity's "Use AI Credits" stays off, so nothing runs past the plan's allowances.
 - **Checked against the tool.** `hub doctor` on each computer checks every chosen model against the tool's own list (`codex debug models`, `agy models`, `grok models`, `muse exec --list-models`; Claude has no list command, so its names are checked by pattern only).
 - **Usage cost.** A bigger model or a higher effort uses up the plan's allowance faster (Opus faster than Sonnet, `high` faster than `medium`). Keep them for the steps that need them.
 - **Defaults** (nothing set): Claude on `sonnet` at `medium` effort; Grok on `agents.grok.model` from the computer's `config.json`, else `grok-4.7`; Codex, Antigravity and Muse on their tool's own default.
@@ -360,6 +361,7 @@ hub model list
 hub model set claude opus --step review --effort high
 hub model set claude default --step review
 hub model set antigravity gemini-4-neon-high
+hub model set antigravity claude-opus-5-5-high --when-out
 hub config set models.whenLimited wait
 ```
 
@@ -367,9 +369,9 @@ hub config set models.whenLimited wait
 
 | Key | Accepted values | Default | Scope | Who can change it |
 | --- | --- | --- | --- | --- |
-| `models.perAi` | Object of AIs to a model name, or `{"model", "effort", "steps": {"<step>": "<model>" or {"model", "effort"}}}` | `{}` (the defaults above) | Shared | Anyone |
+| `models.perAi` | Object of AIs to a model name, or `{"model", "effort", "steps": {"<step>": "<model>" or {"model", "effort"}}, "whenOut"}` (`whenOut`: Antigravity only) | `{}` (the defaults above) | Shared | Anyone |
 
-Steps are the role steps (`triage`, `research`, `plan`, `spec`, `design`, `code`, `test`, `review`, `runbook`, `deploy`). A step's own choice comes first, then the AI's, then the default. Effort levels: Claude and Codex `low`, `medium`, `high`, `xhigh`, `max`; Antigravity also `none`; Grok `low`, `medium`, `high`; Muse `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (Muse's `ultra` isn't offered: it isn't clear that it stays inside the plan). `hub model set <ai> <model|default> [--effort <level>|default] [--step <step>]` changes one choice and keeps the rest.
+Steps are the role steps (`triage`, `research`, `plan`, `spec`, `design`, `code`, `test`, `review`, `runbook`, `deploy`). A step's own choice comes first, then the AI's, then the default. Effort levels: Claude and Codex `low`, `medium`, `high`, `xhigh`, `max`; Antigravity also `none`; Grok `low`, `medium`, `high`; Muse `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (Muse's `ultra` isn't offered: it isn't clear that it stays inside the plan). `hub model set <ai> <model|default> [--effort <level>|default] [--step <step>]` changes one choice and keeps the rest. `hub model set antigravity <claude model|default> --when-out` sets or clears Antigravity's `whenOut` model; its name carries its effort level (for example `claude-opus-5-5-high`), so it takes no effort of its own.
 
 ## `models.whenLimited`
 
@@ -377,7 +379,7 @@ Steps are the role steps (`triage`, `research`, `plan`, `spec`, `design`, `code`
 | --- | --- | --- | --- | --- |
 | `models.whenLimited` | `next-ai`, `wait` | `next-ai` | Shared | Anyone |
 
-When the first-choice AI for a step (its [primary role](#rolesprimary)) is out of usage or near its reserve: `next-ai` gives the step to the next AI; `wait` holds the step until that AI's usage resets, which can take until its weekly reset. Usage limits belong to each AI's plan, not to one model, so the hub never switches an AI to another model to get past a limit, and never buys extra usage.
+When the first-choice AI for a step (its [primary role](#rolesprimary)) is out of usage or near its reserve: `next-ai` gives the step to the next AI; `wait` holds the step until that AI's usage resets, which can take until its weekly reset. Usage limits belong to each AI's plan, not to one model, so the hub never switches an AI to another model to get past a limit, and never buys extra usage. The one exception is a second allowance in the same plan: Antigravity's `whenOut` model (above), which the plan gives its own allowance.
 
 ## Monthly workflow review (shared)
 

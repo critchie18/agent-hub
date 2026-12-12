@@ -154,11 +154,11 @@ export function detectUsageLimit(text, now = new Date()) {
  * The latest reset among this AI's windows that its own usage reading shows as used up, or null.
  * `rows` come from readAllUsage. A reading that isn't available never counts.
  */
-export function resetFromUsage(rows, agent, now = new Date()) {
+export function resetFromUsage(rows, agent, now = new Date(), only = () => true) {
   const row = (rows || []).find((r) => r?.agent === agent);
   if (!row || row.reason || !Array.isArray(row.windows)) return null;
   const resets = row.windows
-    .filter((w) => Number(w.usedPercent) >= 100 && w.resetsAt)
+    .filter((w) => only(w) && Number(w.usedPercent) >= 100 && w.resetsAt)
     .map((w) => new Date(w.resetsAt))
     .filter((d) => !Number.isNaN(d.getTime()) && d > now && d.getTime() - now.getTime() <= MAX_HOLD_MS);
   if (!resets.length) return null;
@@ -167,13 +167,15 @@ export function resetFromUsage(rows, agent, now = new Date()) {
 
 /**
  * When an AI that hit its limit can be used again: the message's own reset time, else its usage
- * reading's, else DEFAULT_HOLD_MINUTES from now. Reading usage spends no AI usage.
+ * reading's, else DEFAULT_HOLD_MINUTES from now. Reading usage spends no AI usage. With `allowance`
+ * (one of the AI's separate allowances, src/models.js ALLOWANCES), only that allowance's windows count.
  */
-export async function limitHoldUntil(limit, agent, { now = new Date(), readUsage = null } = {}) {
+export async function limitHoldUntil(limit, agent, { now = new Date(), readUsage = null, allowance = null } = {}) {
   if (limit.until) return { until: limit.until, source: 'message' };
   if (readUsage) {
     try {
-      const at = resetFromUsage(await readUsage({ now, only: [agent] }), agent, now);
+      const only = allowance ? (w) => String(w.name || '').startsWith(`${allowance.usage} `) : undefined;
+      const at = resetFromUsage(await readUsage({ now, only: [agent] }), agent, now, only);
       if (at) return { until: at, source: 'usage' };
     } catch {
       // No reading: fall through to the default hold.

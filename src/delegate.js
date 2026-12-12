@@ -8,13 +8,14 @@ import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { nextStep, safeWorkflowSettings, stepLabel, stepText } from './task-workflows.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
-import { asJobUser, jobUser, jobUserHome, startAsJobUser } from './runas.js';
+import { asJobUser, jobFilesDir, jobUser, jobUserHome, startAsJobUser } from './runas.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
 import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 import { jobModel } from './models.js';
 import { reviewPromptLines } from './reports.js';
+import { findTop, gitDirs } from './gitread.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -91,10 +92,13 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
  * DEFAULT_AGY_BUILD is the hub-shipped profile: Grok's profile, checked with real agy -p build runs
  * on agy 1.5.25 (AH-0185), with these changes (AH-0184): node, sed and git remote are not allowed
  * (node and GNU sed can run any command, git remote can repoint the push target); `git add` and
- * `git commit -a` are also denied when the risky flag comes first or after other flags. A leading
- * ~ in a path rule means the home folder. Deny patterns end in `.*`: agy did not match deny
- * patterns ending in `( .*)?` (AH-0185). `agents.antigravity.buildPermissions` in config.json can
- * add allow and deny rules; it can't remove a hub deny rule, and deny beats allow in agy.
+ * `git commit -a` are also denied when the risky flag comes first or after other flags.
+ * `git commit --all` is denied only as a whole word, so `--allow-empty` works (issue #399). A
+ * leading ~ in a path rule means the home folder. No deny pattern ends in `( .*)?`: agy did not
+ * match deny patterns ending in it (AH-0185), so a rule that must end at a word comes in two forms,
+ * one ending there and one followed by a space or `=` and `.*` (issue #399, checked live on agy
+ * 1.5.29). `agents.antigravity.buildPermissions` in config.json can add allow and deny rules; it
+ * can't remove a hub deny rule, and deny beats allow in agy.
  */
 /**
  * Arguments an allowed command may have: anything but shell control characters, so an allowed
@@ -116,6 +120,13 @@ const AGY_ARGS = '( [^;&|<>`$(){}\t\n\r]*)?';
  */
 const AGY_SECRET_PATHS = '[^A-Za-z0-9]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
 
+/**
+ * A `git commit` word that turns on -a (--all): a dash, then only short flags that take no value,
+ * then a. In `-am` or `-va` that is -a; in `-ma` or `-Fa.txt` the a is the message or the file name.
+ * Flags that take no value: -e -i -n -o -p -q -s -v -z (and -a itself).
+ */
+const AGY_COMMIT_ALL_SHORT = '-[einopqsvz]*a[^ ]*';
+
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
     `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get|pull --ff-only)|hub (claim|start|handoff|done|deployed|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|hostname)${AGY_ARGS})`,
@@ -130,7 +141,10 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
     ...['main', 'master', 'HEAD', '-f', '[+]'].map((x) => `command(regex:git push .* ${x}.*)`),
     ...[':main', ':master', '--force', '--delete', '--mirror', ':[A-Za-z]'].map((x) => `command(regex:git push .*${x}.*)`),
     ...['reset --hard', 'clean', 'rebase', 'merge', 'filter-branch', 'update-ref', 'remote'].map((x) => `command(regex:git ${x}.*)`),
-    ...['-a', '-am', '--all'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
+    // `git commit -a` in any position, also inside a cluster of short flags (-am, -va), and `--all`
+    // as a whole word: a prefix match also refused `--allow-empty` (issue #399).
+    ...[AGY_COMMIT_ALL_SHORT, '--all'].flatMap((x) => [`command(regex:git commit ${x})`, `command(regex:git commit .* ${x})`]),
+    ...[`${AGY_COMMIT_ALL_SHORT} `, '--all[ =]'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
     ...['api', 'auth', 'repo', 'secret', 'release', 'workflow', 'run', 'ruleset', 'pr merge', 'pr close', 'pr review',
       'issue create', 'issue edit', 'issue close', 'issue comment', 'issue delete'].map((x) => `command(regex:gh ${x}.*)`),
     // Hub switches and settings are the user's (AH-0184 review F2): a build job can't change them.
@@ -220,6 +234,18 @@ export function antigravityBuildPermissions(config, { dir, file, home = os.homed
 const modelArgs = ({ model, effort }, effortFlag) => [...(model ? ['--model', model] : []), ...(effort ? [effortFlag, effort] : [])];
 const codexModelArgs = ({ model, effort }) => [...(model ? ['-m', model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : [])];
 
+/**
+ * Codex's workspace-write sandbox keeps a project's .git folder read-only (checked live, codex
+ * 0.177.1: "Read-only file system"), so a work job could not branch, commit or pull. Its own
+ * --add-dir flag makes a folder writable: name the project's git folders, as the other AIs' jobs
+ * may already write them. Reviews stay read-only.
+ */
+export function codexGitDirs(dir, { dirs = gitDirs } = {}) {
+  const found = dirs(findTop(dir) || dir);
+  if (!found) return [];
+  return [...new Set([found.gitDir, found.common])].flatMap((d) => ['--add-dir', d]);
+}
+
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
   // GH-352: each job's model and effort come from models.perAi (jobModel). Unset, Claude runs on
@@ -231,11 +257,17 @@ export const RUNNERS = {
     jobMatch: jobMatchers.claude,
     // Reads the runs folder (--add-dir), which holds the review packet too.
     readScope: 'outside-cwd',
-    args: ({ prompt, file, kind, config, task }) => {
+    args: ({ prompt, file, kind, config, task, home, packet }) => {
       const review = kind === 'review';
       const { model, effort } = jobModel('claude', task, kind, config);
+      // As jobs.runAs (home is the AI user's), the wrapper saves the instructions in that user's own job
+      // folder, and a review's pull request copy is in jobs.shareDir, not in this user's runs folder (AH-0266).
+      const base = home ? jobFilesDir(home) : path.dirname(file);
+      const rel = review && packet?.dir ? path.relative(base, packet.dir) : '';
+      const copy = review && packet?.dir && (rel.startsWith('..') || path.isAbsolute(rel)) ? [packet.dir] : [];
+      const dirs = [base, ...copy];
       return [
-        '-p', prompt, '--add-dir', path.dirname(file), ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
+        '-p', prompt, ...dirs.flatMap((d) => ['--add-dir', d]), ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
         '--permission-mode', review ? 'dontAsk' : 'acceptEdits',
         ...(review
           ? ['--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
@@ -254,7 +286,7 @@ export const RUNNERS = {
     args: ({ prompt, dir, kind, config, task }) => [
       ...(kind === 'review' ? ['--ask-for-approval', 'never'] : []),
       'exec', ...codexModelArgs(jobModel('codex', task, kind, config)), '--sandbox', kind === 'review' ? 'read-only' : 'workspace-write',
-      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : []),
+      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : codexGitDirs(dir)),
       '--skip-git-repo-check', '-C', dir, prompt,
     ],
   },
@@ -323,6 +355,9 @@ export function jobPrompt({ agent, task, dir }) {
     `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@${os.hostname()}"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. Finish: hub done ${task.id} --agent ${agent} --summary "what you did and where"   (or hub_done).`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
+    // An asked job runs on the same build profile (AH-0184): without the list, Antigravity chained
+    // `git status -sb && git branch ...`, which was refused and ended its job (pvm-ai test, AH-0308).
+    agent === 'antigravity' ? ANTIGRAVITY_BUILD_RULE : null,
     ...taskData(task),
   ].filter(Boolean).join('\n');
 }

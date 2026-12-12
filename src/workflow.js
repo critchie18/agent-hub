@@ -422,19 +422,33 @@ export function builderVendorOf(task, customMap = null) {
   return builder ? vendorOf(builder, customMap) : null;
 }
 
-/** Compares builder vendor and reviewer vendor. */
-export function crossVendorCheck({ builder = null, builderVendor = null, reviewer = null, reviewerVendor = null, customMap = null }) {
-  const bVendor = builderVendor
-    ? (vendorOf(builderVendor, customMap) || String(builderVendor).trim().toLowerCase())
-    : vendorOf(builder, customMap);
-  const rVendor = reviewerVendor
-    ? (vendorOf(reviewerVendor, customMap) || String(reviewerVendor).trim().toLowerCase())
-    : vendorOf(reviewer, customMap);
+/**
+ * The other companies whose models did a phase's work on `task` (task.workVendors, recorded when an
+ * AI's job runs on another company's model, such as Antigravity on its plan's Claude models). The
+ * code phases (dev, test, review) share one list under dev.
+ */
+export function workVendorsOf(task, phase) {
+  const key = ['dev', 'test', 'review'].includes(phase) ? 'dev' : phase;
+  const list = task?.workVendors?.[key];
+  return Array.isArray(list) ? list.map((v) => String(v).trim().toLowerCase()).filter(Boolean) : [];
+}
+
+/**
+ * Compares builder vendor and reviewer vendor. builderVendors: other companies whose models also did
+ * the work (workVendorsOf); the reviewer must be from none of them either.
+ */
+export function crossVendorCheck({ builder = null, builderVendor = null, builderVendors = [], reviewer = null, reviewerVendor = null, customMap = null }) {
+  const norm = (v) => (vendorOf(v, customMap) || String(v).trim().toLowerCase());
+  const bVendor = builderVendor ? norm(builderVendor) : vendorOf(builder, customMap);
+  const rVendor = reviewerVendor ? norm(reviewerVendor) : vendorOf(reviewer, customMap);
+  const authors = [...new Set([bVendor, ...(builderVendors || []).filter(Boolean).map(norm)].filter(Boolean))];
+  const same = Boolean(rVendor && authors.includes(rVendor));
   return {
     builderVendor: bVendor,
+    builderVendors: authors,
     reviewerVendor: rVendor,
-    sameVendor: Boolean(bVendor && rVendor && bVendor === rVendor),
-    differentVendor: Boolean(bVendor && rVendor && bVendor !== rVendor),
+    sameVendor: same,
+    differentVendor: Boolean(bVendor && rVendor && !same),
   };
 }
 
@@ -516,6 +530,8 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
   if (!bVendor) {
     return { accepted: false, reason: 'builder vendor is not recorded on the task', review: null, stats };
   }
+  // Every company whose models wrote the code (an AI on another company's model adds that one).
+  const codeVendors = new Set([bVendor, ...workVendorsOf(task, 'dev').map((v) => vendorOf(v, reviewCfg.githubReviewerVendors) || v)]);
 
   const merged = Boolean(pr?.merged || pr?.merged_at);
   const headSha = typeof pr?.head?.sha === 'string' ? pr.head.sha.trim() : '';
@@ -558,7 +574,7 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
     const { rev, state } = chosen;
     const vendor = chosen.vendor || entry.vendor;
     if (!vendor) continue;
-    if (vendor === bVendor) {
+    if (codeVendors.has(vendor)) {
       sawSameVendor = true;
       continue;
     }
@@ -619,7 +635,7 @@ export function evaluateGithubPrReview({ task, pr, reviews = [], config = null }
         : sawUnapproved
           ? 'cross-vendor GitHub PR review found, but PR is neither merged nor approved'
           : sawSameVendor
-            ? `GitHub PR review is from the same vendor (${bVendor}) as the builder`
+            ? `GitHub PR review is from the same vendor (${[...codeVendors].join(', ')}) as the builder`
             : 'no qualifying cross-vendor GitHub PR review found';
   return { accepted: false, reason, review: null, stats };
 }
@@ -650,6 +666,7 @@ export function githubReviewSatisfiesGate(task, config = null) {
   const check = crossVendorCheck({
     builder: builderOf(task),
     builderVendor: task.builderVendor,
+    builderVendors: workVendorsOf(task, 'dev'),
     reviewer: ghRev.by,
     reviewerVendor: ghRev.vendor,
     customMap: reviewCfg.githubReviewerVendors,
