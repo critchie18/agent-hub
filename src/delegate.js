@@ -92,10 +92,13 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
  * DEFAULT_AGY_BUILD is the hub-shipped profile: Grok's profile, checked with real agy -p build runs
  * on agy 1.5.25 (AH-0185), with these changes (AH-0184): node, sed and git remote are not allowed
  * (node and GNU sed can run any command, git remote can repoint the push target); `git add` and
- * `git commit -a` are also denied when the risky flag comes first or after other flags. A leading
- * ~ in a path rule means the home folder. Deny patterns end in `.*`: agy did not match deny
- * patterns ending in `( .*)?` (AH-0185). `agents.antigravity.buildPermissions` in config.json can
- * add allow and deny rules; it can't remove a hub deny rule, and deny beats allow in agy.
+ * `git commit -a` are also denied when the risky flag comes first or after other flags.
+ * `git commit --all` is denied only as a whole word, so `--allow-empty` works (issue #399). A
+ * leading ~ in a path rule means the home folder. No deny pattern ends in `( .*)?`: agy did not
+ * match deny patterns ending in it (AH-0185), so a rule that must end at a word comes in two forms,
+ * one ending there and one followed by a space or `=` and `.*` (issue #399, checked live on agy
+ * 1.5.29). `agents.antigravity.buildPermissions` in config.json can add allow and deny rules; it
+ * can't remove a hub deny rule, and deny beats allow in agy.
  */
 /**
  * Arguments an allowed command may have: anything but shell control characters, so an allowed
@@ -117,6 +120,13 @@ const AGY_ARGS = '( [^;&|<>`$(){}\t\n\r]*)?';
  */
 const AGY_SECRET_PATHS = '[^A-Za-z0-9]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
 
+/**
+ * A `git commit` word that turns on -a (--all): a dash, then only short flags that take no value,
+ * then a. In `-am` or `-va` that is -a; in `-ma` or `-Fa.txt` the a is the message or the file name.
+ * Flags that take no value: -e -i -n -o -p -q -s -v -z (and -a itself).
+ */
+const AGY_COMMIT_ALL_SHORT = '-[einopqsvz]*a[^ ]*';
+
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
     `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get|pull --ff-only)|hub (claim|start|handoff|done|deployed|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|hostname)${AGY_ARGS})`,
@@ -131,7 +141,10 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
     ...['main', 'master', 'HEAD', '-f', '[+]'].map((x) => `command(regex:git push .* ${x}.*)`),
     ...[':main', ':master', '--force', '--delete', '--mirror', ':[A-Za-z]'].map((x) => `command(regex:git push .*${x}.*)`),
     ...['reset --hard', 'clean', 'rebase', 'merge', 'filter-branch', 'update-ref', 'remote'].map((x) => `command(regex:git ${x}.*)`),
-    ...['-a', '-am', '--all'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
+    // `git commit -a` in any position, also inside a cluster of short flags (-am, -va), and `--all`
+    // as a whole word: a prefix match also refused `--allow-empty` (issue #399).
+    ...[AGY_COMMIT_ALL_SHORT, '--all'].flatMap((x) => [`command(regex:git commit ${x})`, `command(regex:git commit .* ${x})`]),
+    ...[`${AGY_COMMIT_ALL_SHORT} `, '--all[ =]'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
     ...['api', 'auth', 'repo', 'secret', 'release', 'workflow', 'run', 'ruleset', 'pr merge', 'pr close', 'pr review',
       'issue create', 'issue edit', 'issue close', 'issue comment', 'issue delete'].map((x) => `command(regex:gh ${x}.*)`),
     // Hub switches and settings are the user's (AH-0184 review F2): a build job can't change them.
