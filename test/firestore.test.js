@@ -2800,6 +2800,103 @@ test('a job that ends at its AI usage limit pauses that AI instead of counting a
   assert.equal(await h.runPaused(third.id, third.run, { why: 'again' }), false, 'a run is paused once');
 });
 
+test('Antigravity whenOut: a job on its plan\'s Claude models counts as Anthropic\'s for reviews; a limit holds only that allowance', { skip }, async () => {
+  const h = hub();
+  const computer = os.hostname();
+  const onClaude = { model: 'claude-opus-5-5-high', vendor: 'anthropic', allowance: 'claude' };
+  // Code Antigravity wrote on Claude: Claude may not review it, Codex may.
+  const t = await h.addTask({ title: 'Agy on Claude', project: 'agyc', phase: 'dev' });
+  const leased = await h.takeRun(t.id, { agent: 'antigravity', kind: 'work', computer, ...onClaude });
+  assert.equal(leased.run.model, 'claude-opus-5-5-high');
+  assert.equal(leased.run.vendor, 'anthropic');
+  assert.deepEqual(leased.workVendors, { dev: ['anthropic'] });
+  assert.deepEqual((await h.getTask(t.id)).workVendors, { dev: ['anthropic'] });
+  await h.claim({ taskId: t.id, agent: 'antigravity', project: 'agyc' });
+  await h.setPhase({ taskId: t.id, phase: 'review', agent: 'antigravity' });
+  const pending = await h.getTask(t.id);
+  assert.equal(pending.builderVendor, 'google');
+  await assert.rejects(h.review({ taskId: t.id, agent: 'claude', verdict: 'pass', note: 'ok' }), /claude shares the anthropic vendor with antigravity on .*some of that work was done on anthropic's models/);
+  assert.equal((await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'ok' })).verdict, 'pass');
+
+  // Antigravity on Claude may not review Claude Code's code; on Gemini it may.
+  const c = await h.addTask({ title: 'Claude code', project: 'agyc', phase: 'dev' });
+  await h.claim({ taskId: c.id, agent: 'claude', project: 'agyc' });
+  await h.setPhase({ taskId: c.id, phase: 'review', agent: 'claude' });
+  await h.takeRun(c.id, { agent: 'antigravity', kind: 'review', computer, ...onClaude });
+  assert.equal((await h.getTask(c.id)).workVendors, undefined, 'a review adds no work vendor');
+  await assert.rejects(h.review({ taskId: c.id, agent: 'antigravity', verdict: 'pass', note: 'ok' }), /antigravity \(on claude-opus-5-5-high\) shares the anthropic vendor with claude/);
+  const d = await h.addTask({ title: 'Claude code 2', project: 'agyc', phase: 'dev' });
+  await h.claim({ taskId: d.id, agent: 'claude', project: 'agyc' });
+  await h.setPhase({ taskId: d.id, phase: 'review', agent: 'claude' });
+  await h.takeRun(d.id, { agent: 'antigravity', kind: 'review', computer });
+  assert.equal((await h.review({ taskId: d.id, agent: 'antigravity', verdict: 'pass', note: 'ok' })).verdict, 'pass');
+
+  // A usage limit on one allowance holds only that allowance; hub back clears it.
+  const e = await h.addTask({ title: 'Gemini limit', project: 'agyc', phase: 'planning' });
+  const run = (await h.takeRun(e.id, { agent: 'antigravity', kind: 'work', computer })).run;
+  const until = new Date(clock.getTime() + 2 * 3600e3);
+  assert.equal(await h.runPaused(e.id, run, { why: 'RESOURCE_EXHAUSTED', until, allowance: { id: 'gemini', label: 'Gemini' } }), true);
+  assert.ok(!(await h.outAgents(now())).has('antigravity'), 'the AI isn\'t out: its other allowance has room');
+  assert.equal((await h.allowancesOut(now())).get('antigravity').gemini.getTime(), until.getTime());
+  assert.match((await h.taskEvents(e.id)).map((x) => x.note).join('\n'), /its Gemini allowance is used up until/);
+  assert.equal((await h.allowancesOut(new Date(until.getTime() + 1))).size, 0, 'over once it resets');
+  await h.setBack({ agent: 'antigravity' });
+  assert.equal((await h.allowancesOut(now())).size, 0, 'hub back clears it');
+});
+
+test('dispatch: Antigravity runs on its whenOut Claude model while its Gemini allowance is used up, and a Gemini limit holds only Gemini', { skip }, async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agy-whenout-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+  await h.setSharedSetting({ key: 'models.perAi', value: { antigravity: { whenOut: 'claude-opus-5-5-high' } }, by: 'user' });
+  t.after(() => h.setSharedSetting({ key: 'models.perAi', value: undefined, by: 'user' }));
+  await h.setLoop('agyw', true);
+  const task = await h.addTask({ title: 'Plan it', project: 'agyw', phase: 'planning', assignee: 'antigravity' });
+  const config = { projectFolders: { agyw: home }, routing: { maxUsedPercent: 90 } };
+  let pid = 300;
+  const spawned = [];
+  const later = new Date(clock.getTime() + 3600e3);
+  let gemini = 95;
+  const opts = {
+    env: {}, config, computer: 'agy-host', alive: () => false,
+    runSignIn: async (program) => (program === 'agy' ? { code: 0, out: 'Signed in with Google account (AI Ultra subscription)\ngemini-4-neon-high' } : signedInRunner(program)),
+    canRun: (agent) => agent === 'antigravity', spawnFn: (cmd, args) => { spawned.push(args); return { pid: ++pid }; },
+    readUsage: async () => [{ agent: 'antigravity', status: 'ok', observedAt: clock, windows: [{ name: 'Gemini 5-hour', usedPercent: gemini, resetsAt: later }] }],
+  };
+  const first = await dispatch(h, opts);
+  assert.equal(first.started.length, 1, first.notes.join('\n'));
+  assert.match(first.started[0].reason, /on claude-opus-5-5-high, because Gemini 5-hour is 95% used/);
+  const run = (await h.getTask(task.id)).run;
+  assert.equal(run.model, 'claude-opus-5-5-high');
+  assert.equal(run.vendor, 'anthropic');
+  assert.ok(spawned.at(-1).join(' ').includes('--model claude-opus-5-5-high'), spawned.at(-1).join(' '));
+  assert.deepEqual((await h.getTask(task.id)).workVendors, { planning: ['anthropic'] });
+
+  // Gemini has room again: back on Gemini (no --model: the tool's default), and a Gemini limit holds only Gemini.
+  await h.runFailed(task.id, run, 'test reset', undefined, { failedRuns: 9, breaker: 9 });
+  await h.claim({ taskId: task.id, agent: 'antigravity', project: 'agyw' });
+  await h.release({ taskId: task.id, agent: 'antigravity' });
+  gemini = 20;
+  const second = await dispatch(h, opts);
+  assert.equal(second.started.length, 1, second.notes.join('\n'));
+  const run2 = (await h.getTask(task.id)).run;
+  assert.equal(run2.model, undefined);
+  assert.ok(!spawned.at(-1).includes('--model'));
+  fs.appendFileSync(run2.log, 'Error: RESOURCE_EXHAUSTED: You have exhausted your capacity on this model.\n');
+  gemini = 100;
+  const third = await dispatch(h, opts);
+  assert.ok(third.notes.some((n) => /antigravity hit its Gemini usage limit on .*that allowance is used up until/.test(n)), third.notes.join('\n'));
+  assert.ok(!(await h.outAgents(now())).has('antigravity'));
+  assert.equal((await h.allowancesOut(now())).get('antigravity').gemini.getTime(), later.getTime(), 'held until the Gemini window resets');
+});
+
 async function addAndTake(h, agent) {
   const t = await h.addTask({ title: 'Pause twice', project: 'app', phase: 'review' });
   const taken = await h.takeRun(t.id, { agent, kind: 'review', computer: 'review-host' });
@@ -3266,7 +3363,16 @@ test('GH-352: models through hub model and the settings API, with help and histo
   assert.match(await cli('model', 'list'), /claude: sonnet, low effort; review: opus, high effort[\s\S]*codex: gpt-6\.2-sol/);
   // "default" takes a choice back off; an AI with nothing left drops out of the setting.
   assert.doesNotMatch(await cli('model', 'set', 'codex', 'default'), /"codex"/);
-  await assert.rejects(cli('model', 'set', 'antigravity', 'claude-opus-5-5-high'), /only Google models/);
+  // Antigravity's Claude models only as its whenOut model (its plan's second allowance), through hub model and the API.
+  await assert.rejects(cli('model', 'set', 'antigravity', 'claude-opus-5-5-high'), /second allowance[\s\S]*--when-out/);
+  await assert.rejects(cli('model', 'set', 'antigravity', 'gpt-6.2-sol'), /only Google models/);
+  await assert.rejects(cli('model', 'set', 'antigravity', 'claude-opus-5-5-high', '--when-out', '--effort', 'high'), /takes no --step or --effort/);
+  assert.match(await cli('model', 'set', 'antigravity', 'claude-opus-5-5-high', '--when-out'), /"antigravity":\{"whenOut":"claude-opus-5-5-high"\}/);
+  assert.match(await cli('model', 'list'), /antigravity: the tool's own default; when its Gemini allowance is used up: claude-opus-5-5-high/);
+  assert.doesNotMatch(await cli('model', 'set', 'antigravity', 'default', '--when-out'), /"antigravity"/);
+  const viaApi = await tool('hub_model_set', { ai: 'antigravity', model: 'claude-sonnet-5-5-high', when_out: true });
+  assert.match(viaApi.content[0].text, /"antigravity":\{"whenOut":"claude-sonnet-5-5-high"\}/);
+  await cli('model', 'set', 'antigravity', 'default', '--when-out');
   await assert.rejects(cli('model', 'set', 'claude', 'fable'), /paid usage credits/);
   await assert.rejects(cli('model', 'set', 'grok', 'grok-4.7', '--step', 'merge'), /isn't a step/);
   await assert.rejects(cli('model', 'set', 'gemini', 'x'), /isn't an AI the hub runs/);

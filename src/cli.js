@@ -7,7 +7,7 @@ import { JOB_KINDS, agentKindsSettings, kindRefusal, taskKind, taskKindRefusal }
 import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason, gatesEnabled } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
-import { parseUntil, relTime } from './time.js';
+import { parseUntil, relTime, toDate } from './time.js';
 import { resolveProject, gitTop } from './project.js';
 import { JOB_COMMANDS } from './broker.js';
 import { hasLinkedWorktrees, readOriginUrl, safeGitStatus } from './gitread.js';
@@ -39,7 +39,7 @@ import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
 import { ROLE_STEPS, parseRoleSteps, roleStep, rolesSettings } from './roles.js';
-import { EFFORTS, formatModel, modelsSettings } from './models.js';
+import { ALLOWANCES, EFFORTS, formatModel, modelsSettings } from './models.js';
 import { buildWorkflowReport, formatWorkflowReport, parseMonth, previousMonth } from './reports.js';
 import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
@@ -76,6 +76,7 @@ export const OPTIONS = {
   key: { type: 'string' },
   step: { type: 'string' },
   effort: { type: 'string' },
+  'when-out': { type: 'boolean' },
   month: { type: 'string' },
   limit: { type: 'string' },
   winget: { type: 'string' },
@@ -274,7 +275,10 @@ function fmtAgent(a, now) {
     return `${a.name}: ${a.localAvailability.reason}${plan}`;
   }
   if (a.status === 'never') return `${a.name.padEnd(12)} hasn't used the hub yet${plan}`;
-  return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${plan}`;
+  // An allowance of its plan used up while another has room (Antigravity's Gemini and Claude allowances).
+  const held = Object.entries(a.allowanceOut || {}).map(([id, at]) => [id, toDate(at)]).filter(([, at]) => at && at > now);
+  const allowances = held.length ? `; ${held.map(([id, at]) => `${ALLOWANCES[a.name]?.find((x) => x.id === id)?.label || id} allowance used up until ${when(at)} (${relTime(at, now)})`).join(', ')}` : '';
+  return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${allowances}${plan}`;
 }
 
 /** GH-52: what the hub can't reach (every computer), or why it couldn't tell. */
@@ -1093,15 +1097,25 @@ async function runCommand(argv, ctx, state = {}) {
           `When the first-choice AI is out of usage: ${m.whenLimited === 'wait' ? 'wait until its usage resets' : 'give the step to the next AI'} (models.whenLimited)`,
           'Each AI uses only its own company\'s models that its plan includes; bigger models and higher effort use the plan up faster. hub doctor checks each choice against the tool\'s own model list.',
           `Change: hub model set <ai> <model|default> [--effort <level>|default] [--step <step>]   (steps: ${ROLE_STEPS.join(', ')}; hub config help models.perAi)`,
+          'Antigravity\'s plan also has a Claude allowance: hub model set antigravity <claude model|default> --when-out uses it while its Gemini allowance is used up (that work is reviewed as Anthropic\'s).',
         ].join('\n'));
       }
       if (sub === 'set') {
         const agent = needArg(args[1], 'hub model set claude opus --step review').toLowerCase();
         if (!RUNNER_ORDER.includes(agent)) throw new HubError(`"${args[1]}" isn't an AI the hub runs (${RUNNER_ORDER.join(', ')}).`);
         const model = args[2];
+        const entry = structuredClone(m.perAi[agent] || {});
+        if (values['when-out']) {
+          // The model for when the AI's first allowance is used up (Antigravity: one of its plan's Claude models).
+          if (!model) throw new HubError(`Give the model: hub model set ${agent} <model|default> --when-out.`);
+          if (values.step || values.effort) throw new HubError('--when-out is one model for all of the AI\'s jobs; its name carries its effort level (e.g. claude-opus-5-5-high), so it takes no --step or --effort.');
+          if (model.toLowerCase() === 'default') delete entry.whenOut; else entry.whenOut = model;
+          const perAi = { ...m.perAi, [agent]: entry };
+          if (!Object.keys(entry).length) delete perAi[agent];
+          return run(['config', 'set', 'models.perAi', JSON.stringify(perAi), ...passOn], ctx);
+        }
         if (!model && !values.effort) throw new HubError(`Give a model, an effort, or both: hub model set ${agent} <model|default> [--effort ${EFFORTS[agent].join('|')}|default] [--step <step>].`);
         const step = values.step ? roleStep(values.step) : null;
-        const entry = structuredClone(m.perAi[agent] || {});
         const target = step ? { ...(entry.steps?.[step] || {}) } : entry;
         if (model) { if (model.toLowerCase() === 'default') delete target.model; else target.model = model; }
         if (values.effort) { if (values.effort.toLowerCase() === 'default') delete target.effort; else target.effort = values.effort; }
