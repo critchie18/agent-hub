@@ -4364,7 +4364,19 @@ test('person-only commands: refused inside a hub job or a sandbox, whatever HUB_
   assert.match(lin(host, '896839', 'runit\n').why, /PID 1 is "runit", not systemd or init/, 'documented false positive: another init');
   assert.match(lin(host, '896839', '\n').why, /PID 1 is "", not systemd or init/);
   assert.match(lin(host, '896839', null).why, /comm can't be read/);
-  assert.match(lin('      1000          0          1\n', '3', 'sh\n').why, /user namespace/, 'the combined Codex sandbox');
+  // Codex job on pvm-ai: cat /proc/self/uid_map; grep ^NSpid: /proc/self/status; cat /proc/1/comm
+  // PID 1 is codex in the job itself. A standalone bwrap running sh can have a different PID 1.
+  for (const [map, pid, comm] of [
+    ['      1002          0          1\n', '7', 'codex\n'],
+    ['      1000          0          1\n', '3', 'sh\n'],
+  ]) {
+    const combined = lin(map, pid, comm);
+    assert.equal(combined.sandbox, true);
+    assert.match(combined.why, /user namespace/);
+    const identity = lin(host, pid, comm);
+    assert.equal(identity.sandbox, true);
+    assert.ok(identity.why.startsWith(`PID 1 is "${comm.trim()}"`));
+  }
   assert.deepEqual(inSandbox({ proc: '/nowhere', platform: 'darwin' }), { sandbox: false, why: null });
   assert.deepEqual(inSandbox({ proc: '/nowhere', platform: 'win32' }), { sandbox: false, why: null });
 
