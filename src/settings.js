@@ -96,7 +96,31 @@ const GUARD_SCHEMA = [
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local', authorization: 'person-to-turn-off' }));
 
 // AH-0252: size-based phases, cloud-build routing, cross-vendor and GitHub PR review gate, and pilot metrics.
+const laneKey = 'agents.muse.laneSlots';
+const closeKey = 'review.closeReadOnlyFindings';
+function parseLaneSlots(value) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new HubError(`${laneKey} must be a non-negative safe integer.`);
+  return value;
+}
+
+export function laneSlots(config, warn = () => {}) {
+  try { return parseLaneSlots(config?.agents?.muse?.laneSlots === undefined ? 1 : config.agents.muse.laneSlots); }
+  catch (e) { warn(e.message); return 1; }
+}
+
 const WORKFLOW_SCHEMA = [
+  {
+    key: laneKey, path: ['agents', 'muse', 'laneSlots'], type: 'integer', default: 1,
+    range: Object.freeze({ min: 0, max: Number.MAX_SAFE_INTEGER }), authorization: 'person-above-default',
+    description: 'Independent read-only Muse slots on this computer. Zero uses shared slots.',
+    docAnchor: 'agentsmuselaneslots',
+  },
+  {
+    key: closeKey, path: ['review', 'closeReadOnlyFindings'], type: 'boolean', default: true,
+    range: Object.freeze({ values: [false, true] }), authorization: 'person-to-turn-on',
+    description: 'Allow verified isolated final reports to close without review. Missing proof always requires review.',
+    docAnchor: 'reviewclosereadonlyfindings',
+  },
   {
     key: 'phases.bySize', path: ['phases', 'bySize'], type: 'object', default: DEFAULT_PHASES_BY_SIZE,
     range: Object.freeze({ phases: WORKFLOW_PHASES }),
@@ -317,6 +341,12 @@ export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key
 
 export const RULES_REGISTER = Object.freeze([
   Object.freeze({
+    id: 'read-only-findings', rule: 'Only verified isolated final reports may bypass review.',
+    why: 'n-5gd6r limits the exception to findings without changes.',
+    settingKey: closeKey, cli: 'hub config get|set|unset review.closeReadOnlyFindings',
+    enforcedIn: ['src/store.js', 'src/dispatch.js'], testRef: 'test/unit.test.js (AH-0161)',
+  }),
+  Object.freeze({
     id: 'per-ai-parallel-cap',
     rule: 'At most agents.<ai>.maxParallel concurrent Hub-started runs per AI on this computer (default 1, maximum 2)',
     why: 'Honors vendor subscription terms (ordinary individual usage and no session splitting to evade limits) and prevents runaway background fan-out.',
@@ -485,6 +515,13 @@ function resolveSchemaEntry(key) {
 
 /** The value of one path-based setting, its source, and a diagnostic when invalid (the default is used). */
 function pathSettingValue(schema, config) {
+  if (schema.key === laneKey || schema.key === closeKey) {
+    const raw = schema.path.reduce((obj, key) => obj?.[key], config);
+    if (raw === undefined) return { value: schema.default, source: 'default' };
+    if (schema.key === closeKey ? typeof raw === 'boolean' : Number.isSafeInteger(raw) && raw >= 0) return { value: raw, source: 'custom' };
+    const message = schema.key === laneKey ? `${laneKey} must be a non-negative safe integer.` : `${closeKey} must be true or false.`;
+    return { value: schema.default, source: 'default', diagnostic: { key: schema.key, path: schema.key, message, fix: `hub config unset ${schema.key}` } };
+  }
   if (schema.type === 'kinds') {
     const r = agentKindsSettings(config);
     const diagnostic = r.diagnostics.find((d) => d.agent === schema.agent);
@@ -744,10 +781,19 @@ function writePathSetting(schema, nextValue, action, { ctx, values, env, now, di
   if (data[group] !== undefined && data[group] !== null && !isPlainObject(data[group])) {
     throw new HubError(`Cannot update ${schema.key}: "${group}" in ${file} must be an object.`);
   }
-  const section = data[group] ? { ...data[group] } : {};
-  const previous = Object.hasOwn(section, name) ? section[name] : undefined;
+  const parent = data[group] ? { ...data[group] } : {};
+  const nested = schema.path.length === 3;
+  if (nested && parent[name] !== undefined && !isPlainObject(parent[name])) throw new HubError(`${group}.${name} must be an object.`);
+  const section = nested ? { ...parent[name] } : parent;
+  const field = schema.path.at(-1);
+  if (schema.key === closeKey && action === 'unset' && section[field] === false) {
+    const what = `hub config unset ${closeKey}`;
+    requireInteractivePerson(ctx, values, what, env);
+    ctx?.personCheck?.(what);
+  }
+  const previous = Object.hasOwn(section, field) ? section[field] : undefined;
   if (nextValue === undefined) {
-    delete section[name];
+    delete section[field];
     if (group === 'route' && isPlainObject(section.cloudBuild)) {
       const cb = { ...section.cloudBuild };
       if (name === 'cloudBuildVendors') delete cb.allowedVendors;
@@ -757,7 +803,7 @@ function writePathSetting(schema, nextValue, action, { ctx, values, env, now, di
   } else if (schema.key === 'route.cloudBuild' && isPlainObject(section.cloudBuild)) {
     section.cloudBuild = { ...section.cloudBuild, enabled: nextValue };
   } else {
-    section[name] = nextValue;
+    section[field] = nextValue;
     if (group === 'route' && isPlainObject(section.cloudBuild)) {
       const cb = { ...section.cloudBuild };
       if (name === 'cloudBuildVendors') delete cb.allowedVendors;
@@ -766,7 +812,11 @@ function writePathSetting(schema, nextValue, action, { ctx, values, env, now, di
     }
   }
   const nextData = { ...data };
-  if (Object.keys(section).length) nextData[group] = section;
+  if (nested) {
+    if (Object.keys(section).length) parent[name] = section;
+    else delete parent[name];
+  }
+  if (Object.keys(parent).length) nextData[group] = parent;
   else delete nextData[group];
   const { backupPath, auditPath } = writeBackupAndConfig({
     dir, file, existed, raw, nextData,
@@ -857,7 +907,14 @@ function writeKindsSetting(schema, value, action, { ctx, values, env, now, dir }
 function setPathSetting(schema, rawValue, options) {
   let value;
   if (schema.type === 'kinds') return writeKindsSetting(schema, parseKinds(schema.key, rawValue), 'set', options);
-  if (schema.parse) {
+  if (schema.key === laneKey) {
+    value = parseLaneSlots(typeof rawValue === 'string' && /^\d+$/.test(rawValue) ? Number(rawValue) : rawValue);
+    if (value > schema.default) {
+      const what = `hub config set ${laneKey} ${value}`;
+      requireInteractivePerson(options.ctx, options.values, what, options.env);
+      options.ctx?.personCheck?.(what);
+    }
+  } else if (schema.parse) {
     value = parseServerInput(schema, rawValue);
     checkServerWrite(schema, value, options);
   } else if (schema.type === 'enum') {

@@ -124,9 +124,7 @@ export function preferredReviewer({ work, author }, reviewers, out, kinds = null
  */
 export function gateFor(task, to, config = null) {
   const from = phaseOf(task);
-  // Triage and research in planning make notes, not code: no review gate there. Every later
-  // phase's work is reviewed like any other (AH-0167).
-  if (TASK_KINDS.includes(task.kind) && from === 'planning' && !['pr', 'spec', 'runbook', 'deploy'].some((kind) => task.links?.[kind])) return null;
+  // A kind or runner assertion alone never proves a read-only completion.
   if (CLOSED_PHASES.includes(from) || to === 'cancelled' || to === from) return null;
   if (PHASES.indexOf(to) < PHASES.indexOf(from)) return null;
   // Leaving test past review needs the code review, as leaving dev does.
@@ -682,6 +680,8 @@ export class Hub {
     const resolvedPhase = startingPhaseForTask({ phase, size: resolvedSize, labels: cleanLabels, ...flow.fields }, cfg, 'planning');
     phase = checkPhase(resolvedPhase);
     const normalizedAssignee = assignee ? normalizeName(assignee, 'agent name') : null;
+    const restriction = kindRefusal(normalizedAssignee, jobKindOf({ kind, phase }, phase === 'review' ? 'review' : 'work'), agentKindsSettings(cfg).kinds);
+    if (restriction) throw new HubError(restriction);
     const normalizedBuilder = builder ? normalizeName(builder, 'builder name') : null;
     const cbInfo = cloudBuildInfo({ route, cloudBuild, labels: cleanLabels, builder: normalizedBuilder, assignee: normalizedAssignee }, cfg);
     if (cbInfo.matched && !cbInfo.allowed) throw new HubError(cbInfo.reason);
@@ -1666,7 +1666,7 @@ export class Hub {
     }
     kinds ||= agentKindsSettings(this.effectiveConfig()).kinds;
     const notReviewer = kindRefusal(agent, 'review', kinds);
-    if (notReviewer) return `${notReviewer}, so it can't review ${task.id}.`;
+    if (notReviewer) return notReviewer;
     // GH-351: a different company always reviews code; review.crossVendor only covers other steps' work.
     if (reviewCfg?.crossVendor !== false || info.work === 'dev') {
       const check = crossVendorCheck({
@@ -1721,7 +1721,7 @@ export class Hub {
     const needsReviewer = (t) => Boolean(t.review) || phaseOf(t) === 'review' || role === 'reviewer';
     kinds ||= agentKindsSettings(this.effectiveConfig()).kinds;
     // AH-0191: never offered a job of a kind this AI's agents.<ai>.kinds leaves out.
-    const jobType = (t) => (needsReviewer(t) ? 'review' : t.returnedTo === agent ? 'rework' : 'work');
+    const jobType = (t) => (needsReviewer(t) ? 'review' : t.returnedTo ? 'rework' : 'work');
     const mayTake = (t) => !kindRefusal(agent, jobKindOf(t, jobType(t)), kinds);
     // Not offered: an unapproved task from GitHub, a deploy waiting for the user's OK, another AI's live lease, cloud-build tasks, or one waiting on the user.
     const inScope = (project ? tasks.filter((t) => t.project === project) : tasks)
@@ -1731,15 +1731,12 @@ export class Hub {
       .filter((t) => !needsReviewer(t) || !this.reviewRestriction(t, agent, reviewers, out, now, review, kinds));
     const mine = inScope.filter((t) => t.status === 'claimed' && t.claimedBy === agent).sort(compareTasks);
     if (mine.length) return mine[0];
-    // Whose work it is: the AI a review sent it back to, else the AI the job was sent to.
-    const workerOf = (t) => t.returnedTo || t.assignee || null;
-    // Work for a particular AI is only for it (unless it's out of usage).
-    // ...nor if that AI's agents.<ai>.kinds doesn't let it take the job (AH-0191): then anyone may.
+    const workerOf = (t) => t.assignee || t.returnedTo || null;
     const forOthers = (t) => {
       if (needsReviewer(t)) return false;
       const who = workerOf(t);
-      return Boolean(who && who !== agent && !out.has(who)
-        && !kindRefusal(who, jobKindOf(t, t.returnedTo === who ? 'rework' : 'work'), kinds));
+      return Boolean(who && who !== agent && (t.assignee || !out.has(who)
+        && !kindRefusal(who, jobKindOf(t, t.returnedTo === who ? 'rework' : 'work'), kinds)));
     };
     const assigned = inScope.filter((t) => (t.status === 'todo' || this.isStale(t, now)) && !needsReviewer(t) && workerOf(t) === agent).sort(compareTasks);
     if (assigned.length) return assigned[0];
@@ -1782,8 +1779,9 @@ export class Hub {
           const restriction = this.reviewRestriction(task, agent, reviewers, out, now, reviewCfg, kinds);
           if (restriction) throw new HubError(restriction);
         } else {
-          const refused = kindRefusal(agent, jobKindOf(task, task.returnedTo === agent ? 'rework' : 'work'), kinds);
-          if (refused) throw new HubError(`${refused}, so it can't take ${task.id}. Hand it off: hub handoff --agent ${agent} --summary "..." --next "..." (say why).`);
+          if (task.assignee && task.assignee !== agent) throw new HubError(`${task.id} is assigned to ${task.assignee}.`);
+          const refused = kindRefusal(agent, jobKindOf(task, task.returnedTo ? 'rework' : 'work'), kinds);
+          if (refused) throw new HubError(refused);
         }
         if (task.run && task.run.agent !== agent && this.liveRun(task.run, now) && !force) {
           throw new HubError(`The hub started ${task.run.agent} on ${task.id} (${task.run.kind || 'work'}) and it's still running. Pick another task, or add --force if you're sure it has stopped.`);

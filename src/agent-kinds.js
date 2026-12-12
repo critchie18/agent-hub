@@ -9,8 +9,8 @@ import { RUNNER_ORDER } from './signin-guard.js';
  * is for a person at an interactive terminal (hub config set agents.<ai>.kinds ...).
  *
  * The kinds of job:
- *   triage   - the triage step, or a triage task (kind triage, or "triage"/"scan" in its title) in the planning phase
- *   research - a research task (kind research, or "research" in its title) in the planning phase
+ *   triage   - the triage step, or a triage task (kind triage) in the planning phase
+ *   research - a research task (kind research) in the planning phase
  *   work     - any other phase's work: planning, spec, design, dev, test, runbook, deploy
  *   rework   - work sent back to its author by a review
  *   review   - reviewing another AI's work
@@ -48,7 +48,7 @@ export function jobKindOf(task, jobType = 'work') {
   const phase = task.phase || (task.status === 'done' ? 'done' : 'dev');
   // GH-350: the triage step is triage work, also when it's sent back to be redone.
   if (phase === 'triage') return 'triage';
-  const k = taskKind(task);
+  const k = task.kind;
   if ((k === 'triage' || k === 'research') && phase === 'planning') return k;
   return jobType === 'rework' ? 'rework' : 'work';
 }
@@ -109,7 +109,7 @@ export function kindRefusal(agent, jobKind, kindsByAgent) {
   if (!agent || !Object.hasOwn(DEFAULT_AGENT_KINDS, agent)) return null;
   const allowed = kindsByAgent?.[agent] || DEFAULT_AGENT_KINDS[agent];
   if (allowed.includes(jobKind)) return null;
-  return `${agent} takes only ${allowed.length ? allowed.join(' and ') : 'no'} jobs (agents.${agent}.kinds), not ${jobKind}`;
+  return `${agent} takes only ${allowed.length ? allowed.join(' and ') : 'no'} jobs (agents.${agent}.kinds), not ${jobKind}. Hand it off: hub handoff --agent ${agent} --summary "..." --next "..." (say why).`;
 }
 
 /** kindRefusal for a task, from the config. */
