@@ -394,8 +394,8 @@ export function labelRecalled(text) {
 export function checkJobInstructions(text) {
   const normalized = normalizeForScan(text);
   if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY/.test(normalized)
-      || /ghs_[A-Za-z0-9_]{8,}/.test(normalized)
-      || /eyJ[\w-]+\.[\w-]+\.[\w-]+/.test(normalized)) {
+      || /\bghs_[A-Za-z0-9]{30,}\b/.test(normalized)
+      || /\beyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/.test(normalized)) {
     throw new HubError('Job instructions contain a possible private key, GitHub installation token or signed JWT.');
   }
 }
