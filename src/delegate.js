@@ -4,16 +4,19 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { taskKindRefusal } from './agent-kinds.js';
 import { runCmd } from './doctor.js';
-import { hubDir, readConfig, grokModelFor } from './config.js';
+import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { nextStep, safeWorkflowSettings, stepLabel, stepText } from './task-workflows.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
-import { jobUser, jobUserHome, startAsJobUser, resolveLocalRunner, probeInvocation } from './runas.js';
+import { jobFilesDir, jobUser, jobUserHome, startAsJobUser, resolveLocalRunner, probeInvocation } from './runas.js';
 import { RUNNER_ENV, vendorEnv, vendorInvocation } from './native-runner.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
 import { createSignInCheck, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { jobModel } from './models.js';
+import { reviewPromptLines } from './reports.js';
+import { findTop, gitDirs } from './gitread.js';
 
 /**
  * Sending a job to another AI ("ask muse to create a web page"): the job becomes a hub task for
@@ -90,10 +93,13 @@ export function antigravityReviewReadPaths(config, { home = os.homedir(), env = 
  * DEFAULT_AGY_BUILD is the hub-shipped profile: Grok's profile, checked with real agy -p build runs
  * on agy 1.5.25 (AH-0185), with these changes (AH-0184): node, sed and git remote are not allowed
  * (node and GNU sed can run any command, git remote can repoint the push target); `git add` and
- * `git commit -a` are also denied when the risky flag comes first or after other flags. A leading
- * ~ in a path rule means the home folder. Deny patterns end in `.*`: agy did not match deny
- * patterns ending in `( .*)?` (AH-0185). `agents.antigravity.buildPermissions` in config.json can
- * add allow and deny rules; it can't remove a hub deny rule, and deny beats allow in agy.
+ * `git commit -a` are also denied when the risky flag comes first or after other flags.
+ * `git commit --all` is denied only as a whole word, so `--allow-empty` works (issue #399). A
+ * leading ~ in a path rule means the home folder. No deny pattern ends in `( .*)?`: agy did not
+ * match deny patterns ending in it (AH-0185), so a rule that must end at a word comes in two forms,
+ * one ending there and one followed by a space or `=` and `.*` (issue #399, checked live on agy
+ * 1.5.29). `agents.antigravity.buildPermissions` in config.json can add allow and deny rules; it
+ * can't remove a hub deny rule, and deny beats allow in agy.
  */
 /**
  * Arguments an allowed command may have: anything but shell control characters, so an allowed
@@ -115,6 +121,13 @@ const AGY_ARGS = '( [^;&|<>`$(){}\t\n\r]*)?';
  */
 const AGY_SECRET_PATHS = '[^A-Za-z0-9]~|[$]HOME|/home/|/root|/Users/|[.][.]/|[.]ssh|[.]config|[.]gemini|[.]claude|[.]codex|[.]grok|[.]agent-hub|[.]git-credentials|[.]netrc|[.]gnupg|[.]docker|service-account';
 
+/**
+ * A `git commit` word that turns on -a (--all): a dash, then only short flags that take no value,
+ * then a. In `-am` or `-va` that is -a; in `-ma` or `-Fa.txt` the a is the message or the file name.
+ * Flags that take no value: -e -i -n -o -p -q -s -v -z (and -a itself).
+ */
+const AGY_COMMIT_ALL_SHORT = '-[einopqsvz]*a[^ ]*';
+
 export const DEFAULT_AGY_BUILD = Object.freeze({
   allow: Object.freeze([
     `command(regex:(git (log|show|diff|status|grep|ls-files|blame|rev-parse|branch|fetch|worktree|switch|checkout|add|commit|restore|stash|config --get|pull --ff-only)|hub (claim|start|handoff|done|deployed|note|notes|search|kb|last|status|release|out|usage|help|version|task (show|note|phase|link|board|new))|npm (test|ci|run test|run test:emulator)|rg|ls|cat|head|tail|wc|grep|mkdir|cp|mv|touch|diff|hostname)${AGY_ARGS})`,
@@ -129,7 +142,10 @@ export const DEFAULT_AGY_BUILD = Object.freeze({
     ...['main', 'master', 'HEAD', '-f', '[+]'].map((x) => `command(regex:git push .* ${x}.*)`),
     ...[':main', ':master', '--force', '--delete', '--mirror', ':[A-Za-z]'].map((x) => `command(regex:git push .*${x}.*)`),
     ...['reset --hard', 'clean', 'rebase', 'merge', 'filter-branch', 'update-ref', 'remote'].map((x) => `command(regex:git ${x}.*)`),
-    ...['-a', '-am', '--all'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
+    // `git commit -a` in any position, also inside a cluster of short flags (-am, -va), and `--all`
+    // as a whole word: a prefix match also refused `--allow-empty` (issue #399).
+    ...[AGY_COMMIT_ALL_SHORT, '--all'].flatMap((x) => [`command(regex:git commit ${x})`, `command(regex:git commit .* ${x})`]),
+    ...[`${AGY_COMMIT_ALL_SHORT} `, '--all[ =]'].flatMap((x) => [`command(regex:git commit ${x}.*)`, `command(regex:git commit .* ${x}.*)`]),
     ...['api', 'auth', 'repo', 'secret', 'release', 'workflow', 'run', 'ruleset', 'pr merge', 'pr close', 'pr review',
       'issue create', 'issue edit', 'issue close', 'issue comment', 'issue delete'].map((x) => `command(regex:gh ${x}.*)`),
     // Hub switches and settings are the user's (AH-0184 review F2): a build job can't change them.
@@ -215,10 +231,26 @@ export function antigravityBuildPermissions(config, { dir, file, home = os.homed
   };
 }
 
+/** GH-352: --model and the tool's effort flag, each only when a choice is set. */
+const modelArgs = ({ model, effort }, effortFlag) => [...(model ? ['--model', model] : []), ...(effort ? [effortFlag, effort] : [])];
+const codexModelArgs = ({ model, effort }) => [...(model ? ['-m', model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : [])];
+
+/**
+ * Codex's workspace-write sandbox keeps a project's .git folder read-only (checked live, codex
+ * 0.177.1: "Read-only file system"), so a work job could not branch, commit or pull. Its own
+ * --add-dir flag makes a folder writable: name the project's git folders, as the other AIs' jobs
+ * may already write them. Reviews stay read-only.
+ */
+export function codexGitDirs(dir, { dirs = gitDirs } = {}) {
+  const found = dirs(findTop(dir) || dir);
+  if (!found) return [];
+  return [...new Set([found.gitDir, found.common])].flatMap((d) => ['--add-dir', d]);
+}
+
 /** How each AI runs one job without a window. Flags checked against each tool's own --help. */
 export const RUNNERS = {
-  // Hub jobs are coding and review work, so Claude runs them on Sonnet (the newest, by its alias) at
-  // medium effort, not the Opus orchestrator model a person's sessions use (user decision n-addhs).
+  // GH-352: each job's model and effort come from models.perAi (jobModel). Unset, Claude runs on
+  // Sonnet (the newest, by its alias) at medium effort, not the Opus a person's sessions use (user decision n-addhs).
   // --add-dir: the job's instructions file is in the hub's runs folder, outside the project.
   claude: {
     cmd: 'claude',
@@ -226,10 +258,17 @@ export const RUNNERS = {
     jobMatch: jobMatchers.claude,
     // Reads the runs folder (--add-dir), which holds the review packet too.
     readScope: 'outside-cwd',
-    args: ({ prompt, file, kind, config }) => {
+    args: ({ prompt, file, kind, config, task, home, packet }) => {
       const review = kind === 'review';
+      const { model, effort } = jobModel('claude', task, kind, config);
+      // As jobs.runAs (home is the AI user's), the wrapper saves the instructions in that user's own job
+      // folder, and a review's pull request copy is in jobs.shareDir, not in this user's runs folder (AH-0266).
+      const base = home ? jobFilesDir(home) : path.dirname(file);
+      const rel = review && packet?.dir ? path.relative(base, packet.dir) : '';
+      const copy = review && packet?.dir && (rel.startsWith('..') || path.isAbsolute(rel)) ? [packet.dir] : [];
+      const dirs = [base, ...copy];
       return [
-        '-p', prompt, '--add-dir', path.dirname(file), '--model', 'sonnet', '--effort', 'medium',
+        '-p', prompt, ...dirs.flatMap((d) => ['--add-dir', d]), ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
         '--permission-mode', review ? 'dontAsk' : 'acceptEdits',
         ...(review
           ? ['--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
@@ -245,10 +284,10 @@ export const RUNNERS = {
     jobMatch: jobMatchers.codex,
     // The read-only sandbox limits writes and network, not reads (checked live, codex 0.174.0).
     readScope: 'outside-cwd',
-    args: ({ prompt, dir, kind, config }) => [
+    args: ({ prompt, dir, kind, config, task }) => [
       ...(kind === 'review' ? ['--ask-for-approval', 'never'] : []),
-      'exec', '--sandbox', kind === 'review' ? 'read-only' : 'workspace-write',
-      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : []),
+      'exec', ...codexModelArgs(jobModel('codex', task, kind, config)), '--sandbox', kind === 'review' ? 'read-only' : 'workspace-write',
+      ...(kind === 'review' ? ['-c', `mcp_servers.agent-hub.enabled_tools=${JSON.stringify(reviewToolsFor(config))}`] : codexGitDirs(dir)),
       '--skip-git-repo-check', '-C', dir, prompt,
     ],
   },
@@ -259,7 +298,7 @@ export const RUNNERS = {
     jobMatch: jobMatchers.antigravity,
     readScope: 'outside-cwd',
     // `home`/`env`: the job user's, when jobs run as jobs.runAs (AH-0241), so ~ rules name its folders.
-    args: ({ prompt, kind, dir, file, config, packet, home, env }) => ['-p', prompt, ...(kind === 'review' ? [
+    args: ({ prompt, kind, dir, file, config, packet, home, env, task }) => ['-p', prompt, ...modelArgs(jobModel('antigravity', task, kind, config), '--effort'), ...(kind === 'review' ? [
       '--mode', 'plan', '--settings', JSON.stringify({
         permissions: {
           allow: [`read_file(${dir})`, `read_file(${file})`, ...(packet?.dir ? [`read_file(${packet.dir})`] : []),
@@ -279,11 +318,11 @@ export const RUNNERS = {
     // Grok reads outside its working folder with these review flags (checked live, Grok 2.0.13);
     // --add-dir fails headless ("not trusted"), so the packet gets an explicit Read rule instead.
     readScope: 'outside-cwd',
-    args: ({ file, kind, config, packet }) => {
-      const model = grokModelFor(config);
+    args: ({ file, kind, config, packet, task }) => {
+      const { model, effort } = jobModel('grok', task, kind, config);
       const problem = grokModelProblem(model);
       if (problem) throw new Error(problem);
-      return ['--model', model, '--prompt-file', file, '--permission-mode', kind === 'review' ? 'dontAsk' : 'auto',
+      return ['--model', model, ...(effort ? ['--reasoning-effort', effort] : []), '--prompt-file', file, '--permission-mode', kind === 'review' ? 'dontAsk' : 'auto',
         ...(kind === 'review' ? [
           '--no-subagents', '--deny', 'Bash', '--deny', 'Edit', '--allow', 'Read', '--allow', 'Grep',
           ...(packet?.dir ? ['--allow', `Read(${path.join(packet.dir, '**')})`] : []),
@@ -297,7 +336,7 @@ export const RUNNERS = {
     jobMatch: jobMatchers.muse,
     // Muse's file tools reach only its one workspace, so a review with a PR copy runs inside the copy.
     readScope: 'cwd-only',
-    args: ({ file, kind, packet }) => ['exec', '--prompt-file', file,
+    args: ({ file, kind, packet, config, task }) => ['exec', ...modelArgs(jobModel('muse', task, kind, config), '--reasoning-effort'), '--prompt-file', file,
       ...(kind === 'review'
         ? [...(packet?.dir ? ['--workspace', packet.dir] : []), '--disable-write', '--disable-shell']
         : ['--disable-approval', '--user-input-auto-resolve', '--trust-workspace'])],
@@ -317,6 +356,9 @@ export function jobPrompt({ agent, task, dir }) {
     `3. If this folder is a git repository, work on a branch for ${task.id} (never push directly to main/master), commit (start the message with ${task.id}; end it with the line "Agent: ${agent}@${os.hostname()}"), push the branch, and open or update a pull request (link it with hub task link ${task.id} pr <url>).`,
     `4. Finish: hub done ${task.id} --agent ${agent} --summary "what you did and where"   (or hub_done).`,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
+    // An asked job runs on the same build profile (AH-0184): without the list, Antigravity chained
+    // `git status -sb && git branch ...`, which was refused and ended its job (pvm-ai test, AH-0308).
+    agent === 'antigravity' ? ANTIGRAVITY_BUILD_RULE : null,
     ...taskData(task),
   ].filter(Boolean).join('\n');
 }
@@ -499,8 +541,15 @@ function packetLines(packet) {
   ];
 }
 
+/** GH-353: the monthly workflow review: read the report, suggest changes as questions, change nothing. */
+export function reportPrompt({ agent, task, dir }) {
+  const [intro, ...steps] = reviewPromptLines(task, agent);
+  return [intro, `Work in this folder: ${dir}`, ...steps, ...jobRules(agent, task), ...taskData(task)].filter(Boolean).join('\n');
+}
+
 export function promptFor({ agent, task, dir, kind = 'work', config, packet = null }) {
   if (kind === 'review') return reviewPrompt({ agent, task, dir, config, packet });
+  if (task.report) return reportPrompt({ agent, task, dir });
   if (task.askedBy && kind === 'work' && !task.workedBy?.[task.phase || 'dev'] && !(task.reviews && Object.keys(task.reviews).length)) return jobPrompt({ agent, task, dir });
   return phasePrompt({ agent, task, dir, kind, config });
 }
@@ -546,7 +595,7 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   const exe = descriptor.executable || r.cmd;
   // As jobs.runAs, home-based rules name the AI user's folders, and its environment is the wrapper's fixed one.
   const as = user ? { home: jobHome(user), env: {} } : {};
-  const args = r.args({ prompt, file, dir, kind, config, packet, ...as });
+  const args = r.args({ prompt, file, dir, kind, config, packet, task, ...as });
   // AH-0241: as jobs.runAs, through the root-owned wrapper, with the instructions on standard input
   // (this user's files are closed to the AI user).
   const invocation = user ? null : vendorInvocation(agent, descriptor, args, env, { job: true, runId });

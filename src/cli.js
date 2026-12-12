@@ -7,7 +7,7 @@ import { JOB_KINDS, agentKindsSettings, kindRefusal, taskKind, taskKindRefusal }
 import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason, gatesEnabled } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
-import { parseUntil, relTime } from './time.js';
+import { parseUntil, relTime, toDate } from './time.js';
 import { resolveProject, gitTop } from './project.js';
 import { JOB_COMMANDS } from './broker.js';
 import { hasLinkedWorktrees, readOriginUrl, safeGitStatus } from './gitread.js';
@@ -38,12 +38,18 @@ import { restrictedGitHubMode, strictestGitHubMode } from './github-mode.js';
 import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
+import { ROLE_STEPS, parseRoleSteps, roleStep, rolesSettings } from './roles.js';
+import { ALLOWANCES, EFFORTS, formatModel, modelsSettings } from './models.js';
+import { buildWorkflowReport, formatWorkflowReport, parseMonth, previousMonth } from './reports.js';
 import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
 import { labelRecalled } from './guard.js';
 import { linkProject, unlinkProject, pushTasks, syncProject, planLink, markForGitHub, checkTaskCi } from './sync.js';
 import { prLinks } from './workflow.js';
+import { allowedPrRepos, postPendingReviewToPrs, reviewRunSettings, taskPrLinks } from './review-runs.js';
 import { readAllUsage, formatUsage, usageJson, USAGE_AGENTS, readClaudeSnapshot, USAGE_TTL_MS } from './usage.js';
+import { formatOutages, listOutages } from './outages.js';
+import { DEFAULT_HOLD_MINUTES } from './usage-limit.js';
 
 export const HELP = renderHelp();
 
@@ -69,6 +75,10 @@ export const OPTIONS = {
   until: { type: 'string', short: 'u' },
   note: { type: 'string' },
   key: { type: 'string' },
+  step: { type: 'string' },
+  effort: { type: 'string' },
+  'when-out': { type: 'boolean' },
+  month: { type: 'string' },
   limit: { type: 'string' },
   winget: { type: 'string' },
   apt: { type: 'string' },
@@ -145,12 +155,23 @@ export function fmtTask(t, now) {
     s += `  (waiting for approval: ${approvalReason(t)})`;
   } else if (needsDeployApproval(t)) {
     s += '  (ready to deploy, waiting for your OK)';
+  } else if (t.reviewDropped) {
+    s += `  (${t.reviewDropped.reason})`;
+  } else if (t.pendingReviewPost) {
+    s += `  (review verdict by ${t.pendingReviewPost.by} saved; waiting to post to pull request${t.pendingReviewPost.error ? `: ${t.pendingReviewPost.error}` : ''})`;
   } else if (t.assignee && t.status === 'todo') {
     s += `  (for ${t.assignee})`;
   } else if (t.ciHold) {
     s += `  (review passed; moves on to ${t.ciHold.next} once the automatic tests (CI) pass)`;
   } else if (t.review) {
-    s += `  (waiting for a review of the ${t.review.phase} work by an AI other than ${t.review.author})`;
+    const extra = t.reviewNotice?.action === 'requeued'
+      ? `; ${t.reviewNotice.reason}`
+      : t.reviewRetry?.agent
+        ? `; retrying with ${t.reviewRetry.agent}`
+        : '';
+    s += `  (waiting for a review of the ${t.review.phase} work by an AI other than ${t.review.author}${extra})`;
+  } else if (phaseOf(t) === 'review' && (t.reviewNotice?.action === 'requeued' || t.reviewRetry?.agent)) {
+    s += `  (${t.reviewNotice?.action === 'requeued' ? t.reviewNotice.reason : `retrying review with ${t.reviewRetry.agent}`})`;
   } else if (t.returnedTo) {
     s += `  (back with ${t.returnedTo}: review said ${t.lastReview?.verdict === 'fail' ? 'FAIL' : 'make changes'})`;
   } else if (t.lastHandoff) {
@@ -177,11 +198,15 @@ function workflowLines(t) {
 async function showTask(h, id, now) {
   const t = await h.getTask(id);
   const reviewing = t.review || phaseOf(t) === 'review';
-  const [events, breakers] = await Promise.all([h.taskEvents(t.id), reviewing && h.reviewBreakers()]);
+  const [events, breakers, sharedCfg] = await Promise.all([
+    h.taskEvents(t.id),
+    reviewing && h.reviewBreakers(),
+    h.configWithShared ? h.configWithShared(readConfig()) : readConfig(),
+  ]);
   const reviewBlocks = breakers ? [...breakers]
     .filter(([agent]) => agent !== reviewWork(t).author)
     .map(([agent, breaker]) => reviewBreakerReason(agent, breaker)) : [];
-  const stopped = ['done', 'cancelled'].includes(phaseOf(t)) ? null : taskStopReason(t, reviewLimits(readConfig()));
+  const stopped = ['done', 'cancelled'].includes(phaseOf(t)) ? null : taskStopReason(t, reviewLimits(sharedCfg));
   const lines = [fmtTask({ ...t, stale: h.isStale(t, now) }, now), `Project: ${t.project}   Phase: ${phaseOf(t)}   Status: ${t.status}`];
   const metaBits = [
     t.size && `Size: ${t.size}`,
@@ -197,6 +222,7 @@ async function showTask(h, id, now) {
   if (needsDeployApproval(t)) lines.push(`Deploy: ready to deploy, waiting for your OK (run: hub task approve ${t.id} deploy)`);
   else if (t.deployApprovedBy) lines.push(`Deploy approved by: ${t.deployApprovedBy}${t.deployApprovedAt ? ` (${relTime(t.deployApprovedAt, now)})` : ''}`);
   if (stopped) lines.push(`Stopped: ${stopped}`);
+  else if (t.reviewNotice?.reason) lines.push(`Review: ${t.reviewNotice.reason}`);
   lines.push(...reviewBlocks);
   if (t.details) lines.push('', t.details);
   const links = Object.entries(t.links || {});
@@ -259,13 +285,32 @@ function fmtAgent(a, now) {
   const plan = a.plan ? `  [${a.plan}]` : '';
   if (a.status === 'out') {
     const until = a.until ? `until ${when(a.until)} (${relTime(a.until, now)})` : 'until further notice';
-    return `${a.name.padEnd(12)} OUT of usage ${until}${a.note ? ` - ${a.note}` : ''}${plan}`;
+    const since = a.outSince ? `since ${when(a.outSince)}, ` : '';
+    return `${a.name.padEnd(12)} OUT of usage ${since}${until}${a.note ? ` - ${a.note}` : ''}${plan}`;
   }
   if (a.localAvailability?.reason && !(a.status === 'never' && a.localAvailability.reason === 'not installed')) {
     return `${a.name}: ${a.localAvailability.reason}${plan}`;
   }
   if (a.status === 'never') return `${a.name.padEnd(12)} hasn't used the hub yet${plan}`;
-  return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${plan}`;
+  // An allowance of its plan used up while another has room (Antigravity's Gemini and Claude allowances).
+  const held = Object.entries(a.allowanceOut || {}).map(([id, at]) => [id, toDate(at)]).filter(([, at]) => at && at > now);
+  const allowances = held.length ? `; ${held.map(([id, at]) => `${ALLOWANCES[a.name]?.find((x) => x.id === id)?.label || id} allowance used up until ${when(at)} (${relTime(at, now)})`).join(', ')}` : '';
+  return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${allowances}${plan}`;
+}
+
+/** GH-52: what the hub can't reach (every computer), or why it couldn't tell. */
+async function readOutages(h) {
+  try {
+    return { list: await listOutages(h) };
+  } catch (e) {
+    return { list: [], error: e.message };
+  }
+}
+
+function outageLines({ list, error }, now) {
+  if (error) return [`Couldn't check what the hub can't reach: ${error}`, ''];
+  const lines = formatOutages(list, now);
+  return lines.length ? [...lines, ''] : [];
 }
 
 function fmtHandoff(h, now) {
@@ -289,7 +334,9 @@ function fmtStatus(s, now) {
   out.push('');
   out.push(`To do (${s.todo.length}):`);
   for (const t of s.todo.slice(0, 10)) out.push('  ' + fmtTask(t, now));
-  if (s.todo.length > 10) out.push(`  ...and ${s.todo.length - 10} more (hub tasks)`);
+  const extraNotices = s.todo.slice(10).filter((t) => t.reviewDropped || t.reviewNotice || t.pendingReviewPost);
+  for (const t of extraNotices) out.push('  ' + fmtTask(t, now));
+  if (s.todo.length > 10 + extraNotices.length) out.push(`  ...and ${s.todo.length - 10 - extraNotices.length} more (hub tasks)`);
   if (!s.todo.length) out.push('  (nothing)');
   const others = Object.entries(s.otherProjects);
   if (others.length) {
@@ -451,16 +498,17 @@ export function setupProblems(output) {
 export async function forYou(hub, project, now, { person = false, read = readConfig, write = writeConfig } = {}) {
   const config = read() || {};
   const since = config.userLastLooked ? new Date(config.userLastLooked) : null;
-  const [questions, proj, open] = await Promise.all([
+  const [questions, proj, open, sharedCfg] = await Promise.all([
     hub.listNotes({ type: 'question', project, limit: 50 }).catch(() => []),
     hub.getProject(project).catch(() => null),
     hub.openTasks(project).catch(() => []),
+    hub.configWithShared ? hub.configWithShared(config).catch(() => config) : Promise.resolve(config),
   ]);
   const asks = questions.filter((n) => n.status === 'open');
   const deploys = (proj?.deploys || []).map((d) => ({ ...d, at: d.at?.toDate ? d.at.toDate() : new Date(d.at) })).filter((d) => !since || d.at > since);
   const unapproved = open.filter((t) => needsApproval(t));
   const readyDeploy = open.filter((t) => !needsApproval(t) && needsDeployApproval(t));
-  const limits = reviewLimits(config);
+  const limits = reviewLimits(sharedCfg);
   const stopped = open.map((task) => ({ task, reason: taskStopReason(task, limits) })).filter((row) => row.reason);
   const lines = [];
   if (asks.length || deploys.length || unapproved.length || readyDeploy.length || stopped.length) lines.push('For you (the user):');
@@ -491,6 +539,23 @@ let defaultPersonProbe = null;
 export function setPersonProbeForTests(probe) {
   defaultPersonProbe = probe;
 }
+/**
+ * GH-353: the monthly workflow review only suggests changes. While its job runs (or an AI has it
+ * claimed), an AI can't change a shared setting: any AI while the job runs, since a job's hub
+ * commands can't always be told apart (a brokered job, or one that dropped HUB_RUN_ID), and the
+ * AI that claimed it. The person, in their own terminal, always can.
+ */
+async function refuseDuringReportJob(h, key, values, ctx) {
+  const ai = String(values.agent || process.env.HUB_AGENT || '').trim().toLowerCase();
+  if (!ctx.viaMcp && !ai && !process.env.HUB_RUN_ID) return;
+  for (const { task, live, agent } of await h.activeReportTasks()) {
+    if (live || (ai && agent === ai)) {
+      throw new HubError(`${task.id}, the monthly workflow review, is ${live ? `running (${agent || 'an AI'})` : `claimed by ${agent}`}. The review only suggests changes, so no AI changes ${key} or any other shared setting until it finishes. `
+        + 'Record the change as a question for the person instead: hub note "..." --type question' + (task.id ? ` --task ${task.id}` : '') + '.');
+    }
+  }
+}
+
 function refuseInsideJob(what, ctx) {
   if (process.env.HUB_RUN_ID) throw new HubError(`${what} is for a person; this runs inside a hub job (HUB_RUN_ID is set).`);
   const person = personSettings(readConfig());
@@ -544,11 +609,36 @@ export async function run(argv, ctx) {
   return result;
 }
 
+/** The temp folders whose projects are never recorded: what's in them is thrown away (GH-392). */
+export function tempFolders({ platform = process.platform, tmpdir = os.tmpdir() } = {}) {
+  return [...new Set([tmpdir, ...(platform === 'win32' ? [] : ['/tmp', '/var/tmp'])].filter(Boolean))];
+}
+
+/**
+ * True when `dir` is one of `roots` or inside one. Each is compared both as written and with its
+ * links resolved (on macOS /tmp is a link to /private/tmp, and a folder that's gone can't be resolved).
+ */
+export function insideAny(dir, roots) {
+  const forms = (p) => {
+    const out = [path.resolve(p)];
+    try { out.push(fs.realpathSync.native(p)); } catch { /* gone: as written only */ }
+    return out;
+  };
+  const inside = (d, r) => {
+    const rel = path.relative(r, d);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const ds = forms(dir);
+  return roots.some((root) => forms(root).some((r) => ds.some((d) => inside(d, r))));
+}
+
 /** Remembers where a project's folder is on this computer (only when the folder itself says which project). */
-export function rememberFolder(values, cwd, { env = process.env, read = readConfig, write = writeConfig } = {}) {
+export function rememberFolder(values, cwd, { env = process.env, read = readConfig, write = writeConfig, temp = tempFolders() } = {}) {
   if (values.project || env.HUB_PROJECT) return null;
   const top = gitTop(cwd);
   if (!top) return null;
+  // GH-392: a throwaway copy in a temp folder is never recorded, so it can't leave an entry behind.
+  if (insideAny(top, temp)) return null;
   const project = normalizeName(path.basename(top) || 'general', 'project');
   const config = read() || {};
   if (config.projectFolders?.[project] === top) return project;
@@ -704,6 +794,37 @@ export async function moveProjectFolder(name, dest, { read = readConfig, write =
   }
 }
 
+/**
+ * GH-392: forgets this computer's folder entry for a project (projectFolders), for example one whose
+ * folder was a throwaway copy that's gone. Never touches the folder itself or the project's tasks.
+ * Refuses while a job for the project is reserved or running here.
+ */
+export async function forgetProjectFolder(name, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {}, exists = fs.existsSync } = {}) {
+  const project = normalizeName(name, 'project');
+  // Hold the dispatch lock, so no job can be started for the project while its entry goes.
+  const unlock = await lock();
+  if (!unlock) throw new HubError('Another hub process is starting jobs on this computer right now. Try again in a moment.');
+  try {
+    const config = read() || {};
+    const folders = config.projectFolders || {};
+    if (!Object.hasOwn(folders, project)) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json). See them with:  hub project`);
+    const busy = reservations().filter((r) => r?.project === project);
+    if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
+    const folder = folders[project];
+    const rest = { ...folders };
+    delete rest[project];
+    write({ ...config, projectFolders: rest });
+    return { project, folder, folderExists: Boolean(folder) && exists(folder) };
+  } finally {
+    await unlock();
+  }
+}
+
+/** GH-392: this computer's project folders that no longer exist, as [[project, folder]]. */
+export function missingProjectFolders(folders = {}, exists = fs.existsSync) {
+  return Object.keys(folders).sort().filter((p) => folders[p] && !exists(folders[p])).map((p) => [p, folders[p]]);
+}
+
 function githubDispatchEnv(mode, env = process.env) {
   return mode ? { ...env, HUB_GITHUB: mode } : env;
 }
@@ -718,7 +839,8 @@ async function afterCommand(argv, ctx, state = {}) {
   }
   const [cmd, sub] = positionals;
   try {
-    rememberFolder(values, ctx.cwd || process.cwd());
+    // GH-392: forgetting a project from inside its folder must not record it again straight away.
+    if (!(cmd === 'project' && String(sub || '').toLowerCase() === 'forget')) rememberFolder(values, ctx.cwd || process.cwd());
   } catch {
     // never fails the command
   }
@@ -801,6 +923,48 @@ async function runCommand(argv, ctx, state = {}) {
       return [];
     } catch (e) {
       return [`Couldn't read the automatic tests (CI) from GitHub: ${e.message}`];
+    }
+  };
+  const projectAllowedPrRepos = async (projectName, cfg = readConfig()) => {
+    const proj = await hub().getProject(projectName);
+    const folders = cfg?.projectFolders || {};
+    let originUrl = '';
+    try {
+      const dir = folders[projectName] || (projectName === project() ? cwd : '');
+      originUrl = dir ? (readOriginUrl(dir) || '') : '';
+    } catch {
+      originUrl = '';
+    }
+    return allowedPrRepos({
+      configuredRepos: cfg?.reviewPacket?.allowedRepos,
+      projectRepo: proj?.github?.repo || null,
+      originUrl,
+    });
+  };
+  const allowedTaskPrs = async (task, cfg = readConfig()) => {
+    const links = taskPrLinks(task);
+    if (!links.length) return [];
+    const allowed = new Set(await projectAllowedPrRepos(task.project, cfg));
+    return links.filter((l) => allowed.has(l.repo));
+  };
+  // GH-355: captures the PR head commit when queuing a review so dispatch detects new pushes before starting.
+  const readQueuedPrs = async (task, cfg = readConfig()) => {
+    if (!task || process.env.HUB_CLOUD === '1' || ['off', 'defer'].includes(githubMode)) return null;
+    if (!ctx.getGitHub && (ctx.dispatch === false || ctx.dispatchJob)) return null;
+    try {
+      const targets = await allowedTaskPrs(task, cfg);
+      if (!targets.length) return null;
+      const outPrs = [];
+      for (const target of targets) {
+        const pr = gh().pullRequest
+          ? await gh().pullRequest(target.repo, target.number)
+          : await gh().api('GET', `repos/${target.repo}/pulls/${target.number}`);
+        const sha = typeof pr?.head?.sha === 'string' ? pr.head.sha.trim() : '';
+        if (sha) outPrs.push({ url: target.url, repo: target.repo, number: target.number, sha });
+      }
+      return outPrs.length ? outPrs : null;
+    } catch {
+      return null;
     }
   };
   // After a task changes: update its GitHub issue if the project is linked. Never fails the command.
@@ -886,6 +1050,7 @@ async function runCommand(argv, ctx, state = {}) {
         const { config, changes } = action === 'get' ? await loadConfig() : { config: await hub().configWithShared(), changes: {} };
         if (action === 'get' && args.length === 2) setting = { ...getConfigSetting(key, config), ...(changes[key] && { lastChanged: changes[key] }) };
         else if ((action === 'set' && args.length === 3) || (action === 'unset' && args.length === 2)) {
+          await refuseDuringReportJob(hub(), key, values, ctx);
           const next = checkSharedSetting(key, action === 'set' ? value : undefined, { ...writeOptions, config });
           const saved = await hub().setSharedSetting({ key, value: next, by, askedBy: values['asked-by'] || null, viaMcp: Boolean(ctx.viaMcp), note: values.note || '' });
           setting = { ...getConfigSetting(key, await hub().configWithShared()), previous: saved.previous, by: saved.by, ...(saved.askedBy && { askedBy: saved.askedBy }) };
@@ -954,6 +1119,89 @@ async function runCommand(argv, ctx, state = {}) {
       throw new HubError('Use hub workflow list | show <name> | set <name> <steps> [--description "..."] | remove <name> | default <name>.');
     }
 
+    case 'role': {
+      // GH-351: each AI's primary roles, a friendlier view of the shared roles.* settings.
+      const sub = (args[0] || 'list').toLowerCase();
+      const r = rolesSettings(await hub().configWithShared());
+      if (sub === 'list') {
+        const kinds = agentKindsSettings(readConfig()).kinds;
+        return emit({ primary: r.primary, whenBusy: r.whenBusy }, [
+          ...RUNNER_ORDER.map((a) => `${a}: ${(r.primary[a] || []).join(', ') || '(no primary role)'}   (may take: ${(kinds[a] || []).join(', ')})`),
+          '',
+          `When the first choice is only busy: ${r.whenBusy === 'wait' ? 'wait for it' : 'give the step to the next AI'} (roles.whenBusy)`,
+          'Roles are preferences: an AI out of usage, near its reserve, or not allowed the kind of job (agents.<ai>.kinds, on each computer) is passed over.',
+          'Fixed: a different company\'s AI reviews all code; only the person merges and approves deploys.',
+          `Change: hub role set <ai> <steps>   (steps: ${ROLE_STEPS.join(', ')}; "none" for no primary role; hub config help roles.primary)`,
+        ].join('\n'));
+      }
+      if (sub === 'set') {
+        const agent = needArg(args[1], 'hub role set antigravity plan,spec,design').toLowerCase();
+        if (!RUNNER_ORDER.includes(agent)) throw new HubError(`"${args[1]}" isn't an AI the hub runs (${RUNNER_ORDER.join(', ')}).`);
+        const steps = parseRoleSteps(needArg(args.slice(2).join(','), `hub role set ${agent} plan,spec`));
+        const section = (await hub().configWithShared())?.roles?.primary;
+        const saved = section && typeof section === 'object' && !Array.isArray(section) ? section : {};
+        return run(['config', 'set', 'roles.primary', JSON.stringify({ ...saved, [agent]: steps }),
+          ...(values.agent ? ['--agent', values.agent] : []), ...(values['asked-by'] ? ['--asked-by', values['asked-by']] : []), ...(values.note ? ['--note', values.note] : []), ...(values.json ? ['--json'] : [])], ctx);
+      }
+      throw new HubError('Use hub role list, or hub role set <ai> <steps>.');
+    }
+
+    case 'model': {
+      // GH-352: the model and effort each AI uses for hub jobs, a friendlier view of the shared models.* settings.
+      const sub = (args[0] || 'list').toLowerCase();
+      const config = await hub().configWithShared();
+      const m = modelsSettings(config);
+      const passOn = [...(values.agent ? ['--agent', values.agent] : []), ...(values['asked-by'] ? ['--asked-by', values['asked-by']] : []), ...(values.note ? ['--note', values.note] : []), ...(values.json ? ['--json'] : [])];
+      if (sub === 'list') {
+        return emit({ perAi: m.perAi, whenLimited: m.whenLimited }, [
+          ...RUNNER_ORDER.map((a) => `${a}: ${formatModel(a, config)}`),
+          '',
+          `When the first-choice AI is out of usage: ${m.whenLimited === 'wait' ? 'wait until its usage resets' : 'give the step to the next AI'} (models.whenLimited)`,
+          'Each AI uses only its own company\'s models that its plan includes; bigger models and higher effort use the plan up faster. hub doctor checks each choice against the tool\'s own model list.',
+          `Change: hub model set <ai> <model|default> [--effort <level>|default] [--step <step>]   (steps: ${ROLE_STEPS.join(', ')}; hub config help models.perAi)`,
+          'Antigravity\'s plan also has a Claude allowance: hub model set antigravity <claude model|default> --when-out uses it while its Gemini allowance is used up (that work is reviewed as Anthropic\'s).',
+        ].join('\n'));
+      }
+      if (sub === 'set') {
+        const agent = needArg(args[1], 'hub model set claude opus --step review').toLowerCase();
+        if (!RUNNER_ORDER.includes(agent)) throw new HubError(`"${args[1]}" isn't an AI the hub runs (${RUNNER_ORDER.join(', ')}).`);
+        const model = args[2];
+        const entry = structuredClone(m.perAi[agent] || {});
+        if (values['when-out']) {
+          // The model for when the AI's first allowance is used up (Antigravity: one of its plan's Claude models).
+          if (!model) throw new HubError(`Give the model: hub model set ${agent} <model|default> --when-out.`);
+          if (values.step || values.effort) throw new HubError('--when-out is one model for all of the AI\'s jobs; its name carries its effort level (e.g. claude-opus-5-5-high), so it takes no --step or --effort.');
+          if (model.toLowerCase() === 'default') delete entry.whenOut; else entry.whenOut = model;
+          const perAi = { ...m.perAi, [agent]: entry };
+          if (!Object.keys(entry).length) delete perAi[agent];
+          return run(['config', 'set', 'models.perAi', JSON.stringify(perAi), ...passOn], ctx);
+        }
+        if (!model && !values.effort) throw new HubError(`Give a model, an effort, or both: hub model set ${agent} <model|default> [--effort ${EFFORTS[agent].join('|')}|default] [--step <step>].`);
+        const step = values.step ? roleStep(values.step) : null;
+        const target = step ? { ...(entry.steps?.[step] || {}) } : entry;
+        if (model) { if (model.toLowerCase() === 'default') delete target.model; else target.model = model; }
+        if (values.effort) { if (values.effort.toLowerCase() === 'default') delete target.effort; else target.effort = values.effort; }
+        if (step) {
+          entry.steps = { ...(entry.steps || {}), [step]: target };
+          if (!Object.keys(target).length) delete entry.steps[step];
+          if (!Object.keys(entry.steps).length) delete entry.steps;
+        }
+        const perAi = { ...m.perAi, [agent]: entry };
+        if (!Object.keys(entry).length) delete perAi[agent];
+        return run(['config', 'set', 'models.perAi', JSON.stringify(perAi), ...passOn], ctx);
+      }
+      throw new HubError('Use hub model list, or hub model set <ai> <model|default> [--effort <level>] [--step <step>].');
+    }
+
+    case 'report': {
+      // GH-353: how each workflow did in a month, from task history. Uses no AI.
+      const sub = (args[0] || 'workflows').toLowerCase();
+      if (sub !== 'workflows') throw new HubError('Use hub report workflows [--month YYYY-MM] [--project <name>].');
+      const month = values.month ? parseMonth(values.month) : previousMonth(now);
+      const report = await buildWorkflowReport(hub(), { month, project: values.project ? String(values.project).trim().toLowerCase() : null });
+      return emit(report, formatWorkflowReport(report));
+    }
+
     case 'doctor': {
       const pingHub = async () => {
         const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('ETIMEDOUT')), 25000).unref());
@@ -962,7 +1210,13 @@ async function runCommand(argv, ctx, state = {}) {
       const checks = await runDoctor({
         pingHub, cwd, project: project(),
         invalidAgentOrder: async () => (await withTimeout(hub().agentOrder(), 25000)).filter((agent) => !Object.hasOwn(RUNNERS, agent)),
+        modelConfig: () => withTimeout(hub().configWithShared(), 25000),
       });
+      // GH-392: a recorded project folder that's gone.
+      for (const [p, dir] of missingProjectFolders((readConfig() || {}).projectFolders || {})) {
+        checks.push({ group: 'Project folders', status: 'fix', label: p, detail: `${dir} doesn't exist`,
+          fix: `if it moved:  hub project move ${p} <folder>   if it's gone for good:  hub project forget ${p}` });
+      }
       const heartbeat = readHeartbeat(clock());
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
@@ -1329,6 +1583,7 @@ async function runCommand(argv, ctx, state = {}) {
       const blocked = Object.entries(usageBlocks);
       const reviewBlocks = agents.filter((agent) => agent.reviewBreaker?.open)
         .map((agent) => reviewBreakerReason(agent.name, agent.reviewBreaker));
+      const outages = await readOutages(hub());
       // AH-0219: the jobs holding each AI on this computer (not on the online hub, which runs none).
       let jobs = null;
       let jobLines = [];
@@ -1346,7 +1601,8 @@ async function runCommand(argv, ctx, state = {}) {
           jobLines = ['', 'Jobs on this computer', `  couldn't check: ${e.message}`];
         }
       }
-      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps }, [
+      return emit({ ...s, agents, forYou: you.data, heartbeat, usageBlocks, localAvailability, reviewBlocks, jobs, parallelCaps, outages: outages.list }, [
+        ...outageLines(outages, now),
         fmtStatus({ ...s, agents }, now),
         formatHeartbeat(heartbeat),
         ...jobLines,
@@ -1363,11 +1619,26 @@ async function runCommand(argv, ctx, state = {}) {
       if (!sub) {
         const folders = (readConfig() || {}).projectFolders || {};
         const names = Object.keys(folders).sort();
-        return emit({ projectFolders: folders }, names.length
-          ? `Project folders on this computer:\n${names.map((n) => `  ${n}  ${folders[n]}`).join('\n')}\nMove one:  hub project move <project> <new folder>`
+        const missing = new Set(missingProjectFolders(folders).map(([n]) => n));
+        return emit({ projectFolders: folders, missing: [...missing] }, names.length
+          ? [
+            'Project folders on this computer:',
+            ...names.map((n) => `  ${n}  ${folders[n]}${missing.has(n) ? '  (folder missing)' : ''}`),
+            'Move one:  hub project move <project> <new folder>',
+            ...(missing.size ? ['Forget one whose folder is gone for good:  hub project forget <project>'] : []),
+          ].join('\n')
           : 'No project folders recorded on this computer yet. Run any hub command inside a project\'s folder to record it.');
       }
-      if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders) or hub project move <project> <new folder>');
+      if (sub === 'forget') {
+        if (args.length !== 2) throw new HubError('Use: hub project forget <project>');
+        refuseInsideJob('hub project forget', ctx);
+        const r = await forgetProjectFolder(args[1], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
+        return emit(r, [
+          `Forgot project "${r.project}" on this computer (it was at ${r.folder}). Its tasks and notes in the hub are unchanged.`,
+          r.folderExists ? `The folder ${r.folder} is still there; the hub just no longer uses it here. Running a hub command inside it records it again.` : null,
+        ].filter(Boolean).join('\n'));
+      }
+      if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders), hub project move <project> <new folder>, or hub project forget <project>');
       refuseInsideJob('hub project move', ctx);
       const r = await moveProjectFolder(args[1], args[2], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
       return emit(r, `Moved project "${r.project}" from ${r.from} to ${r.to}. The hub now uses the new folder on this computer.`);
@@ -1484,9 +1755,10 @@ async function runCommand(argv, ctx, state = {}) {
         const pr = await hub().getProject(p);
         if (!pr?.loop) r.notes.push(`The automated loop is off for "${p}". Turn it on:  hub loop on`);
       }
-      const [queue, breakers] = await Promise.all([
+      const [queue, breakers, outages] = await Promise.all([
         explainQueue(hub(), { project: p, now, ...ctx.runnerOptions }),
         hub().reviewBreakers?.(),
+        readOutages(hub()),
       ]);
       const reviewBlocks = [...(breakers || [])].map(([agent, breaker]) => reviewBreakerReason(agent, breaker));
       const lines = [
@@ -1496,6 +1768,8 @@ async function runCommand(argv, ctx, state = {}) {
       ];
       const waiting = queue.filter((q) => q.why && q.why !== 'closed');
       if (waiting.length) lines.push('', 'Waiting:', ...waiting.map((q) => `  ${q.id}  ${q.title}: ${q.why}`));
+      const blocked = outageLines(outages, now);
+      if (blocked.length) lines.push('', ...blocked);
       return emit({ ...r, queue, reviewBlocks }, lines.join('\n'));
     }
 
@@ -1699,7 +1973,9 @@ async function runCommand(argv, ctx, state = {}) {
         const id = needArg(rest[0], 'hub task phase AH-0042 review --agent claude');
         const phase = needArg(rest[1], `hub task phase ${id} review --agent ${agent}   (phases: ${PHASES.join(', ')})`);
         const ciNotes = await refreshCi(id, phase);
-        const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep, force: values.force });
+        const current = await hub().getTask(id).catch(() => null);
+        const queuedPrs = await readQueuedPrs(current);
+        const t = await hub().setPhase({ taskId: id, phase, agent, role: values.role, note: values.note ?? rest.slice(2).join(' '), keep: values.keep, force: values.force, queuedPrs });
         if (t.waitingReview) {
           return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
             `It moves to ${t.review.next} by itself once the review passes. It's back in the queue for a reviewer; you can take other work.`, t.id);
@@ -1716,16 +1992,54 @@ async function runCommand(argv, ctx, state = {}) {
       }
       if (sub === 'link') {
         const id = needArg(rest[0], 'hub task link AH-0042 pr https://github.com/...');
-        const t = await hub().linkTask({ taskId: id, kind: needArg(rest[1], `hub task link ${id} pr <url>`), url: rest.slice(2).join(' '), agent: values.agent || process.env.HUB_AGENT || 'user', builder: values.builder });
-        return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${rest.slice(2).join(' ')}`, t.id);
+        const kind = needArg(rest[1], `hub task link ${id} pr <url>`);
+        const url = rest.slice(2).join(' ');
+        const current = await hub().getTask(id).catch(() => null);
+        const isPrLink = String(kind).trim().toLowerCase() === 'pr' || taskPrLinks({ links: { [kind]: url } }).length > 0;
+        const queuedPrs = isPrLink && current && (current.review || phaseOf(current) === 'review')
+          ? await readQueuedPrs({ ...current, links: { ...(current.links || {}), [kind]: url } })
+          : null;
+        const t = await hub().linkTask({ taskId: id, kind, url, agent: values.agent || process.env.HUB_AGENT || 'user', builder: values.builder, queuedPrs });
+        return emitTask(t, `Linked to ${t.id}: ${rest[1]} -> ${url}`, t.id);
       }
       if (sub === 'review') {
         const agent = forceAgent(values, ctx, 'hub task review');
         const id = needArg(rest[0], 'hub task review AH-0042 pass --agent codex');
         const verdict = needArg(values.verdict || rest[1], `hub task review ${id} pass|changes|fail --agent ${agent} --note "..."`);
+        const note = values.note ?? rest.slice(2).join(' ');
         // GH-350: a passed code review moves the task on only once its tests pass: read them first.
         const ciNotes = await refreshCi(id, 'done');
-        const t = await hub().review({ taskId: id, agent, verdict, note: values.note ?? rest.slice(2).join(' '), then: values.then, force: values.force });
+        const sharedCfg = await hub().configWithShared();
+        const runCfg = reviewRunSettings(sharedCfg);
+        const current = await hub().getTask(id);
+        const targetPrs = githubMode !== 'off' && runCfg.postToPr
+          ? await allowedTaskPrs(current, sharedCfg)
+          : [];
+        let t;
+        if (targetPrs.length) {
+          const deferPost = githubMode === 'defer' || process.env.HUB_CLOUD === '1';
+          const staged = await hub().stageReview({
+            taskId: id, agent, verdict, note, then: values.then, force: values.force,
+            prs: targetPrs, posting: !deferPost, config: sharedCfg,
+          });
+          if (deferPost) {
+            return emitTask(
+              staged,
+              `Saved ${agent}'s review verdict (${staged.pendingReviewPost.verdict.toUpperCase()}) on ${staged.id}. The review stays open and will be marked done once hub github sync posts it to the pull request.`,
+              staged.id,
+            );
+          }
+          let postedPrs;
+          try {
+            postedPrs = await postPendingReviewToPrs(gh(), staged.id, staged.pendingReviewPost);
+          } catch (e) {
+            await hub().failPendingReviewPost({ taskId: staged.id, error: e.message, prs: e.prs, config: sharedCfg });
+            throw new HubError(`Saved ${agent}'s review verdict in the hub, but couldn't post the comment to the pull request (${e.message}). The review stays open and will be retried.`);
+          }
+          t = await hub().completePendingReview({ taskId: staged.id, prs: postedPrs, config: sharedCfg });
+        } else {
+          t = await hub().review({ taskId: id, agent, verdict, note, then: values.then, force: values.force, config: sharedCfg });
+        }
         const lines = [`Review of ${t.id}'s ${t.reviewed} work: ${t.verdict.toUpperCase()}.`];
         if (t.movedTo && t.verdict === 'pass') lines.push(`It moved on to ${t.movedTo}.`);
         else if (t.ciHold && t.verdict === 'pass') lines.push(`It moves on to ${t.ciHold.next} by itself once the automatic tests (CI) on its pull request pass; if they fail, it goes back to code.`);
@@ -1827,7 +2141,9 @@ async function runCommand(argv, ctx, state = {}) {
     case 'done': {
       const agent = forceAgent(values, ctx, 'hub done');
       const ciNotes = await refreshCi(args[0], 'done');
-      const t = await hub().done({ taskId: args[0], agent, summary: values.summary, force: values.force });
+      const current = args[0] ? await hub().getTask(args[0]).catch(() => null) : null;
+      const queuedPrs = await readQueuedPrs(current);
+      const t = await hub().done({ taskId: args[0], agent, summary: values.summary, force: values.force, queuedPrs });
       if (t.waitingReview) {
         return emitTask(t, `${t.id} is waiting for another AI to review the ${t.review.phase} work (this project's review gates are on).\n` +
           'It is done by itself once the review passes, with your summary kept. It\'s back in the queue for a reviewer; you can take other work.', t.id);
@@ -2118,7 +2434,11 @@ async function runCommand(argv, ctx, state = {}) {
           if (input.error && input.error !== 'rate_limit') return;
           const u = readUsage(now, 24 * 3600e3);
           const resets = [u?.five_hour, u?.seven_day].filter((w) => w?.used_percentage >= 80 && w.resets_at).map((w) => resetTime(w.resets_at)).filter((d) => d > now);
-          const until = resets.length ? new Date(Math.max(...resets.map((d) => d.getTime()))) : null;
+          // No reading to say when it resets (a job's sign-in has no status line): hold it for the
+          // default time, as dispatch does for the other AIs (PR #342), rather than until further
+          // notice, which nothing would ever end (the loop starts no job for an AI marked out).
+          const until = resets.length ? new Date(Math.max(...resets.map((d) => d.getTime())))
+            : new Date(now.getTime() + DEFAULT_HOLD_MINUTES * 60_000);
           await withTimeout(h.setOut({ agent, until, note: 'usage limit reached (noticed by the hub)' }), 12000);
           const proj0 = await withTimeout(h.getProject(p), 12000);
           if (!proj0) return;
@@ -2303,8 +2623,10 @@ async function runCommand(argv, ctx, state = {}) {
       }));
       const warnings = errors.map((warning) => `Warning: ${warning}`);
       if (values.json && warnings.length) (ctx.stderr || process.stderr).write(warnings.join('\n') + '\n');
+      const outages = await readOutages(hub());
+      const blocked = outageLines(outages, now);
       return emit(rows, [
-        ...rows.map((a) => fmtAgent(a, now)), '', PARALLEL_CAPS_LABEL, ...formatParallelCaps(config), ...warnings,
+        ...rows.map((a) => fmtAgent(a, now)), ...(blocked.length ? ['', ...blocked] : []), '', PARALLEL_CAPS_LABEL, ...formatParallelCaps(config), ...warnings,
       ].join('\n'));
     }
 

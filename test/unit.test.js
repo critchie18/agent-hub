@@ -1404,6 +1404,10 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.equal(canRun('chatgpt', { has: () => true }), false, 'no way to start the ChatGPT app');
   assert.equal(canRun('muse', { has: () => true, env: { HUB_CLOUD: '1' } }), false, 'never from the online hub');
   assert.match(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /You are codex[\s\S]*Work in this folder: \/w/);
+  // An asked Antigravity job runs on the build profile too, so it gets the command list (AH-0308 on pvm-ai:
+  // a chained "git status -sb && git branch ..." was refused and ended the job).
+  assert.match(jobPrompt({ agent: 'antigravity', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /Your shell is limited\. Run only these commands, one per call[\s\S]*contain ; & \|/);
+  assert.doesNotMatch(jobPrompt({ agent: 'codex', task: { id: 'X-0001', title: 'T' }, dir: '/w' }), /Your shell is limited/);
 });
 
 test('review runners pass only the intended permissions to each fake CLI', async (t) => {
@@ -1464,8 +1468,9 @@ test('review runners pass only the intended permissions to each fake CLI', async
 
 test('review limits validate config and preserve the existing defaults', async () => {
   const { reviewLimits } = await import('../src/config.js');
-  assert.deepEqual(reviewLimits(), { failedRuns: 2, failVerdicts: 3, breaker: 3 });
-  assert.deepEqual(reviewLimits({ maxRetries: 0, reviewFailureBreaker: 1 }), { failedRuns: 1, failVerdicts: 2, breaker: 1 });
+  assert.deepEqual(reviewLimits(), { failedRuns: 2, reviewRetries: 1, reviewFailedRuns: 2, failVerdicts: 3, breaker: 3 });
+  assert.deepEqual(reviewLimits({ maxRetries: 0, reviewFailureBreaker: 1 }), { failedRuns: 1, reviewRetries: 0, reviewFailedRuns: 1, failVerdicts: 2, breaker: 1 });
+  assert.deepEqual(reviewLimits({ maxRetries: 0, review: { retries: 2 }, reviewFailureBreaker: 1 }), { failedRuns: 1, reviewRetries: 2, reviewFailedRuns: 3, failVerdicts: 2, breaker: 1 });
   assert.deepEqual(reviewLimits({ maxRetries: '2', reviewFailureBreaker: -1 }), reviewLimits());
   assert.deepEqual(reviewLimits({ maxRetries: 1.5, reviewFailureBreaker: 1001 }), reviewLimits());
 });
@@ -1475,7 +1480,9 @@ test('nextJob: who is started on what, within the limits', async () => {
   const base = (over = {}) => ({
     out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: { p: { planning: 'antigravity', spec: 'antigravity' } },
     loops: new Set(['p', 'q']), canRun: (a) => ['claude', 'codex', 'antigravity'].includes(a), running: [], maxJobs: 2, devRunner: 'codex',
-    folders: { p: '/w/p', q: '/w/q' }, live: (r) => Boolean(r?.live), stale: () => false, ...over,
+    folders: { p: '/w/p', q: '/w/q' }, live: (r) => Boolean(r?.live), stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' }, // GH-351: no primary roles here; roles have a test of their own
+    ...over,
   });
   const t = (id, over = {}) => ({ id, project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {}, ...over });
   const pick = (tasks, over) => { const j = nextJob(tasks, base(over)); return j && `${j.task.id}:${j.agent}:${j.kind}`; };
@@ -1524,9 +1531,10 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
     out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
     loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
     folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' }, // GH-351: these are routing.prefer and usage; roles have a test of their own
   };
   assert.equal(nextJob([task], context).agent, 'codex');
-  assert.equal(nextJob([task], { ...context, routing: {} }).agent, 'muse');
+  assert.equal(nextJob([task], { ...context, roles: undefined }).agent, 'muse', 'triage is Muse\'s primary role by default');
 
   const routing = { prefer: { triage: ['claude', 'muse'] }, maxUsedPercent: 90, reservePercent: { claude: 30 }, otherVendorReviewer: true };
   const observation = { observedAt: NOW };
@@ -1558,10 +1566,9 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   const busy = { ...context, running: [{ agent: 'claude', project: 'q', kind: 'review' }] };
   assert.equal(nextJob([review], busy), null);
   assert.equal(nextJob([review], { ...busy, routing: {} }), null);
-  // Muse is preferred for triage but never reviews (AH-0191), so another vendor's AI does.
+  // Muse never reviews (AH-0191), so another vendor's AI does.
   const fallback = nextJob([review], { ...busy, routing: { otherVendorReviewer: true } });
   assert.equal(fallback.agent, 'grok');
-  assert.match(fallback.reason, /skipped muse: muse takes only triage and research jobs \(agents\.muse\.kinds\), not review/);
   assert.equal(nextJob([review], { ...busy, routing: { otherVendorReviewer: true }, out: new Set(['grok']) }), null, 'even when Muse is the only AI left');
 
   for (const [author, sameVendor] of [['chatgpt', 'codex'], ['grok-bot', 'grok']]) {
@@ -1597,7 +1604,7 @@ test('GitHub approval: unapproved GitHub tasks, comments and reopenings are skip
   const { toolList } = await import('../src/mcp.js');
   const base = {
     out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']), canRun: () => true, running: [],
-    maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false, roles: { primary: {}, whenBusy: 'wait' },
   };
   const ghTask = { id: 'P-0001', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', createdBy: 'github', workedBy: {} };
   assert.equal(skipReason(ghTask, base), 'waiting for the user to approve it (came from GitHub)');
@@ -1904,6 +1911,36 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
   assert.deepEqual(leased, [['P-0001', 'codex']]);
 });
 
+test('GH-351: dispatch reads usage when two AIs share a role, with no routing limits set', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const task = { id: 'P-0002', project: 'p', title: 'Update feature', status: 'todo', phase: 'dev' };
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => [task],
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['codex'],
+    liveRun: () => false,
+    getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
+    takeRun: async () => {},
+  };
+  let reads = 0;
+  const options = (roles) => ({
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() }, roles },
+    canRun: (agent) => agent === 'codex',
+    runSignIn: fakeRun([['codex login status', { code: 0, out: 'Logged in using ChatGPT' }]]),
+    readUsage: async () => { reads += 1; throw new Error('usage unavailable'); },
+  });
+  const shared = await dispatch(hub, options({ primary: { claude: [], codex: ['code'], grok: ['code'] } }));
+  assert.equal(reads, 1);
+  assert.deepEqual(shared.notes, ["Couldn't read usage for routing: usage unavailable"]);
+  reads = 0;
+  delete task.run;
+  await dispatch(hub, options({ primary: { claude: [], codex: ['code'] } }));
+  assert.equal(reads, 0, 'one AI per step: no usage read needed');
+});
+
 test('Hub.liveRun without options: a lease on this computer with a start time is checked, not a crash (AH-0244)', async () => {
   const { procStartOf } = await import('../src/jobs.js');
   const now = new Date();
@@ -1936,7 +1973,7 @@ test('rememberFolder: only a folder that says which project it is', async () => 
   fs.mkdirSync(repo);
   execFileSync('git', ['init', '-q'], { cwd: repo });
   let saved = { maxJobs: 2 };
-  const io = { read: () => saved, write: (c) => (saved = c), env: {} };
+  const io = { read: () => saved, write: (c) => (saved = c), env: {}, temp: [] }; // the test's folders are in the temp folder, which GH-392 never records
   assert.equal(rememberFolder({}, repo, io), 'my-shop');
   assert.equal(fs.realpathSync.native(saved.projectFolders['my-shop']).toLowerCase(), fs.realpathSync.native(repo).toLowerCase());
   assert.equal(saved.maxJobs, 2, 'other settings stay');
@@ -3079,7 +3116,7 @@ test('dispatch and canRun refuse jobs when an API-key env var is set or unattend
   try {
     r2 = await dispatch(fallback.hub, {
       env: { OPENAI_API_KEY: 'sk-123' },
-      jobs: NO_JOBS, config: { projectFolders: { p: home }, devRunner: 'codex' },
+      jobs: NO_JOBS, config: { projectFolders: { p: home }, devRunner: 'codex', roles: { primary: { claude: [] } } },
       canRun: () => true,
       runSignIn: fakeRun([['claude auth status', { code: 0, out: '{"loggedIn":true,"subscriptionType":"pro"}' }]]),
       spawnFn: () => ({ pid: 99, on() {}, unref() {} }),
@@ -3678,12 +3715,17 @@ test('Antigravity build profile: sample commands are allowed or refused as inten
   const hits = (rules, cmd) => rules.some((r) => r.startsWith('command(regex:') && new RegExp(`^(?:${r.slice(14, -1)})$`).test(cmd));
   const ok = (cmd) => hits(p.allow, cmd) && !hits(p.deny, cmd);
   for (const cmd of ['git commit -F C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\m.txt', 'git status', 'git status --porcelain', 'cat /tmp/msg.txt', 'git add docs/x.md', 'git add y.md', 'git diff --stat', 'git add src/delegate.js test/unit.test.js', 'git commit -m "AH-0184: x"',
-    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt', 'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
+    'git push -u origin AH-0184-build', 'git push -u origin ah-0184-build', 'git pull --ff-only', 'git pull --ff-only origin main', 'hostname', 'gh pr edit 234 --body-file /tmp/b.md', 'hub deployed AH-1 x', 'git commit -F /tmp/msg.txt',
+    // Issue #399: flags that only start like --all, and an a that is a message or file name.
+    'git commit --allow-empty -m x', 'git commit -m x --allow-empty', 'git commit --allow-empty-message --allow-empty -F /tmp/m.txt',
+    'git commit --amend -F /tmp/m.txt', 'git commit -m add', 'git commit -ma', 'git commit -Fa.txt', 'git commit -m x --no-all', 'git commit -S -F /tmp/m.txt',
+    'gh pr create --title T --body-file /tmp/body.md', 'cat src/delegate.js', 'grep -n foo src/x.js', 'git push origin AH-0184', 'npm test', 'npm ci',
     'hub task show AH-0184', 'hub claim AH-1 --agent antigravity', 'hub task phase AH-1 review --note x', 'hub done AH-1 --summary x', 'hub task link AH-1 pr u', 'gh pr create --title T --body B', 'gh pr checks 230', 'git worktree add /tmp/x', 'git config --get user.name']) {
     assert.ok(ok(cmd), `allowed: ${cmd}`);
   }
   for (const cmd of ['git add .', 'git add -A', 'git add -v -A', 'git add --all', 'git add -u', 'git add src -- .', 'git add :/', 'git add AGENTS.md',
     'git add docs/CLAUDE.md', 'git commit -a -m x', 'git commit -am x', 'git commit -m x -a', 'git commit --all -m x',
+    'git commit -a', 'git commit --all', 'git commit -m x --all', 'git commit -m x --all -v', 'git commit --all=x', 'git commit -va -m x', 'git commit -sam x', 'git commit -qsa', 'git commit -F /tmp/m.txt -pa',
     'git push origin main', 'git push -u origin AH-1:main', 'git push origin AH-1 --force', 'git push -f origin AH-1', 'git push origin +AH-1',
     'git push origin --delete AH-1', 'git push origin HEAD', 'git push upstream AH-1', 'git reset --hard HEAD~1', 'git clean -fdx', 'git rebase main',
     'git merge main', 'git remote set-url origin x', 'git -c core.sshCommand=x push origin AH-1', 'gh pr merge 1', 'gh api repos/x',
@@ -4463,7 +4505,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 29); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings
+    assert.equal((await cli()).settings.length, 37); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models, 3 GH-355 review settings, 1 GH-353 monthly review
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -4598,7 +4640,7 @@ test('AH-0252: defaults keep existing behavior unchanged across all new settings
     out: new Set(), order: ['claude', 'codex'], reviewers: {}, loops: new Set(['p']),
     canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
     folders: { p: '/w/p' }, live: () => false, stale: () => false,
-    route: routeSettings({}), review: reviewSettings({}),
+    route: routeSettings({}), review: reviewSettings({}), roles: { primary: {}, whenBusy: 'wait' },
   });
   assert.equal(job?.agent, 'codex');
 
@@ -5642,20 +5684,18 @@ process.stdin.on('end', () => {
 });
 
 test('AH-0241 wrapper: jobs, sign-in and usage checks start as jobs.runAs through hub-job', { skip: process.platform === 'win32' }, async (t) => {
-  const { startJob, runnerCommand } = await import('../src/delegate.js');
+  const { startJob } = await import('../src/delegate.js');
   const { asJobUser, startAsJobUser, WRAPPER } = await import('../src/runas.js');
   const home = tmp('hub-runas-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = { jobs: { runAs: 'hub-ai', brokerSocket: '/run/agent-hub/broker.sock' } };
-  assert.deepEqual(asJobUser('hub-ai', 'codex', ['login', 'status']), ['sudo', ['-n', '-u', 'hub-ai', WRAPPER, 'run', '--cmd', 'codex', '--timeout', '60', '--', 'login', 'status']]);
+  assert.deepEqual(asJobUser('hub-ai', 'codex', ['login', 'status']), ['/usr/bin/sudo', ['-n', '-u', 'hub-ai', WRAPPER, 'run', '--cmd', 'codex', '--timeout', '60', '--roots', '[]', '--', 'login', 'status']]);
   // The deadline is enforced by the wrapper as the AI user, since hub can't signal that user's processes.
   assert.deepEqual(asJobUser('hub-ai', 'codex', ['app-server'], { timeoutMs: 20000 })[1].slice(5, 9), ['--cmd', 'codex', '--timeout', '20']);
   assert.equal(asJobUser('hub-ai', 'codex', [], { timeoutMs: 9e9 })[1][8], '600');
-  assert.deepEqual(runnerCommand('codex', ['login', 'status'], {}), ['codex', ['login', 'status']]);
-  assert.deepEqual(runnerCommand('codex', ['login', 'status'], config)[0], 'sudo');
   const s = startAsJobUser('hub-ai', { cmd: 'claude', runId: 'r1', promptFile: '/p.md', args: ['-p', 'x'], config, env: { HUB_GITHUB: 'defer' } });
-  assert.deepEqual(s[1].slice(0, 13), ['-n', '-u', 'hub-ai', WRAPPER, 'start', '--cmd', 'claude', '--run', 'r1', '--prompt-file', '/p.md', '--broker', '/run/agent-hub/broker.sock']);
-  assert.deepEqual(s[1].slice(13), ['--github', 'defer', '--', '-p', 'x']);
+  assert.deepEqual(s[1].slice(0, 15), ['-n', '-u', 'hub-ai', WRAPPER, 'start', '--cmd', 'claude', '--run', 'r1', '--prompt-file', '/p.md', '--roots', '[]', '--broker', '/run/agent-hub/broker.sock']);
+  assert.deepEqual(s[1].slice(15), ['--github', 'defer', '--', '-p', 'x']);
   await withEnvAsync({ HUB_HOME: home }, async () => {
     const calls = [];
     const spawnFn = (file, args, opts) => {
@@ -6173,6 +6213,7 @@ test('AH-0191: dispatch never gives Muse code, rework or reviews, even with ever
   const base = {
     out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
     canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' }, // GH-351: kinds, not roles
   };
   const others = new Set(['claude', 'codex', 'antigravity', 'grok']);
   const dev = { id: 'P-1', project: 'p', title: 'Build the page', phase: 'dev', status: 'todo' };
@@ -6189,7 +6230,7 @@ test('AH-0191: dispatch never gives Muse code, rework or reviews, even with ever
   nextJob([dev], { ...base, out: others, guardSkipped });
   assert.match(guardSkipped.get(dev.id), /muse: muse takes only triage and research jobs \(agents\.muse\.kinds\), not work/);
   assert.equal(nextJob([triage], { ...base, out: others }).agent, 'muse');
-  assert.equal(nextJob([triage], { ...base, routing: {} }).agent, 'muse', 'triage still prefers Muse');
+  assert.equal(nextJob([triage], { ...base, roles: undefined }).agent, 'muse', 'triage is Muse\'s primary role by default');
   // Work left for Muse (sent back to it, or assigned) goes to another AI instead of waiting for it.
   assert.equal(nextJob([returned], base).agent, 'codex');
   assert.equal(nextJob([assigned], base).agent, 'codex');
@@ -6363,6 +6404,65 @@ test('GH-349: settings help describes every setting, and loosening a shared prot
   assert.throws(() => s.checkSharedSetting('workflows.list', { hotfix: ['code', 'review'] }, { ...ai, config: {} }), /would remove standard, the default workflow/);
   assert.throws(() => s.setConfigSetting('workflows.default', 'standard', { dir: os.tmpdir() }), /kept in the hub database/);
   assert.throws(() => s.setConfigSetting('pilot.metrics', 'true', { dir: os.tmpdir(), env: { HUB_CLOUD: '1' } }), /belongs to one computer/);
+});
+
+// GH-52 (AH-0282): fail loudly. What can't be reached is said plainly, with why, since when and
+// what waits on it, and the user's question is worded as an ask they can act on.
+test('outages: GitHub errors in plain words, outage text, and the one question sent to the user', async () => {
+  const { classifyGitHubError, outageId, outageSubject, formatOutages, formatWaiting, outageQuestion, signInFix, folderMissing, canRecordOutages } = await import('../src/outages.js');
+  assert.match(classifyGitHubError('gh: To get started with GitHub CLI, please run:  gh auth login').reason, /isn't signed in/);
+  assert.match(classifyGitHubError('HTTP 401: Bad credentials (https://api.github.com/graphql)').fix, /gh auth login/);
+  assert.match(classifyGitHubError('error connecting to api.github.com').reason, /couldn't be reached/);
+  assert.match(classifyGitHubError('getaddrinfo ENOTFOUND api.github.com').reason, /couldn't be reached/);
+  assert.match(classifyGitHubError('The GitHub CLI (gh) is not installed. Run the Agent Hub installer.').reason, /not installed/);
+  assert.match(classifyGitHubError('API rate limit exceeded for user').reason, /rate limit/);
+  assert.equal(classifyGitHubError('HTTP 404: Not Found'), null, 'another failure is not "GitHub is out of reach"');
+
+  assert.equal(outageId({ kind: 'ai', agent: 'codex', computer: 'pc/1' }), 'ai~codex~pc%2F1', 'no slash in a database ID');
+  assert.throws(() => outageId({ kind: 'nope', computer: 'pc1' }), /Unknown outage kind/);
+  assert.equal(outageSubject({ kind: 'github', project: 'app', computer: 'pc1' }), 'GitHub for project "app" on pc1');
+  assert.equal(formatWaiting([{ id: 'AH-1', what: 'review' }, { id: 'AH-2', what: 'review' }, { id: 'AH-3', what: 'dev' }]), '2 reviews (AH-1, AH-2), 1 dev (AH-3)');
+
+  const since = new Date(NOW.getTime() - 3 * 3600e3);
+  const codex = { kind: 'ai', agent: 'codex', computer: 'pc1', reason: 'not signed in', fix: 'codex login --device-auth', since, lastSeen: NOW,
+    blocking: [{ id: 'AH-1', what: 'review' }, { id: 'AH-2', what: 'review' }, { id: 'AH-3', what: 'dev' }] };
+  const text = formatOutages([codex], NOW).join('\n');
+  assert.match(text, /^Can't work right now:/);
+  assert.match(text, /codex on pc1: not signed in, since .+ \(3h ago\)/);
+  assert.match(text, /waiting because of it: 2 reviews \(AH-1, AH-2\), 1 dev \(AH-3\)/);
+  assert.match(text, /fix: codex login --device-auth/);
+  assert.doesNotMatch(text, /last checked/, 'checked recently');
+  assert.match(formatOutages([{ ...codex, lastSeen: since }], NOW).join('\n'), /last checked 3h ago/);
+  assert.deepEqual(formatOutages([], NOW), [], 'nothing out: nothing shown');
+
+  const q = outageQuestion(codex);
+  assert.equal(q.title, "The hub can't use codex on pc1: not signed in");
+  assert.match(q.body, /Waiting because of it: 2 reviews/);
+  assert.match(q.body, /To fix it: codex login --device-auth/);
+  assert.match(q.body, /sends this once/);
+  assert.match(outageQuestion({ kind: 'all', computer: 'pc1', reason: 'codex: is out of usage; claude: not signed in', since }).title, /^No AI can take work on pc1/);
+
+  assert.match(signInFix('codex', {}), /^codex login --device-auth +\(check with: hub signin\)$/);
+  assert.match(signInFix('claude', { jobs: { runAs: 'hub-ai' } }), /^sudo -iu hub-ai {2}then {2}claude auth login --claudeai .*hub signin --user hub-ai/);
+  assert.equal(folderMissing('/w/p', () => false), true);
+  assert.equal(folderMissing('/w/p', () => true), false);
+  assert.equal(folderMissing(undefined, () => false), false, 'an unknown folder is a different reason');
+  assert.equal(canRecordOutages({ getProject() {} }), false, 'a stand-in hub records nothing');
+});
+
+test('nextJob: a project folder that is gone is a reason to wait, never a job that fails', async () => {
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const c = {
+    out: new Set(), order: ['codex'], reviewers: {}, loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
+    folders: { p: '/gone/p' }, missingFolder: (p) => p === 'p', live: () => false, stale: () => false,
+    roles: { primary: {}, whenBusy: 'wait' },
+  };
+  const t = { id: 'AH-9', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {} };
+  assert.match(skipReason(t, c), /the folder of project "p" is missing on this computer \(\/gone\/p\); put it back or run {2}hub project move p <folder>/);
+  assert.equal(nextJob([t], c), null);
+  const waitingOn = new Map();
+  assert.equal(nextJob([t], { ...c, missingFolder: () => false, guard: () => 'not signed in', guardSkipped: new Map(), waitingOn }), null);
+  assert.deepEqual(waitingOn.get('AH-9'), { kind: 'work', agents: ['codex'] }, 'the AI it waited for is remembered');
 });
 
 test('GH-350: triage and test steps, the CI check, step done checks as a setting, and the prompts that use them', async () => {
@@ -6830,4 +6930,911 @@ test('AH-0166 verified probes use exact executable and redact diagnostic output'
   ];
   assert.ok(readings.every((entry) => entry.status === 'ok'));
   assert.doesNotMatch(JSON.stringify(readings), new RegExp(secret));
+});
+test('GH-351: primary roles pick the AI for a step; usage, kinds and the author still come first; whenBusy', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { routingUsage } = await import('../src/routing.js');
+  const { DEFAULT_ROLES, parseRoles, parseRoleSteps, rolesSettings, jobStep } = await import('../src/roles.js');
+  // The setting: steps by job, aliases accepted, unknown AIs and steps refused, defaults per AI.
+  assert.deepEqual(parseRoleSteps('Plan, dev ,coding'), ['plan', 'code']);
+  assert.deepEqual(parseRoleSteps('none'), []);
+  assert.throws(() => parseRoleSteps('merge'), /isn't a step an AI can have as a role/);
+  assert.throws(() => parseRoles({ gemini: ['code'] }), /isn't an AI the hub runs/);
+  const r = rolesSettings({ roles: { primary: { grok: ['code'], claude: [] } } });
+  assert.deepEqual(r.primary.grok, ['code']);
+  assert.deepEqual(r.primary.claude, []);
+  assert.deepEqual(r.primary.codex, [...DEFAULT_ROLES.codex]);
+  assert.equal(r.whenBusy, 'wait');
+  assert.match(rolesSettings({ roles: { primary: 'x', whenBusy: 'soon' } }).diagnostics.map((d) => d.message).join(' '), /must be an object[\s\S]*"wait" or "next"/);
+  assert.equal(jobStep({ phase: 'planning', title: 'x' }), 'plan');
+  assert.equal(jobStep({ phase: 'dev' }, 'rework'), 'code');
+  assert.equal(jobStep({ phase: 'triage' }), 'triage');
+  assert.equal(jobStep({ phase: 'dev' }, 'review'), 'review');
+
+  const base = {
+    out: new Set(), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 3, devRunner: 'codex', folders: { p: '/w/p', q: '/w/q' }, live: () => false, stale: () => false,
+    roles: rolesSettings({}),
+  };
+  const t = (id, over = {}) => ({ id, project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {}, ...over });
+  // Each step goes to its first-choice AI by default.
+  assert.equal(nextJob([t('c')], base).agent, 'claude');
+  assert.match(nextJob([t('c')], base).reason, /primary role: code/);
+  assert.equal(nextJob([t('pl', { phase: 'planning', title: 'Plan the export' })], base).agent, 'antigravity');
+  assert.equal(nextJob([t('ts', { phase: 'test' })], base).agent, 'grok');
+  assert.equal(nextJob([t('tr', { phase: 'triage' })], base).agent, 'muse');
+  assert.equal(nextJob([t('rv', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } })], base).agent, 'codex');
+  // A setting, not a rule: change it and the step goes elsewhere.
+  assert.equal(nextJob([t('c')], { ...base, roles: rolesSettings({ roles: { primary: { claude: [], grok: ['code'] } } }) }).agent, 'grok');
+  // Two AIs with the role: the one with the most usage left.
+  const row = (agent, usedPercent) => ({ observedAt: NOW, agent, status: 'ok', windows: [{ name: 'weekly', usedPercent }] });
+  const both = { ...base, roles: rolesSettings({ roles: { primary: { grok: ['code'] } } }), routing: {}, usage: routingUsage([row('claude', 60), row('grok', 10)], NOW) };
+  assert.equal(nextJob([t('c')], both).agent, 'grok');
+  // Out of usage, or near its reserve: passed over at once, whatever whenBusy says.
+  assert.equal(nextJob([t('c')], { ...base, out: new Set(['claude']) }).agent, 'codex');
+  const reserve = { ...base, routing: { reservePercent: { claude: 30 } }, usage: routingUsage([row('claude', 80)], NOW) };
+  assert.notEqual(nextJob([t('c')], reserve).agent, 'claude');
+  // Not allowed the kind of job: passed over (Muse never codes, even with the role).
+  assert.notEqual(nextJob([t('c')], { ...base, roles: rolesSettings({ roles: { primary: { claude: [], muse: ['code'] } } }) }).agent, 'muse');
+  // Busy with another job: wait for it (the default), or move on with whenBusy next.
+  const busy = { ...base, running: [{ agent: 'claude', project: 'q', kind: 'work' }] };
+  const reasons = new Map();
+  assert.equal(nextJob([t('c')], { ...busy, reasons }), null);
+  assert.match(reasons.get('c'), /waiting on claude/);
+  assert.equal(nextJob([t('c')], { ...busy, roles: { ...base.roles, whenBusy: 'next' } }).agent, 'codex');
+  // Code review: never the author, never the author's company, even with review.crossVendor off.
+  const ownReview = t('rv2', { phase: 'review', builder: 'codex', review: { phase: 'dev', author: 'codex' } });
+  const picked = nextJob([ownReview], { ...base, review: { crossVendor: false } });
+  assert.notEqual(picked.agent, 'codex');
+  const gptAuthor = t('rv3', { phase: 'review', builder: 'chatgpt', review: { phase: 'dev', author: 'chatgpt' } });
+  assert.notEqual(nextJob([gptAuthor], { ...base, review: { crossVendor: false } }).agent, 'codex', 'same company as the author');
+  // A plan review with review.crossVendor off may go to the same company (only code is fixed).
+  const planReview = t('pr', { phase: 'planning', title: 'Plan', review: { phase: 'planning', author: 'chatgpt' } });
+  assert.equal(nextJob([planReview], { ...base, review: { crossVendor: false } }).agent, 'codex');
+  // A project's own reviewer for the step still comes first.
+  assert.equal(nextJob([t('rv4', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } })], { ...base, reviewers: { p: { dev: 'grok' } } }).agent, 'grok');
+  // whenBusy also holds a review under routing.otherVendorReviewer (Codex review on PR 367).
+  const codeReview = t('rv5', { phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } });
+  const otherVendor = { ...base, routing: { otherVendorReviewer: true }, running: [{ agent: 'codex', project: 'q', kind: 'review' }] };
+  const held = new Map();
+  assert.equal(nextJob([codeReview], { ...otherVendor, reasons: held }), null);
+  assert.match(held.get('rv5'), /waiting on codex/);
+  assert.notEqual(nextJob([codeReview], { ...otherVendor, roles: { ...base.roles, whenBusy: 'next' } }).agent, 'codex');
+  // Usage is read when two AIs share a role, even with no routing limits set (Codex review on PR 367).
+  const { rolesNeedUsage } = await import('../src/roles.js');
+  assert.equal(rolesNeedUsage(rolesSettings({}).primary), false);
+  assert.equal(rolesNeedUsage(rolesSettings({ roles: { primary: { grok: ['code'] } } }).primary), true);
+});
+
+test('GH-352: a model and effort for each AI, per step; own-company plan models only; each tool gets its flags', async () => {
+  const m = await import('../src/models.js');
+  const { RUNNERS } = await import('../src/delegate.js');
+  // The setting: shorthand, steps (by job, aliases accepted), effort; "default" means not set.
+  assert.deepEqual(m.parseModels({ claude: 'opus' }), { claude: { model: 'opus' } });
+  assert.deepEqual(m.parseModels('{"claude": {"model": "sonnet", "effort": "medium", "steps": {"Planning": "opus", "review": {"model": "opus", "effort": "high"}}}}'),
+    { claude: { model: 'sonnet', effort: 'medium', steps: { plan: { model: 'opus' }, review: { model: 'opus', effort: 'high' } } } });
+  assert.deepEqual(m.parseModels({ codex: { model: 'default', effort: 'default' } }), {});
+  // Refused: other companies' models, models that can bill beyond the plan, the tool's auto choice, unknown AIs, steps and efforts.
+  assert.throws(() => m.parseModels({ antigravity: 'claude-opus-5-5-high' }), /second allowance[\s\S]*hub model set antigravity claude-opus-5-5-high --when-out/);
+  assert.throws(() => m.parseModels({ antigravity: 'gpt-6.2-sol' }), /only Google models[\s\S]*gemini-\*/);
+  assert.throws(() => m.parseModels({ grok: 'auto-smart' }), /only xAI models/);
+  assert.throws(() => m.parseModels({ grok: 'claude-opus-5' }), /only xAI models/);
+  assert.throws(() => m.parseModels({ codex: 'gemini-4-neon-high' }), /only OpenAI models/);
+  assert.throws(() => m.parseModels({ muse: 'gpt-6.2-sol' }), /only Meta models/);
+  assert.throws(() => m.parseModels({ claude: 'fable' }), /paid usage credits/);
+  assert.throws(() => m.parseModels({ claude: 'opus[1m]' }), /paid usage credits/);
+  assert.throws(() => m.parseModels({ claude: 'gpt-6.2-sol' }), /only Anthropic models/);
+  assert.throws(() => m.parseModels({ gemini: 'gemini-4-neon-high' }), /isn't an AI the hub runs/);
+  assert.throws(() => m.parseModels({ claude: { steps: { merge: 'opus' } } }), /isn't a step/);
+  assert.throws(() => m.parseModels({ claude: { effort: 'turbo' } }), /low, medium, high, xhigh, max/);
+  assert.throws(() => m.parseModels({ muse: { effort: 'ultra' } }), /effort must be one of/);
+  assert.throws(() => m.parseModels({ claude: { model: 'opus', speed: 'fast' } }), /has "speed"/);
+  assert.equal(m.parseWhenLimited('Wait'), 'wait');
+  assert.throws(() => m.parseWhenLimited('cheaper-model'), /"next-ai" or "wait"/);
+  // A broken saved value falls back to the defaults, with a diagnostic.
+  assert.match(m.modelsSettings({ models: { perAi: 'x', whenLimited: 'soon' } }).diagnostics.map((d) => d.message).join(' '), /must be an object[\s\S]*"next-ai" or "wait"/);
+
+  // Which choice a job gets: the step's, then the AI's, then the default.
+  const config = { models: { perAi: { claude: { model: 'sonnet', steps: { review: { model: 'opus', effort: 'high' }, plan: { effort: 'high' } } }, grok: { steps: { test: { model: 'grok-4.6', effort: 'low' } } } } } };
+  assert.deepEqual(m.modelFor('claude', 'review', config), { model: 'opus', effort: 'high' });
+  assert.deepEqual(m.modelFor('claude', 'plan', config), { model: 'sonnet', effort: 'high' });
+  assert.deepEqual(m.modelFor('claude', 'code', {}), { model: 'sonnet', effort: 'medium' }, 'unset: Sonnet at medium, as before');
+  assert.deepEqual(m.modelFor('codex', 'review', {}), { model: null, effort: null }, 'unset: the tool\'s own default');
+  assert.deepEqual(m.modelFor('grok', 'code', { agents: { grok: { model: 'grok-4.5' } } }), { model: 'grok-4.5', effort: null });
+  assert.deepEqual(m.jobModel('grok', { phase: 'test' }, 'work', config), { model: 'grok-4.6', effort: 'low' });
+  assert.deepEqual(m.jobModel('claude', { phase: 'dev' }, 'review', config), { model: 'opus', effort: 'high' });
+  assert.deepEqual(m.chosenModels('claude', config), ['sonnet', 'opus']);
+  assert.equal(m.formatModel('claude', config), 'sonnet, medium effort; review: opus, high effort; plan: sonnet, high effort');
+
+  // Each tool's own flags.
+  const task = { id: 'T-1', phase: 'dev' };
+  const claude = RUNNERS.claude.args({ prompt: 'P', file: '/r/f.md', kind: 'review', config, task });
+  assert.deepEqual(claude.slice(claude.indexOf('--model'), claude.indexOf('--model') + 4), ['--model', 'opus', '--effort', 'high']);
+  const claudeDefault = RUNNERS.claude.args({ prompt: 'P', file: '/r/f.md', kind: 'work', config: {}, task });
+  assert.deepEqual(claudeDefault.slice(claudeDefault.indexOf('--model'), claudeDefault.indexOf('--model') + 4), ['--model', 'sonnet', '--effort', 'medium']);
+  const codexCfg = { models: { perAi: { codex: { model: 'gpt-6.2-sol', effort: 'high' } } } };
+  const codex = RUNNERS.codex.args({ prompt: 'P', dir: '/w', kind: 'work', config: codexCfg, task });
+  assert.deepEqual(codex.slice(0, 5), ['exec', '-m', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"']);
+  assert.ok(!RUNNERS.codex.args({ prompt: 'P', dir: '/w', kind: 'work', config: {}, task }).includes('-m'), 'no -m when not set');
+  const agy = RUNNERS.antigravity.args({ prompt: 'P', kind: 'work', dir: '/w', file: '/r/f.md', config: { models: { perAi: { antigravity: 'gemini-4-neon-high' } } }, task, home: '/home/x', env: {} });
+  assert.deepEqual(agy.slice(0, 4), ['-p', 'P', '--model', 'gemini-4-neon-high']);
+  const grok = RUNNERS.grok.args({ file: '/f.md', kind: 'work', config, task: { phase: 'test' } });
+  assert.deepEqual(grok.slice(0, 4), ['--model', 'grok-4.6', '--reasoning-effort', 'low']);
+  const muse = RUNNERS.muse.args({ file: '/f.md', kind: 'work', config: { models: { perAi: { muse: { model: 'muse-spark-1.3', effort: 'low' } } } }, task: { phase: 'triage' } });
+  assert.deepEqual(muse.slice(0, 5), ['exec', '--model', 'muse-spark-1.3', '--reasoning-effort', 'low']);
+
+  // Each tool's own model list, as printed on pvm-ai (Dec 2026).
+  assert.deepEqual(m.MODEL_LISTS.antigravity.parse('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n'), ['gemini-4-neon-high', 'claude-opus-5-5-low']);
+  assert.deepEqual(m.MODEL_LISTS.muse.parse('muse: local session messaging disabled: session logging is required\nmuse-wonder-1.0\nmuse-spark-1.3\n'), ['muse-wonder-1.0', 'muse-spark-1.3']);
+  assert.deepEqual(m.MODEL_LISTS.codex.parse('{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}'), ['gpt-6.2-sol']);
+  assert.equal(m.MODEL_LISTS.codex.parse('not json'), null);
+});
+
+test('Antigravity whenOut: its plan\'s Claude allowance is used while Gemini is used up, and that work counts as Anthropic\'s for reviews', async () => {
+  const m = await import('../src/models.js');
+  const { applyAllowances } = await import('../src/routing.js');
+  const { crossVendorCheck, workVendorsOf } = await import('../src/workflow.js');
+  const { RUNNERS } = await import('../src/delegate.js');
+  // The setting: only Antigravity has a second allowance, only its plan's Claude models, never per step.
+  assert.deepEqual(m.parseModels({ antigravity: { model: 'gemini-4-neon-high', whenOut: 'Claude-Opus-5-5-High' } }), { antigravity: { model: 'gemini-4-neon-high', whenOut: 'claude-opus-5-5-high' } });
+  assert.deepEqual(m.parseModels({ antigravity: { whenOut: 'default' } }), {});
+  assert.throws(() => m.parseModels({ codex: { whenOut: 'claude-opus-5-5-high' } }), /Only antigravity has a second allowance/);
+  assert.throws(() => m.parseModels({ antigravity: { whenOut: 'gemini-4-neon-high' } }), /whenOut must be one of the Claude models/);
+  assert.throws(() => m.parseModels({ antigravity: { whenOut: 'gpt-oss-120b' } }), /whenOut must be one of the Claude models/);
+  assert.throws(() => m.parseModels({ antigravity: { steps: { review: { whenOut: 'claude-opus-5-5-high' } } } }), /has "whenOut"; use model, effort\./);
+  const config = { models: { perAi: { antigravity: { model: 'gemini-4-neon-high', effort: 'high', whenOut: 'claude-opus-5-5-high' } } } };
+  assert.deepEqual(m.whenOutModel('antigravity', config), { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic' });
+  assert.equal(m.whenOutModel('antigravity', {}), null);
+  assert.deepEqual(m.chosenModels('antigravity', config), ['gemini-4-neon-high', 'claude-opus-5-5-high'], 'hub doctor checks it against agy models');
+  assert.match(m.formatModel('antigravity', config), /when its Gemini allowance is used up: claude-opus-5-5-high \(from its Claude allowance; reviewed as Anthropic's work\)/);
+  assert.equal(m.allowanceOf('antigravity', null).id, 'gemini');
+  assert.equal(m.allowanceOf('codex', 'gpt-6.2-sol'), null);
+
+  // The job: a run dispatch started on the second allowance carries the model; no --effort with it.
+  const onClaude = { id: 'T-1', phase: 'dev', run: { agent: 'antigravity', model: 'claude-opus-5-5-high', vendor: 'anthropic', allowance: 'claude' } };
+  assert.deepEqual(m.jobModel('antigravity', onClaude, 'work', config), { model: 'claude-opus-5-5-high', effort: null });
+  assert.deepEqual(m.jobModel('antigravity', { ...onClaude, run: { agent: 'antigravity' } }, 'work', config), { model: 'gemini-4-neon-high', effort: 'high' });
+  assert.deepEqual(m.jobModel('antigravity', { ...onClaude, run: { agent: 'antigravity', model: 'gpt-6.2-sol' } }, 'work', config), { model: 'gemini-4-neon-high', effort: 'high' }, 'a run model that isn\'t a whenOut model is ignored');
+  const agy = RUNNERS.antigravity.args({ prompt: 'P', kind: 'work', dir: '/w', file: '/r/f.md', config, task: onClaude, home: '/home/x', env: {} });
+  assert.deepEqual(agy.slice(0, 4), ['-p', 'P', '--model', 'claude-opus-5-5-high']);
+  assert.ok(!agy.includes('--effort'));
+
+  // Routing: Gemini first; the Claude allowance only while Gemini is used up, and only with whenOut set.
+  const now = new Date(NOW);
+  const later = new Date(now.getTime() + 3600_000);
+  const reading = (gemini, claude) => new Map([['antigravity', { name: 'x', usedPercent: Math.max(gemini, claude ?? 0), windows: [
+    { name: 'Gemini 5-hour', usedPercent: gemini, resetsAt: later },
+    ...(claude === undefined ? [] : [{ name: 'Claude and GPT 5-hour', usedPercent: claude, resetsAt: later }]),
+  ] }]]);
+  const routing = { maxUsedPercent: 90 };
+  let r = applyAllowances({ usage: reading(40, 95), out: new Set(), routing, config, now });
+  assert.equal(r.second.size, 0, 'Gemini has room: Gemini');
+  assert.equal(r.usage.get('antigravity').name, 'Gemini 5-hour', 'a full Claude allowance doesn\'t hold back Gemini jobs');
+  r = applyAllowances({ usage: reading(95), out: new Set(), routing, config, now });
+  assert.deepEqual({ ...r.second.get('antigravity'), reason: undefined }, { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic', reason: undefined });
+  assert.match(r.second.get('antigravity').reason, /Gemini 5-hour is 95% used/);
+  assert.equal(r.usage.get('antigravity').usedPercent, 0, 'an allowance not used yet counts as unused');
+  r = applyAllowances({ usage: reading(95, 30), out: new Set(), routing, config, now });
+  assert.equal(r.usage.get('antigravity').name, 'Claude and GPT 5-hour');
+  r = applyAllowances({ usage: reading(95, 95), out: new Set(), routing, config, now });
+  assert.equal(r.second.size, 0);
+  assert.ok(r.usage.get('antigravity').windows.some((w) => w.name === 'Gemini 5-hour'), 'both used up: its reading says why');
+  r = applyAllowances({ usage: reading(95), out: new Set(), routing, config: {}, now });
+  assert.equal(r.second.size, 0, 'no whenOut: never another model');
+  // A hold the hub recorded when a job hit Google's limit (before usage shows it).
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: later }]]), now });
+  assert.equal(r.second.get('antigravity')?.model, 'claude-opus-5-5-high');
+  assert.match(r.second.get('antigravity').reason, /its Gemini allowance is used up until/);
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: later, claude: later }]]), now });
+  assert.ok(r.out.has('antigravity'), 'both held: out');
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config: {}, allowanceOut: new Map([['antigravity', { gemini: later }]]), now });
+  assert.ok(r.out.has('antigravity'), 'Gemini held and no whenOut: out');
+  r = applyAllowances({ usage: new Map(), out: new Set(), routing, config, allowanceOut: new Map([['antigravity', { gemini: now }]]), now: later });
+  assert.equal(r.second.size, 0, 'a hold that has reset is over');
+
+  // Reviews: a task's work done on Claude's models counts as Anthropic's.
+  const task = { builder: 'antigravity', builderVendor: 'google', workVendors: { dev: ['anthropic'] } };
+  assert.deepEqual(workVendorsOf(task, 'review'), ['anthropic'], 'the code steps share one list');
+  assert.equal(crossVendorCheck({ builder: 'antigravity', builderVendor: 'google', builderVendors: workVendorsOf(task, 'dev'), reviewer: 'claude' }).sameVendor, true);
+  assert.equal(crossVendorCheck({ builder: 'antigravity', builderVendor: 'google', builderVendors: workVendorsOf(task, 'dev'), reviewer: 'codex' }).differentVendor, true);
+  assert.equal(crossVendorCheck({ builder: 'claude', reviewer: 'antigravity', reviewerVendor: 'anthropic' }).sameVendor, true, 'Antigravity on Claude reviews as Anthropic');
+  assert.equal(crossVendorCheck({ builder: 'codex', reviewer: 'antigravity', reviewerVendor: 'anthropic' }).differentVendor, true);
+});
+
+test('Antigravity whenOut: dispatch gives Claude\'s code review to an AI of another company when Antigravity would run on Claude', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { rolesSettings } = await import('../src/roles.js');
+  const base = {
+    out: new Set(['codex']), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 3, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: rolesSettings({ roles: { primary: { antigravity: ['review'] } } }),
+  };
+  const review = { id: 'r', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } };
+  assert.equal(nextJob([review], base).agent, 'antigravity', 'on Gemini, Antigravity may review Claude\'s code');
+  const second = new Map([['antigravity', { model: 'claude-opus-5-5-high', allowance: 'claude', vendor: 'anthropic', reason: 'Gemini 5-hour is 95% used' }]]);
+  const job = nextJob([review], { ...base, second });
+  assert.notEqual(job?.agent, 'antigravity', 'on Claude it may not');
+  assert.notEqual(job?.agent, 'claude');
+  // Code Antigravity wrote on Claude: Claude doesn't review it; a third company does.
+  const agyCode = { ...review, id: 'a', builder: 'antigravity', builderVendor: 'google', workVendors: { dev: ['anthropic'] }, review: { phase: 'dev', author: 'antigravity', authorVendor: 'google' } };
+  const picked = nextJob([agyCode], { ...base, out: new Set(['codex', 'grok', 'muse']) });
+  assert.equal(picked, null, 'only Claude is left, and it may not review that code');
+  // A work job on the second allowance says why.
+  const work = { id: 'w', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'planning', assignee: 'antigravity', workedBy: {} };
+  assert.match(nextJob([work], { ...base, second }).reason, /on claude-opus-5-5-high, because Gemini 5-hour is 95% used/);
+});
+
+test('GH-352: models.whenLimited wait holds a step for its out-of-usage first choice; next-ai moves on', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const { rolesSettings } = await import('../src/roles.js');
+  const base = {
+    out: new Set(['claude']), order: ['claude', 'codex', 'antigravity', 'grok', 'muse'], reviewers: {}, loops: new Set(['p']),
+    canRun: () => true, running: [], maxJobs: 3, devRunner: 'codex', folders: { p: '/w/p' }, live: () => false, stale: () => false,
+    roles: rolesSettings({}),
+  };
+  const t = { id: 'c', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', workedBy: {} };
+  assert.notEqual(nextJob([t], base).agent, 'claude', 'next-ai (the default): another AI codes');
+  const reasons = new Map();
+  assert.equal(nextJob([t], { ...base, models: { whenLimited: 'wait' }, reasons }), null);
+  assert.match(reasons.get('c'), /waiting for claude, the first choice for this step, to have usage again \(out of usage; models\.whenLimited is wait\)/);
+  // A step with no first choice isn't held, and nor is one whose first choice has usage.
+  assert.ok(nextJob([t], { ...base, models: { whenLimited: 'wait' }, roles: rolesSettings({ roles: { primary: { claude: [] } } }) }));
+  assert.equal(nextJob([t], { ...base, out: new Set(), models: { whenLimited: 'wait' } }).agent, 'claude');
+  // A review: the first-choice reviewer out of usage holds it too.
+  const review = { ...t, id: 'r', phase: 'review', builder: 'claude', review: { phase: 'dev', author: 'claude' } };
+  const held = new Map();
+  assert.equal(nextJob([review], { ...base, out: new Set(['codex']), models: { whenLimited: 'wait' }, reasons: held }), null);
+  assert.match(held.get('r'), /waiting for codex/);
+  assert.ok(nextJob([review], { ...base, out: new Set(['codex']) }), 'next-ai: another company reviews');
+});
+
+test('GH-352: hub doctor checks each chosen model against the tool\'s own model list', async () => {
+  const { runDoctor } = await import('../src/doctor.js');
+  const home = tmp('doc-models-');
+  const run = fakeRun([
+    ['agy models', { code: 0, out: 'Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n' }],
+    ['muse exec --list-models', { code: 0, out: 'muse-spark-1.3\n' }],
+  ]);
+  const doctor = (perAi) => runDoctor({ run, has: (c) => ['agy', 'muse', 'codex'].includes(c), env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p',
+    modelConfig: async () => ({ models: { perAi } }) });
+  const label = (checks, name) => checks.find((c) => c.label === `${name} models for hub jobs`);
+  let checks = await doctor({ antigravity: { model: 'gemini-4-neon-high', steps: { review: 'gemini-4-carbon-high' } }, muse: 'muse-spark-1.3' });
+  assert.equal(label(checks, 'Google Antigravity').status, 'fix');
+  assert.match(label(checks, 'Google Antigravity').detail, /gemini-4-carbon-high not in agy models on this computer/);
+  assert.equal(label(checks, 'Meta Muse Code').status, 'ok');
+  assert.equal(label(checks, 'OpenAI Codex'), undefined, 'nothing chosen for Codex: nothing to check');
+  checks = await doctor({ codex: 'gpt-6.2-sol' });
+  assert.equal(label(checks, 'OpenAI Codex').status, 'info', 'an unreadable list is reported, not failed');
+
+  // With jobs.runAs, the list is read as the AI account through the job wrapper, the way jobs run,
+  // even when the tool isn't installed for this user (Codex review on PR 377).
+  const calls = [];
+  const asAi = async (cmd, args) => {
+    calls.push([cmd, ...args].join(' '));
+    return /--cmd agy --timeout \d+ .* -- models$/.test([cmd, ...args].join(' ')) ? { code: 0, out: 'gemini-4-carbon-high\tGemini 4 Carbon (High)\n' } : { code: 0, out: '' };
+  };
+  const viaAi = (ready) => runDoctor({ run: asAi, has: () => false, env: { AGENT_HUB_HOME: home }, home, cwd: home, project: 'p',
+    config: { jobs: { runAs: 'hub-ai' } }, jobAccountReady: () => ready,
+    verifyJobRunner: () => ({ ok: ready, user: 'hub-ai', identity: 'a'.repeat(64) }),
+    modelConfig: async () => ({ models: { perAi: { antigravity: 'gemini-4-carbon-high' } } }) });
+  checks = await viaAi(true);
+  assert.equal(label(checks, 'Google Antigravity').status, 'ok');
+  assert.match(label(checks, 'Google Antigravity').detail, /checked for hub-ai/);
+  assert.ok(calls.some((c) => /^\/usr\/bin\/sudo -n -u hub-ai .* run --cmd agy --timeout 30 --roots \[\] --identity a{64} -- models$/.test(c)), calls.join('\n'));
+  checks = await viaAi(false);
+  assert.match(label(checks, 'Google Antigravity').detail, /runs? as hub-ai, which isn't ready yet/);
+});
+
+test('GH-352: the Grok job guard checks the models Grok jobs will use (models.perAi), not only agents.grok.model (Codex review on PR 377)', async () => {
+  const { runnerConfigBlock, runnerGuardBlock } = await import('../src/signin-guard.js');
+  const { grokModelsFor } = await import('../src/config.js');
+  const status = { kind: 'subscription', models: ['grok-4.8'] };
+  const chosen = { models: { perAi: { grok: { model: 'grok-4.8' } } } };
+  assert.deepEqual(grokModelsFor(chosen), ['grok-4.8'], 'the legacy default no longer counts once a model is chosen');
+  assert.equal(await runnerGuardBlock('grok', { env: {}, config: chosen, check: async () => status }), null);
+  assert.match(await runnerGuardBlock('grok', { env: {}, config: {}, check: async () => status }), /grok-4\.7" is not in the `grok models` list/);
+  // Each step's model counts too.
+  const step = { models: { perAi: { grok: { model: 'grok-4.8', steps: { test: 'grok-4.9' } } } } };
+  assert.deepEqual(grokModelsFor(step), ['grok-4.8', 'grok-4.9']);
+  assert.match(await runnerGuardBlock('grok', { env: {}, config: step, check: async () => status }), /grok-4\.9/);
+  assert.equal(runnerConfigBlock('grok', { env: {}, config: chosen }), null);
+  assert.deepEqual(grokModelsFor({ agents: { grok: { model: 'grok-4.5' } } }), ['grok-4.5']);
+});
+
+test('GH-352: dispatch checks Grok against the shared models.perAi choice (Codex review on PR 377)', async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { NO_JOBS } = await import('../src/jobs.js');
+  const task = { id: 'P-0003', project: 'p', title: 'Test it', status: 'todo', phase: 'dev', assignee: 'grok' };
+  const leased = [];
+  const shared = { models: { perAi: { grok: 'grok-4.8' } } };
+  const hub = {
+    now: () => NOW,
+    openTasks: async () => [task],
+    outAgents: async () => new Set(),
+    agentOrder: async () => ['grok'],
+    liveRun: () => false,
+    getProject: async () => ({ loop: true }),
+    takeDispatchLock: async () => () => {},
+    takeRun: async (id, { agent }) => { leased.push([id, agent]); },
+    configWithShared: async (c) => ({ ...c, ...shared }),
+  };
+  const options = {
+    jobs: NO_JOBS, env: {}, config: { projectFolders: { p: os.tmpdir() } },
+    canRun: (agent) => agent === 'grok',
+    runSignIn: fakeRun([['grok models', { code: 0, out: 'You are logged in with grok.com.\n\nAvailable models:\n  * grok-4.8 (default)\n' }]]),
+  };
+  await dispatch(hub, options);
+  assert.deepEqual(leased, [['P-0003', 'grok']], 'grok-4.7 (the old default) is not needed once grok-4.8 is chosen');
+});
+
+test('GH-355: review.checkPrBeforeStart, review.postToPr and review.retries settings validate, fall back cleanly, and provide built-in help', async () => {
+  const { checkSharedSetting, settingsHelp, listConfigSettings } = await import('../src/settings.js');
+  const { parseReviewRunSetting, reviewRunSettings } = await import('../src/review-runs.js');
+
+  assert.equal(parseReviewRunSetting('checkPrBeforeStart', 'off'), false);
+  assert.equal(parseReviewRunSetting('checkPrBeforeStart', 'true'), true);
+  assert.equal(parseReviewRunSetting('postToPr', false), false);
+  assert.equal(parseReviewRunSetting('retries', '2'), 2);
+  assert.throws(() => parseReviewRunSetting('retries', -1), /0 to 5/);
+  assert.throws(() => parseReviewRunSetting('retries', 6), /0 to 5/);
+  assert.throws(() => parseReviewRunSetting('postToPr', 'maybe'), /true or false/);
+
+  const defaults = reviewRunSettings({});
+  assert.deepEqual(defaults, { checkPrBeforeStart: true, postToPr: true, retries: 1, diagnostics: [] });
+  assert.equal(reviewRunSettings({ maxRetries: 0 }).retries, 0, 'falls back to maxRetries when review.retries is unset');
+  assert.equal(reviewRunSettings({ maxRetries: 0, review: { retries: 3 } }).retries, 3, 'explicit review.retries overrides maxRetries');
+  const bad = reviewRunSettings({ review: { checkPrBeforeStart: 'nope', postToPr: 9, retries: 99 } });
+  assert.equal(bad.checkPrBeforeStart, true);
+  assert.equal(bad.postToPr, true);
+  assert.equal(bad.retries, 1);
+  assert.equal(bad.diagnostics.length, 3);
+
+  assert.equal(checkSharedSetting('review.retries', '0'), 0);
+  assert.equal(checkSharedSetting('review.postToPr', 'false'), false);
+  assert.equal(checkSharedSetting('review.checkPrBeforeStart', 'on'), true);
+
+  const listed = listConfigSettings({ review: { retries: 2 } }).settings;
+  assert.equal(listed.find((s) => s.key === 'review.retries').value, 2);
+  for (const key of ['review.checkPrBeforeStart', 'review.postToPr', 'review.retries']) {
+    const help = settingsHelp(listed, { key });
+    assert.equal(help.length, 1);
+    assert.match(help[0].kept, /shared by every computer/);
+    assert.ok(help[0].description.length > 20);
+  }
+});
+
+test('GH-355: inspectReviewPrs drops merged or closed PRs, re-queues pushed commits, and refuses duplicate commit reviews', async () => {
+  const { inspectReviewPrs } = await import('../src/review-runs.js');
+  const url = 'https://github.com/me/repo/pull/7';
+  const task = {
+    id: 'AH-0281',
+    links: { pr: url },
+    reviewQueue: { prs: [{ url, repo: 'me/repo', number: 7, sha: '1'.repeat(40) }] },
+  };
+  const ghFor = (pr) => ({ pullRequest: async () => pr });
+
+  const merged = await inspectReviewPrs({
+    gh: ghFor({ state: 'closed', merged: true, head: { sha: '1'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(merged.outcome, 'drop');
+  // Codex review of PR 387: a deploy or runbook review checks work after the merge, so it still runs.
+  for (const work of ['deploy', 'runbook']) {
+    const later = await inspectReviewPrs({
+      gh: ghFor({ state: 'closed', merged: true, head: { sha: '1'.repeat(40) } }),
+      task, allowedRepos: ['me/repo'], work,
+    });
+    assert.equal(later.outcome, 'ok', `a ${work} review of a merged PR is not dropped`);
+  }
+  assert.equal(merged.state, 'merged');
+  assert.match(merged.reason, /already merged/);
+
+  const closed = await inspectReviewPrs({
+    gh: ghFor({ state: 'closed', merged: false, head: { sha: '1'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(closed.outcome, 'drop');
+  assert.equal(closed.state, 'closed');
+  assert.match(closed.reason, /was closed/);
+
+  const pushed = await inspectReviewPrs({
+    gh: ghFor({ state: 'open', merged: false, head: { sha: '2'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(pushed.outcome, 'requeue');
+  assert.equal(pushed.changed.fromSha, '1'.repeat(40));
+  assert.equal(pushed.changed.toSha, '2'.repeat(40));
+  assert.match(pushed.reason, /re-queued for new commit 2222222.*was queued for 1111111/);
+
+  const already = await inspectReviewPrs({
+    gh: ghFor({ state: 'open', merged: false, head: { sha: '1'.repeat(40) } }),
+    task: { ...task, reviewedCommits: { dev: { ['1'.repeat(40)]: { by: 'codex', verdict: 'pass' } } } },
+    allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(already.outcome, 'already-reviewed');
+  assert.match(already.reason, /already reviewed by codex \(PASS\)/);
+
+  const ok = await inspectReviewPrs({
+    gh: ghFor({ state: 'open', merged: false, head: { sha: '1'.repeat(40) } }),
+    task, allowedRepos: ['me/repo'], work: 'dev',
+  });
+  assert.equal(ok.outcome, 'ok');
+  assert.ok(ok.prefetched.get('me/repo#7'));
+});
+
+test('GH-355: nextJob retries an interrupted review on the same AI, holds for it when busy, and blocks tasks waiting to post a saved review', async () => {
+  const { nextJob, skipReason } = await import('../src/dispatch.js');
+  const base = {
+    now: NOW,
+    out: new Set(),
+    order: ['claude', 'codex', 'antigravity', 'grok'],
+    reviewers: {},
+    loops: new Set(['p']),
+    canRun: () => true,
+    running: [],
+    maxJobs: 2,
+    devRunner: 'codex',
+    folders: { p: '/w/p' },
+    live: () => false,
+    stale: () => false,
+    roles: { primary: {}, whenBusy: 'next' },
+  };
+  const retrying = {
+    id: 'AH-1', project: 'p', status: 'todo', priority: 1, createdAt: NOW, phase: 'dev',
+    builder: 'claude', review: { phase: 'dev', next: 'runbook', author: 'claude' },
+    runFailures: { count: 1, lastAgent: 'codex', kind: 'review' },
+    reviewRetry: { agent: 'codex', count: 1 },
+  };
+  // Retried by codex (the same AI), not handed to antigravity or grok.
+  const picked = nextJob([retrying], base);
+  assert.equal(picked?.agent, 'codex');
+  assert.match(picked?.reason, /retrying interrupted review/);
+
+  // When codex is busy at maxParallel, a second AI still does not take it.
+  const reasons = new Map();
+  assert.equal(nextJob([retrying], { ...base, running: [{ agent: 'codex', project: 'other', kind: 'review' }], reasons }), null);
+  assert.match(reasons.get('AH-1'), /waiting on codex at maxParallel capacity/);
+
+  // Ordinary work jobs still switch to a different AI after a failure.
+  const workFail = {
+    id: 'AH-2', project: 'p', status: 'todo', priority: 1, createdAt: NOW, phase: 'dev',
+    runFailures: { count: 1, lastAgent: 'codex', kind: 'work' },
+  };
+  assert.notEqual(nextJob([workFail], base)?.agent, 'codex');
+
+  // A review whose verdict is saved in pendingReviewPost is never offered as a new review run.
+  const pendingPost = {
+    ...retrying, id: 'AH-3', runFailures: undefined, reviewRetry: undefined,
+    pendingReviewPost: { by: 'codex', verdict: 'pass', attempts: 1, postingAt: null },
+  };
+  assert.match(skipReason(pendingPost, base), /waiting to retry posting codex's review verdict to GitHub/);
+  assert.equal(nextJob([pendingPost], base), null);
+});
+
+test('GH-355: a retry held for its first reviewer opens to others once that AI is out of usage or its review breaker is open (Codex review of PR 387)', async () => {
+  const { retryHeldFor } = await import('../src/store.js');
+  const t = { id: 'AH-9', project: 'p', status: 'todo', priority: 1, createdAt: NOW, phase: 'review', builder: 'claude', reviewRetry: { agent: 'codex', count: 1 } };
+  assert.equal(retryHeldFor(t, 'antigravity'), true);
+  assert.equal(retryHeldFor(t, 'codex'), false, 'the first reviewer may always retry');
+  assert.equal(retryHeldFor(t, 'antigravity', new Set(['codex'])), false, 'codex out of usage');
+  assert.equal(retryHeldFor(t, 'antigravity', new Set(), new Set(['codex'])), false, "codex's review breaker is open");
+  const h = new Hub(null, { now: () => NOW, staleHours: 6 });
+  const kinds = { antigravity: ['triage', 'research', 'work', 'rework', 'review'] };
+  assert.equal(h.pickNext([t], 'antigravity', 'p', NOW, new Set(), {}, null, { kinds }), null, 'held for codex');
+  assert.equal(h.pickNext([t], 'antigravity', 'p', NOW, new Set(), {}, null, { kinds, breakers: new Set(['codex']) })?.id, 'AH-9', 'offered once codex\'s breaker is open');
+});
+
+test('GH-355: PR review comment marker passes scrubText untouched and postPendingReviewToPrs deduplicates on retry', async () => {
+  const { formatPrReviewComment, postPendingReviewToPrs } = await import('../src/review-runs.js');
+  const { scrubText } = await import('../src/guard.js');
+
+  const { marker, body } = formatPrReviewComment({
+    taskId: 'AH-0281', work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+  });
+  assert.equal(scrubText(body), body, 'guard leaves the deterministic agent-hub review marker intact');
+  assert.ok(body.includes(marker));
+
+  const posted = [];
+  const gh = {
+    commentsSince: async () => [{ id: 77, body }],
+    comment: async (_r, _n, b) => { posted.push(b); return { id: 88 }; },
+  };
+  // On retry (attempts: 1), existing comment with matching marker is detected without posting a duplicate!
+  const res = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    attempts: 1,
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 0);
+  assert.deepEqual(res, [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: true, commentId: 77 }]);
+
+  // Codex review of PR 386: a first pass that posted but stopped before recording it leaves attempts
+  // at 0; the next pass still finds the marker instead of posting a second comment.
+  const again = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    attempts: 0,
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 0);
+  assert.equal(again[0].commentId, 77);
+  // With no matching comment yet, it posts once.
+  const fresh = await postPendingReviewToPrs({ ...gh, commentsSince: async () => [] }, 'AH-0281', {
+    work: 'dev', verdict: 'changes', by: 'codex', note: 'Check null branch', sha: 'abcdef1234567890',
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 1);
+  assert.equal(fresh[0].commentId, 88);
+
+  // Codex review of PR 387: the same AI reviewing another phase at the same commit posts its own comment.
+  const runbook = formatPrReviewComment({ taskId: 'AH-0281', work: 'runbook', verdict: 'pass', by: 'codex', sha: 'abcdef1234567890' });
+  assert.notEqual(runbook.marker, marker, 'the phase is part of the marker');
+  const later = await postPendingReviewToPrs(gh, 'AH-0281', {
+    work: 'runbook', verdict: 'pass', by: 'codex', sha: 'abcdef1234567890',
+    prs: [{ url: 'https://github.com/me/repo/pull/5', repo: 'me/repo', number: 5, posted: false }],
+  });
+  assert.equal(posted.length, 2, 'the earlier dev comment does not stand in for the runbook verdict');
+  assert.equal(later[0].commentId, 88);
+});
+
+test('GH-355: a saved PR bookmark is re-evaluated when review settings or the task change, not only the PR (Codex review of PR 386)', async () => {
+  const { syncTaskGithubPrReview, prReviewPolicy } = await import('../src/sync.js');
+  const { buildPrBookmark } = await import('../src/review-runs.js');
+  const prUrl = 'https://github.com/org/repo/pull/9';
+  const pr = { html_url: prUrl, state: 'open', merged: false, updated_at: '2026-12-11T10:00:00Z', head: { sha: 'c'.repeat(40) } };
+  const reviews = [{ id: 5, user: { login: 'chatgpt-codex-connector[bot]' }, state: 'APPROVED', commit_id: 'c'.repeat(40), submitted_at: '2026-12-11T09:59:00Z' }];
+  let evaluated = 0;
+  const fakeHub = { recordGithubPrReview: async () => { evaluated += 1; return { accepted: false }; } };
+  const fakeGh = { pullRequest: async () => pr, pullRequestReviews: async () => reviews };
+  const task = { id: 'AH-77', project: 'p', phase: 'review', builder: 'antigravity', links: { pr: prUrl } };
+  const off = { review: { acceptGithubReview: false }, pilot: { metrics: true } };
+  const on = { review: { acceptGithubReview: true }, pilot: { metrics: true } };
+  const saved = { ...task, prBookmark: { ...buildPrBookmark(pr, reviews), policy: prReviewPolicy(task, off) } };
+
+  const same = await syncTaskGithubPrReview(fakeHub, fakeGh, saved, off);
+  assert.equal(same.skipped, true, 'nothing changed: skipped');
+  assert.equal(evaluated, 0);
+  await syncTaskGithubPrReview(fakeHub, fakeGh, saved, on);
+  assert.equal(evaluated, 1, 'turning on review.acceptGithubReview re-evaluates the unchanged PR');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, saved, { review: { acceptGithubReview: false, githubReviewerVendors: { someone: 'openai' } }, pilot: { metrics: true } });
+  assert.equal(evaluated, 2, 'changing review.githubReviewerVendors re-evaluates it');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, { ...saved, builder: 'claude' }, off);
+  assert.equal(evaluated, 3, 'a change to the task (its builder) re-evaluates it');
+  await syncTaskGithubPrReview(fakeHub, fakeGh, { ...saved, workVendors: { dev: ['anthropic'] } }, off);
+  assert.equal(evaluated, 4, 'another company\'s model joining the code work re-evaluates it');
+  const legacy = { ...task, prBookmark: buildPrBookmark(pr, reviews) };
+  await syncTaskGithubPrReview(fakeHub, fakeGh, legacy, off);
+  assert.equal(evaluated, 5, 'a bookmark saved before this fix is re-evaluated once');
+});
+
+test('GH-355: sync bookmark helpers resume across multi-day pauses without repeating unchanged items or skipping same-second changes', async () => {
+  const { advanceIssueBookmark, commentBookmarkSince, filterIssuesFromBookmark, buildPrBookmark, prChangedFromBookmark } = await import('../src/review-runs.js');
+  const t0 = '2026-12-01T10:00:00Z';
+  const t2Days = '2026-12-03T14:30:00Z';
+  const i1 = { number: 1, updated_at: t0, state: 'open', comments: 0, labels: [{ name: 'P2' }] };
+  const i2 = { number: 2, updated_at: t0, state: 'open', comments: 1, labels: [] };
+
+  let bm = advanceIssueBookmark(null, i1);
+  bm = advanceIssueBookmark(bm, i2);
+  assert.deepEqual(filterIssuesFromBookmark([i1, i2], bm), [], 'unchanged items at bookmark timestamp are skipped');
+
+  // Same-second comment or close on i2, plus an issue after a 2-day pause, are both picked up in order.
+  const i2Commented = { ...i2, comments: 2 };
+  const i3AfterPause = { number: 3, updated_at: t2Days, state: 'open', comments: 0, labels: [] };
+  assert.deepEqual(filterIssuesFromBookmark([i3AfterPause, i1, i2Commented], bm).map((i) => i.number), [2, 3]);
+
+  assert.equal(commentBookmarkSince({ github: { commentsThrough: 0, commentsBookmarkAt: t0 } }), null, 'newly bound or unread issue starts from the beginning');
+  assert.equal(commentBookmarkSince({ github: { commentsThrough: 105, commentsBookmarkAt: t0 } }), t0);
+
+  const pr = { state: 'open', merged: false, updated_at: t0, head: { sha: 'abc' } };
+  const prBm = buildPrBookmark(pr, [{ id: 10 }]);
+  assert.equal(prChangedFromBookmark(pr, prBm), false);
+  assert.equal(prChangedFromBookmark({ ...pr, head: { sha: 'def' } }, prBm), true);
+  assert.equal(prChangedFromBookmark({ ...pr, state: 'closed' }, prBm), true);
+});
+
+test('GH-353: the monthly workflow report counts each workflow from task history, using no AI', async () => {
+  const { workflowReport, formatWorkflowReport, previousMonth, monthBounds, parseMonth, parseMonthlyReview, monthlyReviewProject } = await import('../src/reports.js');
+  const { workflowChange } = await import('../src/task-workflows.js');
+  const has = (steps) => ({ steps });
+  assert.equal(workflowChange(has(['dev', 'test', 'review']), ['triage', 'spec', 'dev', 'test', 'review']), 'up');
+  assert.equal(workflowChange(has(['triage', 'spec', 'dev', 'review']), ['dev', 'review']), 'down');
+  assert.equal(workflowChange(has(['dev', 'review', 'runbook?']), ['dev', 'review', 'runbook']), 'same');
+  assert.equal(workflowChange(has(['planning', 'dev', 'review']), ['spec', 'dev', 'review']), 'other');
+  assert.equal(previousMonth(new Date('2026-12-01T00:00:01Z')), '2026-11');
+  assert.equal(previousMonth(new Date('2027-01-15T12:00:00Z')), '2026-12');
+  assert.deepEqual(monthBounds('2026-11'), { from: new Date('2026-11-01T00:00:00Z'), to: new Date('2026-12-01T00:00:00Z') });
+  assert.throws(() => parseMonth('2026-13'), /YYYY-MM/);
+  assert.equal(parseMonthlyReview('OFF'), 'off');
+  assert.equal(parseMonthlyReview('Agent-Hub'), 'agent-hub');
+  assert.throws(() => parseMonthlyReview('bad name!'), /"off" or the name of the project/);
+  assert.equal(monthlyReviewProject({}), null);
+  assert.equal(monthlyReviewProject({ reports: { monthlyReview: 'off' } }), null);
+  assert.equal(monthlyReviewProject({ reports: { monthlyReview: 'agent-hub' } }), 'agent-hub');
+
+  const at = (s) => new Date(`2026-11-${s}Z`);
+  const tasks = [
+    { id: 'A-1', workflow: 'standard', phase: 'done', status: 'done', createdAt: at('02T00:00:00'), doneAt: at('02T10:00:00'), metrics: { ciFailures: 2 } },
+    { id: 'A-2', workflow: 'standard', phase: 'done', status: 'done', createdAt: at('03T00:00:00'), doneAt: at('03T20:00:00') },
+    { id: 'A-3', workflow: 'fast-track', phase: 'cancelled', status: 'done', createdAt: at('04T00:00:00'), doneAt: at('05T00:00:00') },
+    { id: 'A-4', phase: 'done', status: 'done', createdAt: at('04T00:00:00'), doneAt: at('04T01:00:00') },
+    { id: 'A-5', workflow: 'standard', phase: 'done', status: 'done', createdAt: new Date('2026-10-01Z'), doneAt: new Date('2026-12-01T00:00:00Z') },
+  ];
+  const events = {
+    'A-1': [
+      { action: 'created', agent: 'claude', to: 'triage' },
+      { action: 'workflow', agent: 'claude', to: 'standard' },
+      { action: 'skip', agent: 'claude', from: 'design' },
+      { action: 'phase', agent: 'muse', from: 'triage', to: 'planning' },
+      { action: 'phase', agent: 'claude', from: 'dev', to: 'review' },
+      { action: 'review', agent: 'codex', verdict: 'changes' },
+      { action: 'phase', agent: 'hub', from: 'review', to: 'dev' },
+      { action: 'review', agent: 'codex', verdict: 'pass' },
+      { action: 'done', agent: 'claude', from: 'review', to: 'done' },
+    ],
+    'A-2': [
+      { action: 'workflow', agent: 'claude', from: 'quick-fix', to: 'standard', change: 'up' },
+      { action: 'workflow', agent: 'muse', from: 'standard', to: 'standard', change: 'same' },
+      { action: 'workflow', agent: 'muse', from: 'standard', to: 'quick-fix', change: 'down' },
+      { action: 'workflow', agent: 'muse', from: 'full', to: 'standard' },
+      { action: 'skip', agent: 'claude', from: 'planning' },
+      { action: 'handoff', agent: 'grok' },
+      { action: 'review', agent: 'antigravity', verdict: 'fail' },
+      { action: 'note', agent: 'claude' },
+    ],
+    'A-3': [{ action: 'phase', agent: 'claude', from: 'dev', to: 'cancelled' }],
+  };
+  const report = workflowReport(tasks, events, { month: '2026-11' });
+  assert.deepEqual(Object.keys(report.workflows), ['fast-track', 'none', 'standard'], 'A-5 closed in December is left out; a task with no workflow counts as none');
+  assert.deepEqual(report.workflows.standard, {
+    finished: 2, cancelled: 0, reviews: 3, sentBack: 2, movedBack: 1, movedUp: 1, madeLighter: 1, ciFailures: 2,
+    skipped: { design: 1, plan: 1 }, turns: { muse: 1, claude: 2, codex: 2, grok: 1, antigravity: 1 }, medianHours: 15,
+  });
+  assert.equal(report.workflows['fast-track'].cancelled, 1);
+  assert.equal(report.workflows['fast-track'].medianHours, null, 'a cancelled task has no time to finish');
+  assert.equal(report.workflows['fast-track'].movedBack, 0, 'cancelling is not a move back');
+  assert.equal(report.totals.closed, 4);
+  assert.equal(report.totals.turns.claude, 3);
+  const text = formatWorkflowReport(report);
+  assert.match(text, /Workflow report for November 2026 \(UTC\): 4 tasks closed/);
+  assert.match(text, /standard:\n  finished 2, cancelled 0, median 15 hours/);
+  assert.match(text, /sent back 2 \(changes or fail\); moved back to an earlier step 1 times; moved up to a bigger workflow 1 times; changed to a lighter one 1 times; CI failures 2/);
+  assert.match(text, /AI turns .*: claude 2, codex 2/);
+  assert.match(formatWorkflowReport(workflowReport([], {}, { month: '2026-11' })), /no tasks were finished or cancelled/);
+});
+
+test('GH-353: the monthly review is filed once, as a research task the AI only suggests from', async () => {
+  const { fileMonthlyReview, forgetFiledReportsForTests, reviewTaskDetails } = await import('../src/reports.js');
+  const { promptFor } = await import('../src/delegate.js');
+  forgetFiledReportsForTests();
+  const reports = new Map();
+  const added = [];
+  let projects = new Set(['agent-hub']);
+  let closed = [{ id: 'A-1', workflow: 'standard', phase: 'done', status: 'done', createdAt: new Date('2026-11-02Z'), doneAt: new Date('2026-11-03Z') }];
+  let failAdd = false;
+  const reads = { getReport: 0 };
+  const hub = {
+    getReport: async (k) => { reads.getReport += 1; return reports.get(k) || null; },
+    getProject: async (p) => (projects.has(p) ? { name: p } : null),
+    closedTasksBetween: async ({ from, to }) => closed.filter((t) => t.doneAt >= from && t.doneAt < to),
+    taskEvents: async () => [{ action: 'review', agent: 'codex', verdict: 'pass' }],
+    claimReport: async (k, f) => { if (reports.has(k)) return false; reports.set(k, { ...f }); return true; },
+    updateReport: async (k, f) => { reports.set(k, { ...reports.get(k), ...f }); },
+    dropReport: async (k) => { reports.delete(k); },
+    addTask: async (t) => { if (failAdd) throw new Error('database down'); added.push(t); return { id: 'AH-0900', ...t }; },
+  };
+  const now = new Date('2026-12-01T00:05:00Z');
+  assert.equal(await fileMonthlyReview(hub, { now, config: {} }), null, 'off by default');
+  assert.equal(await fileMonthlyReview(hub, { now, config: { reports: { monthlyReview: 'off' } } }), null);
+  assert.equal(reads.getReport, 0, 'off reads nothing');
+
+  const on = { reports: { monthlyReview: 'other' } };
+  const missing = await fileMonthlyReview(hub, { now, config: on });
+  assert.match(missing.note, /names the project "other", which the hub doesn't have/);
+  assert.equal(await fileMonthlyReview(hub, { now, config: on }), null, 'the same note is given once');
+  assert.equal(reports.size, 0, 'nothing claimed, so fixing the setting files it this month');
+
+  const config = { reports: { monthlyReview: 'agent-hub' } };
+  failAdd = true;
+  await assert.rejects(fileMonthlyReview(hub, { now, config }), /database down/);
+  assert.equal(reports.size, 0, 'a failed filing gives the month back');
+  failAdd = false;
+  assert.deepEqual(await fileMonthlyReview(hub, { now, config }), { month: '2026-11', task: 'AH-0900' });
+  assert.equal(reports.get('workflows-2026-11').task, 'AH-0900');
+  assert.equal(added.length, 1);
+  const t = added[0];
+  assert.equal(t.title, 'Monthly workflow review: November 2026');
+  assert.deepEqual([t.project, t.kind, t.workflow, t.phase, t.report, t.skip[0]], ['agent-hub', 'research', 'research', 'planning', 'workflows-2026-11', 'triage']);
+  assert.match(t.details, /Workflow report for November 2026/);
+  assert.match(t.details, /Roles \(roles\.primary/);
+  assert.match(t.details, /Models \(models\.perAi/);
+  assert.match(t.details, /standard: triage -> plan -> spec -> code/);
+
+  // Codex review of PR 381: once the task exists, a failure to record it never frees the month.
+  let failUpdate = true;
+  const realUpdate = hub.updateReport;
+  hub.updateReport = async (k, f) => { if (failUpdate) throw new Error('write failed'); return realUpdate(k, f); };
+  forgetFiledReportsForTests();
+  reports.delete('workflows-2026-11');
+  const partial = await fileMonthlyReview(hub, { now, config });
+  assert.equal(partial.task, 'AH-0900');
+  assert.match(partial.note, /couldn't record it on reports\/workflows-2026-11 \(write failed\); it won't be filed again/);
+  assert.ok(reports.has('workflows-2026-11'), 'the claim stays');
+  forgetFiledReportsForTests();
+  assert.equal(await fileMonthlyReview(hub, { now, config }), null);
+  assert.equal(added.length, 2, 'filed once more only because the test removed the first record');
+  failUpdate = false;
+  hub.updateReport = realUpdate;
+  added.pop();
+
+  const before = reads.getReport;
+  assert.equal(await fileMonthlyReview(hub, { now, config }), null, 'once a month');
+  assert.equal(reads.getReport, before, 'a running daemon remembers it filed this month');
+  forgetFiledReportsForTests();
+  assert.equal(await fileMonthlyReview(hub, { now, config }), null, 'another computer (or a restart) sees the record');
+  assert.equal(added.length, 1);
+
+  closed = [];
+  const jan = await fileMonthlyReview(hub, { now: new Date('2027-01-01T00:00:00Z'), config });
+  assert.match(jan.note, /No tasks were closed in December 2026/);
+  assert.equal(reports.get('workflows-2026-12').skipped, 'no tasks closed', 'no job when nothing closed');
+  assert.equal(added.length, 1);
+
+  const prompt = promptFor({ agent: 'muse', task: { id: 'AH-0900', ...t, details: reviewTaskDetails({ month: '2026-11', workflows: {}, totals: {} }, {}) }, dir: '/srv/p', kind: 'research' });
+  assert.match(prompt, /suggest changes; you change nothing/);
+  assert.match(prompt, /--type question --task AH-0900/);
+  assert.match(prompt, /Never change a setting yourself/);
+  assert.match(prompt, /hub done AH-0900 --agent muse/);
+  assert.doesNotMatch(prompt, /docs\/plans|pull request \(link it/, 'no plan file and no pull request');
+  projects = new Set();
+});
+
+test('daemon: a pass that never finishes ends the daemon, so the service starts a fresh one', async () => {
+  const { runDaemon } = await import('../src/daemon.js');
+  const home = tmp('hub-stuck-');
+  await withEnvAsync({ HUB_HOME: home }, async () => {
+    const logs = [];
+    let stuck = 0;
+    let passes = 0;
+    // A database or GitHub call that never answers.
+    await runDaemon(1, () => { passes++; return new Promise(() => {}); }, { maxPassMs: 50, onStuck: () => { stuck++; }, log: (m) => logs.push(m) });
+    assert.equal(passes, 1);
+    assert.equal(stuck, 1, 'it exits with an error, so systemd (Restart=on-failure) restarts it');
+    assert.match(logs.join('\n'), /run for 0 seconds without finishing[\s\S]*fresh daemon starts/);
+    assert.ok(!fs.existsSync(path.join(home, 'daemon.json')), 'it gives up its place for the next daemon');
+    // A pass that finishes in time is an ordinary pass: no exit. (Stopped as hub daemon stop does: its entry goes.)
+    let ok = 0;
+    await runDaemon(1, async () => { ok++; fs.rmSync(path.join(home, 'daemon.json'), { force: true }); }, { maxPassMs: 5000, onStuck: () => { stuck++; }, log: () => {} });
+    assert.equal(ok, 1);
+    assert.equal(stuck, 1);
+  });
+});
+
+test('gh calls that never answer time out as "GitHub couldn\'t be reached", so a daemon pass can finish', { skip: process.platform === 'win32' && 'uses a shell script stand-in' }, async () => {
+  const { ghRunner } = await import('../src/github.js');
+  const { classifyGitHubError } = await import('../src/outages.js');
+  const home = tmp('hub-ghslow-');
+  const fake = path.join(home, 'gh');
+  fs.writeFileSync(fake, '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+  const started = Date.now();
+  await assert.rejects(ghRunner({ exe: fake, timeoutMs: 200 })(['api', 'repos/o/r/issues']), (e) => {
+    assert.match(e.message, /GitHub didn't answer within 0 seconds \(gh api repos\/o\/r\/issues\): timed out/);
+    assert.equal(classifyGitHubError(e.message)?.reason, "GitHub couldn't be reached");
+    return true;
+  });
+  assert.ok(Date.now() - started < 10_000, 'it stopped waiting');
+  const quick = path.join(home, 'gh-ok');
+  fs.writeFileSync(quick, '#!/bin/sh\necho hello\n', { mode: 0o755 });
+  assert.equal(await ghRunner({ exe: quick, timeoutMs: 5000 })(['api', 'x']), 'hello\n');
+});
+
+test('AH-0266 loop test findings: Claude reads its instructions in the AI user\'s job folder; Codex may write the project\'s git folder', async () => {
+  const { RUNNERS, codexGitDirs } = await import('../src/delegate.js');
+  const { jobFilesDir } = await import('../src/runas.js');
+  const claude = (o) => RUNNERS.claude.args({ prompt: 'P', file: '/srv/op/.agent-hub/runs/r1.md', kind: 'work', ...o });
+  const addDirs = (args) => args.flatMap((a, i) => (args[i - 1] === '--add-dir' ? [a] : []));
+  // As jobs.runAs, the wrapper saves the instructions in the AI user's own folder.
+  assert.deepEqual(addDirs(claude({ home: '/home/hub-ai' })), [jobFilesDir('/home/hub-ai')]);
+  assert.equal(jobFilesDir('/home/hub-ai'), path.join('/home/hub-ai', '.hub-jobs'));
+  const wrapper = fs.readFileSync(new URL('../scripts/hub-job', import.meta.url), 'utf8');
+  assert.match(wrapper, /jobs="\$home\/\.hub-jobs"/, 'the wrapper and hub agree on the folder');
+  // A review's pull request copy is in jobs.shareDir, so it is named too.
+  assert.deepEqual(addDirs(claude({ home: '/home/hub-ai', kind: 'review', packet: { dir: '/srv/agent-hub/share/p1' } })), [jobFilesDir('/home/hub-ai'), '/srv/agent-hub/share/p1']);
+  // As this user: the runs folder, which already holds the review copy.
+  assert.deepEqual(addDirs(claude({})), ['/srv/op/.agent-hub/runs']);
+  assert.deepEqual(addDirs(claude({ kind: 'review', packet: { dir: '/srv/op/.agent-hub/runs/p1' } })), ['/srv/op/.agent-hub/runs']);
+
+  // Codex: its sandbox keeps .git read-only, so a work job names the git folders; a review doesn't.
+  const repo = tmp('hub-codexgit-');
+  fs.mkdirSync(path.join(repo, '.git'));
+  fs.mkdirSync(path.join(repo, 'src'));
+  assert.deepEqual(codexGitDirs(path.join(repo, 'src')), ['--add-dir', path.join(repo, '.git')]);
+  const work = RUNNERS.codex.args({ prompt: 'P', dir: repo, kind: 'work' });
+  assert.deepEqual(work.slice(work.indexOf('--add-dir'), work.indexOf('--add-dir') + 2), ['--add-dir', path.join(repo, '.git')]);
+  assert.ok(!RUNNERS.codex.args({ prompt: 'P', dir: repo, kind: 'review' }).includes('--add-dir'));
+  // A linked worktree: its own git folder and the shared one.
+  const wt = tmp('hub-codexwt-');
+  const own = path.join(repo, '.git', 'worktrees', 'wt');
+  fs.mkdirSync(own, { recursive: true });
+  fs.writeFileSync(path.join(own, 'commondir'), '../..\n');
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${own}\n`);
+  assert.deepEqual(codexGitDirs(wt), ['--add-dir', own, '--add-dir', path.join(repo, '.git')]);
+  // Not a git folder: nothing extra.
+  assert.deepEqual(codexGitDirs(tmp('hub-nogit-')), []);
+});
+
+test('GH-392 hub project forget: removes only this computer\'s entry, keeps the folder, refuses while a job runs', async () => {
+  const { forgetProjectFolder } = await import('../src/cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-forget-'));
+  const kept = path.join(root, 'shop');
+  fs.mkdirSync(kept);
+  let config = { maxJobs: 2, projectFolders: { ws: path.join(root, 'gone', 'ws'), repo: path.join(root, 'gone', 'repo'), shop: kept } };
+  const held = [];
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  await assert.rejects(forgetProjectFolder('nope', io), /no folder for project "nope".*hub project/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, reservations: () => [{ project: 'ws', runId: 'r1' }, { project: 'shop', runId: 'r2' }] }), /running or starting here \(r1\)/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, reservations: () => { throw new Error("Couldn't read job reservation"); } }), /Couldn't read job reservation/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, lock: async () => null }), /starting jobs on this computer/);
+  assert.ok(config.projectFolders.ws, 'nothing changed by a refusal');
+  // A job for another project doesn't stop it.
+  assert.deepEqual(await forgetProjectFolder('ws', { ...io, reservations: () => [{ project: 'shop', runId: 'r2' }] }), { project: 'ws', folder: path.join(root, 'gone', 'ws'), folderExists: false });
+  assert.deepEqual(await forgetProjectFolder('REPO', io), { project: 'repo', folder: path.join(root, 'gone', 'repo'), folderExists: false }, 'names are normalized like everywhere else');
+  assert.deepEqual(config, { maxJobs: 2, projectFolders: { shop: kept } }, 'other projects and settings stay');
+  // A folder that's still there is never touched; the result says it's still there.
+  assert.deepEqual(await forgetProjectFolder('shop', io), { project: 'shop', folder: kept, folderExists: true });
+  assert.ok(fs.existsSync(kept));
+  assert.deepEqual(config.projectFolders, {});
+  // The dispatch lock is held for every attempt that got it, and always released.
+  assert.equal(held.filter((h) => h === 'lock').length, held.filter((h) => h === 'unlock').length);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('GH-392 project folders: missing ones are found; temp folders are never recorded', async () => {
+  const { missingProjectFolders, rememberFolder, tempFolders, insideAny } = await import('../src/cli.js');
+  const { execFileSync } = await import('node:child_process');
+  const here = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-missing-'));
+  assert.deepEqual(missingProjectFolders({ b: path.join(here, 'gone'), a: here, c: '' }), [['b', path.join(here, 'gone')]]);
+  assert.deepEqual(missingProjectFolders(), []);
+  // Temp folders: the system's, plus /tmp and /var/tmp off Windows.
+  assert.deepEqual(tempFolders({ platform: 'linux', tmpdir: '/tmp' }), ['/tmp', '/var/tmp']);
+  assert.deepEqual(tempFolders({ platform: 'linux', tmpdir: '/run/user/1000/tmp' }), ['/run/user/1000/tmp', '/tmp', '/var/tmp']);
+  assert.deepEqual(tempFolders({ platform: 'win32', tmpdir: 'C:\\Temp' }), ['C:\\Temp']);
+  assert.equal(insideAny('/tmp', ['/tmp']), true);
+  assert.equal(insideAny('/tmp/ah-rev-339/repo', ['/var/tmp', '/tmp']), true);
+  assert.equal(insideAny('/tmpfoo/repo', ['/tmp']), false, 'a name that only starts the same');
+  assert.equal(insideAny('/srv/agent-hub/projects/shop', ['/tmp', '/var/tmp']), false);
+  {
+    // Through a link both ways (macOS: /tmp is a link to /private/tmp), and a folder that's gone.
+    const realRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-real-'));
+    const link = `${realRoot}-link`;
+    fs.symlinkSync(realRoot, link, 'junction');
+    fs.mkdirSync(path.join(realRoot, 'repo'));
+    assert.equal(insideAny(path.join(realRoot, 'repo'), [link]), true, 'the real folder, the root named through a link');
+    assert.equal(insideAny(path.join(link, 'repo'), [realRoot]), true, 'the folder named through a link');
+    assert.equal(insideAny(path.join(link, 'gone', 'repo'), [link]), true, 'a folder that is gone, named the same way');
+    try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); }
+    fs.rmSync(realRoot, { recursive: true, force: true });
+  }
+  // rememberFolder skips a git folder inside a temp folder, and records it otherwise.
+  const repo = path.join(here, 'ws');
+  fs.mkdirSync(repo);
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  let saved = {};
+  const io = { read: () => saved, write: (c) => (saved = c), env: {} };
+  assert.equal(rememberFolder({}, repo, { ...io, temp: [here] }), null);
+  assert.deepEqual(saved, {}, 'nothing recorded');
+  assert.equal(rememberFolder({}, repo, { ...io, temp: [] }), 'ws');
+  fs.rmSync(here, { recursive: true, force: true });
+});
+
+test('GH-392 real command: hub project marks a missing folder and names the forget command', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-home-'));
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { ws: path.join(home, 'gone', 'ws'), shop: home } }));
+  const r = hubCmd(['project'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' }, home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /ws {2}\S+ws {2}\(folder missing\)/);
+  assert.doesNotMatch(r.stdout, /shop.*folder missing/);
+  assert.match(r.stdout, /hub project forget <project>/);
+  const usage = hubCmd(['project', 'forget'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' }, home);
+  assert.equal(usage.status, 1);
+  assert.match(usage.stderr, /Use: hub project forget <project>/);
 });

@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { grokModelFor } from './config.js';
 import { installRootsBlock, isSyncedPath } from './native-runner.js';
 import { authFilesFor, CONFIG_DIR_ENVS, getEnvInsensitive } from './auth-storage.js';
 export { authFilesFor } from './auth-storage.js';
+import { grokModelsFor } from './config.js';
 
 /**
  * Shared headless sign-in guard for Agent Hub runners (issue #63).
@@ -86,7 +86,8 @@ export function runnerConfigBlock(agent, { env = process.env, config = null, che
   if (!isUnattendedAllowed(agent, config)) {
     return `hub may not start ${agent} unattended (turn on: hub agents unattended ${agent} on)`;
   }
-  if (agent === 'grok') return grokModelProblem(grokModelFor(config));
+  // GH-352: every model a Grok job may use (models.perAi, else agents.grok.model, else grok-4.7).
+  if (agent === 'grok') return grokModelsProblem(config);
   return null;
 }
 
@@ -138,6 +139,11 @@ export function grokModelProblem(model, available = null) {
   return null;
 }
 
+/** GH-352: why Grok jobs can't start with the models chosen for them (models.perAi, else agents.grok.model), or null. */
+export function grokModelsProblem(config, available = null) {
+  return grokModelsFor(config).map((m) => grokModelProblem(m, available)).find(Boolean) || null;
+}
+
 /** Short, fixed reasons shared by dispatch and Doctor. */
 export function signInBlock({ kind }) {
   switch (kind) {
@@ -186,7 +192,7 @@ export async function runnerGuardBlock(agent, { env = process.env, config = null
   if (configured) return configured;
   const status = await check(agent);
   return signInBlock(status)
-    || (agent === 'grok' && status.models ? grokModelProblem(grokModelFor(config), status.models) : null);
+    || (agent === 'grok' && status.models ? grokModelsProblem(config, status.models) : null);
 }
 
 /** Returns CI or cloud environment indicators currently set, or [] on a local machine. */

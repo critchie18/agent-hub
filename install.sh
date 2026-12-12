@@ -54,7 +54,7 @@ HELP
 }
 
 PROJECT_ID="agent-hub-rsc"
-NO=() WITH=() LIST_ONLY=0 SERVER_ARG="" AI_USER_ARG="" want_ai_user=0 AI_ACCOUNT=0
+NO=() WITH=() LIST_ONLY=0 SERVER_ARG="" AI_USER_ARG="" want_ai_user=0 AI_ACCOUNT=0 AI_SIGNINS=0
 for arg in "$@"; do
   if [ "$want_ai_user" = 1 ]; then AI_USER_ARG="$arg"; want_ai_user=0; continue; fi
   case "$arg" in
@@ -62,7 +62,8 @@ for arg in "$@"; do
     --server) SERVER_ARG=1 ;;
     --no-server) SERVER_ARG=0 ;;
     --ai-user=*) AI_USER_ARG="${arg#--ai-user=}" ;;
-    --ai-account) AI_ACCOUNT=1 ;; # internal: the --server run starts this copy as the AI account
+    --ai-account) AI_ACCOUNT=1 ;; # internal: the --server run starts this copy as the AI account (its AIs)
+    --ai-account-signins) AI_ACCOUNT=1 AI_SIGNINS=1 ;; # internal: then again, for the AI account's sign-ins
     --no-*) NO+=("${arg#--no-}") ;;
     --with-*) WITH+=("${arg#--with-}") ;;
     --skip=*) IFS=',' read -ra parts <<<"${arg#--skip=}"; NO+=("${parts[@]}") ;;
@@ -74,7 +75,7 @@ for arg in "$@"; do
 done
 [ "$want_ai_user" = 0 ] || { echo "--ai-user needs a name (--ai-user hub-ai)." >&2; exit 2; }
 if [ "$AI_ACCOUNT" = 1 ] && { [ -n "$SERVER_ARG$AI_USER_ARG" ] || [ "${#NO[@]}" -gt 0 ] || [ "${#WITH[@]}" -gt 0 ] || [ "$LIST_ONLY" = 1 ]; }; then
-  echo "--ai-account is started by --server only, with no other options." >&2; exit 2
+  echo "--ai-account and --ai-account-signins are started by --server only, with no other options." >&2; exit 2
 fi
 REPO_URL="https://github.com/critchie18/agent-hub.git"
 INSTALL_DIR="$(realpath -m "${AGENT_HUB_DIR:-$HOME/agent-hub}")" # without links, so what's checked is what runs
@@ -481,6 +482,98 @@ t_node() { # Node.js LTS via nvm (just for you, no sudo). A system Node 20+ is k
     warn "Node.js isn't usable: $(node --version 2>&1 | head -2)"
     return 1
   fi
+  remove_old_nvm_nodes
+}
+
+# nvm keeps every Node.js version it installed, each with its own copies of the npm tools (Codex, cf,
+# hub). After an update, the older versions this installer set up (the ones that hold the hub
+# package) are removed, with the PATH lines it added for them, so no outdated copy of an AI tool
+# stays behind or on PATH. One that still has programs running from it is left, and this step fails
+# until it's gone (run again once they've stopped).
+remove_old_nvm_nodes() {
+  local keep d pids left=0 f
+  set +u
+  keep="$(nvm version default 2>/dev/null)"
+  set -u
+  case "$keep" in v[0-9]*) ;; *) return 0 ;; esac
+  for f in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+    forget_nvm_path_lines "$f" "$NVM_DIR" "$NVM_DIR/versions/node/$keep" || warn "Couldn't remove old Node.js PATH lines from $f."
+  done
+  drop_old_nvm_from_path "$NVM_DIR/versions/node/$keep/bin"
+  while IFS= read -r d; do
+    pids="$(pids_using "$d" | tr '\n' ' ')"
+    if [ -n "$pids" ]; then
+      warn "The older Node.js ${d##*/} holds outdated copies of the AI tools, but programs are still running from it (process ${pids% }). Stop them (a background hub: hub daemon stop), then run this again to remove it."
+      left=1; continue
+    fi
+    note "Removing the older Node.js ${d##*/} and the outdated tools in it ($(node_globals "$d"))."
+    set +u
+    nvm uninstall "${d##*/}" >/dev/null 2>&1
+    set -u
+    [ ! -e "$d" ] || { warn "Couldn't remove $d."; left=1; }
+  done < <(old_nvm_nodes "$NVM_DIR" "$keep")
+  [ "$left" = 0 ]
+}
+node_globals() { # $1 = a Node folder: the npm packages installed in it, apart from npm itself
+  local m sub out=""
+  for m in "$1"/lib/node_modules/*; do
+    [ -e "$m" ] || continue
+    case "${m##*/}" in
+      npm) ;;
+      @*) for sub in "$m"/*; do [ -e "$sub" ] && out="${out:+$out, }${m##*/}/${sub##*/}"; done ;;
+      *) out="${out:+$out, }${m##*/}" ;;
+    esac
+  done
+  printf '%s' "${out:-no other tools}"
+}
+old_nvm_nodes() { # $1 = NVM_DIR, $2 = the version to keep (vX.Y.Z): other versions that hold the hub package
+  local d
+  for d in "$1"/versions/node/v*; do
+    [ -d "$d" ] && [ "${d##*/}" != "$2" ] && [ -e "$d/lib/node_modules/agent-hub" ] && printf '%s\n' "$d"
+  done
+  return 0
+}
+pids_using() { # $1 = folder: the processes running a program from it (by their program or command line)
+  local p exe args
+  for p in /proc/[0-9]*; do
+    exe="$(readlink "$p/exe" 2>/dev/null)" || exe=""
+    args="$(tr '\0' ' ' 2>/dev/null <"$p/cmdline")" || args=""
+    case "$exe $args" in *"$1/"*) printf '%s\n' "${p#/proc/}" ;; esac
+  done
+  return 0
+}
+# Drops the PATH lines this installer added (add_to_path_files) for nvm Node folders other than $3.
+# Lines the person wrote themselves are left alone. The file keeps its owner and permissions.
+forget_nvm_path_lines() { # $1 = file, $2 = NVM_DIR, $3 = the Node folder to keep
+  local tmp
+  [ -f "$1" ] || return 0
+  tmp="$(mktemp)" || return 1
+  PRE="export PATH=\"$2/versions/node/" KEEP="export PATH=\"$3/bin:\$PATH\"" awk '
+    { line[NR] = $0 }
+    END {
+      pre = ENVIRON["PRE"]; keep = ENVIRON["KEEP"]; out = 0
+      for (i = 1; i <= NR; i++) {
+        if (line[i] == "# Added by the Agent Hub installer" && i < NR && index(line[i + 1], pre) == 1 &&
+            substr(line[i + 1], length(pre) + 1) ~ /^v[0-9][0-9.]*\/bin:\$PATH"$/ && line[i + 1] != keep) {
+          if (out > 0 && buf[out] == "") out-- # the blank line the installer wrote before it
+          i++
+          continue
+        }
+        buf[++out] = line[i]
+      }
+      for (i = 1; i <= out; i++) print buf[i]
+    }' "$1" >"$tmp" || { rm -f "$tmp"; return 1; }
+  cmp -s "$1" "$tmp" || cat "$tmp" >"$1" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+}
+drop_old_nvm_from_path() { # $1 = the nvm Node bin folder to keep; this run's PATH loses the others
+  local IFS=: d out=""
+  for d in $PATH; do
+    case "$d" in "$NVM_DIR"/versions/node/*) [ "$d" = "$1" ] || continue ;; esac
+    out="${out:+$out:}$d"
+  done
+  export PATH="$out"
+  hash -r
 }
 
 t_uv() {
@@ -502,8 +595,12 @@ t_codex() {
   local copies
   copies="$(type -ap codex | awk '!seen[$0]++')"
   if [ "$(printf '%s\n' "$copies" | grep -c .)" -gt 1 ]; then
-    warn "There is more than one copy of Codex; the one that runs is $(printf '%s\n' "$copies" | head -1)."
-    note "The up-to-date copy is in $(npm_global_prefix)/bin. If the version shown is older, remove the other copy."
+    # An extra copy can be outdated (missing security fixes) and run in place of this one.
+    warn "There is more than one copy of Codex, so this step fails until only one is left:"
+    local c
+    while IFS= read -r c; do note "  $c  ($("$c" --version </dev/null 2>/dev/null | head -1))"; done <<<"$copies"
+    note "This installer's copy is in $(npm_global_prefix)/bin. Remove the others (with whatever installed them), then run this again."
+    return 1
   fi
 }
 
@@ -655,7 +752,7 @@ git_identity() { # git's name and email from the GitHub sign-in, if they aren't 
 
 v_github_signin() { gh api user --jq .login 2>/dev/null; }
 
-# ---------- the AI account's sign-ins (--ai-account, run by --server) ----------
+# ---------- the AI account's sign-ins (--ai-account-signins, run by --server) ----------
 # Each AI is signed in by you, as the AI account, with your own subscription: a fresh sign-in of its
 # own, never a copy of yours. The check is hub's own (hub signin), the one it makes before starting a
 # job. Links, codes and the token you type go to the terminal only, never to the log.
@@ -1252,8 +1349,15 @@ s_system_hub() {
 
 # Stages 5 and 6: the AIs for the AI account, installed and signed in as that account. This same
 # installer runs again as the AI account, from the root-owned copy in /opt/agent-hub (the commit the
-# server-hub step just installed), with a clean environment: nothing of yours reaches it. Its output
-# goes into this run's log; its sign-in prompts and codes go to your terminal only.
+# server-hub step just installed), with a clean environment: nothing of yours reaches it. It runs twice:
+# first to install the AIs (its output goes into this run's log), then for the sign-ins, which talk to
+# your terminal directly and never go into the log.
+ai_account_run() { # $1 = --ai-account or --ai-account-signins; uses aihome and ci_cloud from s_ai_tools
+  (cd / && $SUDO sudo -n -u "$AI_USER" -H -- env -i HOME="$aihome" USER="$AI_USER" LOGNAME="$AI_USER" SHELL=/bin/bash \
+    PATH="$aihome/.local/bin:$aihome/.npm-global/bin:$aihome/.bun/bin:$aihome/.grok/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-dumb}" \
+    AGENT_HUB_SKIP_LOGIN="$SKIP_LOGIN" AGENT_HUB_SKIP="${AGENT_HUB_SKIP:-}" AGENT_HUB_CI_OR_CLOUD="$ci_cloud" \
+    bash /opt/agent-hub/install.sh "$1")
+}
 s_ai_tools() {
   local aihome
   aihome="$(getent passwd "$AI_USER" | cut -d: -f6)"
@@ -1264,16 +1368,26 @@ s_ai_tools() {
   local ci_cloud
   ci_cloud="$("$OP_NODE" --input-type=module -e 'const m = await import(process.argv[1]); console.log(m.detectCiOrCloud(process.env).join(","));' "$INSTALL_DIR/src/signin-guard.js")" ||
     { warn "Couldn't check whether this is CI or the cloud (src/signin-guard.js)."; return 1; }
-  note "Installing the AIs for $AI_USER, as $AI_USER (in $aihome), then asking for each sign-in it's missing."
+  note "Installing the AIs for $AI_USER, as $AI_USER (in $aihome)."
+  local rc=0 rc2=0
+  ai_account_run --ai-account || rc=$?
+  [ "$rc" = 0 ] || warn "Some of $AI_USER's AIs didn't install: see its summary above. Carrying on with the sign-ins for the rest."
+  # The sign-ins read your keyboard. Their input, output and errors are your terminal itself, not this
+  # run's log: sudo-rs (Ubuntu 26.04's sudo) doesn't pass your keyboard on to a sudo inside a sudo
+  # when the output goes to a pipe (the log), so the questions showed but Enter never reached them.
+  # Without a terminal (CI, or a run with no keyboard), they run as before and say what's missing.
   # Ctrl+C during a sign-in skips that sign-in; it doesn't stop this installer.
-  local rc=0
   trap ':' INT
-  (cd / && $SUDO sudo -n -u "$AI_USER" -H -- env -i HOME="$aihome" USER="$AI_USER" LOGNAME="$AI_USER" SHELL=/bin/bash \
-    PATH="$aihome/.local/bin:$aihome/.npm-global/bin:$aihome/.bun/bin:$aihome/.grok/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-dumb}" \
-    AGENT_HUB_SKIP_LOGIN="$SKIP_LOGIN" AGENT_HUB_SKIP="${AGENT_HUB_SKIP:-}" AGENT_HUB_CI_OR_CLOUD="$ci_cloud" \
-    bash /opt/agent-hub/install.sh --ai-account) || rc=$?
+  if (: </dev/tty >/dev/tty) 2>/dev/null; then
+    note "Now the sign-ins for $AI_USER: on your screen only, so links, codes and tokens stay out of the log."
+    note "(The switch-jobs step below lists which AIs ended up signed in.)"
+    ai_account_run --ai-account-signins </dev/tty >/dev/tty 2>&1 || rc2=$?
+  else
+    ai_account_run --ai-account-signins || rc2=$?
+  fi
   trap - INT
-  [ "$rc" = 0 ] || { warn "Some of $AI_USER's steps failed: see its summary above."; return 1; }
+  [ "$rc2" = 0 ] || warn "Some of $AI_USER's sign-ins aren't done: run this installer again (from a terminal) to finish them."
+  [ "$rc" = 0 ] && [ "$rc2" = 0 ]
 }
 
 # Stage 7: AI jobs switch to the AI account (jobs.runAs) only once hub itself, through the job wrapper
@@ -1519,6 +1633,8 @@ AI_ACCOUNT_TOOLS='["uv","claude","codex","grok","antigravity","muse","claude-plu
 if [ "$AI_ACCOUNT" = 1 ]; then
   TOOLS="$(jq -c --argjson set "$AI_ACCOUNT_TOOLS" 'map(select(.name as $n | $set | index([$n])) | .on = true | .why = "")' <<<"$TOOLS")"
 fi
+# --ai-account-signins: only the sign-ins (the --ai-account run before it installed the AIs).
+[ "$AI_SIGNINS" = 0 ] || TOOLS='[]'
 
 # --server and --ai-user: remembered in server.json
 SERVER=0 AI_USER=hub-ai PREV_AI_USER=""
@@ -1594,7 +1710,9 @@ if [ "$(id -u)" -eq 0 ] && [ "${AGENT_HUB_ALLOW_ROOT:-0}" != 1 ]; then
   exit 1
 fi
 
-if [ "$AI_ACCOUNT" = 1 ]; then
+if [ "$AI_SIGNINS" = 1 ]; then
+  printf '%sAgent Hub: sign-ins for the AI account %s (on your screen only, never in the log)%s\n' "$B" "$(id -un)" "$N"
+elif [ "$AI_ACCOUNT" = 1 ]; then
   printf '%sAgent Hub: the AIs for the AI account %s (installed as %s, in %s)%s\n' "$B" "$(id -un)" "$(id -un)" "$HOME" "$N"
 else
 printf '%sAgent Hub: install or update everything (Linux)%s\n' "$B" "$N"
@@ -1653,10 +1771,15 @@ print_results() {
     printf '  %-18s %s%-8s%s %s\n' "$name" "$col" "$status" "$N" "$detail"
   done
 }
-# --ai-account: the sign-ins, then this account's summary; the operator's run carries on from here.
+# --ai-account: this account's summary (its AIs); --ai-account-signins: the sign-ins, then their summary.
+# The operator's run carries on from here.
 if [ "$AI_ACCOUNT" = 1 ]; then
-  ai_account_signins
-  section "Summary for the AI account ($(id -un))"
+  if [ "$AI_SIGNINS" = 1 ]; then
+    ai_account_signins
+    section "Sign-ins for the AI account ($(id -un))"
+  else
+    section "Summary for the AI account ($(id -un))"
+  fi
   print_results
   [ "$FAILED" -eq 0 ] || exit 1
   exit 0

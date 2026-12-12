@@ -6,17 +6,19 @@ import { execFile } from 'node:child_process';
 import { connectionPlan, checkGoogleLogin } from './db.js';
 import { enableCodexNetwork, newestCodexModel, readCodexModelCaches, setCodexModel, globalInstructionFiles, installClaudeHooks, skillFiles, MCP_CLIENTS } from './agents.js';
 import { claudeDesktopConfigFiles } from './desktop.js';
-import { readConfig, grokModelFor } from './config.js';
+import { readConfig } from './config.js';
+import { MODEL_LISTS, chosenModels } from './models.js';
 import { githubHandles } from './github-mentions.js';
 import { formatUsageWindows, usageWindowSettings, USAGE_WINDOWS_LABEL } from './usage-windows.js';
 import { explain } from './explain.js';
 import { listConfigSettings, parallelCapSettings } from './settings.js';
-import { runAsSetting } from './jobs.js';
+import { runAsBlock, runAsSetting } from './jobs.js';
+import { resolveProbe, probeInvocation } from './runas.js';
 import { hubVersion } from './version.js';
 import { offNames } from './tools.js';
 import { resolveRunner, vendorInvocation, VENDOR_COMMAND } from './native-runner.js';
 import {
-  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelProblem, runnerConfigBlock, vendorPolicyBlock,
+  RUNNER_ORDER, apiKeyVarsSet, checkCliSignIn, createSignInCheck, checkCopiedAuth, detectCiOrCloud, isUnattendedAllowed, signInBlock, grokModelsProblem, runnerConfigBlock, vendorPolicyBlock,
 } from './signin-guard.js';
 
 /** Finds a program on PATH (with Windows .exe/.cmd extensions). Returns its full path or null. */
@@ -168,11 +170,15 @@ export async function runDoctor({
   platform = process.platform,
   config,
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
+  modelConfig = null, // async () => the config with shared settings (models.perAi); GH-352
+  verifyJobRunner = resolveProbe,
+  jobAccountReady = (cfg) => !runAsBlock(cfg), // jobs.runAs is set up (AH-0241)
 } = {}) {
   const simulated = run !== runCmd && has;
   has ??= (cmd) => Boolean(which(cmd, env, platform));
   const leftOut = leftOutByChoice(env);
   const resolvedConfig = config === undefined ? (readConfig() || {}) : (config || {});
+  const modelCfg = modelConfig ? Promise.resolve().then(modelConfig).catch(() => resolvedConfig) : Promise.resolve(resolvedConfig);
   const ciCloud = detectCiOrCloud(env);
   // AH-0266: with jobs.runAs set, AI jobs run as that account, so your own AIs' sign-ins don't decide
   // anything: those are checked as that account (the Server group), not here.
@@ -404,10 +410,11 @@ export async function runDoctor({
         }
 
         if (app.key === 'grok' && status.kind === 'subscription') {
-          const modelProblem = grokModelProblem(grokModelFor(resolvedConfig), status.models);
+          // GH-352: every Grok model a hub job may use (models.perAi, else agents.grok.model).
+          const modelProblem = grokModelsProblem(await modelCfg, status.models);
           if (modelProblem) {
             problems.push(modelProblem);
-            todos.push('set agents.grok.model in ~/.agent-hub/config.json to a grok-* model listed by: grok models');
+            todos.push('choose a grok-* model listed by `grok models`: hub model set grok <model> (or agents.grok.model in ~/.agent-hub/config.json)');
           }
         }
         const switchText = verdict(configured || signInBlock(status) || (problems.find((p) => p.startsWith('Grok model')) ?? null));
@@ -561,7 +568,33 @@ export async function runDoctor({
     return ok(G, 'Git repository', `linked to ${firstLine(remote.out).replace(/^https?:\/\/(www\.)?github\.com\//, 'GitHub: ').replace(/\.git$/, '')}`);
   })());
 
-  const checks = await Promise.all(jobs);
+  // GH-352: each model chosen for hub jobs is in the tool's own model list on this computer, read
+  // the way jobs run: as the AI account through the job wrapper when jobs.runAs is set (AH-0241).
+  const listAs = jobsAs && jobAccountReady(resolvedConfig) ? jobsAs : '';
+  for (const [agent, list] of Object.entries(MODEL_LISTS)) {
+    const app = APPS.find((a) => a.key === agent);
+    if (!app || ciCloud.length || (!jobsAs && !has(app.cmd))) continue;
+    jobs.push((async () => {
+      const chosen = chosenModels(agent, await modelCfg);
+      if (!chosen.length) return null;
+      const label = `${app.name} models for hub jobs`;
+      if (jobsAs && !listAs) return info('Setup', label, `${chosen.join(', ')}; AI jobs run as ${jobsAs}, which isn't ready yet, so its model list is checked once it is`);
+      const [, ...programArgs] = list.command;
+      const candidate = listAs ? verifyJobRunner(agent, { env, config: resolvedConfig }) : descriptor(agent);
+      if (vendorPolicyBlock(agent, env) || !candidate.ok) return info('Setup', label, 'model probe skipped by runner checks');
+      const invocation = probeInvocation(agent, candidate, programArgs, { env, config: resolvedConfig, timeoutMs: 30000 });
+      const where = listAs ? `for ${listAs}` : 'on this computer';
+      let models = null;
+      try { models = list.parse(String((await run(invocation.executable, invocation.args, { timeout: 35000, ...invocation.options, verified: true }))?.out || '')); } catch { /* unknown */ }
+      if (!models) return info('Setup', label, `${chosen.join(', ')}; couldn't read the tool's model list ${where} (${list.command.join(' ')})`);
+      const missing = chosen.filter((m) => !models.includes(m));
+      return missing.length
+        ? fix('Setup', label, `${missing.join(', ')} not in ${list.command.join(' ')} ${where}, so those jobs would fail`, `choose one it lists: hub model set ${agent} <model> [--step <step>]`)
+        : ok('Setup', label, `${chosen.join(', ')}${listAs ? ` (checked ${where})` : ''}`);
+    })());
+  }
+
+  const checks = (await Promise.all(jobs)).filter(Boolean);
   const { settings, errors } = usageWindowSettings(resolvedConfig);
   checks.push(...Object.entries(settings).map(([agent, entry]) => ({
     ...info(USAGE_WINDOWS_LABEL, agent, formatUsageWindows(entry)), usageWindows: entry,

@@ -1,18 +1,22 @@
 import os from 'node:os';
+import { folderMissing, recordDispatchOutages, signInFix, canRecordOutages } from './outages.js';
 import { restrictedGitHubMode } from './github-mode.js';
 import { phaseOf, reviewWork, preferredReviewer, compareTasks, taskStopReason, reviewBreakerReason, approvalReason, needsDeployApproval, hasAskRunGrant } from './store.js';
 import { localRunnerBlock, RUNNERS, startJob, jobFiles, localSignInCheck } from './delegate.js';
 import { hubDir, readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
 import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
-import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
+import { applyAllowances, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { DEFAULT_AGENT_KINDS, agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
+import { rolesNeedUsage, rolesSettings } from './roles.js';
+import { ALLOWANCES, allowanceOf, modelsSettings, whenOutModel } from './models.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
+import { inspectReviewPrs, isReviewPostingLive, postPendingReviewToPrs, reviewRunSettings } from './review-runs.js';
 import { toDate } from './time.js';
 import path from 'node:path';
-import { createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { RUNNER_ORDER, createSignInCheck, detectCiOrCloud, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 import { readOriginUrl } from './gitread.js';
 import { jobSettings, jobSnapshot, packetRunsDir, runAsSetting, newRunId, canonicalFolder, writeReservation, updateReservation, removeReservation } from './jobs.js';
 import { DEFAULT_MAX_PARALLEL, parallelCapSettings } from './settings.js';
@@ -59,9 +63,16 @@ export function skipReason(t, c) {
   if (approval) return `waiting for the user to approve it (${approval})`;
   if (needsDeployApproval(t)) return `ready to deploy, waiting for your OK (hub task approve ${t.id} deploy)`;
   if (!c.folders[t.project]) return `this computer doesn't know the folder of project "${t.project}" (run any hub command in it once)`;
+  // GH-52: a recorded folder that is gone fails every job there, so say so instead of trying.
+  if (c.missingFolder?.(t.project)) return `the folder of project "${t.project}" is missing on this computer (${c.folders[t.project]}); put it back or run  hub project move ${t.project} <folder>`;
   if (t.waitingOn?.length) return `waiting for the user to answer ${t.waitingOn.join(', ')}`;
   const stopped = taskStopReason(t, c.limits || reviewLimits());
   if (stopped) return stopped;
+  if (t.pendingReviewPost) {
+    return isReviewPostingLive(t.pendingReviewPost, c.now)
+      ? `waiting for ${t.pendingReviewPost.by}'s review verdict to finish posting to GitHub`
+      : `waiting to retry posting ${t.pendingReviewPost.by}'s review verdict to GitHub`;
+  }
   const packetWait = c.packetWait?.(t);
   if (packetWait) return packetWait;
   if (t.status === 'claimed' && !c.stale(t) && !c.out.has(t.claimedBy)) return `claimed by ${t.claimedBy}`;
@@ -99,19 +110,43 @@ export function nextJob(tasks, c) {
   const guard = (a) => (c.guard ? c.guard(a) : null);
   // AH-0191: an AI never gets a job of a kind its agents.<ai>.kinds setting leaves out (Muse: triage, research).
   const kindBlock = (a, t, type) => kindRefusal(a, jobKindOf(t, type), c.kinds || DEFAULT_AGENT_KINDS);
-  const rank = (agents, t, excluded) => c.routing
-    ? rankAgents(agents, t, c.routing, c.usage, (a) => a !== excluded && Object.hasOwn(RUNNERS, a))
-    : agents.map((agent) => ({ agent, reason: 'fallback order' }));
+  // GH-351: primary roles (roles.primary) put the first-choice AIs for the step first.
+  const roles = c.roles || rolesSettings({});
+  const rank = (agents, t, excluded, type = 'work', ok = () => true) => rankAgents(agents, t, c.routing || {}, c.usage,
+    (a) => a !== excluded && Object.hasOwn(RUNNERS, a) && ok(a), { primary: roles.primary, type });
+  // roles.whenBusy "wait": a first-choice AI that could take the job but is busy holds it.
+  const waitsForBusy = (task, ranked, type) => {
+    if (roles.whenBusy !== 'wait') return false;
+    const first = ranked.find(({ agent }) => available(agent, task, type));
+    if (!first?.primary || !atCap(first.agent)) return false;
+    capacity(task, first.agent, type);
+    return true;
+  };
+  // GH-352 models.whenLimited "wait": a first-choice AI that is out of usage (or near its reserve)
+  // holds its step until its usage resets, instead of the step going to the next AI.
+  const waitsForLimit = (task, ranked, type) => {
+    if (c.models?.whenLimited !== 'wait') return false;
+    const first = ranked.find(({ agent }) => agent && c.canRun(agent) && !guard(agent) && !kindBlock(agent, task, type));
+    if (!first?.primary) return false;
+    const why = c.out.has(first.agent) ? 'out of usage' : blocked(first.agent);
+    if (!why) return false;
+    c.reasons?.set(task.id, `waiting for ${first.agent}, the first choice for this step, to have usage again (${why}; models.whenLimited is wait)`);
+    return true;
+  };
   const result = (task, agent, kind, reason, skipped = []) => {
     if (capacity(task, agent, kind)) return null;
     const window = c.usage?.get(agent);
     const reasons = [reason];
+    const second = c.second?.get(agent);
+    if (second) reasons.push(`on ${second.model}, because ${second.reason}`);
     if (window) reasons.push(`${window.name} is ${window.usedPercent}% used`);
     for (const [name, why] of guardReasons(task, skipped, kind)) reasons.push(`skipped ${name}: ${why}`);
     for (const [name, why] of usageReasons(task, skipped, kind)) reasons.push(`skipped ${name}: ${why}`);
     return { task, agent, kind, reason: reasons.join('; ') };
   };
-  const available = (a, t, type) => Boolean(a) && !c.out.has(a) && c.canRun(a) && !guard(a) && !kindBlock(a, t, type) && a !== t.runFailures?.lastAgent && !blocked(a);
+  // GH-355: an interrupted review job is retried by the SAME AI (t.reviewRetry.agent), whereas work jobs switch AIs.
+  const allowFailedAgent = (a, t, type) => (type === 'review' && t.reviewRetry?.agent === a) || a !== t.runFailures?.lastAgent;
+  const available = (a, t, type) => Boolean(a) && !c.out.has(a) && c.canRun(a) && !guard(a) && !kindBlock(a, t, type) && allowFailedAgent(a, t, type) && !blocked(a);
   const usable = (agent, task, type) => available(agent, task, type) && !atCap(agent);
   const explainCapacity = (task, agents, kind) => {
     const agent = agents.find((name) => available(name, task, kind) && atCap(name));
@@ -119,15 +154,17 @@ export function nextJob(tasks, c) {
   };
   const refusal = (agent, task, type) => guard(agent) || kindBlock(agent, task, type);
   const guardReasons = (task, agents, type) => [...new Set(agents)]
-    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && refusal(agent, task, type))
+    .filter((agent) => agent && allowFailedAgent(agent, task, type) && !c.out.has(agent) && refusal(agent, task, type))
     .map((agent) => [agent, refusal(agent, task, type)]);
   const explainGuard = (task, agents, type) => {
     if (!c.guardSkipped) return;
     const reasons = guardReasons(task, agents, type);
     if (reasons.length) c.guardSkipped.set(task.id, reasons.map(([agent, why]) => `${agent}: ${why}`).join('; '));
+    // GH-52: which AIs this task waited for, so an AI that can't be reached shows the work it holds up.
+    if (reasons.length) c.waitingOn?.set(task.id, { kind: type, agents: reasons.map(([agent]) => agent) });
   };
   const usageReasons = (task, agents, type) => [...new Set(agents)]
-    .filter((agent) => agent && agent !== task.runFailures?.lastAgent && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !refusal(agent, task, type))
+    .filter((agent) => agent && allowFailedAgent(agent, task, type) && !c.out.has(agent) && blocked(agent) && c.canRun(agent) && !refusal(agent, task, type))
     .map((agent) => [agent, blocked(agent)]);
   const explainUsage = (task, agents, type) => {
     if (!c.waiting) return;
@@ -147,18 +184,43 @@ export function nextJob(tasks, c) {
     const ph = phaseOf(t);
     if (t.review || ph === 'review') {
       const info = reviewWork(t);
-      const crossVendor = c.review?.crossVendor !== false;
-      const sameVendor = (a) => Boolean(crossVendor && a && crossVendorCheck({
+      // GH-351: a different company always reviews code; review.crossVendor only covers other steps' work.
+      const crossVendor = c.review?.crossVendor !== false || info.work === 'dev';
+      // An AI whose job would run on another company's model (Antigravity on its plan's Claude
+      // models, c.second) reviews as that company.
+      const companies = (a) => crossVendorCheck({
         builder: info.author || (info.work === 'dev' ? builderOf(t) : null),
         builderVendor: info.authorVendor,
+        builderVendors: info.authorVendors,
         reviewer: a,
+        reviewerVendor: c.second?.get(a)?.vendor || null,
         customMap: c.review?.githubReviewerVendors,
-      }).sameVendor);
+      });
+      const sameVendor = (a) => Boolean(crossVendor && a && companies(a).sameVendor);
       const excluded = (agent) => c.reviewBreakers?.has(agent) || sameVendor(agent) || Boolean(kindBlock(agent, t, 'review'));
       const ok = (a) => !excluded(a) && usable(a, t, 'review') && a !== info.author;
+      // GH-355: an interrupted review stays with the first AI for its retry; a second AI never takes it.
+      const retryAgent = t.reviewRetry?.agent;
+      if (retryAgent && retryAgent !== info.author && !excluded(retryAgent) && !c.out.has(retryAgent)) {
+        if (c.canRun(retryAgent) && !refusal(retryAgent, t, 'review') && !blocked(retryAgent)) {
+          if (ok(retryAgent)) {
+            const job = result(t, retryAgent, 'review', 'retrying interrupted review');
+            if (job) return job;
+          } else {
+            explainCapacity(t, [retryAgent], 'review');
+          }
+          continue;
+        }
+        explainUsage(t, [retryAgent], 'review');
+        explainGuard(t, [retryAgent], 'review');
+        if (!c.reasons?.has(t.id) && !c.waiting?.has(t.id) && !c.guardSkipped?.has(t.id)) {
+          c.reasons?.set(t.id, `waiting for ${retryAgent} to retry its interrupted review`);
+        }
+        continue;
+      }
       const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
       const chosen = excluded(configured) ? null : configured;
-      const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author);
+      const candidates = rank(order.filter((a) => a !== info.author && !excluded(a)), t, info.author, 'review', (a) => !excluded(a));
       const considered = [chosen, ...candidates.map(({ agent }) => agent)];
       const interrupted = [...new Set([configured, ...order])]
         .filter((agent) => agent !== info.author && c.reviewBreakers?.has(agent))
@@ -168,7 +230,10 @@ export function nextJob(tasks, c) {
       let otherVendors = [];
       if (c.routing?.otherVendorReviewer === true) {
         otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
-          .filter(({ agent }) => differentVendor(agent, info.authorVendor || info.author));
+          .filter(({ agent }) => agent && companies(agent).differentVendor);
+        // roles.whenBusy applies here too: a busy first-choice primary reviewer holds the review.
+        const others = otherVendors.filter(({ agent }) => agent && !excluded(agent) && agent !== info.author);
+        if (waitsForLimit(t, others, 'review') || waitsForBusy(t, others, 'review')) continue;
         const index = otherVendors.findIndex(({ agent }) => ok(agent));
         if (index >= 0) {
           const { agent, reason } = otherVendors[index];
@@ -188,6 +253,8 @@ export function nextJob(tasks, c) {
         } else if (chosen !== info.author) explainCapacity(t, [chosen], 'review');
         continue;
       }
+      const ranked = candidates.filter(({ agent }) => !excluded(agent) && agent !== info.author);
+      if (waitsForLimit(t, ranked, 'review') || waitsForBusy(t, ranked, 'review')) continue;
       const index = candidates.findIndex(({ agent }) => ok(agent));
       if (index >= 0) {
         const { agent, reason } = candidates[index];
@@ -214,8 +281,9 @@ export function nextJob(tasks, c) {
       if (guard(worker)) explainGuard(t, [worker], kind);
       continue;
     }
-    const candidates = rank([c.devRunner, ...order], t);
+    const candidates = rank([c.devRunner, ...order], t, undefined, kind);
     const considered = [worker, ...candidates.map(({ agent }) => agent)];
+    if (waitsForLimit(t, candidates, kind) || waitsForBusy(t, candidates, kind)) continue;
     const index = candidates.findIndex(({ agent }) => usable(agent, t, kind));
     if (index >= 0) {
       const { agent, reason } = candidates[index];
@@ -275,7 +343,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
   const disabled = env.HUB_NO_DISPATCH === '1';
   if (detectCiOrCloud(env).length || (disabled && !maintenance)) return result;
   if (read().paused && !maintenance) return { ...result, paused: true };
-  const limits = reviewLimits(read());
+  let limits = reviewLimits(read());
   let unlock;
   try {
     unlock = await dispatchLock(hub, computer, Date.now() + 1500);
@@ -283,6 +351,8 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       notes.push('Another dispatch is in progress on this computer.');
       return result;
     }
+    const sharedInit = hub.configWithShared ? await hub.configWithShared(read()) : read();
+    limits = reviewLimits(sharedInit);
     const liveOpts = { computer, ...(alive !== pidAlive && { alive }) };
     const live = (run) => hub.liveRun(run, now, liveOpts);
     const occupancy = (tasks, settings) => snapshot(tasks, settings, {
@@ -300,16 +370,29 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       // A job that ended because its AI ran out of plan usage is a pause, not a failure.
       const limit = !remote && t.run.pid && !alive(t.run.pid) ? detectUsageLimit(readLogTail(t.run.log), now) : null;
       if (limit) {
-        const hold = await limitHoldUntil(limit, t.run.agent, { now, readUsage: (o) => readUsage({ ...o, clock: () => hub.now(), config: read(), env }) });
-        if (await hub.runPaused(t.id, t.run, { why: limit.message, until: hold.until }, shouldReap)) {
+        // An AI with a second allowance to use (models.perAi.<ai>.whenOut) is held only on the
+        // allowance this job used; its jobs move to the other one meanwhile.
+        const allowance = await pausedAllowance(hub, t.run, read());
+        const hold = await limitHoldUntil(limit, t.run.agent, { now, allowance, readUsage: (o) => readUsage({ ...o, clock: () => hub.now(), config: read(), env }) });
+        if (await hub.runPaused(t.id, t.run, { why: limit.message, until: hold.until, allowance }, shouldReap)) {
           reaped.push(t.id);
-          notes.push(`${t.run.agent} hit its usage limit on ${t.id}; it is out until ${hold.until.toISOString()} and the task goes to another AI.`);
+          notes.push(allowance
+            ? `${t.run.agent} hit its ${allowance.label} usage limit on ${t.id}; that allowance is used up until ${hold.until.toISOString()} and the task goes back in the queue.`
+            : `${t.run.agent} hit its usage limit on ${t.id}; it is out until ${hold.until.toISOString()} and the task goes to another AI.`);
+        }
+        continue;
+      }
+      if (t.pendingReviewPost) {
+        if (await hub.runFailed(t.id, t.run, reason, shouldReap, limits)) {
+          reaped.push(t.id);
+          notes.push(`${t.run.agent}'s review job on ${t.id} ended after saving its verdict; the hub will retry posting it to GitHub.`);
         }
         continue;
       }
       if (await hub.runFailed(t.id, t.run, reason, shouldReap, limits)) {
         reaped.push(t.id);
-        const parked = (t.runFailures?.count || 0) + 1 >= limits.failedRuns;
+        const cap = t.run.kind === 'review' ? (limits.reviewFailedRuns ?? limits.failedRuns) : limits.failedRuns;
+        const parked = (t.runFailures?.count || 0) + 1 >= cap;
         notes.push(`${t.run.agent}'s job on ${t.id} ended without moving it on${parked ? '; the task reached its retry limit and is parked' : ''}.`);
       }
     }
@@ -320,13 +403,72 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
     }
     if (disabled) return result;
 
+    // GH-355: retry posting any saved review verdicts whose PR comment failed or was interrupted,
+    // without re-running the AI on the same commit.
+    if (githubMode !== 'off' && githubMode !== 'defer' && hub.claimPendingReviewPost) {
+      const pendingTasks = (reaped.length ? await hub.openTasks(undefined, { fresh: true }) : initialTasks)
+        .filter((t) => (!only || t.id === only) && (!project || t.project === project))
+        .filter((t) => t.pendingReviewPost && !initial.activeTasks.has(t.id) && !live(t.run))
+        .filter((t) => !isReviewPostingLive(t.pendingReviewPost, now))
+        .filter((t) => (t.pendingReviewPost.attempts || 0) < (limits.reviewFailedRuns ?? limits.failedRuns));
+      const runCfg = reviewRunSettings(sharedInit);
+      const pktCfg = reviewPacketSettings(settings);
+      const folders = settings.projectFolders || {};
+      for (const t of pendingTasks) {
+        const claimed = await hub.claimPendingReviewPost(t.id, { maxAttempts: limits.reviewFailedRuns ?? limits.failedRuns });
+        if (!claimed) continue;
+        try {
+          const proj = await hub.getProject(t.project);
+          const allowedRepos = pktCfg.allowedRepos || projectRepos(proj?.github?.repo ? String(proj.github.repo).toLowerCase() : null, folders[t.project]);
+          if (runCfg.checkPrBeforeStart && allowedRepos.length) {
+            const check = await inspectReviewPrs({
+              gh: github || (github = new GitHub()),
+              task: claimed.task,
+              allowedRepos,
+              work: claimed.pendingReviewPost.work || 'dev',
+              expectedSha: claimed.pendingReviewPost.sha,
+            });
+            if (check.outcome === 'drop' || check.outcome === 'already-reviewed') {
+              await hub.dropQueuedReview(t.id, null, check);
+              reaped.push(t.id);
+              reasons.set(t.id, check.reason);
+              notes.push(`${t.id}: ${check.reason}.`);
+              continue;
+            }
+            if (check.outcome === 'requeue') {
+              await hub.requeueReviewForCommit(t.id, null, check);
+              reaped.push(t.id);
+              tried.add(t.id);
+              reasons.set(t.id, check.reason);
+              notes.push(`${t.id}: ${check.reason}.`);
+              continue;
+            }
+          }
+          const postedPrs = await postPendingReviewToPrs(github || (github = new GitHub()), t.id, claimed.pendingReviewPost);
+          await hub.completePendingReview({ taskId: t.id, prs: postedPrs, config: sharedInit });
+          reaped.push(t.id);
+          notes.push(`Posted ${claimed.pendingReviewPost.by}'s review of ${t.id} to GitHub and marked it done.`);
+        } catch (e) {
+          const failed = await hub.failPendingReviewPost({ taskId: t.id, error: e.message, prs: e.prs, config: sharedInit });
+          reaped.push(t.id);
+          notes.push(`Couldn't post ${claimed.pendingReviewPost.by}'s review of ${t.id} to GitHub: ${e.message}${failed?.stopped ? '; the task reached its retry limit and is parked' : ''}.`);
+        }
+      }
+    }
+
     const maxJobs = Number(settings.maxJobs) || DEFAULT_MAX_JOBS;
     const devRunner = settings.devRunner || DEFAULT_DEV_RUNNER;
-    const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
+    const [out, order, allowanceOut] = await Promise.all([hub.outAgents(now), hub.agentOrder(), hub.allowancesOut ? hub.allowancesOut(now) : new Map()]);
     const routing = settings.routing && typeof settings.routing === 'object' ? settings.routing : null;
+    const canRunFn = canRun || (() => true);
     let usage;
     const waiting = new Map();
     const guardSkipped = new Map();
+    // GH-52: what this pass learns about AIs and folders this computer can't reach.
+    const waitingOn = new Map();
+    const startFailures = new Map();
+    const startedAgents = new Set();
+    let lastRound = null;
     if (only) allowTask = only;
     const startLimit = only ? 1 : maxJobs;
     for (let round = 0; round < maxJobs + 3 && started.length < startLimit; round++) {
@@ -343,7 +485,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         if (!verified.has(agent)) verified.set(agent, verifyRunner(agent, { env, config: settings }));
         return verified.get(agent);
       };
-      const guard = (agent) => localRunnerBlock(agent, { env, config: settings, verify: resolve });
+      const guard = (agent) => canRun && !canRun(agent)
+        ? runnerConfigBlock(agent, { env, config: shared })
+        : localRunnerBlock(agent, { env, config: shared, verify: resolve });
       const checked = new Map();
       const baseCheck = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env, settings, verifyRunner);
       const check = (agent) => baseCheck(agent, resolve(agent));
@@ -375,9 +519,15 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const reviewBreakers = await hub.reviewBreakers?.();
       const route = safeRouteSettings(settings);
       const review = safeReviewSettings(settings);
-      const context = { out, order, reviewers, loops, allowTask, canRun: canRun || (() => true), running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
+      const shared = hub.configWithShared ? await hub.configWithShared(settings) : settings;
+      limits = reviewLimits(shared);
+      const roles = rolesSettings(shared);
+      const models = modelsSettings(shared);
+      const missingFolder = (p) => folderMissing(folders[p]);
+      const context = { now, roles, models, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
-      if (usesUsage(routing) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
+      // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
+      if ((usesUsage(routing) || rolesNeedUsage(roles.primary) || usesAllowances(shared)) && !usage && running.length < maxJobs && candidates.some((task) => !skipReason(task, context))) {
         try {
           const rows = await readUsage({ now, clock: () => hub.now(), config: settings, env });
           usage = routingUsage(rows, hub.now(), settings);
@@ -386,8 +536,12 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
           notes.push(`Couldn't read usage for routing: ${e.message}`);
         }
       }
-      const job = await selectJob(candidates, { ...context, usage, waiting, guardSkipped },
-        { guard, checked, env, config: settings, check });
+      // An AI with separate allowances (Antigravity) is routed by the one its next job uses.
+      const allowances = applyAllowances({ usage, out, routing, config: shared, allowanceOut, now: hub.now() });
+      const roundContext = { ...context, usage: allowances.usage, out: allowances.out, second: allowances.second };
+      lastRound = { candidates, context: roundContext, settings, shared, check, checked, guard };
+      const job = await selectJob(candidates, { ...roundContext, waiting, guardSkipped, waitingOn },
+        { guard, checked, env, config: shared, check });
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
       tried.add(task.id);
@@ -407,7 +561,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       });
       let leased;
       try {
+        const onModel = allowances.second.get(agent);
         leased = await hub.takeRun(task.id, { id: runId, agent, kind, computer, githubMode, limits,
+          ...(onModel && { model: onModel.model, vendor: onModel.vendor, allowance: onModel.allowance }),
           expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
       } catch (error) {
         // The database may have committed despite a lost response. Retain the
@@ -430,21 +586,88 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         await unlock();
         unlock = null;
       };
-      // A review of a task with a GitHub pull request gets a read-only copy of it first (AH-0190).
-      // If the copy can't be made, the review doesn't start: no AI usage is spent on a review that
-      // can't verify anything, and it isn't counted against the reviewer.
+      // A review of a task with a GitHub pull request checks the PR state first (GH-355) and gets a
+      // read-only copy of it (AH-0190). Merged/closed PRs drop the review; new commits re-queue it.
       let jobPacket = null;
       if (kind === 'review' && prLinks(leased).length) {
+        const allowedRepos = packet.allowedRepos || projectRepos(repos[task.project], folders[task.project]);
+        const runCfg = reviewRunSettings(shared);
+        let prefetched = null;
+        if (runCfg.checkPrBeforeStart && githubMode !== 'off') {
+          let check;
+          try {
+            check = await inspectReviewPrs({
+              gh: github || (github = new GitHub()),
+              task: leased,
+              allowedRepos,
+              work: reviewWork(leased).work,
+            });
+          } catch (e) {
+            const msg = e.message?.startsWith(PACKET_FAILURE) ? e.message : `${PACKET_FAILURE}: ${e.message}`;
+            await failBeforeSpawn(msg, false);
+            notes.push(`Didn't start ${agent}'s review of ${task.id}: ${msg}`);
+            continue;
+          }
+          if (check.outcome === 'drop' || check.outcome === 'already-reviewed') {
+            unlock ||= await dispatchLock(hub, computer, Date.now() + 1500);
+            if (unlock) {
+              await hub.dropQueuedReview(task.id, leased.run, check);
+              removeReservation(agent, runId);
+              await unlock();
+              unlock = null;
+            }
+            reasons.set(task.id, check.reason);
+            notes.push(`Didn't start ${agent}'s review of ${task.id}: ${check.reason}.`);
+            continue;
+          }
+          if (check.outcome === 'requeue') {
+            unlock ||= await dispatchLock(hub, computer, Date.now() + 1500);
+            if (unlock) {
+              await hub.requeueReviewForCommit(task.id, leased.run, check);
+              removeReservation(agent, runId);
+              await unlock();
+              unlock = null;
+            }
+            reasons.set(task.id, check.reason);
+            notes.push(`Didn't start ${agent}'s review of ${task.id}: ${check.reason}.`);
+            continue;
+          }
+          if (check.outcome === 'ok') {
+            prefetched = check.prefetched;
+            if (!leased.reviewQueue?.prs?.length && check.prs.length) {
+              await hub.pinReviewQueue(task.id, check.prs);
+              leased = { ...leased, reviewQueue: { prs: check.prs, at: now } };
+            }
+          }
+        }
         if (!packet.enabled) {
           jobPacket = { disabled: true };
         } else {
           try {
             const built = await buildReviewPacket({
               task: leased, agent, stamp: runId, runsDir: packetRunsDir(settings), shared: Boolean(runAsSetting(settings)),
-              gh: github || (github = new GitHub()), settings: packet, allowedRepos: projectRepos(repos[task.project], folders[task.project]),
+              gh: github || (github = new GitHub()), settings: packet, allowedRepos, prefetched,
             });
             jobPacket = { dir: built.dir, prs: built.prs };
           } catch (e) {
+            if (e.headMoved && runCfg.checkPrBeforeStart) {
+              const moved = e.headMoved;
+              const reasonText = `review re-queued for new commit ${moved.toSha.slice(0, 7)} on ${moved.repo}#${moved.number} (was queued for ${moved.fromSha.slice(0, 7)})`;
+              unlock ||= await dispatchLock(hub, computer, Date.now() + 1500);
+              if (unlock) {
+                await hub.requeueReviewForCommit(task.id, leased.run, {
+                  prs: [{ url: moved.url, repo: moved.repo, number: moved.number, sha: moved.toSha }],
+                  changed: { pr: moved.url, repo: moved.repo, number: moved.number, fromSha: moved.fromSha, toSha: moved.toSha },
+                  reason: reasonText,
+                });
+                removeReservation(agent, runId);
+                await unlock();
+                unlock = null;
+              }
+              reasons.set(task.id, reasonText);
+              notes.push(`Didn't start ${agent}'s review of ${task.id}: ${reasonText}.`);
+              continue;
+            }
             await failBeforeSpawn(e.message, false);
             notes.push(`Didn't start ${agent}'s review of ${task.id}: ${e.message}`);
             continue;
@@ -482,6 +705,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
         }
         if (launch.status === 'failed') throw new Error(launch.reason);
         started.push({ task: task.id, agent, kind, reason, log: launch.log });
+        startedAgents.add(agent);
       } catch (e) {
         if (!unlock) unlock = await dispatchLock(hub, computer, Date.now() + 1500);
         if (unlock) {
@@ -492,12 +716,25 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
           }
         }
         if (maintenance) result.failed = true;
+        if (!/lease/i.test(e.message)) startFailures.set(agent, e.message);
         reasons.set(task.id, `couldn't start ${agent}: ${e.message}`);
         notes.push(`Couldn't start ${agent} on ${task.id}: ${e.message}`);
       }
       if (unlock) {
         await unlock();
         unlock = null;
+      }
+    }
+    // GH-52: the background pass (hub tick, hub daemon) records what this computer can't reach, so
+    // hub status and the user see it. Only a full pass knows enough to clear an outage, and only the
+    // hub's own pass records them: a command run inside an AI's sandbox can fail a sign-in check that works.
+    if (maintenance && !only && !project && lastRound && canRecordOutages(hub)) {
+      try {
+        notes.push(...await recordOutagesAfterPass(hub, {
+          computer, env, canRun: canRunFn, out, startFailures, startedAgents, waitingOn, lastRound, tried,
+        }));
+      } catch (e) {
+        notes.push(`Couldn't record what this computer can't reach: ${e.message}`);
       }
     }
     for (const [id, why] of waiting) {
@@ -522,6 +759,31 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
   return result;
 }
 
+/** GH-52: the outages a full background pass found (see recordDispatchOutages). */
+async function recordOutagesAfterPass(hub, { computer, env, canRun, out, startFailures, startedAgents, waitingOn, lastRound, tried }) {
+  const { candidates, context, settings, shared, check, checked, guard } = lastRound;
+  const runner = (agent) => Object.hasOwn(RUNNERS, agent) && canRun(agent) && !guard(agent);
+  const jobKind = (t) => (t.review || phaseOf(t) === 'review' ? 'review' : t.returnedTo ? 'rework' : 'work');
+  const missing = new Map();
+  for (const t of candidates) {
+    if (!context.missingFolder(t.project) || !skipReason(t, context)?.startsWith('the folder of project')) continue;
+    const entry = missing.get(t.project) || { dir: context.folders[t.project], tasks: [] };
+    entry.tasks.push(t);
+    missing.set(t.project, entry);
+  }
+  // Work that wanted an AI and got none: not skipped for another reason, not waiting on capacity.
+  const waiting = candidates.filter((t) => !tried.has(t.id) && !context.reasons.has(t.id)).map((t) => ({ task: t, kind: jobKind(t) }));
+  const grokModel = (agent) => agent === 'grok' && /model/i.test(String(checked.get(agent) || ''));
+  return recordDispatchOutages(hub, {
+    computer, checked, startFailures, startedAgents, missing, waiting, out, tasks: candidates,
+    waitingOn: new Map([...waitingOn].filter(([id]) => !tried.has(id))), // a task that started isn't waiting
+    recheck: async (agent) => (runner(agent) ? runnerGuardBlock(agent, { env, config: shared, check }) : undefined),
+    runners: RUNNER_ORDER.filter(runner),
+    usageBlocked: (agent) => usageBlock(agent, context.routing, context.usage),
+    fixFor: (agent) => (grokModel(agent) ? 'choose a Grok model your plan includes:  hub model set grok <model>' : signInFix(agent, settings)),
+  });
+}
+
 function reviewPacketWait(packet, now) {
   return (task) => {
     const failure = task.runFailures;
@@ -530,6 +792,24 @@ function reviewPacketWait(packet, now) {
     const minutes = at ? packet.retryMinutes - (now.getTime() - at.getTime()) / 60_000 : 0;
     return minutes > 0 ? `its pull request couldn't be read; trying again in ${Math.ceil(minutes)} min (${failure.why})` : null;
   };
+}
+
+/** True when an AI's jobs may move to a second allowance (models.perAi.<ai>.whenOut), which needs its usage read. */
+function usesAllowances(config) {
+  return Object.keys(ALLOWANCES).some((agent) => whenOutModel(agent, config));
+}
+
+/**
+ * The allowance a job that hit its usage limit used, when only that allowance is to be held: the AI
+ * has a second allowance to use (models.perAi.<ai>.whenOut), or the job ran on one (run.allowance).
+ * Else null: the whole AI is out, as before.
+ */
+async function pausedAllowance(hub, run, config) {
+  const list = ALLOWANCES[run.agent];
+  if (!list) return null;
+  const shared = hub.configWithShared ? await hub.configWithShared(config) : config;
+  if (!run.allowance && !whenOutModel(run.agent, shared)) return null;
+  return list.find((a) => a.id === run.allowance) || allowanceOf(run.agent, run.model || null);
 }
 
 function snapshot(tasks, config, { computer, live, jobs, alive, spawnFn, prune = false }) {
@@ -548,8 +828,9 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   readUsage = readAllUsage, jobs, eligibleOnly = false, verify = resolveLocalRunner,
 } = {}) {
   const folders = config.projectFolders || {};
-  const [out, order, tasks, reviewBreakers] = await Promise.all([
-    hub.outAgents(now), hub.agentOrder(), hub.openTasks(), hub.reviewBreakers?.(),
+  const sharedConfig = hub.configWithShared ? await hub.configWithShared(config) : config;
+  const [out, order, tasks, reviewBreakers, allowanceOut] = await Promise.all([
+    hub.outAgents(now), hub.agentOrder(), hub.openTasks(), hub.reviewBreakers?.(), hub.allowancesOut ? hub.allowancesOut(now) : new Map(),
   ]);
   const live = (run) => isLive(run, { now: now.getTime(), staleMs: hub.staleMs, computer, alive });
   const scan = snapshot(tasks, config, { computer, live, jobs, alive });
@@ -559,9 +840,15 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reaping.add(task.id);
     // A usage-limit exit is reaped as a pause (runPaused), which doesn't count as a failed run.
     const limited = task.run.pid && !alive(task.run.pid) && detectUsageLimit(readLogTail(task.run.log), now);
-    const runFailures = { count: (task.runFailures?.count || 0) + (limited ? 0 : 1), lastAgent: task.run.agent };
+    const kind = task.run.kind || 'work';
+    const count = (task.runFailures?.count || 0) + (limited ? 0 : 1);
+    const runFailures = { count, lastAgent: task.run.agent, kind };
+    const reviewRetry = !limited && kind === 'review' ? { agent: task.run.agent, count } : task.reviewRetry;
     const released = task.status === 'claimed' && task.claimedBy === task.run.agent ? { status: 'todo', claimedBy: null } : {};
-    return { ...task, ...released, run: null, runFailures };
+    if (task.pendingReviewPost) {
+      return { ...task, ...released, run: null, pendingReviewPost: { ...task.pendingReviewPost, postingAt: null } };
+    }
+    return { ...task, ...released, run: null, runFailures, ...(reviewRetry ? { reviewRetry } : {}) };
   };
   const loops = new Set();
   const reviewers = {};
@@ -572,17 +859,20 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     reviewers[p] = pr?.reviewers || {};
   }
   const context = {
-    folders, loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
+    now,
+    roles: rolesSettings(sharedConfig),
+    models: modelsSettings(sharedConfig),
+    folders, missingFolder: (p) => folderMissing(folders[p]), loops, allowTask, out, live, stale: (t) => hub.isStale(t, now), reviewers, order, running: scan.jobs, allBusy: scan.allBusy, activeTasks: scan.activeTasks,
     caps: parallelCapSettings(config).caps, reaping,
     canRun: canRun || (() => true),
     devRunner: config.devRunner || DEFAULT_DEV_RUNNER,
     maxJobs: Number(config.maxJobs) || DEFAULT_MAX_JOBS,
-    routing: config.routing, route: safeRouteSettings(config), review: safeReviewSettings(config), limits: reviewLimits(config), reviewBreakers,
+    routing: config.routing, route: safeRouteSettings(config), review: safeReviewSettings(config), limits: reviewLimits(sharedConfig), reviewBreakers,
     kinds: agentKindsSettings(config).kinds,
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
   const local = !detectCiOrCloud(env).length;
-  if (local && usesUsage(context.routing) && candidates.some((t) => !skipReason(t, context))) {
+  if (local && (usesUsage(context.routing) || rolesNeedUsage(context.roles.primary) || usesAllowances(sharedConfig)) && candidates.some((t) => !skipReason(t, context))) {
     try {
       const rows = await readUsage({ now, clock: () => hub.now(), config, env });
       context.usage = routingUsage(rows, hub.now(), config);
@@ -592,15 +882,18 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
   }
   const verified = new Map();
   const resolve = (agent) => {
-    if (!verified.has(agent)) verified.set(agent, verify(agent, { env, config }));
+    if (!verified.has(agent)) verified.set(agent, verify(agent, { env, config: sharedConfig }));
     return verified.get(agent);
   };
   const guard = (agent) => canRun && runSignIn
-    ? runnerConfigBlock(agent, { env, config }) : localRunnerBlock(agent, { env, config, verify: resolve });
+    ? runnerConfigBlock(agent, { env, config: sharedConfig }) : localRunnerBlock(agent, { env, config: sharedConfig, verify: resolve });
+  const allowances = applyAllowances({ usage: context.usage, out, routing: context.routing, config: sharedConfig, allowanceOut, now: hub.now() });
+  Object.assign(context, { usage: allowances.usage, out: allowances.out, second: allowances.second });
   const checked = new Map();
   const baseCheck = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env, config, verify);
   const check = (agent) => runSignIn ? baseCheck(agent) : baseCheck(agent, resolve(agent));
   if (eligibleOnly && (!local || config.paused || env.HUB_NO_DISPATCH === '1')) return [];
+  const canRetryPendingPost = !['off', 'defer'].includes(restrictedGitHubMode(env.HUB_GITHUB));
   const queue = [];
   for (const t of candidates) {
     let why = skipReason(t, context);
@@ -609,10 +902,15 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
       const guardSkipped = new Map();
       const reviewSkipped = new Map();
       const reasons = new Map();
-      job = await selectJob([t], { ...context, guardSkipped, reviewSkipped, reasons }, { guard, checked, env, config, check });
+      job = await selectJob([t], { ...context, guardSkipped, reviewSkipped, reasons }, { guard, checked, env, config: sharedConfig, check });
       if (!job) why = reasons.get(t.id) || [reviewSkipped.get(t.id), guardSkipped.get(t.id)].filter(Boolean).join('; ') || null;
     }
-    if (!eligibleOnly || job) queue.push({ id: t.id, title: t.title, why });
+    const pendingPostEligible = Boolean(
+      eligibleOnly && canRetryPendingPost && t.pendingReviewPost && !scan.activeTasks.has(t.id) && !live(t.run)
+      && !isReviewPostingLive(t.pendingReviewPost, now)
+      && (t.pendingReviewPost.attempts || 0) < (context.limits.reviewFailedRuns ?? context.limits.failedRuns)
+    );
+    if (!eligibleOnly || job || pendingPostEligible) queue.push({ id: t.id, title: t.title, why });
   }
   return queue;
 }

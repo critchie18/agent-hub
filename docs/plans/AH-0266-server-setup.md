@@ -58,7 +58,7 @@ Everything the installer does now, as the operator: system tools, gh, gcloud, No
 
 ### 5. AI tools for the AI account
 
-The installer runs itself again as the AI account: `sudo -u hub-ai -H bash install.sh --ai-account`. That second run uses the same tool list and code as everyone else, with:
+The installer runs itself again as the AI account: `sudo -u hub-ai -H bash install.sh --ai-account`, then once more for the sign-ins only (`--ai-account-signins`), with the person's terminal as its input and output rather than the log (#375: on Ubuntu 26.04's sudo-rs, a sudo inside a sudo with its output going to the log never got the keyboard). That second run uses the same tool list and code as everyone else, with:
 
 - **On:** claude, codex, grok, antigravity, muse (always included with `--server`: Muse does issue triage and research, and must be signed in like the others), the Muse Code plugin for Claude Code (`muse-plugin`, off by default elsewhere, on with `--server`), uv, ripgrep/fd (already system-wide), the Claude Code and Antigravity plugins, agent setup (hub rules, skills, MCP entries) with `HUB_CODEX_NETWORK=1`.
 - **Off:** gcloud sign-in and `hub init` (the AI account must never hold a database key; it reaches the hub only through the broker), its own Node/hub install (it uses `/usr/local/bin/node` and `hub`), docker, system packages (already done by the operator's run).

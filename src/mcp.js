@@ -138,6 +138,28 @@ export const TOOLS = [
     required: ['name'],
     cmd: (a) => argv(['workflow', 'remove', a.name], { 'asked-by': a.asked_by }),
   },
+  { name: 'hub_roles', description: 'Each AI\'s primary roles (the steps it is first choice for), the kinds of job it may take, and what happens when the first choice is busy.', props: {}, cmd: () => argv(['role', 'list']) },
+  {
+    name: 'hub_role_set',
+    description: 'Set one AI\'s primary roles when the user asks: the steps it is first choice for, from triage, research, plan, spec, design, code, test, review, runbook, deploy ([] for none). Roles are preferences, not locks.',
+    props: { ai: str('The AI: claude, codex, antigravity, grok or muse'), steps: list('Steps, e.g. ["plan", "spec"]'), asked_by: str('Who asked for the change') },
+    required: ['ai', 'steps'],
+    cmd: (a) => argv(['role', 'set', a.ai, (a.steps || []).length ? a.steps.join(',') : 'none'], { 'asked-by': a.asked_by }),
+  },
+  {
+    name: 'hub_report_workflows',
+    description: 'How each workflow did in a month (last month by default; months are UTC), from task history: tasks finished and cancelled, work sent back, moves back and up, steps skipped, time taken, and each AI\'s turns. Uses no AI. Pass project to count only one project.',
+    props: { month: str('The month, YYYY-MM (leave out for last month)') },
+    cmd: (a) => argv(['report', 'workflows'], { month: a.month }),
+  },
+  { name: 'hub_models', description: 'The model and effort each AI uses for hub jobs (per step where set), and what happens when the first-choice AI is out of usage.', props: {}, cmd: () => argv(['model', 'list']) },
+  {
+    name: 'hub_model_set',
+    description: 'Choose an AI\'s model and/or effort for hub jobs when the user asks, for every job or for one step (triage, research, plan, spec, design, code, test, review, runbook, deploy). Only that AI\'s own company\'s models that its plan includes; "default" goes back to the default. when_out: Antigravity\'s model for while its Gemini allowance is used up, one of its plan\'s Claude models (its work is then reviewed as Anthropic\'s).',
+    props: { ai: str('The AI: claude, codex, antigravity, grok or muse'), model: str('Model, e.g. opus, gpt-6.2-sol, gemini-4-neon-high, grok-4.7, muse-spark-1.3, or default'), effort: str('Effort, e.g. low, medium, high, or default'), step: str('Only for this step (leave out for every job)'), when_out: bool('Antigravity only: set the model for while its Gemini allowance is used up (e.g. claude-opus-5-5-high)'), asked_by: str('Who asked for the change') },
+    required: ['ai'],
+    cmd: (a) => argv(['model', 'set', a.ai, ...(a.model ? [a.model] : [])], { effort: a.effort, step: a.step, 'when-out': a.when_out === true, 'asked-by': a.asked_by }),
+  },
   {
     name: 'hub_settings_help',
     description: 'What every hub setting does: allowed values, default, current value, where it is kept, who may change it, and an example. Give key for one setting in full.',
@@ -265,7 +287,7 @@ export function toolList() {
 
 /** Runs one tool call through hub's own command code. Returns MCP tool-call content. */
 const NO_FOLDER_OK = new Set(['hub_search', 'hub_agents', 'hub_show', 'hub_out', 'hub_back', 'hub_task_show', 'hub_note_edit', 'hub_note_answer', 'hub_usage',
-  'hub_task_workflow', 'hub_task_skip', 'hub_task_ci', 'hub_workflow_list', 'hub_workflow_steps', 'hub_workflow_set', 'hub_workflow_remove', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
+  'hub_task_workflow', 'hub_task_skip', 'hub_task_ci', 'hub_workflow_list', 'hub_workflow_steps', 'hub_workflow_set', 'hub_workflow_remove', 'hub_roles', 'hub_role_set', 'hub_models', 'hub_model_set', 'hub_report_workflows', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get', 'hub_settings_set', 'hub_settings_unset']);
 
 export async function callTool({ name, args = {}, run, ctx, agent, desktop = false }) {
   const tool = TOOLS.find((t) => t.name === name);
@@ -301,7 +323,7 @@ export async function callTool({ name, args = {}, run, ctx, agent, desktop = fal
 /** Tools that only read (MCP clients such as ChatGPT treat these differently from tools that change things). */
 /** Tools that only read. Also the only extra tools a review job may be given (reviewTools in config.json). */
 export const READ_ONLY = new Set(['hub_status', 'hub_task_board', 'hub_tasks', 'hub_task_show', 'hub_search', 'hub_memory', 'hub_kb', 'hub_show', 'hub_last', 'hub_agents', 'hub_usage',
-  'hub_workflow_list', 'hub_workflow_steps', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get']);
+  'hub_workflow_list', 'hub_workflow_steps', 'hub_report_workflows', 'hub_settings_help', 'hub_settings_list', 'hub_settings_get']);
 /** Tools the online hub doesn't offer (they need this computer's own GitHub sign-in). */
 const LOCAL_ONLY = new Set(['hub_github_sync', 'hub_run', 'hub_usage']); // the online hub has no AI tools to start or ask
 

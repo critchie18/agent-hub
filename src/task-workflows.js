@@ -419,6 +419,18 @@ export function nextStep(task, phase) {
 }
 
 /** True when `steps` keeps every step of the task's current (unskipped) steps: a move up. */
+/**
+ * GH-353: how a change of workflow changes the task's steps: 'up' (adds steps, loses none), 'down'
+ * (loses steps, adds none), 'same', or 'other' (both). Recorded on the workflow event for reports.
+ */
+export function workflowChange(task, steps) {
+  const now = new Set((task.steps || []).map(phaseOfStep));
+  const next = new Set(steps.map(phaseOfStep));
+  const adds = [...next].some((p) => !now.has(p));
+  const loses = [...now].some((p) => !next.has(p));
+  return adds && !loses ? 'up' : loses && !adds ? 'down' : adds ? 'other' : 'same';
+}
+
 export function isMoveUp(task, steps) {
   const now = new Set((task.steps || []).map(phaseOfStep));
   const next = new Set(steps.map(phaseOfStep));

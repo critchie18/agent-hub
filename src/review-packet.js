@@ -100,7 +100,7 @@ class PacketError extends Error {}
  * throws an Error whose message starts with PACKET_FAILURE. `gh` is a GitHub client (src/github.js).
  * Only GET requests are made.
  */
-export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, settings, allowedRepos, exists = fs.existsSync, shared = false }) {
+export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, settings, allowedRepos, exists = fs.existsSync, shared = false, prefetched = null }) {
   // AH-0241: in jobs.shareDir the AI user reads the copy through the folder's group; nobody else can.
   // Shared folders keep setgid (2750), so everything inside keeps the folder's group, not the operator's.
   const [dirMode, fileMode] = shared ? [0o2750, 0o640] : [0o700, 0o600];
@@ -112,7 +112,11 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
   const allowed = new Set((settings.allowedRepos || allowedRepos || []).map((r) => String(r).toLowerCase()));
   const fetch = links.filter((l) => allowed.has(l.repo));
   const notFetched = links.filter((l) => !allowed.has(l.repo));
-  const fail = (why) => { throw new PacketError(redact(`${PACKET_FAILURE} ${fetch[0]?.url || links[0]?.url || ''}: ${why}`.replace(/  +/, ' '))); };
+  const fail = (why, extra = null) => {
+    const err = new PacketError(redact(`${PACKET_FAILURE} ${fetch[0]?.url || links[0]?.url || ''}: ${why}`.replace(/  +/, ' ')));
+    if (extra) Object.assign(err, extra);
+    throw err;
+  };
   if (!fetch.length) fail(`no linked pull request is in an allowed repository (${[...allowed].join(', ') || 'none set'}); set reviewPacket.allowedRepos`);
   const dir = path.join(runsDir, `${task.id}-${agent}-review-${stamp}-pr`);
   // The whole copy stays under maxPacketBytes. The core files are written first and cut to what's
@@ -154,7 +158,7 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
           return fail(`GitHub said no to ${p.split('?')[0]}: ${e.message}`);
         }
       };
-      const pr = await get(`${base}/pulls/${link.number}`);
+      const pr = prefetched?.get(`${link.repo}#${link.number}`) || await get(`${base}/pulls/${link.number}`);
       const sha = pr?.head?.sha;
       const baseSha = pr?.base?.sha;
       if (!/^[0-9a-f]{40}$/i.test(sha || '') || !/^[0-9a-f]{40}$/i.test(baseSha || '')) fail('GitHub gave no head or base commit for it');
@@ -226,7 +230,11 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
       }
       // Pin the commit: if the PR moved while it was copied, the copy is not one commit.
       const again = await get(`${base}/pulls/${link.number}`);
-      if (again?.head?.sha !== sha) fail(`its head moved from ${sha} to ${again?.head?.sha || 'unknown'} while it was copied; it will be tried again`);
+      if (again?.head?.sha !== sha) {
+        fail(`its head moved from ${sha} to ${again?.head?.sha || 'unknown'} while it was copied; it will be tried again`, {
+          headMoved: again?.head?.sha ? { url: link.url, repo: link.repo, number: link.number, fromSha: sha, toSha: again.head.sha } : null,
+        });
+      }
       write(`files${tag}.txt`, `${fileLines.join('\n')}\n`, 'lists');
       prs.push({ url: link.url, repo: link.repo, number: link.number, sha });
       summary.push(`${link.url} at ${sha}`);
@@ -239,7 +247,11 @@ export async function buildReviewPacket({ task, agent, stamp, runsDir, gh, setti
     return { dir, prs, notFetched: notFetched.map((l) => l.url), summary };
   } catch (e) {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
-    if (e instanceof PacketError) throw new Error(e.message);
+    if (e instanceof PacketError) {
+      const out = new Error(e.message);
+      if (e.headMoved) out.headMoved = e.headMoved;
+      throw out;
+    }
     throw new Error(redact(`${PACKET_FAILURE} ${fetch[0]?.url || ''}: ${e.message}`));
   }
 }

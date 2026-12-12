@@ -22,6 +22,15 @@ import {
   validatePhasesBySize,
 } from './workflow.js';
 import {
+  DEFAULT_CHECK_PR_BEFORE_START,
+  DEFAULT_POST_REVIEW_TO_PR,
+  DEFAULT_REVIEW_RETRIES,
+  MAX_REVIEW_RETRIES,
+  MIN_REVIEW_RETRIES,
+  parseReviewRunSetting,
+  reviewRunSettings,
+} from './review-runs.js';
+import {
   BUILTIN_WORKFLOWS,
   DEFAULT_FORCED_TOPICS,
   DEFAULT_REQUIRE_CI,
@@ -33,6 +42,9 @@ import {
   parseWorkflowSetting,
   safeWorkflowSettings,
 } from './task-workflows.js';
+import { DEFAULT_ROLES, DEFAULT_WHEN_BUSY, ROLE_STEPS, WHEN_BUSY, formatRoles, parseRoleSetting, rolesSettings } from './roles.js';
+import { DEFAULT_WHEN_LIMITED, EFFORTS, WHEN_LIMITED, modelsSettings, parseModelSetting } from './models.js';
+import { DEFAULT_MONTHLY_REVIEW, MAX_SUGGESTIONS, parseMonthlyReview } from './reports.js';
 
 /**
  * Canonical per-AI concurrency settings (AH-0164, AH-0222) and compatible settings registry hooks
@@ -126,7 +138,7 @@ const WORKFLOW_SCHEMA = [
     key: 'review.crossVendor', path: ['review', 'crossVendor'], type: 'boolean', default: DEFAULT_REVIEW.crossVendor,
     range: Object.freeze({ values: Object.freeze([true, false]) }),
     authorization: 'person-to-turn-off',
-    description: 'Require a reviewer from a different vendor than the task builder (default true; stays required).',
+    description: 'Require a reviewer from a different vendor than the author for the work of steps other than code (default true). Code is always reviewed by a different company, whatever this says.',
     docAnchor: 'reviewcrossvendor',
   },
   {
@@ -145,6 +157,37 @@ const WORKFLOW_SCHEMA = [
     docAnchor: 'pilotmetrics',
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'local' }));
+
+// GH-355 (AH-0281): no wasted or repeated review runs. Shared settings so every computer behaves the same.
+const SHARED_REVIEW_SCHEMA = [
+  {
+    key: 'review.checkPrBeforeStart', path: ['review', 'checkPrBeforeStart'], type: 'boolean', default: DEFAULT_CHECK_PR_BEFORE_START,
+    range: Object.freeze({ values: Object.freeze([true, false]) }),
+    authorization: 'any',
+    description: 'Check a task\'s linked GitHub pull request right before a review job starts: drop the review if merged or closed, re-queue if new commits arrived, and skip commits already reviewed (default true).',
+    help: 'Saves AI subscription usage on reviews nobody needs. When a review is dropped or re-queued, no failed run is counted and the reason is shown in hub status.',
+    example: 'hub config set review.checkPrBeforeStart true',
+    docAnchor: 'reviewcheckprbeforestart',
+  },
+  {
+    key: 'review.postToPr', path: ['review', 'postToPr'], type: 'boolean', default: DEFAULT_POST_REVIEW_TO_PR,
+    range: Object.freeze({ values: Object.freeze([true, false]) }),
+    authorization: 'any',
+    description: 'Post hub review verdicts on a task\'s linked GitHub pull request as a PR comment, and mark the review done only once the comment is on the PR (default true).',
+    help: 'Applies when the task links a GitHub pull request in the project\'s allowed repository. If posting fails, the review stays open with the saved verdict and is retried up to review.retries times without re-running the AI on the same commit.',
+    example: 'hub config set review.postToPr true',
+    docAnchor: 'reviewposttopr',
+  },
+  {
+    key: 'review.retries', path: ['review', 'retries'], type: 'review-retries', default: DEFAULT_REVIEW_RETRIES,
+    range: Object.freeze({ min: MIN_REVIEW_RETRIES, max: MAX_REVIEW_RETRIES, values: `a whole number from ${MIN_REVIEW_RETRIES} to ${MAX_REVIEW_RETRIES}` }),
+    authorization: 'any',
+    description: `How many times an interrupted or unposted review is retried by the same AI before stopping (default ${DEFAULT_REVIEW_RETRIES}).`,
+    help: 'While the first AI\'s review is running, posting, or waiting for its retry, a second AI never picks it up as not done. Set 0 to stop immediately without a retry.',
+    example: 'hub config set review.retries 1',
+    docAnchor: 'reviewretries',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
 // AH-0266: the server settings `install.sh --server` writes (AH-0241's separate AI account). Every
 // write is person-only (never inside an AI's hub job); turning a protection off (unset runAs or
@@ -239,7 +282,78 @@ const SHARED_WORKFLOW_SCHEMA = [
   },
 ].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
 
-export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA]);
+// GH-351: each AI's primary roles. Shared, like the workflows.
+const SHARED_ROLES_SCHEMA = [
+  {
+    key: 'roles.primary', path: ['roles', 'primary'], type: 'roles', default: DEFAULT_ROLES,
+    range: Object.freeze({ steps: ROLE_STEPS }),
+    authorization: 'any',
+    description: 'The steps each AI is first choice for (its primary roles).',
+    help: 'How the hub picks the AI for a step: it drops AIs that may not take that kind of job (agents.<ai>.kinds), AIs out of usage or near their reserve, '
+      + 'and for a review the AI that did the work (for code, any AI from the same company). Of the AIs left, one with the step as a primary role goes first; '
+      + 'if several have it, or none do, the one with the most usage left. Roles are preferences, never locks: work still gets done when an AI is out of usage. '
+      + 'An AI not listed keeps its default roles; give it [] for none. Set one AI\'s roles with hub role set <ai> <steps>. '
+      + `Defaults: ${formatRoles(DEFAULT_ROLES)}. A project's own reviewer for a step (hub task reviewers) still comes before roles, and routing.prefer in a computer's config.json comes after them.`,
+    example: 'hub role set antigravity plan,spec,design   (or all at once: hub config set roles.primary \'{"claude": ["code"], "codex": ["review"]}\')',
+    docAnchor: 'rolesprimary',
+  },
+  {
+    key: 'roles.whenBusy', path: ['roles', 'whenBusy'], type: 'enum', default: DEFAULT_WHEN_BUSY,
+    range: Object.freeze({ values: WHEN_BUSY }),
+    authorization: 'any',
+    description: 'When the first-choice AI for a step is only busy with another job: wait for it (wait, the default) or give the step to the next AI (next).',
+    help: 'An AI that is out of usage, near its reserve, or can\'t run on this computer is always passed over at once; this setting is only about one that is busy.',
+    example: 'hub config set roles.whenBusy next',
+    docAnchor: 'roleswhenbusy',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
+
+// GH-352: the model (and effort) each AI uses for hub jobs, optionally per step. Shared, like the roles.
+const SHARED_MODELS_SCHEMA = [
+  {
+    key: 'models.perAi', path: ['models', 'perAi'], type: 'models', default: {},
+    range: Object.freeze({ steps: ROLE_STEPS, efforts: EFFORTS }),
+    authorization: 'any',
+    description: 'The model, and effort, each AI uses for hub jobs, with optional choices for single steps.',
+    help: 'Each AI uses only its own company\'s models that its own subscription plan includes: sonnet, opus or haiku for Claude; gpt-* for Codex; gemini-* for Antigravity; grok-* for Grok; muse-* for Muse. '
+      + 'Other companies\' models (Antigravity and Grok\'s cursor.com sign-in list some) are refused as an AI\'s model, so a review by a different AI is really by a different company, and so are models that can use paid usage credits instead of the plan (Claude\'s Fable and 1M-context models). '
+      + 'One exception, as a second model: Antigravity\'s plan has a separate allowance for the Claude models it offers, and "whenOut" names one of them (claude-opus-* or claude-sonnet-*, e.g. {"antigravity": {"whenOut": "claude-opus-5-5-high"}} or hub model set antigravity claude-opus-5-5-high --when-out). Antigravity jobs use it while its Gemini allowance is used up, and go back to Gemini once that resets. '
+      + 'Work done on it counts as Anthropic\'s when the hub picks a reviewer, so a different company still reviews all code: Claude Code doesn\'t review that work, and Antigravity on Claude doesn\'t review Claude Code\'s work. The model\'s name carries its effort level, so no effort is set with it. Antigravity\'s "Use AI Credits" stays off, so it never runs past the plan\'s allowance. '
+      + 'hub doctor checks each choice against the tool\'s own model list on that computer. A step\'s own choice comes first, then the AI\'s, then the default: Claude on sonnet at medium effort, Grok on agents.grok.model (else grok-4.7), the others on their tool\'s own default. '
+      + 'Usage cost: a bigger model or higher effort uses up the plan\'s allowance faster (for example Opus faster than Sonnet, high effort faster than medium), so save them for the steps that need them, such as plan and review. '
+      + `Steps: ${ROLE_STEPS.join(', ')}. Effort levels: ${Object.entries(EFFORTS).map(([a, e]) => `${a} ${e.join('|')}`).join('; ')}.`,
+    example: 'hub model set claude opus --step review --effort high   (or all at once: hub config set models.perAi \'{"claude": {"model": "sonnet", "steps": {"review": {"model": "opus", "effort": "high"}}}}\')',
+    docAnchor: 'modelsperai',
+  },
+  {
+    key: 'models.whenLimited', path: ['models', 'whenLimited'], type: 'enum', default: DEFAULT_WHEN_LIMITED,
+    range: Object.freeze({ values: WHEN_LIMITED }),
+    authorization: 'any',
+    description: 'When the first-choice AI for a step is out of usage: give the step to the next AI (next-ai, the default) or wait until its usage resets (wait).',
+    help: 'Usage limits belong to each AI\'s plan, so this is about the AI, whichever model it was using. The hub never switches an AI to another model to get past a limit, and never buys extra usage. '
+      + 'With wait, steps whose first-choice AI is out of usage wait for it, which can take up to its weekly reset; other steps go on.',
+    example: 'hub config set models.whenLimited wait',
+    docAnchor: 'modelswhenlimited',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
+
+// GH-353: the monthly workflow review. Shared; off by default.
+const SHARED_REPORTS_SCHEMA = [
+  {
+    key: 'reports.monthlyReview', path: ['reports', 'monthlyReview'], type: 'text', default: DEFAULT_MONTHLY_REVIEW,
+    range: Object.freeze({ values: 'off, or the name of the project to file the review task in' }),
+    parse: parseMonthlyReview,
+    authorization: 'any',
+    description: 'Once a month, file a task for one AI to review how each workflow did last month and suggest changes as questions for the person (default off).',
+    help: 'On the first hub pass of each month (UTC), the hub builds a report of the month before from task history, using no AI: per workflow, tasks finished and cancelled, reviews that sent work back, moves back to an earlier step, moves up to a bigger workflow, steps skipped, median time taken, and each AI\'s turns as a rough measure of usage. '
+      + `It files one research task in this project with the report and the current workflows, roles and models. One AI reads it and records up to ${MAX_SUGGESTIONS} suggested changes to workflows, roles or models as questions for the person, with the command to run. `
+      + 'The AI never changes a setting itself: while that job runs, the hub refuses setting changes from AIs. Cost: one research job a month on one AI\'s plan; no job when no tasks closed. See any month\'s report without an AI: hub report workflows --month YYYY-MM.',
+    example: 'hub config set reports.monthlyReview agent-hub   (off again: hub config set reports.monthlyReview off)',
+    docAnchor: 'reportsmonthlyreview',
+  },
+].map((entry) => Object.freeze({ ...entry, agent: null, scope: 'shared' }));
+
+export const SETTINGS_SCHEMA = Object.freeze([...PARALLEL_SCHEMA, ...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SHARED_REVIEW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA, ...SHARED_REPORTS_SCHEMA]);
 
 export const SETTINGS_BY_KEY = new Map(SETTINGS_SCHEMA.map((entry) => [entry.key, entry]));
 
@@ -273,12 +387,30 @@ export const RULES_REGISTER = Object.freeze([
   }),
   Object.freeze({
     id: 'cross-vendor-review',
-    rule: 'Reviews require a different vendor than the task builder (review.crossVendor, default true); linked GitHub PR reviews count only when review.acceptGithubReview is true, the vendor differs, and the PR is merged or approved',
+    rule: 'Code reviews always require a different vendor than the builder (fixed); other steps\' reviews do too unless review.crossVendor is turned off; linked GitHub PR reviews count only when review.acceptGithubReview is true, the vendor differs, and the PR is merged or approved',
     why: 'Keeps independent cross-vendor verification across both local and cloud-built tasks.',
     settingKey: 'review.crossVendor, review.acceptGithubReview',
     cli: 'hub config get|set|unset review.crossVendor|review.acceptGithubReview',
     enforcedIn: ['src/workflow.js', 'src/store.js', 'src/dispatch.js', 'src/sync.js', 'src/settings.js'],
     testRef: 'test/unit.test.js (AH-0252)',
+  }),
+  Object.freeze({
+    id: 'plan-models-only',
+    rule: 'Hub jobs use only each AI\'s own company\'s models that its subscription plan includes (models.perAi), except Antigravity\'s whenOut model from its plan\'s Claude allowance, whose work counts as Anthropic\'s for reviews; models that can bill paid usage credits are refused',
+    why: 'No API billing or paid extra usage, and a review by a different AI is really by a different company.',
+    settingKey: 'models.perAi',
+    cli: 'hub model list|set, hub config get|set|unset models.perAi',
+    enforcedIn: ['src/models.js', 'src/settings.js', 'src/delegate.js', 'src/doctor.js', 'src/routing.js', 'src/dispatch.js', 'src/store.js', 'src/workflow.js'],
+    testRef: 'test/unit.test.js, test/firestore.test.js (GH-352, Antigravity whenOut)',
+  }),
+  Object.freeze({
+    id: 'review-only-suggests',
+    rule: 'The monthly workflow review only suggests changes, as questions for the person; AIs can\'t change shared settings while its job runs',
+    why: 'The person decides how workflows, roles and models change; one AI reading its own numbers must not retune the hub by itself.',
+    settingKey: 'reports.monthlyReview',
+    cli: 'hub report workflows, hub config get|set reports.monthlyReview',
+    enforcedIn: ['src/reports.js', 'src/cli.js', 'src/delegate.js'],
+    testRef: 'test/unit.test.js, test/firestore.test.js (GH-353)',
   }),
 ]);
 
@@ -436,6 +568,18 @@ function pathSettingValue(schema, config) {
       },
     };
   }
+  if (group === 'models') {
+    const m = modelsSettings(config);
+    const diagnostic = m.diagnostics.find((d) => d.key === schema.key);
+    const custom = section?.[name] !== undefined && section?.[name] !== null && !diagnostic;
+    return { value: name === 'perAi' ? m.perAi : m.whenLimited, source: custom ? 'custom' : 'default', ...(diagnostic && { diagnostic }) };
+  }
+  if (group === 'roles') {
+    const r = rolesSettings(config);
+    const diagnostic = r.diagnostics.find((d) => d.key === schema.key);
+    const custom = section?.[name] !== undefined && section?.[name] !== null && !diagnostic;
+    return { value: name === 'primary' ? r.primary : r.whenBusy, source: custom ? 'custom' : 'default', ...(diagnostic && { diagnostic }) };
+  }
   if (group === 'workflows') {
     const w = safeWorkflowSettings(config);
     const diagnostic = w.diagnostics.find((d) => d.key === schema.key);
@@ -478,6 +622,12 @@ function pathSettingValue(schema, config) {
   if (group === 'review') {
     const raw = section?.[name];
     if (raw === undefined || raw === null) return { value: schema.default, source: 'default' };
+    if (schema.scope === 'shared') {
+      const r = reviewRunSettings({ review: { [name]: raw } });
+      const diagnostic = r.diagnostics.find((d) => d.key === schema.key);
+      if (diagnostic) return { value: schema.default, source: 'default', diagnostic };
+      return { value: r[name], source: 'custom' };
+    }
     try {
       const parsed = reviewSettings({ review: { [name]: raw } });
       return { value: parsed[name], source: 'custom' };
@@ -502,7 +652,7 @@ export function listConfigSettings(config) {
   const parallel = parallelCapSettings(config);
   const { caps, sources } = parallel;
   const diagnostics = [...parallel.diagnostics];
-  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA];
+  const pathSchemas = [...KINDS_SCHEMA, ...GUARD_SCHEMA, ...WORKFLOW_SCHEMA, ...SHARED_REVIEW_SCHEMA, ...SERVER_SCHEMA, ...SHARED_WORKFLOW_SCHEMA, ...SHARED_ROLES_SCHEMA, ...SHARED_MODELS_SCHEMA, ...SHARED_REPORTS_SCHEMA];
   const pathValues = new Map(pathSchemas.map((schema) => [schema.key, pathSettingValue(schema, config)]));
   for (const row of pathValues.values()) if (row.diagnostic) diagnostics.push(row.diagnostic);
   const byKey = new Map(diagnostics.filter((d) => d.key).map((d) => [d.key, d]));
@@ -926,7 +1076,15 @@ function refuseLocalWrite(schema, env) {
 export function checkSharedSetting(key, rawValue, { ctx = {}, values = {}, env = process.env, config = {} } = {}) {
   const schema = resolveSchemaEntry(key);
   if (schema.scope !== 'shared') throw new HubError(`${schema.key} isn't a shared setting.`);
-  const [, name] = schema.path;
+  const [group, name] = schema.path;
+  // GH-355: review check, PR posting and retry count are shared everyday settings.
+  if (group === 'review') return rawValue === undefined ? undefined : parseReviewRunSetting(name, rawValue);
+  // GH-351: roles are everyday settings (preferences, never locks): checked, open to anyone.
+  if (group === 'roles') return rawValue === undefined ? undefined : parseRoleSetting(name, rawValue);
+  // GH-352: models are everyday settings too; the check keeps each AI on its own company's plan models.
+  if (group === 'models') return rawValue === undefined ? undefined : parseModelSetting(name, rawValue);
+  // GH-353: turning the monthly review on or off is an everyday setting; the review only suggests.
+  if (group === 'reports') return rawValue === undefined ? undefined : parseMonthlyReview(rawValue);
   const current = safeWorkflowSettings(config);
   const unset = rawValue === undefined;
   const next = unset ? (Array.isArray(schema.default) ? [...schema.default] : structuredClone(schema.default)) : parseWorkflowSetting(name, rawValue, config);
@@ -971,6 +1129,8 @@ const AUTHORIZATION_TEXT = {
 
 function allowedText(schema) {
   if (schema.type === 'steps') return schema.range.values;
+  if (schema.type === 'roles') return `an object of AIs to lists of steps; steps: ${schema.range.steps.join(', ')}`;
+  if (schema.type === 'models') return `an object of AIs to a model name or {"model", "effort", "steps": {"<step>": ...}}; steps: ${schema.range.steps.join(', ')}`;
   if (schema.type === 'workflows') return `an object of workflows, each {"description": "...", "steps": [...]}; steps: ${schema.range.steps.join(', ')}`;
   if (schema.type === 'kinds') return `a list of job kinds: ${schema.range.values.join(', ')}`;
   if (schema.type === 'boolean') return 'true or false';

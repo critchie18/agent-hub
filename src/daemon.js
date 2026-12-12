@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -9,6 +10,8 @@ import { dispatch } from './dispatch.js';
 import { HubError } from './errors.js';
 import { pidAlive } from './runs.js';
 import { syncProject } from './sync.js';
+import { classifyGitHubError, notifyOutages, recordGitHubOutage } from './outages.js';
+import { fileMonthlyReview } from './reports.js';
 
 export const DEFAULT_INTERVAL = 60;
 const heartbeatPath = () => path.join(hubDir(), 'heartbeat.json');
@@ -51,11 +54,18 @@ export function formatHeartbeat(heartbeat) {
 
 /** One local pass, using the same sync, dispatch and lease rules as interactive commands. */
 export async function tick({ getHub, getGitHub, projects = [], github = true, allowDispatch = true, env = process.env,
-  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch, liveViews = false } = {}) {
+  now = () => new Date(), interval = DEFAULT_INTERVAL, sync = syncProject, dispatchJobs = dispatch, fileReview = fileMonthlyReview, liveViews = false, computer = os.hostname() } = {}) {
   const notes = [];
   const synced = [];
   let result = { started: [], reaped: [] };
   let ok = true;
+  const outage = async (fn) => {
+    try {
+      await fn();
+    } catch (e) {
+      notes.push(`Couldn't record what this computer can't reach: ${e.message}`);
+    }
+  };
   try {
     const hub = getHub();
     // The daemon keeps live views of open tasks, projects and agents between passes, so an idle
@@ -78,17 +88,36 @@ export async function tick({ getHub, getGitHub, projects = [], github = true, al
           synced.push(project);
           for (const warning of summary.warnings) notes.push(`GitHub (${project}): ${warning}`);
           if (summary.warnings.length) ok = false;
+          // A sync that read GitHub can still fail to write to it (pushes, PR reviews): those failures
+          // are warnings, and one that says GitHub is out of reach keeps the outage open.
+          const unreachable = summary.warnings.find((warning) => classifyGitHubError(warning));
+          await outage(() => recordGitHubOutage(hub, { project, computer, error: unreachable ? new Error(unreachable) : null }));
         } catch (e) {
           ok = false;
           notes.push(`GitHub (${project}): ${e.message}`);
+          // GH-52: GitHub that can't be read is shown (hub status) and, if it lasts, sent to the user once.
+          await outage(() => recordGitHubOutage(hub, { project, computer, error: e }));
         }
       }
     }
+    // GH-353: last month's workflow review, filed once for every computer when reports.monthlyReview is on.
+    try {
+      const filed = await fileReview(hub, { now: now(), config: hub.configWithShared ? await hub.configWithShared() : readConfig() });
+      if (filed?.task) notes.push(`Filed ${filed.task}, the monthly workflow review for ${filed.month}.`);
+      if (filed?.note) notes.push(filed.note);
+    } catch (e) {
+      ok = false;
+      notes.push(`Monthly workflow review: ${e.message}`);
+    }
     const dispatchEnv = allowDispatch ? env : { ...env, HUB_NO_DISPATCH: '1' };
-    const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env: dispatchEnv, maintenance: true });
+    const { notes: dispatchNotes, ...jobs } = await dispatchJobs(hub, { now: now(), env: dispatchEnv, maintenance: true, computer });
     result = jobs;
     notes.push(...dispatchNotes);
     if (jobs.failed) ok = false;
+    // GH-52: each outage on this computer that has lasted is sent to the user, once.
+    await outage(async () => {
+      for (const sent of await notifyOutages(hub, { computer, now: now() })) notes.push(`Told the user (${sent.note}): ${sent.title}`);
+    });
   } catch (e) {
     ok = false;
     notes.push(e.message);
@@ -143,10 +172,19 @@ export async function startDaemon(args) {
   });
 }
 
-/** Run in the foreground for a scheduler, or in the detached child started by hub. */
-export async function runDaemon(interval, pass) {
+/** How long one daemon pass may run. Longer means a call that never answers (a stalled network). */
+export const MAX_PASS_MS = 15 * 60_000;
+
+/**
+ * Run in the foreground for a scheduler, or in the detached child started by hub.
+ * A pass that runs longer than maxPassMs is stuck (a database or GitHub call that never answers):
+ * the daemon then gives up its place and exits with an error, so the service manager (systemd's
+ * Restart=on-failure, as the installer sets it up) starts a fresh one. AI jobs it started keep running.
+ */
+export async function runDaemon(interval, pass, { maxPassMs = MAX_PASS_MS, onStuck = () => process.exit(75), log = console.error } = {}) {
   const entry = { pid: process.pid, token: randomUUID(), interval };
   let ownsState = false;
+  let stuckPass = false;
   const controller = new AbortController();
   const onStop = () => controller.abort();
   const ownsEntry = () => readJson(daemonPath())?.token === entry.token;
@@ -174,10 +212,20 @@ export async function runDaemon(interval, pass) {
     process.on('SIGTERM', onStop);
     const running = () => !controller.signal.aborted && ownsEntry() && !fs.existsSync(stopPath(entry.token));
     while (running()) {
+      let timer;
+      const stuck = new Promise((resolve) => { timer = setTimeout(() => resolve(STUCK), maxPassMs); });
       try {
-        await pass();
+        const outcome = await Promise.race([pass(), stuck]);
+        if (outcome === STUCK) {
+          stuckPass = true;
+          const howLong = maxPassMs >= 60_000 ? `${Math.round(maxPassMs / 60_000)} minutes` : `${Math.round(maxPassMs / 1000)} seconds`;
+          log(`A daemon pass has run for ${howLong} without finishing (a database or GitHub call that never answered). Exiting so a fresh daemon starts (the service restarts it; a daemon started by hand needs hub daemon start).`);
+          break;
+        }
       } catch (e) {
-        console.error(e.message);
+        log(e.message);
+      } finally {
+        clearTimeout(timer);
       }
       for (let second = 0; second < interval && running(); second++) {
         await sleep(1000, undefined, { signal: controller.signal });
@@ -191,7 +239,10 @@ export async function runDaemon(interval, pass) {
     if (ownsState && ownsEntry()) fs.rmSync(daemonPath(), { force: true });
     if (ownsState) fs.rmSync(stopPath(entry.token), { force: true });
   }
+  // The stuck call still holds the process open (a child process or a socket), so end it here.
+  if (stuckPass) onStuck();
 }
+const STUCK = Symbol('stuck');
 
 export const SCHEDULER_INSTRUCTIONS = `Run the daemon under your own signed-in user account. Use absolute paths and make Node, gh and your AI CLIs available on the scheduler's PATH.
 

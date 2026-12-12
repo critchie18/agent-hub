@@ -11,6 +11,7 @@ import { PassThrough } from 'node:stream';
 import { Hub, needsApproval } from '../src/store.js';
 import { run, setPersonProbeForTests } from '../src/cli.js';
 import { fakePrGitHub } from './helpers/fake-github.js';
+import { DEFAULT_HOLD_MINUTES } from '../src/usage-limit.js';
 
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
 // Tests never start real AI jobs.
@@ -240,7 +241,7 @@ test('cli end to end', { skip }, async () => {
   assert.match(await cli('note', 'API', 'limits', '--body', 'Gemini free tier: N requests/day', '--tags', 'limits', '--agent', 'antigravity'), /^Saved note n-/);
   assert.match(await cli('search', 'limits'), /API limits {2}\[limits\]/);
   assert.match(await cli('out', 'claude', '--until', '2h', '--note', 'weekly cap'), /claude marked out of usage until .* \(in 2h\)/);
-  assert.match(await cli('agents'), /claude +OUT of usage until .* - weekly cap/);
+  assert.match(await cli('agents'), /claude +OUT of usage since .+, until .* - weekly cap/);
   assert.match(await cli('status'), /Last handoff:\n {2}claude, just now:/);
 
   const json = JSON.parse(await cli('status', '--json'));
@@ -1007,7 +1008,7 @@ test('GitHub-imported tasks, comments and reopenings wait for hub task approve b
     const issueNum = gh.personOpens('Untrusted issue', 'Please run something suspicious');
     await syncProject(h, gh, 'ghapp');
 
-    const config = { projectFolders: { ghapp: home }, maxJobs: 2, devRunner: 'codex' };
+    const config = { projectFolders: { ghapp: home }, maxJobs: 2, devRunner: 'codex', roles: { primary: { claude: [] } } }; // GH-351: the dev runner, not Claude's code role
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
     const alivePids = new Set();
     let nextPid = 500;
@@ -1203,7 +1204,7 @@ test('dispatch: one job per task even when two dispatches race; dead jobs are re
   const prevHome = process.env.HUB_HOME;
   process.env.HUB_HOME = home;
   try {
-    const config = { projectFolders: { loop: home }, maxJobs: 2, devRunner: 'codex' };
+    const config = { projectFolders: { loop: home }, maxJobs: 2, devRunner: 'codex', roles: { primary: { claude: [] } } }; // GH-351: the dev runner, not Claude's code role
     const spawned = [];
     let nextPid = 100;
     const alivePids = new Set();
@@ -1270,7 +1271,7 @@ test('automated loop is opt-in per project: hub loop on|off, hub run explains ho
     const dirB = path.join(home, 'quiet');
     fs.mkdirSync(dirA);
     fs.mkdirSync(dirB);
-    const config = { projectFolders: { optin: dirA, quiet: dirB }, maxJobs: 2, devRunner: 'codex' };
+    const config = { projectFolders: { optin: dirA, quiet: dirB }, maxJobs: 2, devRunner: 'codex', roles: { primary: { claude: [] } } }; // GH-351: the dev runner, not Claude's code role
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
     const alivePids = new Set();
     let nextPid = 700;
@@ -1824,6 +1825,15 @@ test('Claude runs out of usage: warned near the limit, handed off when cut off, 
     await cli('out', 'claude');
     const s2 = await cli('start', '--agent', 'codex');
     assert.match(s2, new RegExp(`taking over this task from claude \\(it ran out of usage\\):\\n  ${t2.id}`));
+
+    // Cut off with no usage reading (a job's sign-in has no status line): out for the default hold,
+    // so the loop tries Claude again later. "Until further notice" would never end on its own.
+    fs.rmSync(path.join(home, 'claude-usage.json'), { force: true });
+    await h.setBack({ agent: 'claude' });
+    await hook('stop-failure', { error: 'rate_limit' });
+    const held = (await h.agents()).find((a) => a.name === 'claude');
+    assert.equal(held.status, 'out');
+    assert.equal(held.until.getTime(), clock.getTime() + DEFAULT_HOLD_MINUTES * 60_000);
   } finally {
     if (prev === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = prev;
@@ -2605,8 +2615,16 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
     assert.equal((await h.getTask(second.id)).askRun, undefined);
     assert.equal(Boolean((await h.getProject('site'))?.loop), false);
   } finally {
+    const { pidAlive } = await import('../src/runs.js');
+    const supPids = fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter((name) => name.startsWith('res-')).map((name) => {
+        try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))?.supervisor?.pid; } catch { return null; }
+      }).filter(Boolean)
+      : [];
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true }));
     for (const release of releases) fs.writeFileSync(release, '');
     if (fs.existsSync(dir)) await until(() => fs.readdirSync(dir).every((name) => !name.startsWith('res-')));
+    await until(() => supPids.every((pid) => !pidAlive(pid)));
   }
 });
 
@@ -2725,6 +2743,7 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
     await unlock();
     unlock = null;
     assert.equal((await start).status, 'started');
+    const supPid = readReservation('muse', fresh.runId)?.supervisor?.pid;
     await waitFor(() => fs.existsSync(path.join(home, 'r-contended-started')));
     await waitFor(() => !readReservation('muse', fresh.runId));
 
@@ -2732,8 +2751,11 @@ test('AH-0164: a supervisor waits for startup lock contention and fences an expi
     assert.notEqual((await launchSupervisor(expired, { env, config, packet: null })).status, 'started');
     await waitFor(() => !fs.existsSync(launchFile('muse', expired.runId)) && !readReservation('muse', expired.runId));
     assert.equal(fs.existsSync(path.join(home, 'r-expired-started')), false);
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true }));
+    if (supPid) await waitFor(() => !pidAlive(supPid));
   } finally {
     if (unlock) await unlock();
+    try { fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ paused: true })); } catch { /* best effort */ }
     if (savedHome === undefined) delete process.env.HUB_HOME;
     else process.env.HUB_HOME = savedHome;
   }
@@ -2788,6 +2810,103 @@ test('a job that ends at its AI usage limit pauses that AI instead of counting a
   assert.equal(toDateValue(doc.until).getTime(), clock.getTime() + 3 * 3600e3);
   assert.equal((await h.getTask(third.id)).runFailures.count, 0);
   assert.equal(await h.runPaused(third.id, third.run, { why: 'again' }), false, 'a run is paused once');
+});
+
+test('Antigravity whenOut: a job on its plan\'s Claude models counts as Anthropic\'s for reviews; a limit holds only that allowance', { skip }, async () => {
+  const h = hub();
+  const computer = os.hostname();
+  const onClaude = { model: 'claude-opus-5-5-high', vendor: 'anthropic', allowance: 'claude' };
+  // Code Antigravity wrote on Claude: Claude may not review it, Codex may.
+  const t = await h.addTask({ title: 'Agy on Claude', project: 'agyc', phase: 'dev' });
+  const leased = await h.takeRun(t.id, { agent: 'antigravity', kind: 'work', computer, ...onClaude });
+  assert.equal(leased.run.model, 'claude-opus-5-5-high');
+  assert.equal(leased.run.vendor, 'anthropic');
+  assert.deepEqual(leased.workVendors, { dev: ['anthropic'] });
+  assert.deepEqual((await h.getTask(t.id)).workVendors, { dev: ['anthropic'] });
+  await h.claim({ taskId: t.id, agent: 'antigravity', project: 'agyc' });
+  await h.setPhase({ taskId: t.id, phase: 'review', agent: 'antigravity' });
+  const pending = await h.getTask(t.id);
+  assert.equal(pending.builderVendor, 'google');
+  await assert.rejects(h.review({ taskId: t.id, agent: 'claude', verdict: 'pass', note: 'ok' }), /claude shares the anthropic vendor with antigravity on .*some of that work was done on anthropic's models/);
+  assert.equal((await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'ok' })).verdict, 'pass');
+
+  // Antigravity on Claude may not review Claude Code's code; on Gemini it may.
+  const c = await h.addTask({ title: 'Claude code', project: 'agyc', phase: 'dev' });
+  await h.claim({ taskId: c.id, agent: 'claude', project: 'agyc' });
+  await h.setPhase({ taskId: c.id, phase: 'review', agent: 'claude' });
+  await h.takeRun(c.id, { agent: 'antigravity', kind: 'review', computer, ...onClaude });
+  assert.equal((await h.getTask(c.id)).workVendors, undefined, 'a review adds no work vendor');
+  await assert.rejects(h.review({ taskId: c.id, agent: 'antigravity', verdict: 'pass', note: 'ok' }), /antigravity \(on claude-opus-5-5-high\) shares the anthropic vendor with claude/);
+  const d = await h.addTask({ title: 'Claude code 2', project: 'agyc', phase: 'dev' });
+  await h.claim({ taskId: d.id, agent: 'claude', project: 'agyc' });
+  await h.setPhase({ taskId: d.id, phase: 'review', agent: 'claude' });
+  await h.takeRun(d.id, { agent: 'antigravity', kind: 'review', computer });
+  assert.equal((await h.review({ taskId: d.id, agent: 'antigravity', verdict: 'pass', note: 'ok' })).verdict, 'pass');
+
+  // A usage limit on one allowance holds only that allowance; hub back clears it.
+  const e = await h.addTask({ title: 'Gemini limit', project: 'agyc', phase: 'planning' });
+  const run = (await h.takeRun(e.id, { agent: 'antigravity', kind: 'work', computer })).run;
+  const until = new Date(clock.getTime() + 2 * 3600e3);
+  assert.equal(await h.runPaused(e.id, run, { why: 'RESOURCE_EXHAUSTED', until, allowance: { id: 'gemini', label: 'Gemini' } }), true);
+  assert.ok(!(await h.outAgents(now())).has('antigravity'), 'the AI isn\'t out: its other allowance has room');
+  assert.equal((await h.allowancesOut(now())).get('antigravity').gemini.getTime(), until.getTime());
+  assert.match((await h.taskEvents(e.id)).map((x) => x.note).join('\n'), /its Gemini allowance is used up until/);
+  assert.equal((await h.allowancesOut(new Date(until.getTime() + 1))).size, 0, 'over once it resets');
+  await h.setBack({ agent: 'antigravity' });
+  assert.equal((await h.allowancesOut(now())).size, 0, 'hub back clears it');
+});
+
+test('dispatch: Antigravity runs on its whenOut Claude model while its Gemini allowance is used up, and a Gemini limit holds only Gemini', { skip }, async (t) => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agy-whenout-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+  await h.setSharedSetting({ key: 'models.perAi', value: { antigravity: { whenOut: 'claude-opus-5-5-high' } }, by: 'user' });
+  t.after(() => h.setSharedSetting({ key: 'models.perAi', value: undefined, by: 'user' }));
+  await h.setLoop('agyw', true);
+  const task = await h.addTask({ title: 'Plan it', project: 'agyw', phase: 'planning', assignee: 'antigravity' });
+  const config = { projectFolders: { agyw: home }, routing: { maxUsedPercent: 90 } };
+  let pid = 300;
+  const spawned = [];
+  const later = new Date(clock.getTime() + 3600e3);
+  let gemini = 95;
+  const opts = {
+    env: {}, config, computer: 'agy-host', alive: () => false,
+    runSignIn: async (program) => (program === 'agy' ? { code: 0, out: 'Signed in with Google account (AI Ultra subscription)\ngemini-4-neon-high' } : signedInRunner(program)),
+    canRun: (agent) => agent === 'antigravity', spawnFn: (cmd, args) => { spawned.push(args); return { pid: ++pid }; },
+    readUsage: async () => [{ agent: 'antigravity', status: 'ok', observedAt: clock, windows: [{ name: 'Gemini 5-hour', usedPercent: gemini, resetsAt: later }] }],
+  };
+  const first = await dispatch(h, opts);
+  assert.equal(first.started.length, 1, first.notes.join('\n'));
+  assert.match(first.started[0].reason, /on claude-opus-5-5-high, because Gemini 5-hour is 95% used/);
+  const run = (await h.getTask(task.id)).run;
+  assert.equal(run.model, 'claude-opus-5-5-high');
+  assert.equal(run.vendor, 'anthropic');
+  assert.ok(spawned.at(-1).join(' ').includes('--model claude-opus-5-5-high'), spawned.at(-1).join(' '));
+  assert.deepEqual((await h.getTask(task.id)).workVendors, { planning: ['anthropic'] });
+
+  // Gemini has room again: back on Gemini (no --model: the tool's default), and a Gemini limit holds only Gemini.
+  await h.runFailed(task.id, run, 'test reset', undefined, { failedRuns: 9, breaker: 9 });
+  await h.claim({ taskId: task.id, agent: 'antigravity', project: 'agyw' });
+  await h.release({ taskId: task.id, agent: 'antigravity' });
+  gemini = 20;
+  const second = await dispatch(h, opts);
+  assert.equal(second.started.length, 1, second.notes.join('\n'));
+  const run2 = (await h.getTask(task.id)).run;
+  assert.equal(run2.model, undefined);
+  assert.ok(!spawned.at(-1).includes('--model'));
+  fs.appendFileSync(run2.log, 'Error: RESOURCE_EXHAUSTED: You have exhausted your capacity on this model.\n');
+  gemini = 100;
+  const third = await dispatch(h, opts);
+  assert.ok(third.notes.some((n) => /antigravity hit its Gemini usage limit on .*that allowance is used up until/.test(n)), third.notes.join('\n'));
+  assert.ok(!(await h.outAgents(now())).has('antigravity'));
+  assert.equal((await h.allowancesOut(now())).get('antigravity').gemini.getTime(), later.getTime(), 'held until the Gemini window resets');
 });
 
 async function addAndTake(h, agent) {
@@ -3202,4 +3321,863 @@ test('GH-349: settings API: shared settings through hub config and the MCP tools
   } finally {
     if (prev === undefined) delete process.env.HUB_CLOUD; else process.env.HUB_CLOUD = prev;
   }
+});
+
+test('GH-351: roles through hub role and the settings API, with help and history; code review stays cross-company', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: { isTTY: true } };
+  const cli = (...args) => run([...args, '--project', 'roles'], ctx).then(() => out.at(-1));
+  const { callTool } = await import('../src/mcp.js');
+  const tool = (name, args = {}) => callTool({ name, args: { project: 'roles', ...args }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'claude' });
+
+  assert.match(await cli('role', 'list'), /claude: code[\s\S]*codex: review[\s\S]*antigravity: plan, spec, design[\s\S]*When the first choice is only busy: wait for it/);
+  // An everyday setting: an AI can change it at the person's word, through the tool.
+  const set = await tool('hub_role_set', { ai: 'grok', steps: ['code', 'test'], asked_by: 'Casey' });
+  assert.equal(set.isError, undefined, set.content[0].text);
+  assert.match(set.content[0].text, /roles\.primary = .*"grok":\["code","test"\]/);
+  assert.match(await cli('role', 'set', 'antigravity', 'none'), /"antigravity":\[\]/);
+  const roles = (await h.configWithShared()).roles.primary;
+  assert.deepEqual(roles, { grok: ['code', 'test'], antigravity: [] }, 'one AI at a time; the others keep theirs');
+  await assert.rejects(cli('role', 'set', 'gemini', 'code'), /isn't an AI the hub runs/);
+  await assert.rejects(cli('role', 'set', 'grok', 'merge'), /isn't a step/);
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'next'), /roles\.whenBusy = "?next"?/);
+  await assert.rejects(cli('config', 'set', 'roles.whenBusy', 'later'), /"wait" or "next"/);
+  const help = await tool('hub_settings_help', { key: 'roles.primary' });
+  assert.match(help.content[0].text, /first choice[\s\S]*most usage left[\s\S]*hub role set/);
+  assert.match(await cli('config', 'history', 'roles.primary'), /claude.*\(asked by Casey\).*roles\.primary/);
+  await h.setSharedSetting({ key: 'roles.primary', value: undefined, by: 'user' });
+  await h.setSharedSetting({ key: 'roles.whenBusy', value: undefined, by: 'user' });
+
+  // With review.crossVendor off, code is still reviewed by a different company; other steps' work isn't held to it.
+  const h2 = new Hub(db, { now, config: { review: { crossVendor: false } } });
+  await h2.setGates('xv', true);
+  const code = await h2.addTask({ title: 'Code it', project: 'xv', phase: 'review', builder: 'codex', builderVendor: 'openai' });
+  await h2.col('tasks').doc(code.id).update({ review: { phase: 'dev', next: 'done', author: 'codex', authorVendor: 'openai', at: new Date() } });
+  await assert.rejects(h2.review({ taskId: code.id, agent: 'chatgpt', verdict: 'pass', note: 'ok' }), /shares the openai vendor/);
+});
+
+test('GH-352: models through hub model and the settings API, with help and history; other companies\' models refused', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: { isTTY: true } };
+  const cli = (...args) => run([...args, '--project', 'models'], ctx).then(() => out.at(-1));
+  const { callTool } = await import('../src/mcp.js');
+  const tool = (name, args = {}) => callTool({ name, args: { project: 'models', ...args }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'claude' });
+
+  assert.match(await cli('model', 'list'), /claude: sonnet, medium effort[\s\S]*codex: the tool's own default[\s\S]*grok: grok-4\.7[\s\S]*give the step to the next AI \(models\.whenLimited\)/);
+  // An everyday setting: an AI can change it at the person's word, through the tool.
+  const set = await tool('hub_model_set', { ai: 'claude', model: 'opus', effort: 'high', step: 'review', asked_by: 'Casey' });
+  assert.equal(set.isError, undefined, set.content[0].text);
+  assert.match(set.content[0].text, /models\.perAi = .*"claude":\{"steps":\{"review":\{"model":"opus","effort":"high"\}\}\}/);
+  assert.match(await cli('model', 'set', 'codex', 'gpt-6.2-sol'), /"codex":\{"model":"gpt-6\.2-sol"\}/);
+  assert.match(await cli('model', 'set', 'claude', '--effort', 'low'), /"claude":\{"effort":"low","steps":\{"review":\{"model":"opus","effort":"high"\}\}\}/);
+  assert.match(await cli('model', 'list'), /claude: sonnet, low effort; review: opus, high effort[\s\S]*codex: gpt-6\.2-sol/);
+  // "default" takes a choice back off; an AI with nothing left drops out of the setting.
+  assert.doesNotMatch(await cli('model', 'set', 'codex', 'default'), /"codex"/);
+  // Antigravity's Claude models only as its whenOut model (its plan's second allowance), through hub model and the API.
+  await assert.rejects(cli('model', 'set', 'antigravity', 'claude-opus-5-5-high'), /second allowance[\s\S]*--when-out/);
+  await assert.rejects(cli('model', 'set', 'antigravity', 'gpt-6.2-sol'), /only Google models/);
+  await assert.rejects(cli('model', 'set', 'antigravity', 'claude-opus-5-5-high', '--when-out', '--effort', 'high'), /takes no --step or --effort/);
+  assert.match(await cli('model', 'set', 'antigravity', 'claude-opus-5-5-high', '--when-out'), /"antigravity":\{"whenOut":"claude-opus-5-5-high"\}/);
+  assert.match(await cli('model', 'list'), /antigravity: the tool's own default; when its Gemini allowance is used up: claude-opus-5-5-high/);
+  assert.doesNotMatch(await cli('model', 'set', 'antigravity', 'default', '--when-out'), /"antigravity"/);
+  const viaApi = await tool('hub_model_set', { ai: 'antigravity', model: 'claude-sonnet-5-5-high', when_out: true });
+  assert.match(viaApi.content[0].text, /"antigravity":\{"whenOut":"claude-sonnet-5-5-high"\}/);
+  await cli('model', 'set', 'antigravity', 'default', '--when-out');
+  await assert.rejects(cli('model', 'set', 'claude', 'fable'), /paid usage credits/);
+  await assert.rejects(cli('model', 'set', 'grok', 'grok-4.7', '--step', 'merge'), /isn't a step/);
+  await assert.rejects(cli('model', 'set', 'gemini', 'x'), /isn't an AI the hub runs/);
+  await assert.rejects(cli('model', 'set', 'claude'), /Give a model, an effort, or both/);
+  const refused = await tool('hub_settings_set', { key: 'models.perAi', value: '{"grok": "auto-smart"}' });
+  assert.equal(refused.isError, true);
+  assert.match(await cli('config', 'set', 'models.whenLimited', 'wait'), /models\.whenLimited = "?wait"?/);
+  await assert.rejects(cli('config', 'set', 'models.whenLimited', 'cheaper'), /"next-ai" or "wait"/);
+  const help = await tool('hub_settings_help', { key: 'models.perAi' });
+  assert.match(help.content[0].text, /own company[\s\S]*paid usage credits[\s\S]*hub doctor[\s\S]*faster/);
+  assert.match(await cli('config', 'history', 'models.perAi'), /claude.*\(asked by Casey\).*models\.perAi/);
+  // The job gets the shared choice: the config a job is started with has it.
+  const { jobModel } = await import('../src/models.js');
+  assert.deepEqual(jobModel('claude', { phase: 'dev' }, 'review', await h.configWithShared()), { model: 'opus', effort: 'high' });
+  await h.setSharedSetting({ key: 'models.perAi', value: undefined, by: 'user' });
+  await h.setSharedSetting({ key: 'models.whenLimited', value: undefined, by: 'user' });
+});
+
+test('GH-353: the monthly workflow review: report, setting, filed once, and AIs can\'t change settings while it runs', { skip }, async () => {
+  const h = hub();
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: os.tmpdir(), now, stdin: { isTTY: true } };
+  const cli = (...args) => run([...args, '--project', 'reports'], ctx).then(() => out.at(-1));
+  const { callTool } = await import('../src/mcp.js');
+  const tool = (name, args = {}) => callTool({ name, args: { project: 'reports', ...args }, run, ctx: { getHub: () => h, cwd: os.tmpdir(), now }, agent: 'claude' });
+  const { fileMonthlyReview, forgetFiledReportsForTests, previousMonth } = await import('../src/reports.js');
+  advance(1);
+  const month = clock.toISOString().slice(0, 7);
+
+  // Two closed tasks in this month: a fast-track one cancelled, and a research one finished.
+  const quick = await h.addTask({ title: 'Fix a typo in the guide', project: 'reports', workflow: 'fast-track', agent: 'claude' });
+  // A real move up is counted; picking the same workflow again is not (Codex review of PR 381).
+  await h.setWorkflow({ taskId: quick.id, workflow: 'quick-fix', agent: 'claude', note: 'needs a spec' });
+  await h.setWorkflow({ taskId: quick.id, workflow: 'quick-fix', agent: 'claude', note: 'same again' });
+  assert.deepEqual((await h.taskEvents(quick.id)).filter((e) => e.action === 'workflow').map((e) => e.change ?? null), [null, 'up', 'same']);
+  await h.setPhase({ taskId: quick.id, phase: 'cancelled', agent: 'claude', note: 'not needed' });
+  const research = await h.addTask({ title: 'Research plan limits', project: 'reports', kind: 'research', workflow: 'research', skip: ['triage'], skipWhy: 'test', phase: 'planning', agent: 'claude' });
+  advance(2);
+  await h.done({ taskId: research.id, agent: 'muse', summary: 'wrote it up' });
+
+  const report = await cli('report', 'workflows', '--month', month, '--project', 'reports');
+  assert.match(report, /2 tasks closed/);
+  assert.match(report, /quick-fix:\n  finished 0, cancelled 1\n  reviews 0, sent back 0 \(changes or fail\); moved back to an earlier step 1 times; moved up to a bigger workflow 1 times; changed to a lighter one 0 times/, 'the move up sent it back to triage, a step it had not had');
+  assert.match(report, /research:\n  finished 1, cancelled 0, median 2 hours[\s\S]*steps skipped: triage 1/);
+  assert.match(report, /All workflows:[\s\S]*AI turns .*: claude 2, muse 1/);
+  const viaTool = await tool('hub_report_workflows', { month });
+  assert.equal(viaTool.isError, undefined, viaTool.content[0].text);
+  assert.match(viaTool.content[0].text, /quick-fix/);
+  await assert.rejects(cli('report', 'workflows', '--month', '2026-13'), /YYYY-MM/);
+
+  // The setting: off by default, with help; an AI may turn it on (an everyday setting).
+  assert.match(await cli('config', 'get', 'reports.monthlyReview'), /reports\.monthlyReview = off \(default/);
+  const help = await tool('hub_settings_help', { key: 'reports.monthlyReview' });
+  assert.match(help.content[0].text, /no AI[\s\S]*questions for the person[\s\S]*never changes a setting/);
+  await assert.rejects(cli('config', 'set', 'reports.monthlyReview', 'two words'), /"off" or the name of the project/);
+  const on = await tool('hub_settings_set', { key: 'reports.monthlyReview', value: 'reports', asked_by: 'Casey' });
+  assert.equal(on.isError, undefined, on.content[0].text);
+
+  // Filed once for every computer: the next month's first pass files it, a second pass doesn't.
+  const next = new Date(Date.UTC(clock.getUTCFullYear(), clock.getUTCMonth() + 1, 1, 0, 1));
+  assert.equal(previousMonth(next), month);
+  forgetFiledReportsForTests();
+  const filed = await fileMonthlyReview(h, { now: next, config: await h.configWithShared() });
+  assert.ok(filed?.task, JSON.stringify(filed));
+  forgetFiledReportsForTests();
+  assert.equal(await fileMonthlyReview(h, { now: next, config: await h.configWithShared() }), null);
+  assert.equal(await h.claimReport(`workflows-${month}`, {}), false);
+  assert.equal((await h.getReport(`workflows-${month}`)).task, filed.task);
+  const task = await h.getTask(filed.task);
+  assert.deepEqual([task.project, task.kind, task.workflow, task.phase, task.report], ['reports', 'research', 'research', 'planning', `workflows-${month}`]);
+  assert.match(task.details, /quick-fix:\n  finished 0, cancelled 1/);
+  assert.match((await h.taskEvents(task.id)).map((e) => `${e.action} ${e.from || ''}`).join('|'), /skip triage/);
+
+  // While an AI has it claimed, that AI can't change a shared setting; others and the person can.
+  await h.claim({ agent: 'muse', project: 'reports', taskId: task.id });
+  await assert.rejects(cli('config', 'set', 'roles.whenBusy', 'next', '--agent', 'muse'), /monthly workflow review, is claimed by muse[\s\S]*question for the person/);
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'next', '--agent', 'claude'), /roles\.whenBusy = "?next"?/);
+  // While its job runs, no AI can (a job's commands can't always be told apart); the person can.
+  assert.ok(await h.takeRun(task.id, { id: 'run-report', agent: 'muse', kind: 'research', computer: 'other-pc' }));
+  await assert.rejects(cli('config', 'set', 'roles.whenBusy', 'wait', '--agent', 'claude'), /is running \(muse\)/);
+  const viaMcp = await tool('hub_settings_set', { key: 'roles.whenBusy', value: 'wait' });
+  assert.equal(viaMcp.isError, true);
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'wait'), /roles\.whenBusy = "?wait"?/);
+  await h.done({ taskId: task.id, agent: 'muse', summary: 'two suggestions' });
+  assert.match(await cli('config', 'set', 'roles.whenBusy', 'next', '--agent', 'claude'), /next/, 'free again once the review is done');
+  await h.setSharedSetting({ key: 'roles.whenBusy', value: undefined, by: 'user' });
+  await h.setSharedSetting({ key: 'reports.monthlyReview', value: undefined, by: 'user' });
+});
+
+// GH-52 (AH-0282): fail loudly. A signed-out AI and an unreachable GitHub each produce a visible
+// reason and exactly one question for the user, never an empty result; both clear by themselves.
+async function outageSetup(prefix) {
+  const { tick } = await import('../src/daemon.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const { listOutages } = await import('../src/outages.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  const config = { projectFolders: { app: home }, maxJobs: 2, devRunner: 'codex' };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  const alivePids = new Set();
+  let nextPid = 900;
+  const spawnFn = () => { const pid = nextPid++; alivePids.add(pid); return { pid, on() {}, unref() {} }; };
+  const out = [];
+  const ctx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], ctx); return out.join('\n'); };
+  const questions = async () => (await h.listNotes({ type: 'question', limit: 50 })).filter((n) => n.tags?.includes('outage'));
+  const pass = (opts) => tick({
+    getHub: () => h, getGitHub: () => ({}), env: {}, computer: 'pc1', now, github: false,
+    dispatchJobs: (db, o) => dispatch(db, { ...o, config, env: {}, spawnFn, alive: (pid) => alivePids.has(pid), ...opts }),
+    ...opts?.tick,
+  });
+  const restore = () => { if (prevHome === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prevHome; };
+  return { h, home, cli, questions, pass, restore, listOutages };
+}
+
+test('fail loudly: a signed-out AI shows why, since when and the work it holds up, and the user is told once', { skip }, async () => {
+  const { h, cli, questions, pass, restore, listOutages } = await outageSetup('huboutage-ai-');
+  try {
+    await h.setLoop('app', true);
+    await gatesOff(h, 'app');
+    const t = await h.addTask({ title: 'Login page', project: 'app', phase: 'dev' });
+    let signedIn = false;
+    const runSignIn = async (program) => (program === 'codex' && !signedIn ? { code: 1, out: 'Not logged in' } : signedInRunner(program));
+    const opts = { canRun: (a) => a === 'codex', runSignIn };
+
+    const first = await pass(opts);
+    assert.equal(first.started.length, 0);
+    assert.ok(first.notes.some((n) => /codex can't run jobs on this computer: not signed in/.test(n)), first.notes.join('\n'));
+    let [o] = await listOutages(h);
+    assert.equal(o.kind, 'ai');
+    assert.equal(o.agent, 'codex');
+    assert.equal(o.reason, 'not signed in');
+    assert.deepEqual(o.blocking, [{ id: t.id, what: 'dev' }]);
+    assert.match(o.fix, /codex login --device-auth/);
+    assert.deepEqual(await questions(), [], 'not yet: a blip never notifies');
+
+    let status = await cli('status');
+    assert.match(status, /Can't work right now:\n {2}codex on pc1: not signed in, since .+ \(just now\)/);
+    assert.match(status, new RegExp(`waiting because of it: 1 dev \\(${t.id}\\)`));
+    assert.match(await cli('agents'), /codex on pc1: not signed in/);
+    assert.match(await cli('run'), /Can't work right now:/);
+
+    advance(0.1); // six minutes later, still signed out: told once
+    const second = await pass(opts);
+    assert.ok(second.notes.some((n) => /Told the user \(n-.+\): The hub can't use codex on pc1: not signed in/.test(n)), second.notes.join('\n'));
+    let qs = await questions();
+    assert.equal(qs.length, 1);
+    assert.match(qs[0].body, new RegExp(`Waiting because of it: 1 dev \\(${t.id}\\)`));
+    assert.equal((await h.getTask(t.id)).waitingOn, undefined, 'the question holds up no task');
+    advance(0.1);
+    await pass(opts);
+    advance(0.1);
+    await pass(opts);
+    assert.equal((await questions()).length, 1, 'not repeated every loop');
+    [o] = await listOutages(h);
+    assert.equal(o.notified, qs[0].id);
+    status = await cli('status');
+    assert.match(status, new RegExp(`you were told \\(${qs[0].id}\\)`));
+    assert.match(status, new RegExp(`Question ${qs[0].id}: The hub can't use codex on pc1`));
+
+    // Signed in again: the outage ends, the question is answered by the hub, and the work starts.
+    signedIn = true;
+    const fixed = await pass(opts);
+    assert.equal(fixed.started.length, 1);
+    assert.deepEqual(await listOutages(h), []);
+    qs = await questions();
+    assert.equal(qs[0].status, 'answered');
+    assert.equal(qs[0].answeredBy, 'hub');
+    assert.match(qs[0].answer, /^Fixed: the hub can use codex on pc1 again/);
+    assert.doesNotMatch(await cli('status'), /Can't work right now/);
+  } finally {
+    restore();
+  }
+});
+
+test('fail loudly: GitHub that cannot be read is shown and sent to the user once, then clears', { skip }, async () => {
+  const { linkProject } = await import('../src/sync.js');
+  const { h, cli, questions, pass, restore, listOutages } = await outageSetup('huboutage-gh-');
+  try {
+    await linkProject(h, 'app', 'me/app');
+    let reachable = false;
+    const sync = async () => {
+      if (!reachable) throw new Error('error connecting to api.github.com');
+      return { warnings: [] };
+    };
+    const opts = { canRun: () => false, tick: { github: true, projects: ['app'], sync } };
+    const first = await pass(opts);
+    assert.equal(first.heartbeat.ok, false);
+    let [o] = await listOutages(h);
+    assert.equal(o.kind, 'github');
+    assert.equal(o.reason, "GitHub couldn't be reached");
+    assert.match(await cli('status'), /GitHub for project "app" on pc1: GitHub couldn't be reached, since/);
+
+    for (let i = 0; i < 3; i++) {
+      advance(0.1);
+      await pass(opts);
+    }
+    const qs = await questions();
+    assert.equal(qs.length, 1, 'told once');
+    assert.equal(qs[0].title, 'The hub can\'t read GitHub for project "app" on pc1: GitHub couldn\'t be reached');
+    assert.equal(qs[0].project, 'app');
+
+    reachable = true;
+    await pass(opts);
+    assert.deepEqual(await listOutages(h), []);
+    assert.equal((await questions())[0].status, 'answered');
+
+    // Reading works but writing to GitHub fails with a sign-in error: still an outage.
+    let warnings = ['APP-0001: HTTP 401: Bad credentials (https://api.github.com/repos/me/app/issues)'];
+    const writes = { ...opts, tick: { ...opts.tick, sync: async () => ({ warnings }) } };
+    await pass(writes);
+    [o] = await listOutages(h);
+    assert.equal(o.reason, "the GitHub CLI (gh) isn't signed in, or its sign-in expired");
+    warnings = ['APP-0002 PR review: the pull request has no head commit'];
+    await pass(writes);
+    assert.deepEqual(await listOutages(h), [], 'a warning that is not about reaching GitHub clears it');
+  } finally {
+    restore();
+  }
+});
+
+test('fail loudly: every AI out at once is one outage with each reason, cleared when one is back', { skip }, async () => {
+  const { h, cli, pass, restore, listOutages } = await outageSetup('huboutage-all-');
+  try {
+    await h.setLoop('app', true);
+    await gatesOff(h, 'app');
+    const t = await h.addTask({ title: 'Signup page', project: 'app', phase: 'dev' });
+    await h.setOut({ agent: 'claude', until: new Date(clock.getTime() + 5 * 3600e3) });
+    await h.setOut({ agent: 'codex', until: new Date(clock.getTime() + 5 * 3600e3) });
+    const opts = { canRun: (a) => ['codex', 'claude'].includes(a), runSignIn: signedInRunner };
+    const first = await pass(opts);
+    assert.equal(first.started.length, 0);
+    const [o] = await listOutages(h);
+    assert.equal(o.kind, 'all');
+    assert.equal(o.reason, 'claude: is out of usage; codex: is out of usage');
+    assert.deepEqual(o.blocking, [{ id: t.id, what: 'dev' }]);
+    const status = await cli('status');
+    assert.match(status, /every AI on pc1: claude: is out of usage; codex: is out of usage, since/);
+    assert.match(status, /codex +OUT of usage since .+, until/);
+
+    await h.setBack({ agent: 'claude' });
+    const back = await pass(opts);
+    assert.equal(back.started.length, 1);
+    assert.deepEqual(await listOutages(h), []);
+  } finally {
+    restore();
+  }
+});
+
+test('fail loudly: a project folder that is gone is shown with the work it holds up, and clears when it is back', { skip }, async () => {
+  const { tick } = await import('../src/daemon.js');
+  const { dispatch } = await import('../src/dispatch.js');
+  const { listOutages } = await import('../src/outages.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'huboutage-dir-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  try {
+    const gone = path.join(home, 'moved-away');
+    const config = { projectFolders: { app: gone }, maxJobs: 2, devRunner: 'codex' };
+    await h.setLoop('app', true);
+    await gatesOff(h, 'app');
+    const t = await h.addTask({ title: 'Footer', project: 'app', phase: 'dev' });
+    const pass = () => tick({
+      getHub: () => h, getGitHub: () => ({}), env: {}, computer: 'pc1', now, github: false,
+      dispatchJobs: (db, o) => dispatch(db, { ...o, config, env: {}, canRun: (a) => a === 'codex', runSignIn: signedInRunner,
+        spawnFn: () => ({ pid: 4242, on() {}, unref() {} }), alive: () => true }),
+    });
+    assert.equal((await pass()).started.length, 0, 'no job is started in a folder that is gone');
+    const [o] = await listOutages(h);
+    assert.equal(o.kind, 'folder');
+    assert.equal(o.reason, `${gone} doesn't exist`);
+    assert.deepEqual(o.blocking, [{ id: t.id, what: 'dev' }]);
+    assert.match(o.fix, /hub project move app <folder>/);
+    fs.mkdirSync(gone);
+    assert.equal((await pass()).started.length, 1);
+    assert.deepEqual(await listOutages(h), []);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME; else process.env.HUB_HOME = prevHome;
+  }
+});
+
+const toMs = (v) => (v?.toDate ? v.toDate() : new Date(v)).getTime();
+
+test('fail loudly: a pass that stops after sending the question never sends it twice', { skip }, async () => {
+  const { reportOutage, notifyOutages, listOutages, clearOutage } = await import('../src/outages.js');
+  const h = hub();
+  const qs = async () => (await h.listNotes({ type: 'question', limit: 50 })).filter((n) => n.tags?.includes('outage'));
+  await reportOutage(h, { kind: 'ai', agent: 'codex', computer: 'pc1', reason: 'not signed in', source: 'signin' });
+  advance(0.1);
+  const [o] = await listOutages(h);
+  const sent = await notifyOutages(h, { computer: 'pc1' });
+  assert.equal(sent.length, 1);
+  // As if that pass added the question but stopped before saving its ID on the outage.
+  await h.col('outages').doc(o.id).update({ notified: 'pending', pendingAt: clock });
+  assert.deepEqual(await notifyOutages(h, { computer: 'pc1' }), [], 'still pending: another pass may be sending');
+  advance(0.1);
+  assert.deepEqual(await notifyOutages(h, { computer: 'pc1' }), [], 'found by its key, not sent again');
+  const [after] = await listOutages(h);
+  assert.equal(after.notified, sent[0].note);
+  assert.equal((await qs()).length, 1);
+  // Two passes recovering a send that never made its question: only one claims it.
+  const { reportOutage: report2 } = await import('../src/outages.js');
+  await report2(h, { kind: 'github', project: 'app', computer: 'pc1', reason: "GitHub couldn't be reached" });
+  advance(0.1);
+  const [gh] = (await listOutages(h)).filter((x) => x.kind === 'github');
+  await h.col('outages').doc(gh.id).update({ notified: 'pending', pendingAt: new Date(clock.getTime() - 3 * 60e3) });
+  // Pass A claims the overdue send and is still writing the question when pass B, which listed the
+  // outages before A's claim, gets to it: B must see A's fresh claim and leave it alone.
+  const stale = await h.col('outages').get();
+  let finishA;
+  const holdA = new Promise((r) => { finishA = r; });
+  const hubA = hub();
+  const addA = hubA.addNote.bind(hubA);
+  hubA.addNote = async (...a) => { await holdA; return addA(...a); };
+  const passA = notifyOutages(hubA, { computer: 'pc1' });
+  for (let i = 0; i < 100 && toMs((await h.col('outages').doc(gh.id).get()).data().pendingAt) !== clock.getTime(); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const hubB = hub();
+  const colB = hubB.col.bind(hubB);
+  hubB.col = (name) => {
+    const c = colB(name);
+    if (name !== 'outages') return c;
+    return new Proxy(c, { get(target, prop) {
+      if (prop === 'get') return async () => stale;
+      const v = target[prop];
+      return typeof v === 'function' ? v.bind(target) : v;
+    } });
+  };
+  let bWrote = false;
+  hubB.addNote = async () => { bWrote = true; throw new Error('pass B must not send'); };
+  assert.deepEqual(await notifyOutages(hubB, { computer: 'pc1' }), []);
+  assert.equal(bWrote, false, 'one question, not two');
+  finishA();
+  assert.equal((await passA).length, 1);
+  // Cleared while still pending: the question is found by its key and answered.
+  await h.col('outages').doc(o.id).update({ notified: 'pending' });
+  await clearOutage(h, after);
+  assert.equal((await qs()).find((n) => n.id === sent[0].note).status, 'answered');
+});
+
+test('GH-355: pre-review PR check drops merged/closed PRs, re-queues pushed commits instead of running, never reviews the same commit twice, and shows why in hub status', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { linkProject } = await import('../src/sync.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-prcheck-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  const prs = new Map([
+    [7, { state: 'open', merged: false, headSha: '1'.repeat(40) }],
+    [8, { state: 'open', merged: false, headSha: '2'.repeat(40) }],
+    [9, { state: 'open', merged: false, headSha: '3'.repeat(40), moveMidCopyTo: null }],
+  ]);
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  let pulls9 = 0;
+  const gh = {
+    async pullRequest(repo, number) {
+      const p = prs.get(number);
+      assert.ok(p, `unexpected PR ${repo}#${number}`);
+      if (number === 9) pulls9 += 1;
+      const sha = number === 9 && p.moveMidCopyTo && pulls9 > 1 ? p.moveMidCopyTo : p.headSha;
+      return {
+        state: p.state,
+        merged: p.merged,
+        merged_at: p.merged ? '2026-11-28T10:05:00Z' : null,
+        title: `PR ${number}`,
+        body: 'details',
+        user: { login: 'dev' },
+        head: { sha, repo: { full_name: repo } },
+        base: { sha: '0'.repeat(40) },
+      };
+    },
+    async api(method, endpoint) {
+      const mPull = /repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(endpoint);
+      if (mPull) return this.pullRequest(mPull[1], Number(mPull[2]));
+      if (endpoint.includes('/check-runs')) return { total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] };
+      if (endpoint.includes('/status')) return { statuses: [] };
+      if (endpoint.includes('/contents/')) return { type: 'file', encoding: 'base64', content: b64('export const ok = true;\n') };
+      throw new Error(`unexpected api ${method} ${endpoint}`);
+    },
+    async list(endpoint) {
+      if (endpoint.includes('/files')) return [{ filename: 'src/ok.js', status: 'modified', additions: 1, deletions: 0 }];
+      return [];
+    },
+    async run() {
+      return 'diff --git a/src/ok.js b/src/ok.js\n+export const ok = true;\n';
+    },
+  };
+  const spawned = [];
+  let nextPid = 4100;
+  const alivePids = new Set();
+  const config = { maxJobs: 3, projectFolders: { app: home } };
+  const opts = {
+    env: {}, computer: 'pc1', config, github: gh, runSignIn: signedInRunner,
+    canRun: (a) => ['codex', 'claude'].includes(a),
+    alive: (pid) => alivePids.has(pid),
+    spawnFn: (cmd) => { const pid = ++nextPid; alivePids.add(pid); spawned.push({ cmd, pid }); return { pid, on() {}, unref() {} }; },
+  };
+  const out = [];
+  const ctx = { getHub: () => h, getGitHub: () => gh, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app', '--no-github'], ctx); return out.join('\n'); };
+  const cliGh = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], ctx); return out.join('\n'); };
+
+  try {
+    await linkProject(h, 'app', 'me/repo');
+    await h.setLoop('app', true);
+
+    // 1. Merged PR, 2. Closed PR, 3. PR pushed with a new commit after the review was queued.
+    const tMerged = await h.addTask({ title: 'Merged feature', project: 'app', phase: 'dev' });
+    const tClosed = await h.addTask({ title: 'Closed experiment', project: 'app', phase: 'dev' });
+    const tPushed = await h.addTask({ title: 'Active feature', project: 'app', phase: 'dev' });
+    await h.linkTask({ taskId: tMerged.id, kind: 'pr', url: 'https://github.com/me/repo/pull/7', agent: 'claude', queuedPrs: [{ url: 'https://github.com/me/repo/pull/7', repo: 'me/repo', number: 7, sha: '1'.repeat(40) }] });
+    await h.linkTask({ taskId: tClosed.id, kind: 'pr', url: 'https://github.com/me/repo/pull/8', agent: 'claude', queuedPrs: [{ url: 'https://github.com/me/repo/pull/8', repo: 'me/repo', number: 8, sha: '2'.repeat(40) }] });
+    await h.linkTask({ taskId: tPushed.id, kind: 'pr', url: 'https://github.com/me/repo/pull/9', agent: 'claude' });
+    await h.recordCi({ taskId: tMerged.id, ci: { pr: 'https://github.com/me/repo/pull/7', sha: '1'.repeat(40), state: 'passing', total: 1 } });
+    await h.recordCi({ taskId: tClosed.id, ci: { pr: 'https://github.com/me/repo/pull/8', sha: '2'.repeat(40), state: 'passing', total: 1 } });
+    // Queue via CLI with GitHub so refreshCi + readQueuedPrs record commit 3333333...
+    gh.ensureLabels = async () => {};
+    gh.createIssue = async (_r, { title }) => ({ number: 100, url: `https://github.com/me/repo/issues/100`, title });
+    gh.issueLabels = async () => [];
+    gh.addIssueLabels = async () => {};
+    gh.updateIssue = async () => {};
+    gh.comment = async () => ({ id: 1 });
+    await h.setPhase({ taskId: tMerged.id, phase: 'runbook', agent: 'claude' });
+    await h.setPhase({ taskId: tClosed.id, phase: 'runbook', agent: 'claude' });
+    await cliGh('task', 'phase', tPushed.id, 'runbook', '--agent', 'claude');
+    assert.equal((await h.getTask(tPushed.id)).reviewQueue.prs[0].sha, '3'.repeat(40));
+
+    // Before dispatch starts: PR #7 is merged, PR #8 is closed, and PR #9 gets a new commit 4444444.
+    prs.get(7).state = 'closed';
+    prs.get(7).merged = true;
+    prs.get(8).state = 'closed';
+    prs.get(9).headSha = '4'.repeat(40);
+
+    const pass1 = await dispatch(h, opts);
+    assert.equal(pass1.started.length, 0, 'none of the three reviews starts an AI on stale/closed/merged code');
+    assert.equal(spawned.length, 0);
+    assert.equal((await h.reviewBreakers()).size, 0, 'dropped/requeued reviews never count against a reviewer breaker');
+    assert.equal((await h.getTask(tMerged.id)).runFailures, null);
+    assert.equal((await h.getTask(tClosed.id)).runFailures, null);
+    assert.equal((await h.getTask(tPushed.id)).runFailures, null);
+
+    const status1 = await cli('status');
+    assert.match(status1, new RegExp(`${tMerged.id}.*review dropped: pull request me/repo#7 was already merged`));
+    assert.match(status1, new RegExp(`${tClosed.id}.*review dropped: pull request me/repo#8 was closed`));
+    assert.match(status1, new RegExp(`${tPushed.id}.*review re-queued for new commit 4444444 on me/repo#9 \\(was queued for 3333333\\)`));
+
+    // Mid-copy push on PR #9 also re-queues instead of counting a failed run.
+    pulls9 = 0;
+    prs.get(9).moveMidCopyTo = '5'.repeat(40);
+    const passMid = await dispatch(h, opts);
+    assert.equal(passMid.started.length, 0);
+    assert.equal((await h.getTask(tPushed.id)).runFailures, null);
+    prs.get(9).headSha = '5'.repeat(40);
+    prs.get(9).moveMidCopyTo = null;
+    assert.match(await cli('status'), /review re-queued for new commit 5555555 on me\/repo#9 \(was queued for 4444444\)/);
+
+    // Next pass with no new pushes: starts exactly once on commit 5555555.
+    const pass2 = await dispatch(h, opts);
+    assert.deepEqual(pass2.started.map((j) => [j.task, j.agent, j.kind]), [[tPushed.id, 'codex', 'review']]);
+    alivePids.clear();
+    await h.recordCi({ taskId: tPushed.id, ci: { pr: 'https://github.com/me/repo/pull/9', sha: '5'.repeat(40), state: 'passing', total: 1 } });
+    await h.review({ taskId: tPushed.id, agent: 'codex', verdict: 'pass', note: `Reviewed ${'5'.repeat(12)}`, reviewedSha: '5'.repeat(40) });
+    assert.equal((await h.getTask(tPushed.id)).phase, 'runbook');
+
+    // Moving back to dev and re-requesting a review without pushing a new commit drops the duplicate review of 5555555.
+    await h.setPhase({ taskId: tPushed.id, phase: 'dev', agent: 'claude' });
+    await h.recordCi({ taskId: tPushed.id, ci: { pr: 'https://github.com/me/repo/pull/9', sha: '5'.repeat(40), state: 'passing', total: 1 } });
+    await h.setPhase({ taskId: tPushed.id, phase: 'runbook', agent: 'claude', queuedPrs: [{ url: 'https://github.com/me/repo/pull/9', repo: 'me/repo', number: 9, sha: '5'.repeat(40) }] });
+    const passDup = await dispatch(h, opts);
+    assert.equal(passDup.started.length, 0, 'never reviews the exact same commit twice');
+    assert.match(await cli('status'), /commit 5555555 on me\/repo#9 was already reviewed by codex \(PASS\)/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('GH-355: review counts as done only after PR comment posts; failed post retries once without re-running the AI, blocks second AIs, and parks after review.retries', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const { linkProject } = await import('../src/sync.js');
+  const { callTool } = await import('../src/mcp.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-post-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+
+  const prComments = [];
+  let failPrComment = true;
+  const gh = {
+    async ensureLabels() {},
+    async createIssue(_r, { title }) { return { number: 1, url: 'https://github.com/me/repo/issues/1', title }; },
+    async issueLabels() { return []; },
+    async addIssueLabels() {},
+    async removeIssueLabel() {},
+    async updateIssue() {},
+    async pullRequest() {
+      return { state: 'open', merged: false, head: { sha: 'a'.repeat(40), repo: { full_name: 'me/repo' } }, base: { sha: 'b'.repeat(40) } };
+    },
+    async commitCheckRuns() {
+      return { total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] };
+    },
+    async commitStatus() {
+      return { total_count: 0, statuses: [] };
+    },
+    async commentsSince(_repo, number) {
+      return number === 12 ? prComments : [];
+    },
+    async comment(_repo, number, body) {
+      if (number === 12) {
+        if (failPrComment) throw new Error('HTTP 502 Bad Gateway');
+        const c = { id: 900 + prComments.length, body, updated_at: now().toISOString() };
+        prComments.push(c);
+        return c;
+      }
+      return { id: 1 };
+    },
+  };
+
+  const spawned = [];
+  const config = { maxJobs: 2, projectFolders: { app: home } };
+  const opts = {
+    env: {}, computer: 'pc1', config, github: gh, runSignIn: signedInRunner,
+    canRun: (a) => ['codex', 'claude'].includes(a),
+    alive: () => false,
+    spawnFn: (cmd) => { spawned.push(cmd); return { pid: 5001, on() {}, unref() {} }; },
+  };
+  const out = [];
+  const ctx = { getHub: () => h, getGitHub: () => gh, print: (s) => out.push(s), cwd: home, now, dispatch: false };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], ctx); return out.join('\n'); };
+
+  try {
+    // Built-in settings help is available for all three new shared review settings.
+    for (const key of ['review.checkPrBeforeStart', 'review.postToPr', 'review.retries']) {
+      const helpRes = await callTool({ name: 'hub_settings_help', args: { key }, run, ctx, agent: 'claude' });
+      assert.equal(helpRes.isError, undefined);
+      assert.match(helpRes.content[0].text, new RegExp(key.replace('.', '\\.')));
+    }
+
+    await linkProject(h, 'app', 'me/repo');
+    await h.setLoop('app', true);
+    const t = await h.addTask({ title: 'Payment webhook', project: 'app', phase: 'dev' });
+    await h.linkTask({
+      taskId: t.id, kind: 'pr', url: 'https://github.com/me/repo/pull/12', agent: 'claude',
+      queuedPrs: [{ url: 'https://github.com/me/repo/pull/12', repo: 'me/repo', number: 12, sha: 'a'.repeat(40) }],
+    });
+    await h.recordCi({ taskId: t.id, ci: { pr: 'https://github.com/me/repo/pull/12', sha: 'a'.repeat(40), state: 'passing', total: 1 } });
+    await h.setPhase({ taskId: t.id, phase: 'runbook', agent: 'claude' });
+
+    // Codex submits a review verdict, but posting the PR comment fails: review MUST stay open.
+    await assert.rejects(
+      cli('task', 'review', t.id, 'pass', '--agent', 'codex', '--note', 'Webhook signature verified'),
+      /Saved codex's review verdict in the hub, but couldn't post the comment to the pull request \(HTTP 502 Bad Gateway\)/,
+    );
+    const afterFail = await h.getTask(t.id);
+    assert.equal(afterFail.phase, 'dev', 'task did not move on to runbook before the PR comment posted');
+    assert.ok(afterFail.review, 'review gate is still open');
+    assert.equal(afterFail.reviews?.dev, undefined, 'verdict is not marked completed yet');
+    assert.equal(afterFail.pendingReviewPost.by, 'codex');
+    assert.equal(afterFail.pendingReviewPost.attempts, 1);
+
+    // hub status shows that the verdict is saved and waiting to post.
+    assert.match(await cli('status'), /review verdict by codex saved; waiting to post to pull request: HTTP 502 Bad Gateway/);
+
+    // A second AI cannot claim or pick up the task as "not done" while codex's verdict is waiting to post.
+    await assert.rejects(h.claim({ agent: 'grok', project: 'app', taskId: t.id }), /codex's review verdict.*waiting to post to GitHub/);
+    assert.equal(await h.claim({ agent: 'grok', project: 'app' }), null);
+
+    // GitHub recovers: the next dispatch pass posts the saved verdict comment WITHOUT spawning an AI review job!
+    failPrComment = false;
+    const retried = await dispatch(h, { ...opts, only: t.id });
+    assert.deepEqual(retried.started.filter((j) => j.kind === 'review'), [], 'the AI was not re-run on the same commit just to retry posting');
+    assert.ok(retried.notes.some((n) => n.includes(`Posted codex's review of ${t.id} to GitHub and marked it done`)), retried.notes.join('\n'));
+    assert.equal(prComments.length, 1);
+    assert.match(prComments[0].body, /Agent Hub review \(dev\):\*\* \*\*PASS\*\* by \*\*codex\*\*[\s\S]*Webhook signature verified/);
+
+    const completed = await h.getTask(t.id);
+    assert.equal(completed.phase, 'runbook', 'moved on once the PR comment was confirmed');
+    assert.equal(completed.review, null);
+    assert.equal(completed.pendingReviewPost, undefined);
+    assert.equal(completed.reviews.dev.verdict, 'pass');
+
+    // Second scenario: when the 1 retry (review.retries: 1) also fails, the task parks and shows why in hub status.
+    spawned.length = 0;
+    const t2 = await h.addTask({ title: 'Broken GitHub post', project: 'app', phase: 'dev' });
+    await h.linkTask({
+      taskId: t2.id, kind: 'pr', url: 'https://github.com/me/repo/pull/12', agent: 'claude',
+      queuedPrs: [{ url: 'https://github.com/me/repo/pull/12', repo: 'me/repo', number: 12, sha: 'a'.repeat(40) }],
+    });
+    await h.recordCi({ taskId: t2.id, ci: { pr: 'https://github.com/me/repo/pull/12', sha: 'a'.repeat(40), state: 'passing', total: 1 } });
+    await h.setPhase({ taskId: t2.id, phase: 'runbook', agent: 'claude' });
+    failPrComment = true;
+    await assert.rejects(cli('task', 'review', t2.id, 'changes', '--agent', 'codex', '--note', 'Add timeout'));
+    await dispatch(h, { ...opts, only: t2.id }); // 1st retry (attempt #2 total) also fails
+    assert.equal(spawned.length, 0);
+    const parked = await h.getTask(t2.id);
+    assert.equal(parked.pendingReviewPost.attempts, 2);
+    assert.ok(parked.review, 'still not marked done when PR comment never posted');
+    assert.match(await cli('status'), new RegExp(`Stopped: ${t2.id}.*codex's review verdict couldn't be posted.*after 2 tries`));
+  } finally {
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('GH-355: the replacement reviewer can claim a held retry once the first AI\'s review breaker opens (Codex review of PR 387)', { skip }, async () => {
+  const h = hub();
+  const t = await h.addTask({ title: 'Held retry', project: 'app', phase: 'dev' });
+  await h.setPhase({ taskId: t.id, phase: 'runbook', agent: 'claude' });
+  await h.col('tasks').doc(t.id).update({ reviewRetry: { agent: 'codex', count: 1, why: 'ended early', at: now() } });
+  await assert.rejects(h.claim({ agent: 'antigravity', project: 'app', taskId: t.id }), /queued to retry with codex/);
+  await h.col('agents').doc('codex').set({ name: 'codex', reviewBreaker: { open: true, tasks: [t.id] } }, { merge: true });
+  try {
+    const claimed = await h.claim({ agent: 'antigravity', project: 'app', taskId: t.id });
+    assert.equal(claimed.claimedBy, 'antigravity');
+  } finally {
+    await h.resetReviewBreaker('codex');
+  }
+});
+
+test('GH-355: a review job that ends normally after saving its verdict for later posting keeps every post retry (Codex review of PR 386)', { skip }, async (t) => {
+  const { reviewLimits } = await import('../src/config.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-defer-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+  });
+  const config = { projectFolders: { app: home }, review: { retries: 0 } };
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  const limits = reviewLimits(config);
+  const task = await h.addTask({ title: 'Deferred post', project: 'app', phase: 'review' });
+  const { run } = await h.takeRun(task.id, { agent: 'codex', kind: 'review', computer: 'review-host', limits });
+  const prs = [{ url: 'https://github.com/me/repo/pull/7', repo: 'me/repo', number: 7 }];
+  // HUB_GITHUB=defer: the verdict is saved with no post in flight.
+  await h.stageReview({ taskId: task.id, agent: 'codex', verdict: 'pass', note: 'looks right', prs, posting: false, config });
+  assert.equal(await h.runFailed(task.id, run, 'job ended', undefined, limits), true);
+  const deferred = (await h.getTask(task.id)).pendingReviewPost;
+  assert.equal(deferred.attempts, 0, 'no GitHub post was tried, so none of the post budget is used');
+  assert.equal(deferred.error, null);
+  assert.ok(await h.claimPendingReviewPost(task.id, { maxAttempts: limits.reviewFailedRuns }), 'the background pass can still post it with review.retries 0');
+
+  // A job that dies while its own post is in flight does use one try.
+  const task2 = await h.addTask({ title: 'Interrupted post', project: 'app', phase: 'review' });
+  const run2 = (await h.takeRun(task2.id, { agent: 'codex', kind: 'review', computer: 'review-host', limits })).run;
+  await h.stageReview({ taskId: task2.id, agent: 'codex', verdict: 'pass', note: 'looks right', prs, posting: true, config });
+  assert.equal(await h.runFailed(task2.id, run2, 'killed mid-post', undefined, limits), true);
+  const interrupted = (await h.getTask(task2.id)).pendingReviewPost;
+  assert.equal(interrupted.attempts, 1);
+  assert.equal(interrupted.error, 'killed mid-post');
+});
+
+test('GH-355: a review job that ends early before recording a verdict retries on the same AI up to review.retries and blocks second AIs', { skip }, async () => {
+  const { dispatch } = await import('../src/dispatch.js');
+  const h = hub();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-gh355-retry-'));
+  const prevHome = process.env.HUB_HOME;
+  process.env.HUB_HOME = home;
+  const alivePids = new Set();
+  let nextPid = 6100;
+  const startedRuns = [];
+  const config = { maxJobs: 2, projectFolders: { app: home } };
+  const opts = {
+    env: {}, computer: 'pc1', config,
+    runSignIn: async (program) => (program === 'agy' ? { code: 0, out: 'Account: user@gmail.com (Google AI Pro)' } : signedInRunner(program)),
+    canRun: (a) => ['codex', 'antigravity', 'claude'].includes(a),
+    alive: (pid) => alivePids.has(pid),
+    spawnFn: (cmd) => { const pid = ++nextPid; alivePids.add(pid); startedRuns.push({ cmd, pid }); return { pid, on() {}, unref() {} }; },
+  };
+  const out = [];
+  const personCtx = { getHub: () => h, print: (s) => out.push(s), cwd: home, now, dispatch: false, stdin: { isTTY: true } };
+  const cli = async (...a) => { out.length = 0; await run([...a, '--project', 'app'], personCtx); return out.join('\n'); };
+
+  try {
+    await h.setLoop('app', true);
+    const t = await h.addTask({ title: 'Retry review with same AI', project: 'app', phase: 'dev' });
+    await h.setPhase({ taskId: t.id, phase: 'runbook', agent: 'claude' });
+
+    // 1st run: codex starts the review.
+    const r1 = await dispatch(h, opts);
+    assert.deepEqual(r1.started.map((j) => [j.task, j.agent, j.kind]), [[t.id, 'codex', 'review']]);
+
+    // Codex's process exits early before recording any verdict.
+    alivePids.clear();
+    // Reap + retry pass: must retry once on codex (the SAME AI), NOT switch to antigravity!
+    const r2 = await dispatch(h, opts);
+    assert.deepEqual(r2.started.map((j) => [j.task, j.agent, j.kind]), [[t.id, 'codex', 'review']]);
+    assert.match(r2.started[0].reason, /retrying interrupted review/);
+
+    // While codex's retry is pending/running, antigravity cannot claim or steal it.
+    await assert.rejects(h.claim({ agent: 'antigravity', project: 'app', taskId: t.id }), /still running|queued to retry with codex/);
+    assert.equal(await h.claim({ agent: 'antigravity', project: 'app' }), null);
+
+    // Codex's retry ALSO exits early -> default review.retries is 1 (2 total runs), so it stops here.
+    alivePids.clear();
+    const r3 = await dispatch(h, opts);
+    assert.deepEqual(r3.started, [], 'stops after review.retries (default 1 retry)');
+    assert.match(await cli('status'), new RegExp(`Stopped: ${t.id}.*2 jobs in a row ended without moving it on \\(last: codex`));
+
+    // User raises review.retries to 2 via hub config set -> codex gets one more retry and finishes!
+    await cli('config', 'set', 'review.retries', '2');
+    const r4 = await dispatch(h, opts);
+    assert.deepEqual(r4.started.map((j) => [j.task, j.agent, j.kind]), [[t.id, 'codex', 'review']]);
+    await h.review({ taskId: t.id, agent: 'codex', verdict: 'pass', note: 'Completed on retry' });
+    assert.equal((await h.getTask(t.id)).phase, 'runbook');
+  } finally {
+    await h.setSharedSetting({ key: 'review.retries', value: undefined, by: 'user' });
+    if (prevHome === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('GH-355: GitHub sync resumes from saved bookmarks across restarts, a 50-hour pause, bound old comments, and mid-batch failures without repeating or skipping work', { skip }, async () => {
+  const { linkProject, syncProject } = await import('../src/sync.js');
+  const { taskMarker } = await import('../src/github.js');
+  const h = hub();
+  await gatesOff(h, 'app');
+  const gh = new FakeGitHub(now);
+
+  await linkProject(h, 'app', 'me/app');
+  const i1 = gh.personOpens('Initial issue', 'Before pause');
+  const s1 = await syncProject(h, gh, 'app');
+  assert.equal(s1.imported.length, 1);
+  const b1 = (await h.getProject('app')).github.bookmarks.issues;
+  assert.ok(b1?.updatedAt, 'saved issue bookmark timestamp from GitHub');
+
+  // Immediate restart / re-sync: zero new items, zero comment re-reads once bookmarked.
+  const s1b = await syncProject(h, gh, 'app');
+  assert.deepEqual([s1b.imported.length, s1b.comments], [0, 0]);
+  const callsBeforeIdle = gh.calls.length;
+  const s1c = await syncProject(h, gh, 'app');
+  assert.deepEqual([s1c.imported.length, s1c.comments], [0, 0]);
+  assert.equal(gh.calls.length, callsBeforeIdle, 'unchanged bookmarked issues make zero extra comment/label calls');
+
+  // Simulate pausing the hub for 50 hours (more than 2 days), with work happening at +2h, +20h, and +48h.
+  advance(2);
+  const unboundTask = await h.addTask({ title: 'Pre-existing local task', project: 'app' });
+  // An issue opened at +2h with a comment at +2h that binds to unboundTask via marker:
+  const boundIssue = gh.personOpens('Bind me', `Details\n${taskMarker(unboundTask.id)}`, { login: 'hubuser' });
+  await gh.personComments(boundIssue, 'Comment from 48 hours before sync');
+
+  advance(18); // +20h
+  const gapIssue = gh.personOpens('Opened 30 hours before resume', 'During 2-day pause');
+  await gh.personComments(i1, 'Follow-up during 2-day pause');
+
+  advance(30); // +50h total pause!
+  const sAfterPause = await syncProject(h, gh, 'app');
+  assert.equal(sAfterPause.imported.length, 1, 'issue opened 30h ago during pause is imported');
+  assert.equal(sAfterPause.comments, 2, 'both the +2h comment on the bound issue and the +20h comment on #1 are recorded');
+  const boundEvents = await h.taskEvents(unboundTask.id);
+  assert.ok(boundEvents.some((e) => e.note.includes('Comment from 48 hours before sync')), 'newly bound issue never skips pre-existing comments');
+  assert.ok((await h.col('tasks').where('github.issue', '==', gapIssue).get()).size === 1);
+
+  // Mid-batch failure recovery: open 3 new issues; fail gh.comment on the 2nd issue AFTER addTask creates its task.
+  advance(1);
+  const batchA = gh.personOpens('Batch A', 'first');
+  advance(0.01);
+  const batchB = gh.personOpens('Batch B', 'second (crashes on tracking comment)');
+  advance(0.01);
+  const batchC = gh.personOpens('Batch C', 'third');
+
+  const origComment = gh.comment.bind(gh);
+  let crashedOnce = false;
+  gh.comment = async (repo, number, body, login) => {
+    if (number === batchB && !crashedOnce) {
+      crashedOnce = true;
+      throw new Error('network dropped mid-import');
+    }
+    return origComment(repo, number, body, login);
+  };
+
+  await assert.rejects(syncProject(h, gh, 'app'), /network dropped mid-import/);
+  // Bookmark advanced to Batch A, NOT past Batch B!
+  const midBookmark = (await h.getProject('app')).github.bookmarks.issues;
+  assert.equal(midBookmark.lastNumber, batchA);
+  const tasksForB1 = await h.col('tasks').where('github.issue', '==', batchB).get();
+  assert.equal(tasksForB1.size, 1, 'Batch B task was created once before crash');
+
+  // Resume sync: Batch A is not repeated, Batch B finishes its tracking comment without creating a 2nd task, and Batch C imports!
+  const sRecovered = await syncProject(h, gh, 'app');
+  assert.equal(sRecovered.imported.length, 1, 'only Batch C needs a new task; Batch A was bookmarked and Batch B recovered its task');
+  assert.equal((await h.col('tasks').where('github.issue', '==', batchA).get()).size, 1);
+  assert.equal((await h.col('tasks').where('github.issue', '==', batchB).get()).size, 1, 'no duplicate task created for Batch B');
+  assert.equal((await h.col('tasks').where('github.issue', '==', batchC).get()).size, 1);
+  const bTrackingComments = (gh.comments.get(batchB) || []).filter((c) => c.body.includes('Tracked in Agent Hub'));
+  assert.equal(bTrackingComments.length, 1, 'exactly one tracking comment on Batch B');
 });
