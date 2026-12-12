@@ -207,3 +207,27 @@ test('T2.16 allow identifiers and short dotted strings in recalled job text', (t
   assert.ok(instructions.includes(task.details));
   assert.ok(instructions.includes(task.lastReview.note));
 });
+
+test('T2.9 runner PATH guards GitHub calls and preserves helper stdin and exit status', { skip: process.platform === 'win32' }, async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { runnerEnv } = await import('../src/delegate.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-gh-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const record = path.join(dir, 'calls');
+  fs.writeFileSync(path.join(dir, 'gh'), '#!/bin/sh\necho "$@" >> "$HOME/calls"\ncat\nexit 7\n', { mode: 0o755 });
+  const env = runnerEnv('codex', { HOME: dir, PATH: dir + path.delimiter + process.env.PATH });
+  const call = (args) => spawnSync('gh', args.split(' '), { env, input: 'fixture', encoding: 'utf8' });
+  for (const args of ['pr merge', 'pr merge --auto', 'pr review --approve', 'pr review -a', 'pr review --approve=true',
+    'api graphql', 'api repos/o/r/rulesets', 'api repos/o/r/pulls/1/merge', 'auth token', '--repo o/r pr merge']) {
+    const r = call(args);
+    assert.equal(r.status, 1, args);
+    assert.equal(r.stderr.trim(), 'GitHub action refused in a hub job.');
+  }
+  assert.ok(!fs.existsSync(record));
+  for (const args of ['pr view 7', 'auth git-credential get']) {
+    const r = call(args);
+    assert.equal(r.status, 7, r.stderr);
+    assert.equal(r.stdout, 'fixture');
+  }
+  assert.equal(fs.readFileSync(record, 'utf8'), 'pr view 7\nauth git-credential get\n');
+});

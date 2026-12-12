@@ -1390,6 +1390,7 @@ test('hub ask runners: each AI in its no-questions mode, limited to the folder',
   assert.deepEqual(claude.slice(0, 10), ['-p', 'P', '--add-dir', path.dirname('/f.md'), '--model', 'sonnet', '--effort', 'medium', '--permission-mode', 'acceptEdits']);
   assert.deepEqual(claude.slice(10, claude.indexOf('--allowedTools')), [
     '--disallowedTools', 'Bash(git -c*)', 'Bash(git * --upload-pack*)', 'Bash(git * --receive-pack*)',
+    'Bash(gh pr merge*)', 'Bash(gh pr review*)', 'Bash(gh api*)',
   ]);
   for (const cmd of ['status', 'diff', 'log', 'checkout', 'commit', 'push']) assert.ok(claude.includes(`Bash(git ${cmd} *)`));
   assert.ok(!claude.includes('Bash(git:*)'));
