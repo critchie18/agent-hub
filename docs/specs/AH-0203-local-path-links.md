@@ -4,7 +4,7 @@ Built from `docs/plans/AH-0203-local-path-links.md` (planning review PASS, Grok,
 
 ## Settings (`~/.agent-hub/config.json`)
 - `tasks.localPaths`: `"warn"` (default), `"refuse"` or `"off"`.
-- `tasks.localPathsIgnore`: a list of paths, default `["~/.agent-hub/config.json"]`. Entries ending in `/` cover a folder. An entry that covers `~/` or `~/.agent-hub/runs/`, or is inside `~/.agent-hub/runs/` (after home forms are written as `~`), is refused (AH-0216).
+- `tasks.localPathsIgnore`: a list of paths, default `["~/.agent-hub/config.json"]`. Entries ending in `/` cover a folder. An entry that covers `~/` or `~/.agent-hub/runs/`, or is inside `~/.agent-hub/runs/` (after home forms are written as `~`), is refused (AH-0216). AH-0261 amends this: `.`/`..` segments are collapsed, entries that climb above `~` (`~/..`) are refused, and case is folded only for Windows-form paths (see `docs/specs/AH-0261-local-paths-normalizer.md`).
 - Any other value stops the write with a message naming the setting (`localPathSettings`).
 - The online hub container has no `config.json` (see `Dockerfile`), so it always uses the defaults.
 

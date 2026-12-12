@@ -3842,6 +3842,83 @@ test('localPathSettings: defaults, modes, and refused ignore entries', () => {
   assert.doesNotThrow(() => localPathSettings({ tasks: { localPathsIgnore: ['~/.agent-hub/config.json', '~/.agent-hub/reviews/', '~/.agent-hub/runs-archive/ok.md', '~/notes/ok.md', '/tmp/'] } }));
 });
 
+test('normalizePath: one normalizer (AH-0261)', () => {
+  const eq = (pairs) => { for (const [input, want] of pairs) assert.equal(normalizePath(input), want, JSON.stringify(input)); };
+  // C1
+  eq([['', ''], [null, ''], [undefined, ''], ['   ', ''], ['file://', ''], ['file://localhost', ''],
+    ['file:///C:/Users/x/a', '~/a'], ['file://localhost/C:/Users/X/A', '~/a'], ['file://C:/Users/X/A', '~/a'],
+    ['file:///home/a/B.md', '~/B.md'], ['file://localhost/home/other/../box/A.md', '~/A.md']]);
+  // C2
+  eq([['C:\\Users\\Casey\\.Agent-Hub\\Config.json', '~/.agent-hub/config.json'], ['C:/Users/Casey/.Agent-Hub/Config.json', '~/.agent-hub/config.json'],
+    ['file:///C:/Users/Casey/.Agent-Hub/Config.json', '~/.agent-hub/config.json'], ['%USERPROFILE%\\.Agent-Hub\\Config.json', '~/.agent-hub/config.json'],
+    ['%USERPROFILE%/.Agent-Hub/Config.json', '~/.agent-hub/config.json'], ['~\\.Agent-Hub\\Runs\\specs\\', '~/.agent-hub/runs/specs/'],
+    ['${HOME}\\A', '~/a'], ['$HOME\\A', '~/a'], ['C:\\Data\\A\\..\\B\\', 'c:/data/b/'], ['C:\\Data\\.Agent-Hub\\Runs\\x', 'c:/data/.agent-hub/runs/x'],
+    ['\\\\Server\\Share\\A\\..\\B\\', '//server/share/b/'],
+    ['~/.Agent-Hub/Runs/specs/', '~/.Agent-Hub/Runs/specs/'], ['/home/box/.Agent-Hub/Runs/specs/', '~/.Agent-Hub/Runs/specs/'],
+    ['/Users/Casey/Notes/Foo.md', '~/Notes/Foo.md'], ['$HOME/Notes/Foo.md', '~/Notes/Foo.md'], ['${HOME}/Notes/Foo.md', '~/Notes/Foo.md'], ['/tmp/Foo/Bar', '/tmp/Foo/Bar']]);
+  // C3
+  eq([['/home/other/../box/.agent-hub/runs/specs/', '~/.agent-hub/runs/specs/'], ['//home/box/.agent-hub/runs/specs/', '~/.agent-hub/runs/specs/'],
+    ['///home/box/.agent-hub/runs/specs/', '~/.agent-hub/runs/specs/'], ['/home/box/../../root/.agent-hub/runs/x', '~/.agent-hub/runs/x'],
+    ['/home/box/..', '/home'], ['/root/..', '/'], ['C:\\Users\\other\\..\\Box\\.Agent-Hub\\Runs\\specs\\', '~/.agent-hub/runs/specs/'],
+    ['C:/Users/Box/../../Data/y', 'c:/data/y']]);
+  // C4
+  eq([['~', '~'], ['~/.', '~'], ['~/a/..', '~'], ['~/', '~/'], ['~//', '~/'], ['~/./', '~/'], ['~/a/../', '~/'], ['~///.//a///b/', '~/a/b/'],
+    ['~/notes/a/../b.md', '~/notes/b.md'], ['~/notes/a/../', '~/notes/'], ['~/.agent-hub/runs/..', '~/.agent-hub'], ['~/.agent-hub/runs/../', '~/.agent-hub/'],
+    ['~/..', '~/..'], ['~/../', '~/../'], ['~/../box/.agent-hub/runs/specs/', '~/../box/.agent-hub/runs/specs/'],
+    ['~/a/../../x', '~/../x'], ['~/a/b/../../../x', '~/../x'], ['$HOME/a/../../x', '~/../x'], ['${HOME}/a/../../x', '~/../x'], ['%USERPROFILE%\\a\\..\\..\\x', '~/../x']]);
+  // C5
+  eq([['C:', 'c:'], ['C:/', 'c:/'], ['C:/..', 'c:/'], ['C:/a/b/..', 'c:/a'], ['C:/a/b/../', 'c:/a/'], ['\\\\Server\\Share', '//server/share'], ['\\\\Server\\Share\\', '//server/share/'],
+    ['\\\\Server\\Share\\a\\..\\b', '//server/share/b'], ['\\\\Server\\Share\\..\\Other', '//server/share/other'], ['\\\\Server\\Share\\a\\..', '//server/share/'],
+    ['docs/a/../B.md', 'docs/B.md'], ['docs\\a\\..\\B.md', 'docs/b.md']]);
+});
+
+test('localPathSettings: refuses climbing above ~, covers and inside runs, with exact messages (AH-0261)', () => {
+  const refused = (entry, message) => assert.throws(
+    () => localPathSettings({ tasks: { localPathsIgnore: [entry] } }),
+    (err) => err instanceof HubError && err.message === message, entry,
+  );
+  const climbs = (e) => `tasks.localPathsIgnore can't include "${e}": it climbs above ~ with "..", which can resolve into another user's ~/.agent-hub/runs. Name specific paths under ~ or another folder without climbing above ~.`;
+  const covers = (e) => `tasks.localPathsIgnore can't include "${e}": it covers ~/.agent-hub/runs, where hub's own run files live, which is the case this check exists for. Name specific files outside ~/.agent-hub/runs instead.`;
+  const inside = (e) => `tasks.localPathsIgnore can't include "${e}": it is inside ~/.agent-hub/runs, where hub's own run files live, which is the case this check exists for. Put shared files in the repo or knowledge base instead.`;
+  for (const e of ['~/..', '~/../', '~/../box/.agent-hub/runs/specs/', '~/a/../../x', '~/a/b/../../../x', '$HOME/..', '$HOME/a/../../x', '${HOME}/a/../../x',
+    '%USERPROFILE%\\..\\box\\.agent-hub\\runs\\specs\\', '%USERPROFILE%/a/../../x', '~\\a\\..\\..\\x']) refused(e, climbs(e));
+  for (const e of ['~/', '~', '/', '~/.agent-hub/', '~/.agent-hub/runs', '~/.agent-hub/runs/', '/home/box/', 'C:\\Users\\c\\', '~/.', '~/./', '~/a/..', '~/a/../', '/root/..', '/root/../',
+    '~/.agent-hub/runs/.', '~/.agent-hub/runs/./', '~/.agent-hub/runs/specs/..', '~/.agent-hub/runs/specs/../', '~/.agent-hub/runs/../', '/home/other/../box/.agent-hub/runs/',
+    'C:\\Users\\Box\\.Agent-Hub\\Runs\\', 'C:/Users/Box/.Agent-Hub/Runs/', '%USERPROFILE%/.Agent-Hub/Runs/', '~\\.Agent-Hub\\Runs\\']) refused(e, covers(e));
+  for (const e of ['~/.agent-hub/runs/specs/', '/home/other/../box/.agent-hub/runs/specs/', '//home/box/.agent-hub/runs/specs/', '~/.agent-hub/other/../runs/specs/',
+    'C:\\Users\\Box\\.Agent-Hub\\Runs\\specs\\', 'C:\\Users\\other\\..\\Box\\.Agent-Hub\\Runs\\specs\\', 'C:/Users/Box/.Agent-Hub/Runs/specs/', 'file:///C:/Users/Box/.Agent-Hub/Runs/specs/',
+    '%USERPROFILE%\\.Agent-Hub\\Runs\\specs\\', '%USERPROFILE%/.Agent-Hub/Runs/specs/', '~\\.Agent-Hub\\Runs\\specs\\']) refused(e, inside(e));
+  const ok = ['~/.Agent-Hub/Runs/specs/', '/home/box/.Agent-Hub/Runs/specs/', '$HOME/.Agent-Hub/Runs/specs/', '~/.agent-hub/runs/..', '~/notes/a/../b.md', '~/notes/a/../', '/tmp/a/../b/',
+    'C:\\Users\\Casey\\Notes\\..\\Other\\a.md', 'C:\\Data\\.Agent-Hub\\Runs\\x', 'C:\\Data\\.Agent-Hub\\Runs\\'];
+  assert.deepEqual(localPathSettings({ tasks: { localPathsIgnore: ok } }).ignore, ok);
+});
+
+test('localPaths: collapsed entries match; POSIX is case-sensitive, Windows form folds (AH-0261)', () => {
+  const split = (ignore, paths) => ({ hit: paths.filter((p) => localPaths(p, { mode: 'link', ignore }).length === 0), miss: paths.filter((p) => localPaths(p, { mode: 'link', ignore }).length > 0) });
+  let r = split(['~/notes/a/../b.md'], ['~/notes/b.md', '/home/box/notes/b.md', '~/notes/./b.md', '~/notes/x/../b.md', 'C:\\Users\\Casey\\Notes\\b.md', '~/notes/B.md', '~/notes/other.md']);
+  assert.deepEqual(r.miss, ['~/notes/B.md', '~/notes/other.md']);
+  r = split(['~/notes/a/../'], ['~/notes/b.md', '~/notes', '~/notes-other/b.md']);
+  assert.deepEqual(r.miss, ['~/notes-other/b.md']);
+  r = split(['~/.agent-hub/runs/..'], ['~/.agent-hub', '/home/box/.agent-hub', '~/.agent-hub/runs', '~/.agent-hub/runs/specs/x.md', '~/.agent-hub/config.json']);
+  assert.deepEqual(r.hit, ['~/.agent-hub', '/home/box/.agent-hub']);
+  r = split(['\\\\Server\\Share\\A\\..\\Keep\\'], ['\\\\server\\share\\keep\\File.txt', '\\\\server\\share\\other\\File.txt']);
+  assert.deepEqual(r.miss, ['\\\\server\\share\\other\\File.txt']);
+  r = split(['~/.Agent-Hub/Runs/specs/'], ['~/.Agent-Hub/Runs/specs/x.md', '/home/box/.Agent-Hub/Runs/specs/x.md', '~/.agent-hub/runs/specs/x.md', '/home/box/.agent-hub/runs/specs/x.md', 'C:\\Users\\Box\\.Agent-Hub\\Runs\\specs\\x.md']);
+  assert.deepEqual(r.hit, ['~/.Agent-Hub/Runs/specs/x.md', '/home/box/.Agent-Hub/Runs/specs/x.md']);
+  r = split(['C:\\Data\\.Agent-Hub\\Runs\\'], ['C:\\Data\\.Agent-Hub\\Runs\\x', 'c:/data/.agent-hub/runs/x', 'C:\\Users\\Box\\.Agent-Hub\\Runs\\x', '~/.agent-hub/runs/x']);
+  assert.deepEqual(r.hit, ['C:\\Data\\.Agent-Hub\\Runs\\x', 'c:/data/.agent-hub/runs/x']);
+  r = split(['~/.agent-hub/config.json'], ['C:\\Users\\Casey\\.Agent-Hub\\Config.json', 'C:/Users/Casey/.Agent-Hub/Config.json', 'file:///C:/Users/Casey/.Agent-Hub/Config.json', '%USERPROFILE%\\.Agent-Hub\\Config.json', '~\\.Agent-Hub\\Config.json', '~/.Agent-Hub/Config.json']);
+  assert.deepEqual(r.miss, ['~/.Agent-Hub/Config.json']);
+  r = split(['~/Notes/Foo.md'], ['~/Notes/Foo.md', '/home/box/Notes/Foo.md', 'C:\\Users\\Casey\\Notes\\Foo.md']);
+  assert.deepEqual(r.miss, ['C:\\Users\\Casey\\Notes\\Foo.md']);
+  assert.equal(oneComputerOnly('/home/other/../box/.agent-hub/runs/specs/a.md', { user: 'box' }), true);
+  assert.equal(oneComputerOnly('C:\\Users\\Casey\\.Agent-Hub\\Runs\\specs\\a.md', { user: 'casey' }), true);
+  assert.equal(oneComputerOnly('/home/srvadmin/../box/notes.md', { user: 'srvadmin' }), true);
+  assert.equal(oneComputerOnly('~/.Agent-Hub/Runs/specs/a.md', { user: 'box' }), false);
+  assert.equal(oneComputerOnly('~/.agent-hub/runs/..', { user: 'box' }), false);
+  assert.equal(oneComputerOnly('/home/box/../srvadmin/notes.md', { user: 'srvadmin' }), false);
+});
+
 test('checkLocalPaths: warn, refuse (unless mayRefuse is false) and off', () => {
   const fields = [{ where: 'The spec link', text: '~/a.md', mode: 'link' }];
   const [note] = checkLocalPaths(fields, { mode: 'warn', ignore: [] });
