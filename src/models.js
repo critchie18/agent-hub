@@ -5,11 +5,16 @@
  *   models.perAi        { "<ai>": "<model>" | { "model", "effort", "steps": { "<step>": "<model>" | { "model", "effort" } } } }
  *   models.whenLimited  "next-ai" | "wait"   first-choice AI out of usage: give the step to the next AI, or wait for it
  *
- * Only models the AI's own subscription plan includes, from the AI's own company. Each AI keeps to
- * its own company's models (Antigravity and Grok's cursor.com sign-in list other companies' models
- * too) so that a review by a different AI is really by a different company, and models that bill
- * beyond the plan (Claude's Fable and 1M-context models can use paid usage credits) are refused.
- * The tool's own model list is checked by hub doctor on each computer.
+ * Only models the AI's own subscription plan includes. Each AI's main model (and each step's) is
+ * from its own company, and models that bill beyond the plan (Claude's Fable and 1M-context models
+ * can use paid usage credits) are refused. The tool's own model list is checked by hub doctor on each computer.
+ *
+ * Antigravity's plan has two separate allowances: one for Google's Gemini models and one for the
+ * Claude models it offers ("Claude and GPT models" in agy usage). models.perAi.antigravity.whenOut
+ * names one of those Claude models, used while the Gemini allowance is used up (Casey, 2026-12-11).
+ * Work done on it counts as Anthropic's when the hub picks a reviewer, so a review by a different AI
+ * is still by a different company: Claude Code doesn't review it, and Antigravity on Claude doesn't
+ * review Claude Code's work.
  */
 import { HubError } from './errors.js';
 import { RUNNER_ORDER, grokModelProblem } from './signin-guard.js';
@@ -53,6 +58,37 @@ const OWN_COMPANY = {
   muse: { test: (m) => /^muse-[a-z0-9.-]+$/.test(m), what: 'a Muse model (muse-*), as listed by: muse exec --list-models' },
 };
 
+/**
+ * The separate allowances in an AI's plan, in the order its jobs use them: the first is its own
+ * company's models; a later one is used only through models.perAi.<ai>.whenOut. `usage` is how
+ * hub usage names the allowance's windows ("Gemini 5-hour", "Claude and GPT weekly").
+ */
+export const ALLOWANCES = Object.freeze({
+  antigravity: Object.freeze([
+    Object.freeze({ id: 'gemini', label: 'Gemini', usage: 'Gemini', vendor: 'google', test: (m) => /^gemini-[a-z0-9.-]+$/.test(m) }),
+    Object.freeze({ id: 'claude', label: 'Claude', usage: 'Claude and GPT', vendor: 'anthropic', test: (m) => /^claude-(opus|sonnet)-[a-z0-9.-]+$/.test(m), what: 'one of the Claude models Antigravity\'s plan includes (claude-opus-* or claude-sonnet-*), as listed by: agy models' }),
+  ]),
+});
+
+/** The allowance of `agent`'s plan that `model` uses, or null for an AI with one allowance. No model: its first. */
+export function allowanceOf(agent, model) {
+  const list = ALLOWANCES[agent];
+  if (!list) return null;
+  const m = String(model ?? '').trim().toLowerCase();
+  return (m && list.find((a) => a.test(m))) || list[0];
+}
+
+/** Why `model` can't be `agent`'s whenOut model, or null. */
+export function whenOutProblem(agent, model) {
+  const list = ALLOWANCES[agent];
+  if (!list || list.length < 2) return `Only ${Object.keys(ALLOWANCES).join(', ')} has a second allowance in its plan, so whenOut can't be set for ${agent}.`;
+  const m = String(model ?? '').trim().toLowerCase();
+  if (!m || !ID.test(m)) return `Give ${agent}'s whenOut a model name.`;
+  const later = list.slice(1).find((a) => a.test(m));
+  if (!later) return `${agent}'s whenOut must be ${list.slice(1).map((a) => a.what).join(', or ')}, not "${model}".`;
+  return null;
+}
+
 /** Why `model` can't be used for `agent`'s hub jobs, or null. */
 export function modelProblem(agent, model) {
   const m = String(model ?? '').trim();
@@ -63,6 +99,9 @@ export function modelProblem(agent, model) {
   const rule = OWN_COMPANY[agent];
   if (!rule) return `"${agent}" isn't an AI the hub runs (${RUNNER_ORDER.join(', ')}).`;
   if (!ID.test(m.toLowerCase()) && agent !== 'claude') return `"${m}" isn't a model name.`;
+  if (!rule.test(m) && ALLOWANCES[agent]?.slice(1).some((a) => a.test(m.toLowerCase()))) {
+    return `"${m}" comes from ${agent}'s second allowance. Set it as the model for when the ${ALLOWANCES[agent][0].label} allowance is used up: hub model set ${agent} ${m} --when-out`;
+  }
   if (!rule.test(m)) {
     return `${agent} jobs use only ${agent === 'claude' ? 'Anthropic' : agent === 'codex' ? 'OpenAI' : agent === 'antigravity' ? 'Google' : agent === 'grok' ? 'xAI' : 'Meta'} models, so that a different AI's review is really a different company's: give ${rule.what}, not "${m}".`;
   }
@@ -80,8 +119,9 @@ function parseChoice(agent, raw, where) {
   const value = typeof raw === 'string' ? { model: raw } : raw;
   if (!isPlainObject(value)) throw new HubError(`${where} must be a model name or {"model": "...", "effort": "..."}.`);
   const out = {};
+  const step = where.includes('steps');
   for (const key of Object.keys(value)) {
-    if (!['model', 'effort', 'steps'].includes(key)) throw new HubError(`${where} has "${key}"; use model, effort${where.includes('steps') ? '' : ' and steps'}.`);
+    if (!['model', 'effort', ...(step ? [] : ['steps', 'whenOut'])].includes(key)) throw new HubError(`${where} has "${key}"; use model, effort${step ? '' : ', steps and whenOut'}.`);
   }
   if (value.model !== undefined && value.model !== null && value.model !== 'default') {
     const problem = modelProblem(agent, value.model);
@@ -89,6 +129,11 @@ function parseChoice(agent, raw, where) {
     out.model = String(value.model).trim();
   }
   if (value.effort !== undefined && value.effort !== null && value.effort !== 'default') out.effort = parseEffort(agent, value.effort);
+  if (!step && value.whenOut !== undefined && value.whenOut !== null && value.whenOut !== 'default') {
+    const problem = whenOutProblem(agent, value.whenOut);
+    if (problem) throw new HubError(problem);
+    out.whenOut = String(value.whenOut).trim().toLowerCase();
+  }
   return out;
 }
 
@@ -174,8 +219,25 @@ export function modelFor(agent, step, config) {
   return { model, effort };
 }
 
-/** The model and effort for a job on `task` of `kind` (work, rework, review, ...). */
+/**
+ * `agent`'s whenOut model (models.perAi.<ai>.whenOut), its allowance and that model's company,
+ * or null when none is set.
+ */
+export function whenOutModel(agent, config) {
+  const model = modelsSettings(config).perAi[agent]?.whenOut;
+  if (!model || whenOutProblem(agent, model)) return null;
+  const allowance = allowanceOf(agent, model);
+  return { model, allowance: allowance.id, vendor: allowance.vendor };
+}
+
+/**
+ * The model and effort for a job on `task` of `kind` (work, rework, review, ...). A job that dispatch
+ * started on the AI's second allowance carries that model on its run (run.model); its name carries
+ * its effort level (claude-opus-5-5-high), so no effort is passed with it.
+ */
 export function jobModel(agent, task, kind, config) {
+  const run = task?.run;
+  if (run?.agent === agent && run.model && !whenOutProblem(agent, run.model)) return { model: run.model, effort: null };
   return modelFor(agent, jobStep(task || {}, kind), config);
 }
 
@@ -185,7 +247,7 @@ export function jobModel(agent, task, kind, config) {
  */
 export function chosenModels(agent, config) {
   const mine = modelsSettings(config).perAi[agent] || {};
-  const list = [modelFor(agent, null, config).model, ...Object.values(mine.steps || {}).map((c) => c.model)].filter(Boolean);
+  const list = [modelFor(agent, null, config).model, ...Object.values(mine.steps || {}).map((c) => c.model), mine.whenOut].filter(Boolean);
   return [...new Set(list)];
 }
 
@@ -195,7 +257,9 @@ export function formatModel(agent, config) {
   const base = modelFor(agent, null, config);
   const text = (c) => `${c.model || 'the tool\'s own default'}${c.effort ? `, ${c.effort} effort` : ''}`;
   const steps = Object.entries(mine.steps || {}).map(([step]) => `${step}: ${text(modelFor(agent, step, config))}`);
-  return [text(base), ...steps].join('; ');
+  const out = whenOutModel(agent, config);
+  const second = out ? [`when its ${ALLOWANCES[agent][0].label} allowance is used up: ${out.model} (from its ${ALLOWANCES[agent].find((a) => a.id === out.allowance).label} allowance; reviewed as ${out.vendor === 'anthropic' ? 'Anthropic' : out.vendor}'s work)`] : [];
+  return [text(base), ...steps, ...second].join('; ');
 }
 
 /** Parses each tool's own model list (its output); null when it can't be read. */

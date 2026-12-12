@@ -7,7 +7,7 @@ import { JOB_KINDS, agentKindsSettings, kindRefusal, taskKindRefusal } from './a
 import { Hub, PHASES, PHASE_ROLES, NOTE_TYPES, NOTE_STATUSES, CONFIDENCE, phaseOf, normalizeName, approvalReason, needsApproval, needsDeployApproval, reviewWork, reviewBreakerReason, taskStopReason, gatesEnabled } from './store.js';
 import { collect, render, writeExport, isGitRepo, gitPull, gitCommitPush } from './export.js';
 import { HubError } from './errors.js';
-import { parseUntil, relTime } from './time.js';
+import { parseUntil, relTime, toDate } from './time.js';
 import { resolveProject, gitTop } from './project.js';
 import { JOB_COMMANDS } from './broker.js';
 import { hasLinkedWorktrees, readOriginUrl, safeGitStatus } from './gitread.js';
@@ -39,7 +39,7 @@ import { serveMcp } from './mcp.js';
 import { RUNNERS, localRunnerAvailability, startJob } from './delegate.js';
 import { RUNNER_ORDER, isUnattendedAllowed } from './signin-guard.js';
 import { ROLE_STEPS, parseRoleSteps, roleStep, rolesSettings } from './roles.js';
-import { EFFORTS, formatModel, modelsSettings } from './models.js';
+import { ALLOWANCES, EFFORTS, formatModel, modelsSettings } from './models.js';
 import { buildWorkflowReport, formatWorkflowReport, parseMonth, previousMonth } from './reports.js';
 import { formatSignInStatus, serverAiUser, serverSignInChecks, signInAgents, signInStatus } from './signin-status.js';
 import { AGENT_PROFILES, PROFILE_TAGS, PROFILE_EVIDENCE, profileBody } from './agent-profiles.js';
@@ -76,6 +76,7 @@ export const OPTIONS = {
   key: { type: 'string' },
   step: { type: 'string' },
   effort: { type: 'string' },
+  'when-out': { type: 'boolean' },
   month: { type: 'string' },
   limit: { type: 'string' },
   winget: { type: 'string' },
@@ -274,7 +275,10 @@ function fmtAgent(a, now) {
     return `${a.name}: ${a.localAvailability.reason}${plan}`;
   }
   if (a.status === 'never') return `${a.name.padEnd(12)} hasn't used the hub yet${plan}`;
-  return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${plan}`;
+  // An allowance of its plan used up while another has room (Antigravity's Gemini and Claude allowances).
+  const held = Object.entries(a.allowanceOut || {}).map(([id, at]) => [id, toDate(at)]).filter(([, at]) => at && at > now);
+  const allowances = held.length ? `; ${held.map(([id, at]) => `${ALLOWANCES[a.name]?.find((x) => x.id === id)?.label || id} allowance used up until ${when(at)} (${relTime(at, now)})`).join(', ')}` : '';
+  return `${a.name.padEnd(12)} available${a.lastSeen ? ` (last worked ${relTime(a.lastSeen, now)})` : ''}${allowances}${plan}`;
 }
 
 /** GH-52: what the hub can't reach (every computer), or why it couldn't tell. */
@@ -585,11 +589,36 @@ export async function run(argv, ctx) {
   return result;
 }
 
+/** The temp folders whose projects are never recorded: what's in them is thrown away (GH-392). */
+export function tempFolders({ platform = process.platform, tmpdir = os.tmpdir() } = {}) {
+  return [...new Set([tmpdir, ...(platform === 'win32' ? [] : ['/tmp', '/var/tmp'])].filter(Boolean))];
+}
+
+/**
+ * True when `dir` is one of `roots` or inside one. Each is compared both as written and with its
+ * links resolved (on macOS /tmp is a link to /private/tmp, and a folder that's gone can't be resolved).
+ */
+export function insideAny(dir, roots) {
+  const forms = (p) => {
+    const out = [path.resolve(p)];
+    try { out.push(fs.realpathSync.native(p)); } catch { /* gone: as written only */ }
+    return out;
+  };
+  const inside = (d, r) => {
+    const rel = path.relative(r, d);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const ds = forms(dir);
+  return roots.some((root) => forms(root).some((r) => ds.some((d) => inside(d, r))));
+}
+
 /** Remembers where a project's folder is on this computer (only when the folder itself says which project). */
-export function rememberFolder(values, cwd, { env = process.env, read = readConfig, write = writeConfig } = {}) {
+export function rememberFolder(values, cwd, { env = process.env, read = readConfig, write = writeConfig, temp = tempFolders() } = {}) {
   if (values.project || env.HUB_PROJECT) return null;
   const top = gitTop(cwd);
   if (!top) return null;
+  // GH-392: a throwaway copy in a temp folder is never recorded, so it can't leave an entry behind.
+  if (insideAny(top, temp)) return null;
   const project = normalizeName(path.basename(top) || 'general', 'project');
   const config = read() || {};
   if (config.projectFolders?.[project] === top) return project;
@@ -745,6 +774,37 @@ export async function moveProjectFolder(name, dest, { read = readConfig, write =
   }
 }
 
+/**
+ * GH-392: forgets this computer's folder entry for a project (projectFolders), for example one whose
+ * folder was a throwaway copy that's gone. Never touches the folder itself or the project's tasks.
+ * Refuses while a job for the project is reserved or running here.
+ */
+export async function forgetProjectFolder(name, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {}, exists = fs.existsSync } = {}) {
+  const project = normalizeName(name, 'project');
+  // Hold the dispatch lock, so no job can be started for the project while its entry goes.
+  const unlock = await lock();
+  if (!unlock) throw new HubError('Another hub process is starting jobs on this computer right now. Try again in a moment.');
+  try {
+    const config = read() || {};
+    const folders = config.projectFolders || {};
+    if (!Object.hasOwn(folders, project)) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json). See them with:  hub project`);
+    const busy = reservations().filter((r) => r?.project === project);
+    if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
+    const folder = folders[project];
+    const rest = { ...folders };
+    delete rest[project];
+    write({ ...config, projectFolders: rest });
+    return { project, folder, folderExists: Boolean(folder) && exists(folder) };
+  } finally {
+    await unlock();
+  }
+}
+
+/** GH-392: this computer's project folders that no longer exist, as [[project, folder]]. */
+export function missingProjectFolders(folders = {}, exists = fs.existsSync) {
+  return Object.keys(folders).sort().filter((p) => folders[p] && !exists(folders[p])).map((p) => [p, folders[p]]);
+}
+
 function githubDispatchEnv(mode, env = process.env) {
   return mode ? { ...env, HUB_GITHUB: mode } : env;
 }
@@ -759,7 +819,8 @@ async function afterCommand(argv, ctx, state = {}) {
   }
   const [cmd, sub] = positionals;
   try {
-    rememberFolder(values, ctx.cwd || process.cwd());
+    // GH-392: forgetting a project from inside its folder must not record it again straight away.
+    if (!(cmd === 'project' && String(sub || '').toLowerCase() === 'forget')) rememberFolder(values, ctx.cwd || process.cwd());
   } catch {
     // never fails the command
   }
@@ -1041,15 +1102,25 @@ async function runCommand(argv, ctx, state = {}) {
           `When the first-choice AI is out of usage: ${m.whenLimited === 'wait' ? 'wait until its usage resets' : 'give the step to the next AI'} (models.whenLimited)`,
           'Each AI uses only its own company\'s models that its plan includes; bigger models and higher effort use the plan up faster. hub doctor checks each choice against the tool\'s own model list.',
           `Change: hub model set <ai> <model|default> [--effort <level>|default] [--step <step>]   (steps: ${ROLE_STEPS.join(', ')}; hub config help models.perAi)`,
+          'Antigravity\'s plan also has a Claude allowance: hub model set antigravity <claude model|default> --when-out uses it while its Gemini allowance is used up (that work is reviewed as Anthropic\'s).',
         ].join('\n'));
       }
       if (sub === 'set') {
         const agent = needArg(args[1], 'hub model set claude opus --step review').toLowerCase();
         if (!RUNNER_ORDER.includes(agent)) throw new HubError(`"${args[1]}" isn't an AI the hub runs (${RUNNER_ORDER.join(', ')}).`);
         const model = args[2];
+        const entry = structuredClone(m.perAi[agent] || {});
+        if (values['when-out']) {
+          // The model for when the AI's first allowance is used up (Antigravity: one of its plan's Claude models).
+          if (!model) throw new HubError(`Give the model: hub model set ${agent} <model|default> --when-out.`);
+          if (values.step || values.effort) throw new HubError('--when-out is one model for all of the AI\'s jobs; its name carries its effort level (e.g. claude-opus-5-5-high), so it takes no --step or --effort.');
+          if (model.toLowerCase() === 'default') delete entry.whenOut; else entry.whenOut = model;
+          const perAi = { ...m.perAi, [agent]: entry };
+          if (!Object.keys(entry).length) delete perAi[agent];
+          return run(['config', 'set', 'models.perAi', JSON.stringify(perAi), ...passOn], ctx);
+        }
         if (!model && !values.effort) throw new HubError(`Give a model, an effort, or both: hub model set ${agent} <model|default> [--effort ${EFFORTS[agent].join('|')}|default] [--step <step>].`);
         const step = values.step ? roleStep(values.step) : null;
-        const entry = structuredClone(m.perAi[agent] || {});
         const target = step ? { ...(entry.steps?.[step] || {}) } : entry;
         if (model) { if (model.toLowerCase() === 'default') delete target.model; else target.model = model; }
         if (values.effort) { if (values.effort.toLowerCase() === 'default') delete target.effort; else target.effort = values.effort; }
@@ -1084,6 +1155,11 @@ async function runCommand(argv, ctx, state = {}) {
         invalidAgentOrder: async () => (await withTimeout(hub().agentOrder(), 25000)).filter((agent) => !Object.hasOwn(RUNNERS, agent)),
         modelConfig: () => withTimeout(hub().configWithShared(), 25000),
       });
+      // GH-392: a recorded project folder that's gone.
+      for (const [p, dir] of missingProjectFolders((readConfig() || {}).projectFolders || {})) {
+        checks.push({ group: 'Project folders', status: 'fix', label: p, detail: `${dir} doesn't exist`,
+          fix: `if it moved:  hub project move ${p} <folder>   if it's gone for good:  hub project forget ${p}` });
+      }
       const heartbeat = readHeartbeat(clock());
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
@@ -1494,11 +1570,26 @@ async function runCommand(argv, ctx, state = {}) {
       if (!sub) {
         const folders = (readConfig() || {}).projectFolders || {};
         const names = Object.keys(folders).sort();
-        return emit({ projectFolders: folders }, names.length
-          ? `Project folders on this computer:\n${names.map((n) => `  ${n}  ${folders[n]}`).join('\n')}\nMove one:  hub project move <project> <new folder>`
+        const missing = new Set(missingProjectFolders(folders).map(([n]) => n));
+        return emit({ projectFolders: folders, missing: [...missing] }, names.length
+          ? [
+            'Project folders on this computer:',
+            ...names.map((n) => `  ${n}  ${folders[n]}${missing.has(n) ? '  (folder missing)' : ''}`),
+            'Move one:  hub project move <project> <new folder>',
+            ...(missing.size ? ['Forget one whose folder is gone for good:  hub project forget <project>'] : []),
+          ].join('\n')
           : 'No project folders recorded on this computer yet. Run any hub command inside a project\'s folder to record it.');
       }
-      if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders) or hub project move <project> <new folder>');
+      if (sub === 'forget') {
+        if (args.length !== 2) throw new HubError('Use: hub project forget <project>');
+        refuseInsideJob('hub project forget', ctx);
+        const r = await forgetProjectFolder(args[1], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
+        return emit(r, [
+          `Forgot project "${r.project}" on this computer (it was at ${r.folder}). Its tasks and notes in the hub are unchanged.`,
+          r.folderExists ? `The folder ${r.folder} is still there; the hub just no longer uses it here. Running a hub command inside it records it again.` : null,
+        ].filter(Boolean).join('\n'));
+      }
+      if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders), hub project move <project> <new folder>, or hub project forget <project>');
       refuseInsideJob('hub project move', ctx);
       const r = await moveProjectFolder(args[1], args[2], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
       return emit(r, `Moved project "${r.project}" from ${r.from} to ${r.to}. The hub now uses the new folder on this computer.`);

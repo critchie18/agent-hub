@@ -7,10 +7,10 @@ import { canRun as canRunHere, RUNNERS, startJob, jobFiles, localSignInCheck } f
 import { hubDir, readConfig, reviewLimits } from './config.js';
 import { readAllUsage } from './usage.js';
 import { detectUsageLimit, limitHoldUntil, readLogTail } from './usage-limit.js';
-import { differentVendor, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
+import { applyAllowances, rankAgents, routingUsage, usageBlock, usesUsage } from './routing.js';
 import { DEFAULT_AGENT_KINDS, agentKindsSettings, jobKindOf, kindRefusal } from './agent-kinds.js';
 import { rolesNeedUsage, rolesSettings } from './roles.js';
-import { modelsSettings } from './models.js';
+import { ALLOWANCES, allowanceOf, modelsSettings, whenOutModel } from './models.js';
 import { isLive, pidAlive } from './runs.js';
 import { GitHub, parseRepo } from './github.js';
 import { PACKET_FAILURE, buildReviewPacket, prLinks, reviewPacketSettings } from './review-packet.js';
@@ -139,6 +139,8 @@ export function nextJob(tasks, c) {
     if (capacity(task, agent, kind)) return null;
     const window = c.usage?.get(agent);
     const reasons = [reason];
+    const second = c.second?.get(agent);
+    if (second) reasons.push(`on ${second.model}, because ${second.reason}`);
     if (window) reasons.push(`${window.name} is ${window.usedPercent}% used`);
     for (const [name, why] of guardReasons(task, skipped, kind)) reasons.push(`skipped ${name}: ${why}`);
     for (const [name, why] of usageReasons(task, skipped, kind)) reasons.push(`skipped ${name}: ${why}`);
@@ -195,12 +197,17 @@ export function nextJob(tasks, c) {
       const info = reviewWork(t);
       // GH-351: a different company always reviews code; review.crossVendor only covers other steps' work.
       const crossVendor = c.review?.crossVendor !== false || info.work === 'dev';
-      const sameVendor = (a) => Boolean(crossVendor && a && crossVendorCheck({
+      // An AI whose job would run on another company's model (Antigravity on its plan's Claude
+      // models, c.second) reviews as that company.
+      const companies = (a) => crossVendorCheck({
         builder: info.author || (info.work === 'dev' ? builderOf(t) : null),
         builderVendor: info.authorVendor,
+        builderVendors: info.authorVendors,
         reviewer: a,
+        reviewerVendor: c.second?.get(a)?.vendor || null,
         customMap: c.review?.githubReviewerVendors,
-      }).sameVendor);
+      });
+      const sameVendor = (a) => Boolean(crossVendor && a && companies(a).sameVendor);
       const excluded = (agent) => c.reviewBreakers?.has(agent) || sameVendor(agent) || Boolean(kindBlock(agent, t, 'review'));
       const ok = (a) => !excluded(a) && usable(a, t, 'review') && a !== info.author;
       const configured = preferredReviewer(info, c.reviewers?.[t.project], c.out);
@@ -215,7 +222,7 @@ export function nextJob(tasks, c) {
       let otherVendors = [];
       if (c.routing?.otherVendorReviewer === true) {
         otherVendors = [{ agent: chosen, reason: 'configured phase reviewer' }, ...candidates]
-          .filter(({ agent }) => differentVendor(agent, info.authorVendor || info.author));
+          .filter(({ agent }) => agent && companies(agent).differentVendor);
         // roles.whenBusy applies here too: a busy first-choice primary reviewer holds the review.
         const others = otherVendors.filter(({ agent }) => agent && !excluded(agent) && agent !== info.author);
         if (waitsForLimit(t, others, 'review') || waitsForBusy(t, others, 'review')) continue;
@@ -358,10 +365,15 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       // A job that ended because its AI ran out of plan usage is a pause, not a failure.
       const limit = !remote && t.run.pid && !alive(t.run.pid) ? detectUsageLimit(readLogTail(t.run.log), now) : null;
       if (limit) {
-        const hold = await limitHoldUntil(limit, t.run.agent, { now, readUsage: (o) => readUsage({ ...o, clock: () => hub.now(), config: read() }) });
-        if (await hub.runPaused(t.id, t.run, { why: limit.message, until: hold.until }, shouldReap)) {
+        // An AI with a second allowance to use (models.perAi.<ai>.whenOut) is held only on the
+        // allowance this job used; its jobs move to the other one meanwhile.
+        const allowance = await pausedAllowance(hub, t.run, read());
+        const hold = await limitHoldUntil(limit, t.run.agent, { now, allowance, readUsage: (o) => readUsage({ ...o, clock: () => hub.now(), config: read() }) });
+        if (await hub.runPaused(t.id, t.run, { why: limit.message, until: hold.until, allowance }, shouldReap)) {
           reaped.push(t.id);
-          notes.push(`${t.run.agent} hit its usage limit on ${t.id}; it is out until ${hold.until.toISOString()} and the task goes to another AI.`);
+          notes.push(allowance
+            ? `${t.run.agent} hit its ${allowance.label} usage limit on ${t.id}; that allowance is used up until ${hold.until.toISOString()} and the task goes back in the queue.`
+            : `${t.run.agent} hit its usage limit on ${t.id}; it is out until ${hold.until.toISOString()} and the task goes to another AI.`);
         }
         continue;
       }
@@ -380,7 +392,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
 
     const maxJobs = Number(settings.maxJobs) || DEFAULT_MAX_JOBS;
     const devRunner = settings.devRunner || DEFAULT_DEV_RUNNER;
-    const [out, order] = await Promise.all([hub.outAgents(now), hub.agentOrder()]);
+    const [out, order, allowanceOut] = await Promise.all([hub.outAgents(now), hub.agentOrder(), hub.allowancesOut ? hub.allowancesOut(now) : new Map()]);
     const routing = settings.routing && typeof settings.routing === 'object' ? settings.routing : null;
     const canRunFn = canRun || ((a) => canRunHere(a, { env, config: settings }));
     const checked = new Map();
@@ -444,7 +456,7 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       const context = { ready, unavailableTasks: new Set(), laneSlots: slots, builderSelection: settings.builderSelection, roles, models, out, order, reviewers, loops, allowTask, canRun: canRunFn, running, maxJobs: Number(settings.maxJobs) || DEFAULT_MAX_JOBS, activeTasks: scan.activeTasks, allBusy: scan.allBusy, caps: capSettings.caps, reasons, devRunner, folders, missingFolder, live, stale: (t) => hub.isStale(t, now), routing, route, review, limits, reviewBreakers, packetWait, kinds: agentKindsSettings(settings).kinds };
       // An available slot can still need usage data when the assigned runner is busy.
       // GH-351: two AIs sharing a role are ranked by usage left, so that needs usage data too.
-      if ((usesUsage(routing) || rolesNeedUsage(roles.primary) || candidates.some((t) => t.kind || t.assignee)) && !usage && candidates.some((task) => !skipReason(task, context))) {
+      if ((usesUsage(routing) || rolesNeedUsage(roles.primary) || usesAllowances(shared) || candidates.some((t) => t.kind || t.assignee)) && !usage && candidates.some((task) => !skipReason(task, context))) {
         try {
           const rows = await readUsage({ now, clock: () => hub.now(), config: settings });
           usage = routingUsage(rows, hub.now(), settings);
@@ -453,8 +465,11 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
           notes.push(`Couldn't read usage for routing: ${e.message}`);
         }
       }
-      lastRound = { candidates, context: { ...context, usage }, settings };
-      const job = await selectJob(candidates, { ...context, usage, waiting, guardSkipped, waitingOn },
+      // An AI with separate allowances (Antigravity) is routed by the one its next job uses.
+      const allowances = applyAllowances({ usage, out, routing, config: shared, allowanceOut, now: hub.now() });
+      const roundContext = { ...context, usage: allowances.usage, out: allowances.out, second: allowances.second };
+      lastRound = { candidates, context: roundContext, settings };
+      const job = await selectJob(candidates, { ...roundContext, waiting, guardSkipped, waitingOn },
         { guard, checked, env, config: shared, check });
       if (!job || read().paused) break;
       const { task, agent, kind, reason } = job;
@@ -479,7 +494,9 @@ export async function dispatch(hub, { project = null, allowTask = null, only = n
       });
       let leased;
       try {
+        const onModel = allowances.second.get(agent);
         leased = await hub.takeRun(task.id, { id: runId, agent, kind, computer, githubMode, limits,
+          ...(onModel && { model: onModel.model, vendor: onModel.vendor, allowance: onModel.allowance }),
           expect: { status: task.status, phase: phaseOf(task), review: Boolean(task.review) } }, liveOpts);
       } catch (error) {
         // The database may have committed despite a lost response. Retain the
@@ -660,6 +677,24 @@ function reviewPacketWait(packet, now) {
   };
 }
 
+/** True when an AI's jobs may move to a second allowance (models.perAi.<ai>.whenOut), which needs its usage read. */
+function usesAllowances(config) {
+  return Object.keys(ALLOWANCES).some((agent) => whenOutModel(agent, config));
+}
+
+/**
+ * The allowance a job that hit its usage limit used, when only that allowance is to be held: the AI
+ * has a second allowance to use (models.perAi.<ai>.whenOut), or the job ran on one (run.allowance).
+ * Else null: the whole AI is out, as before.
+ */
+async function pausedAllowance(hub, run, config) {
+  const list = ALLOWANCES[run.agent];
+  if (!list) return null;
+  const shared = hub.configWithShared ? await hub.configWithShared(config) : config;
+  if (!run.allowance && !whenOutModel(run.agent, shared)) return null;
+  return list.find((a) => a.id === run.allowance) || allowanceOf(run.agent, run.model || null);
+}
+
 function snapshot(tasks, config, { computer, live, jobs, alive, spawnFn, prune = false }) {
   const settings = jobSettings(config);
   const fakeAlive = alive === pidAlive && spawnFn ? (pid) => tasks.some((task) => task.run?.pid === pid) : alive;
@@ -677,8 +712,8 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
 } = {}) {
   const folders = config.projectFolders || {};
   const sharedConfig = hub.configWithShared ? await hub.configWithShared(config) : config;
-  const [out, order, tasks, reviewBreakers] = await Promise.all([
-    hub.outAgents(now), hub.agentOrder(), hub.openTasks(), hub.reviewBreakers?.(),
+  const [out, order, tasks, reviewBreakers, allowanceOut] = await Promise.all([
+    hub.outAgents(now), hub.agentOrder(), hub.openTasks(), hub.reviewBreakers?.(), hub.allowancesOut ? hub.allowancesOut(now) : new Map(),
   ]);
   const live = (run) => isLive(run, { now: now.getTime(), staleMs: hub.staleMs, computer, alive });
   const scan = snapshot(tasks, config, { computer, live, jobs, alive });
@@ -714,7 +749,7 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
     packetWait: reviewPacketWait(reviewPacketSettings(config), now),
   };
   const local = !detectCiOrCloud(env).length;
-  if (local && (usesUsage(context.routing) || rolesNeedUsage(context.roles.primary) || candidates.some((t) => t.kind || t.assignee)) && candidates.some((t) => !skipReason(t, context))) {
+  if (local && (usesUsage(context.routing) || rolesNeedUsage(context.roles.primary) || usesAllowances(sharedConfig) || candidates.some((t) => t.kind || t.assignee)) && candidates.some((t) => !skipReason(t, context))) {
     try {
       const rows = await readUsage({ now, clock: () => hub.now(), config });
       context.usage = routingUsage(rows, hub.now(), config);
@@ -722,6 +757,8 @@ export async function explainQueue(hub, { project = null, allowTask = null, now 
       // Dispatch reports usage read failures. Queue explanations still work without quota data.
     }
   }
+  const allowances = applyAllowances({ usage: context.usage, out, routing: context.routing, config: sharedConfig, allowanceOut, now: hub.now() });
+  Object.assign(context, { usage: allowances.usage, out: allowances.out, second: allowances.second });
   const guard = (agent) => runnerConfigBlock(agent, { env, config: sharedConfig });
   const checked = new Map();
   const check = runSignIn ? createSignInCheck(runSignIn, { env }) : localSignInCheck(env);

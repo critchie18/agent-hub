@@ -53,6 +53,7 @@ export const COMMAND_GROUPS = [
   ['Automated loop and settings', [
     ['project', '', "List this computer's project folders."],
     ['project move', '<project> <new folder>', "Move a project's working folder on this computer and update the hub's record of it.", { access: 'Person only' }],
+    ['project forget', '<project>', "Forget this computer's folder entry for a project, for example a leftover one whose folder is gone. Never touches the folder or the project's tasks; refused while a job for it runs here.", { access: 'Person only' }],
     ['loop status', '', 'Show whether the project loop is enabled and whether this computer is paused.', { aliases: ['loop'] }],
     ['loop on', '', 'Enable automatic jobs for this project.'],
     ['loop off', '', 'Disable new automatic jobs for this project.'],
@@ -82,7 +83,7 @@ export const COMMAND_GROUPS = [
     ['role list', '', 'Each AI\'s primary roles (the steps it is first choice for), the kinds of job it may take, and roles.whenBusy.', { aliases: ['role'] }],
     ['role set', '<ai> <steps>', 'Set an AI\'s primary roles, e.g. hub role set antigravity plan,spec,design ("none" for none). Roles are preferences: an AI out of usage is passed over.'],
     ['model list', '', 'The model and effort each AI uses for hub jobs, per step where set, and models.whenLimited.', { aliases: ['model'] }],
-    ['model set', '<ai> <model|default> [--effort <level>|default] [--step <step>]', 'Choose an AI\'s model or effort, for every job or one step, e.g. hub model set claude opus --step review --effort high. Only its own company\'s plan models.'],
+    ['model set', '<ai> <model|default> [--effort <level>|default] [--step <step>] [--when-out]', 'Choose an AI\'s model or effort, for every job or one step, e.g. hub model set claude opus --step review --effort high. Only its own company\'s plan models. --when-out: Antigravity\'s model for while its Gemini allowance is used up, one of its plan\'s Claude models (hub model set antigravity claude-opus-5-5-high --when-out).'],
     ['report workflows', '[--month YYYY-MM] [--project <name>]', 'How each workflow did in a month (last month by default, UTC): tasks finished, work sent back, steps skipped, time taken, AI turns. Uses no AI. reports.monthlyReview files it monthly for an AI to suggest changes.', { aliases: ['report'] }],
   ]],
   ['Knowledge base', [

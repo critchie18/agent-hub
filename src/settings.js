@@ -300,7 +300,9 @@ const SHARED_MODELS_SCHEMA = [
     authorization: 'any',
     description: 'The model, and effort, each AI uses for hub jobs, with optional choices for single steps.',
     help: 'Each AI uses only its own company\'s models that its own subscription plan includes: sonnet, opus or haiku for Claude; gpt-* for Codex; gemini-* for Antigravity; grok-* for Grok; muse-* for Muse. '
-      + 'Other companies\' models (Antigravity and Grok\'s cursor.com sign-in list some) are refused, so a review by a different AI is really by a different company, and so are models that can use paid usage credits instead of the plan (Claude\'s Fable and 1M-context models). '
+      + 'Other companies\' models (Antigravity and Grok\'s cursor.com sign-in list some) are refused as an AI\'s model, so a review by a different AI is really by a different company, and so are models that can use paid usage credits instead of the plan (Claude\'s Fable and 1M-context models). '
+      + 'One exception, as a second model: Antigravity\'s plan has a separate allowance for the Claude models it offers, and "whenOut" names one of them (claude-opus-* or claude-sonnet-*, e.g. {"antigravity": {"whenOut": "claude-opus-5-5-high"}} or hub model set antigravity claude-opus-5-5-high --when-out). Antigravity jobs use it while its Gemini allowance is used up, and go back to Gemini once that resets. '
+      + 'Work done on it counts as Anthropic\'s when the hub picks a reviewer, so a different company still reviews all code: Claude Code doesn\'t review that work, and Antigravity on Claude doesn\'t review Claude Code\'s work. The model\'s name carries its effort level, so no effort is set with it. Antigravity\'s "Use AI Credits" stays off, so it never runs past the plan\'s allowance. '
       + 'hub doctor checks each choice against the tool\'s own model list on that computer. A step\'s own choice comes first, then the AI\'s, then the default: Claude on sonnet at medium effort, Grok on agents.grok.model (else grok-4.7), the others on their tool\'s own default. '
       + 'Usage cost: a bigger model or higher effort uses up the plan\'s allowance faster (for example Opus faster than Sonnet, high effort faster than medium), so save them for the steps that need them, such as plan and review. '
       + `Steps: ${ROLE_STEPS.join(', ')}. Effort levels: ${Object.entries(EFFORTS).map(([a, e]) => `${a} ${e.join('|')}`).join('; ')}.`,
@@ -384,12 +386,12 @@ export const RULES_REGISTER = Object.freeze([
   }),
   Object.freeze({
     id: 'plan-models-only',
-    rule: 'Hub jobs use only each AI\'s own company\'s models that its subscription plan includes (models.perAi); models that can bill paid usage credits are refused',
+    rule: 'Hub jobs use only each AI\'s own company\'s models that its subscription plan includes (models.perAi), except Antigravity\'s whenOut model from its plan\'s Claude allowance, whose work counts as Anthropic\'s for reviews; models that can bill paid usage credits are refused',
     why: 'No API billing or paid extra usage, and a review by a different AI is really by a different company.',
     settingKey: 'models.perAi',
     cli: 'hub model list|set, hub config get|set|unset models.perAi',
-    enforcedIn: ['src/models.js', 'src/settings.js', 'src/delegate.js', 'src/doctor.js'],
-    testRef: 'test/unit.test.js, test/firestore.test.js (GH-352)',
+    enforcedIn: ['src/models.js', 'src/settings.js', 'src/delegate.js', 'src/doctor.js', 'src/routing.js', 'src/dispatch.js', 'src/store.js', 'src/workflow.js'],
+    testRef: 'test/unit.test.js, test/firestore.test.js (GH-352, Antigravity whenOut)',
   }),
   Object.freeze({
     id: 'review-only-suggests',
