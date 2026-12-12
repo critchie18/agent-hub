@@ -45,16 +45,16 @@ home=$(getent passwd "$user" | cut -d: -f6)
 [ -n "$home" ] && [ -d "$home" ] || die "no home folder for $user"
 
 # A fixed environment: nothing from the operator's.
+job_path="$home/.local/bin:$home/.npm-global/bin:$home/.bun/bin:$home/.grok/bin:/usr/local/bin:/usr/bin:/bin"
 env_args=(
   "HOME=$home" "USER=$user" "LOGNAME=$user" "SHELL=/bin/bash" "LANG=${LANG:-C.UTF-8}"
-  "PATH=$home/.local/bin:$home/.npm-global/bin:$home/.bun/bin:$home/.grok/bin:/usr/local/bin:/usr/bin:/bin"
   "NO_COLOR=1"
 )
-exe=$(env -i "${env_args[@]}" bash -c 'command -v "$1"' _ "$cmd") || die "$cmd isn't installed for $user"
+exe=$(env -i "${env_args[@]}" "PATH=$job_path" bash -c 'command -v "$1"' _ "$cmd") || die "$cmd isn't installed for $user"
 
 if [ "$mode" = run ]; then
   # timeout leads a process group of its own and ends all of it at the deadline (KILL 5s later).
-  exec timeout -k 5 "$limit" env -i "${env_args[@]}" "$exe" "$@"
+  exec timeout -k 5 "$limit" env -i "${env_args[@]}" "PATH=$job_path" "$exe" "$@"
 fi
 
 [[ "$run" =~ ^[A-Za-z0-9._:-]{1,80}$ ]] || die "--run must be a run id"
@@ -69,6 +69,7 @@ for a in "$@"; do args+=("${a//"$prompt"/"$copy"}"); done
 env_args+=("HUB_AGENT=$( [ "$cmd" = agy ] && echo antigravity || echo "$cmd" )" "HUB_RUN_ID=$run" "HUB_BROKER=$broker")
 [ -z "$github" ] || env_args+=("HUB_GITHUB=$github")
 
+env_args+=("PATH=/opt/agent-hub/src/job-bin:$job_path")
 # The job gets a process group of its own; a stop signal to this script stops all of it.
 setsid env -i "${env_args[@]}" "$exe" "${args[@]}" < /dev/null &
 job=$!

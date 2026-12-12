@@ -207,3 +207,59 @@ test('T2.16 allow identifiers and short dotted strings in recalled job text', (t
   assert.ok(instructions.includes(task.details));
   assert.ok(instructions.includes(task.lastReview.note));
 });
+
+test('T2.9 runner PATH guards GitHub calls and preserves helper stdin and exit status', { skip: process.platform === 'win32' }, async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { runnerEnv } = await import('../src/delegate.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-gh-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const record = path.join(dir, 'calls');
+  fs.writeFileSync(path.join(dir, 'gh'), '#!/bin/sh\necho "$@" >> "$HOME/calls"\ncat\nexit 7\n', { mode: 0o755 });
+  const env = runnerEnv('codex', { HOME: dir, PATH: dir + path.delimiter + process.env.PATH });
+  const call = (args) => spawnSync('gh', args.split(' '), { env, input: 'fixture', encoding: 'utf8' });
+  for (const args of ['pr merge', 'pr merge --auto', 'pr review --approve', 'pr review -a', 'pr review --approve=true',
+    'api graphql', 'api repos/o/r/rulesets', 'api repos/o/r/pulls/1/merge', 'auth token', '--repo o/r pr merge']) {
+    const r = call(args);
+    assert.equal(r.status, 1, args);
+    assert.equal(r.stderr.trim(), 'GitHub action refused in a hub job.');
+  }
+  assert.ok(!fs.existsSync(record));
+  for (const args of ['pr view 7', 'auth git-credential get']) {
+    const r = call(args);
+    assert.equal(r.status, 7, r.stderr);
+    assert.equal(r.stdout, 'fixture');
+  }
+  assert.equal(fs.readFileSync(record, 'utf8'), 'pr view 7\nauth git-credential get\n');
+});
+
+test('T2.9 job guard removes aliases and Hub can still call the underlying CLI', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { runnerEnv } = await import('../src/delegate.js');
+  const { ghEnv } = await import('../src/gh-env.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-gh-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = fileURLToPath(new URL('../src/job-bin', import.meta.url));
+  const alias = path.join(dir, 'alias');
+  fs.symlinkSync(bin, alias, 'junction');
+  const env = runnerEnv('codex', { SystemRoot: process.env.SystemRoot, PATH: [alias, dir].join(path.delimiter) });
+  assert.deepEqual(ghEnv({ Path: alias, PATH: env.PATH }), { PATH: dir });
+  assert.equal(ghEnv({}).PATH, '');
+  const call = (...args) => spawnSync(process.execPath, [path.join(alias, 'gh'), ...args],
+    { env, encoding: 'utf8', timeout: 5000 });
+  assert.match(call('api', 'repos/o/r').stderr, /GitHub action refused/);
+  if (process.platform === 'win32') {
+    fs.copyFileSync(process.execPath, path.join(dir, 'gh.exe'));
+    assert.equal(call('--version').stdout.trim(), process.version);
+    return;
+  }
+  const record = path.join(dir, 'gh.calls');
+  fs.writeFileSync(path.join(dir, 'gh'), '#!/bin/sh\necho "$@" >> "$0.calls"\necho ok\n', { mode: 0o755 });
+  assert.equal(call('pr', 'view').stdout.trim(), 'ok');
+  const client = new URL('../src/github.js', import.meta.url);
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { ghRunner } from '${client.href}'; await ghRunner()(['api', 'repos/o/r']);`],
+    { env, encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(record, 'utf8'), 'pr view\napi repos/o/r\n');
+});

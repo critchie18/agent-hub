@@ -1,4 +1,5 @@
 import { checkJobInstructions } from './guard.js';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +26,7 @@ import { findTop, gitDirs } from './gitread.js';
  * and records its progress in the hub (hub done / hub handoff) like any other session.
  */
 
+const GH_JOB_RULE = 'Never use gh api or gh auth (except git-credential), merge, enable auto-merge, approve on GitHub, or change branch protection or rulesets.';
 const GH_SIGN_IN = 'For GitHub CLI operations, use a local gh sign-in in the default config directory or the directory set by GH_CONFIG_DIR. Delegated jobs do not inherit GH_TOKEN or GITHUB_TOKEN.';
 
 const CLAUDE_GIT_TOOLS = [
@@ -274,6 +276,7 @@ export const RUNNERS = {
           ? ['--tools', 'Read,Grep,Glob', '--disallowedTools', 'Write', 'Edit', 'Bash',
             '--allowedTools', 'Read', 'Grep', 'Glob', ...reviewToolsFor(config).map((tool) => `mcp__agent-hub__${tool}`)]
           : ['--disallowedTools', 'Bash(git -c*)', 'Bash(git * --upload-pack*)', 'Bash(git * --receive-pack*)',
+            'Bash(gh pr merge*)', 'Bash(gh pr review*)', 'Bash(gh api*)',
             '--allowedTools', 'Bash(hub:*)', ...CLAUDE_GIT_TOOLS, 'mcp__agent-hub__*']),
       ];
     },
@@ -348,6 +351,7 @@ export function jobPrompt({ agent, task, dir }) {
   return [
     `You are ${agent}, working through Agent Hub (the shared task list for the user's AI tools). The user asked for this job to be done by you.`,
     PROCESS_RULE,
+    GH_JOB_RULE,
     `Your task is ${task.id}.`,
     `Work in this folder: ${dir}`,
     `1. Claim it: hub claim ${task.id} --agent ${agent}   (or the hub_claim tool).`,
@@ -395,6 +399,7 @@ function jobRules(agent, task) {
   return [
     `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Record each with hub note "the question" --type question --task ${task.id} and carry on with what you can; never wait for an answer. Everything else is yours to decide, and the reviewer checks it.`,
     PROCESS_RULE,
+    GH_JOB_RULE,
     `If you can't finish: hub handoff --agent ${agent} --task ${task.id} --summary "what you did" --next "what's left"   (or hub_handoff).`,
     // Matches the build profile's command rules (antigravityBuildPermissions, AH-0184).
     agent === 'antigravity' ? ANTIGRAVITY_BUILD_RULE : null,
@@ -447,6 +452,7 @@ export function reviewPrompt({ agent, task, dir, config, packet = null }) {
     'Review only: do not run hub done, do not edit files, commit or push.',
     `In this review, use only these Agent Hub tools: ${reviewToolsFor(config).join(', ')}. This run cannot use any other hub tool or hub command, so skip the other steps of the Agent Hub routine and put what others must know in the review note.`,
     PROCESS_RULE,
+    GH_JOB_RULE,
     `Business questions are for the user: product scope and priorities, money and plans, accounts, anything other people see or use (deploys wait for the user's OK via hub task approve ${task.id} deploy), legal and privacy. Put any you find in your review note; never wait for an answer. Everything else is yours to judge.`,
     ...taskData(task, { review: true }),
   ].filter(Boolean).join('\n');
@@ -563,6 +569,9 @@ export function runnerEnv(agent, env = process.env, runId = null) {
     if (ALL_API_KEY_ENVS.has(key)) return false;
     return RUNNER_ENV.has(key) || (key.startsWith('HUB_') && key !== 'HUB_NO_DISPATCH' && key !== 'HUB_AGENT' && key !== 'HUB_RUN_ID');
   }));
+  const bin = fileURLToPath(new URL('./job-bin', import.meta.url));
+  const key = Object.keys(filtered).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+  filtered[key] = [bin, filtered[key]].filter(Boolean).join(path.delimiter);
   return { ...filtered, HUB_AGENT: agent, ...(runId && { HUB_RUN_ID: runId }) };
 }
 

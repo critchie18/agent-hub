@@ -1,0 +1,27 @@
+#!/usr/bin/env node
+// Guard ordinary CLI use. GitHub rulesets must enforce the actual merge boundary.
+import { spawnSync } from 'node:child_process';
+import { ghEnv } from '../gh-env.js';
+
+const args = process.argv.slice(2);
+const [command, action, ...flags] = args;
+const allowed = {
+  pr: ['create', 'edit', 'view', 'list', 'checks', 'diff', 'status', 'comment', 'checkout', 'ready', 'review'],
+  issue: ['view', 'list', 'status', 'comment'],
+  repo: ['view'],
+  run: ['view', 'list', 'watch'],
+  auth: ['git-credential'],
+};
+// Unknown top-level forms (including aliases and leading flags) cannot hide a mutation.
+const approval = command === 'pr' && action === 'review' &&
+  flags.some((x) => /^--approve(?:=|$)|^-(?!-)[^=]*a/.test(x));
+if (approval || !(allowed[command]?.includes?.(action) || ['version', '--version', '--help'].includes(command))) {
+  console.error('GitHub action refused in a hub job.');
+  process.exit(1);
+}
+
+const result = spawnSync(process.platform === 'win32' ? 'gh.exe' : 'gh', args, {
+  stdio: 'inherit', env: ghEnv(),
+});
+if (result.error) console.error('Could not start GitHub CLI.');
+process.exitCode = result.status ?? 1;
