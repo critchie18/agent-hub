@@ -28,7 +28,7 @@ export function makeGithubApi({ run, signedIn, fetchImpl = globalThis.fetch }) {
       try { json = JSON.parse(body); } catch { /* not JSON */ }
       return { status, json };
     }
-    const res = await fetchImpl(`https://api.github.com${path}`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'agent-hub-doctor' } });
+    const res = await fetchImpl(`https://api.github.com${path}`, { signal: AbortSignal.timeout(10000), headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'agent-hub-doctor' } });
     let json = null;
     try { json = await res.json(); } catch { /* not JSON */ }
     return { status: res.status, json };
@@ -85,13 +85,18 @@ export async function githubRulesChecks({ repo, api, signedIn = false }) {
 
 async function bypassChecks({ base, branch, ownerLogin, ownerId, get }) {
   const unchecked = (why) => [mk('info', 'Bypass list', `Bypass list not checked (${why}).`)];
-  const list = await get(`${base}/rulesets?includes_parents=false`);
-  if (list.status !== 200 || !Array.isArray(list.json)) return unchecked('no sign-in that can read rulesets');
+  const summaries = [];
+  for (let page = 1; ; page++) {
+    const list = await get(`${base}/rulesets?includes_parents=false&per_page=100&page=${page}`);
+    if (list.status !== 200 || !Array.isArray(list.json)) return unchecked(reason(list.status));
+    summaries.push(...list.json);
+    if (list.json.length < 100) break;
+  }
   const out = [];
   let adminBypass = false;
   let incomplete = false;
   let checked = 0;
-  for (const summary of list.json) {
+  for (const summary of summaries) {
     if (summary.enforcement && summary.enforcement !== 'active') continue;
     const detail = await get(`${base}/rulesets/${summary.id}`);
     if (detail.status !== 200 || !detail.json) { incomplete = true; continue; }
@@ -121,7 +126,7 @@ async function bypassChecks({ base, branch, ownerLogin, ownerId, get }) {
       const r = await get(`${base}/collaborators?permission=admin&per_page=100&page=${page}`);
       if (r.status !== 200 || !Array.isArray(r.json)) { readable = false; break; }
       admins.push(...r.json.map((u) => u.login));
-      if (r.json.length < 100 || page >= 20) break;
+      if (r.json.length < 100) break;
       page += 1;
     }
     if (!readable) incomplete = true;
@@ -129,7 +134,7 @@ async function bypassChecks({ base, branch, ownerLogin, ownerId, get }) {
       if (login.toLowerCase() !== String(ownerLogin).toLowerCase()) out.push(mk('warn', 'Bypass list', `Repository admin includes ${login}, who can bypass the rules`));
     }
   }
-  if (incomplete && !out.length) return unchecked('GitHub did not show every ruleset or its bypass data');
+  if (incomplete) out.push(...unchecked('GitHub did not show every ruleset or its bypass data'));
   if (!out.length && checked) out.push(mk('ok', 'Bypass list', 'only the owner can bypass the rules on the default branch'));
   return out;
 }

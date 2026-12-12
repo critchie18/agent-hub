@@ -1,4 +1,7 @@
 // AH-0284 step 1: the GitHub ruleset checks in `hub doctor` (src/github-rules.js). A fake GitHub, no network.
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { githubRulesChecks, makeGithubApi, parseGithubRemote } from '../src/github-rules.js';
@@ -32,7 +35,7 @@ const names = (checks) => checks.filter((c) => c.status === 'warn').map((c) => c
 const CLOUD = /Cloud sessions that post as the owner/;
 
 function routesWith({ rules = [rule('update')], rulesets = [], details = {}, admins = [[OWNER]], info = repoInfo() } = {}) {
-  const r = { [base]: info, [`${base}/rules/branches/main`]: ok(rules), [`${base}/rulesets?includes_parents=false`]: ok(rulesets.map((x) => ({ id: x.id, enforcement: x.enforcement }))) };
+  const r = { [base]: info, [`${base}/rules/branches/main`]: ok(rules), [`${base}/rulesets?includes_parents=false&per_page=100&page=1`]: ok(rulesets.map((x) => ({ id: x.id, enforcement: x.enforcement }))) };
   for (const x of rulesets) r[`${base}/rulesets/${x.id}`] = ok(details[x.id] || x);
   admins.forEach((page, i) => { r[`${base}/collaborators?permission=admin&per_page=100&page=${i + 1}`] = ok(page); });
   return r;
@@ -120,8 +123,9 @@ test('makeGithubApi parses gh api -i output and the unauthenticated fetch', asyn
   assert.equal((await makeGithubApi({ run, signedIn: false, fetchImpl })('/x')).status, 404);
 });
 
-test('T1.8 doctor puts the checks under GitHub, in the JSON-shaped list, without network', async () => {
-  const dir = await import('node:fs').then((fs) => fs.mkdtempSync(`${process.env.TMPDIR || '/tmp'}/rules-`));
+test('T1.8 doctor puts the checks under GitHub, in the JSON-shaped list, without network', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rules-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const fs = await import('node:fs');
   fs.mkdirSync(`${dir}/.git`);
   fs.writeFileSync(`${dir}/.git/config`, '[remote "origin"]\n\turl = https://github.com/casey/hub.git\n');
@@ -132,4 +136,15 @@ test('T1.8 doctor puts the checks under GitHub, in the JSON-shaped list, without
   const gh = checks.filter((c) => c.group === 'GitHub');
   assert.ok(gh.some((c) => c.status === 'warn' && /Restrict updates/.test(c.detail)));
   assert.ok(gh.some((c) => CLOUD.test(c.detail)));
+});
+
+test('T1.9 checks later ruleset pages even after a full page of disabled rulesets', async () => {
+  const routes = routesWith({ rulesets: Array.from({ length: 100 }, (_, id) =>
+    ruleset(id, 'old', { enforcement: 'disabled' })) });
+  routes[`${base}/rulesets?includes_parents=false&per_page=100&page=2`] = ok([{ id: 101 }]);
+  routes[`${base}/rulesets/101`] = ok(ruleset(101, 'Late', {
+    bypass: [{ actor_type: 'Team', actor_id: 42 }],
+  }));
+  const checks = await githubRulesChecks({ repo, api: fake(routes), signedIn: true });
+  assert.match(names(checks).join(), /Late can be bypassed by Team 42/);
 });
