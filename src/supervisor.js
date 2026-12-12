@@ -65,7 +65,7 @@ async function supervise() {
     lease = task.run;
     updateReservation(agent, runId, { state: 'launching', supervisor: processIdentity(process.pid) });
     job = startJob({
-      agent, task, dir: current.folder, kind: current.kind, runId, config: options.config, packet: options.packet,
+      agent, task, dir: current.folder, kind: current.kind, runId, config: options.config, packet: options.packet, selected: options.selected,
       watch(handle) {
         child = handle;
         exited = new Promise((resolve) => {

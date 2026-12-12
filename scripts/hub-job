@@ -19,9 +19,9 @@ umask 077
 die() { echo "hub-job: $*" >&2; exit 2; }
 
 [ "$(id -u)" -ne 0 ] || die "refusing to run as root; run it as the AI user (sudo -u <AI user>)"
-case "${1:-}" in start|run) mode=$1; shift ;; *) die "use: hub-job start|run ..." ;; esac
+case "${1:-}" in start|run|verify) mode=$1; shift ;; *) die "use: hub-job start|run ..." ;; esac
 
-cmd= run= prompt= broker=/run/agent-hub/broker.sock github= limit=60
+cmd= run= prompt= broker=/run/agent-hub/broker.sock github= limit=60 identity= roots='[]'
 while [ $# -gt 0 ]; do
   case "$1" in
     --cmd) cmd=${2:-}; shift 2 ;;
@@ -29,6 +29,8 @@ while [ $# -gt 0 ]; do
     --prompt-file) prompt=${2:-}; shift 2 ;;
     --broker) broker=${2:-}; shift 2 ;;
     --github) github=${2:-}; shift 2 ;;
+    --identity) identity=${2:-}; shift 2 ;;
+    --roots) roots=${2:-}; shift 2 ;;
     --timeout) limit=${2:-}; shift 2 ;;
     --) shift; break ;;
     *) die "unknown option $1" ;;
@@ -50,11 +52,23 @@ env_args=(
   "PATH=$home/.local/bin:$home/.npm-global/bin:$home/.bun/bin:$home/.grok/bin:/usr/local/bin:/usr/bin:/bin"
   "NO_COLOR=1"
 )
-exe=$(env -i "${env_args[@]}" bash -c 'command -v "$1"' _ "$cmd") || die "$cmd isn't installed for $user"
+agent=$cmd
+[ "$cmd" != agy ] || agent=antigravity
+mapfile -d '' -t verified < <(/usr/bin/env -i "${env_args[@]}" /usr/local/bin/node \
+  /opt/agent-hub/scripts/verify-runner.mjs "$agent" "$roots")
+[[ "${verified[0]:-}" =~ ^[0-9a-f]{64}$ && -n "${verified[1]:-}" ]] || die 'runner verification failed'
+if [ "$mode" = verify ]; then
+  printf '%s\n' "${verified[0]}"
+  exit 0
+fi
+[ "${verified[0]}" = "$identity" ] || die 'runner changed before launch'
+exe=${verified[1]}
+[ "${verified[2]}" != 1 ] || env_args+=("MUSE_NO_AUTO_UPDATE=1")
+prefix=("${verified[@]:3}")
 
 if [ "$mode" = run ]; then
   # timeout leads a process group of its own and ends all of it at the deadline (KILL 5s later).
-  exec timeout -k 5 "$limit" env -i "${env_args[@]}" "$exe" "$@"
+  exec timeout -k 5 "$limit" env -i "${env_args[@]}" "$exe" "${prefix[@]}" "$@"
 fi
 
 [[ "$run" =~ ^[A-Za-z0-9._:-]{1,80}$ ]] || die "--run must be a run id"
@@ -70,7 +84,7 @@ env_args+=("HUB_AGENT=$( [ "$cmd" = agy ] && echo antigravity || echo "$cmd" )" 
 [ -z "$github" ] || env_args+=("HUB_GITHUB=$github")
 
 # The job gets a process group of its own; a stop signal to this script stops all of it.
-setsid env -i "${env_args[@]}" "$exe" "${args[@]}" < /dev/null &
+setsid env -i "${env_args[@]}" "$exe" "${prefix[@]}" "${args[@]}" < /dev/null &
 job=$!
 trap 'kill -TERM -- -"$job" 2>/dev/null || true' TERM INT HUP
 set +e

@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { which, launch } from './doctor.js';
+import { VENDOR_COMMAND } from './native-runner.js';
+import { resolveProbe, probeInvocation } from './runas.js';
 import { hubDir, readConfig } from './config.js';
 import { relTime } from './time.js';
-import { asJobUser, jobUser } from './runas.js';
 import { nextWeeklyReset, usageWindowSettings } from './usage-windows.js';
 
 /**
@@ -59,6 +59,12 @@ export function windowName(mins) {
 const ok = (fields) => ({ status: 'ok', observedAt: fields.asOf, ...fields });
 const unavailable = (reason) => ({ status: 'unavailable', windows: [], reason });
 
+const approvedLabel = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : null;
+const CODEX_PLAN = /^(?:free|go|plus|pro|team|business|enterprise|edu)$/i;
+const CODEX_MODEL = /^(?:gpt-\d{1,2}(?:\.\d{1,2}){0,2}(?: (?:pro|mini|nano|codex|spark)){0,3}|o[1-9](?: (?:mini|pro))?)$/i;
+const MUSE_PLAN = /^Muse Code (?:Everyday|Plus|Pro|Team|Enterprise) Usage$/i;
+const AGY_FAMILY = /^(Gemini|Claude(?: and GPT)?|GPT-OSS)(?: Models?)?$/i;
+
 /** Claude: what hub's status line saved (claude-usage.json). */
 export function parseClaude(saved) {
   if (!saved) return unavailable("not known yet: hub saves it from Claude Code's status line the next time you use Claude Code");
@@ -80,8 +86,10 @@ export function parseCodex(result, now = new Date()) {
   const windows = [];
   let plan = null;
   for (const b of buckets) {
-    plan = plan || b.planType || null;
-    const prefix = b.limitName && b.limitId !== 'codex' ? `${b.limitName} ` : '';
+    if (!b || typeof b !== 'object') continue;
+    plan ||= approvedLabel(b.planType, CODEX_PLAN);
+    const model = b.limitId !== 'codex' && approvedLabel(b.limitName, CODEX_MODEL);
+    const prefix = model ? model + ' ' : '';
     for (const w of [b.primary, b.secondary]) {
       if (w && pct(w.usedPercent) !== null) windows.push({ name: prefix + windowName(w.windowDurationMins), usedPercent: pct(w.usedPercent), resetsAt: fromSeconds(w.resetsAt) });
     }
@@ -97,13 +105,15 @@ export function parseAgy(out, now = new Date()) {
   if (!Array.isArray(groups)) return unavailable("agy's answer had no quota groups");
   const windows = [];
   for (const g of groups) {
-    const family = /^gemini/i.test(g.name || '') ? 'Gemini' : (g.name || '').replace(/ models?$/i, '');
-    for (const b of g.buckets || []) {
+    if (!g || !Array.isArray(g.buckets)) continue;
+    const family = typeof g.name === 'string' ? AGY_FAMILY.exec(g.name)?.[1] : null;
+    for (const b of g.buckets) {
+      if (!b || typeof b !== 'object') continue;
       const reset = date(b.reset_time);
       const left = typeof b.remaining_fraction === 'number' ? b.remaining_fraction : null;
       if (left === null || !reset) continue; // a model family that isn't in use
-      const name = b.window === '5h' ? '5-hour' : b.window === 'weekly' ? 'weekly' : b.window || 'limit';
-      windows.push({ name: `${family} ${name}`.trim(), usedPercent: pct(Math.round((1 - left) * 1000) / 10), resetsAt: reset });
+      const name = b.window === '5h' ? '5-hour' : approvedLabel(b.window, /^(?:weekly|daily|monthly)$/) || 'limit';
+      windows.push({ name: family ? family + ' ' + name : name, usedPercent: pct(Math.round((1 - left) * 1000) / 10), resetsAt: reset });
     }
   }
   if (!windows.length) return unavailable('agy reported no quota in use yet');
@@ -127,7 +137,7 @@ export function parseMuse(out) {
   if (a.window && pct(a.window.usedPercent) !== null) windows.push({ name: a.window.windowDurationMins ? windowName(a.window.windowDurationMins) : '5-hour', usedPercent: pct(a.window.usedPercent), resetsAt: date(a.window.resetsAtMs) });
   if (a.weekly && pct(a.weekly.usedPercent) !== null) windows.push({ name: 'weekly', usedPercent: pct(a.weekly.usedPercent), resetsAt: date(a.weekly.resetsAtMs) });
   if (!windows.length) return unavailable('Muse reported no usage windows');
-  return ok({ windows, asOf: date(a.asOfMs), plan: a.tier || null });
+  return ok({ windows, asOf: date(a.asOfMs), plan: approvedLabel(a.tier, MUSE_PLAN) });
 }
 
 /**
@@ -151,8 +161,8 @@ export function parseGrok(out, now = new Date()) {
 
 /**
  * Stops a command and anything it started. On Linux/macOS it runs in a process group of its own,
- * so this also stops what it left running after it exited. On Windows (where a .cmd shim runs
- * the real command under cmd.exe) the tree is stopped with taskkill while the launcher runs.
+ * so this also stops what it left running after it exited. On Windows,
+ * taskkill stops the tree while the launcher runs.
  */
 export function killTree(child, platform = process.platform) {
   if (!child || !child.pid) return;
@@ -172,15 +182,17 @@ export function killTree(child, platform = process.platform) {
   }
 }
 
-function startChild(cmd, args, stdio, timeoutMs = TIMEOUT_MS) {
-  // AH-0241: with jobs.runAs set, each AI's usage is that user's: ask through the wrapper.
-  const user = jobUser(readConfig());
-  const exe = user ? 'sudo' : which(cmd);
-  if (!exe) return { missing: true };
-  const [file, fileArgs, extra] = user ? [...asJobUser(user, cmd, args, { timeoutMs }), {}] : launch(exe, args);
+function startChild(cmd, args, stdio, { timeout, env, config, spawnFn, verify }) {
+  const agent = Object.keys(VENDOR_COMMAND).find((key) => VENDOR_COMMAND[key] === cmd);
+  if (!agent) return { missing: true };
+  const descriptor = verify(agent, { env, config });
+  if (!descriptor.ok) return { blocked: descriptor.reason };
+  const call = probeInvocation(agent, descriptor, args, { env, config, timeoutMs: timeout });
   try {
-    // detached on Linux/macOS: a group of its own, so a deadline can stop everything it started
-    const child = spawn(file, fileArgs, { ...extra, windowsHide: true, detached: process.platform !== 'win32', stdio, env: { ...process.env, NO_COLOR: '1' } });
+    // Start a group on POSIX so deadlines can stop the command and any descendants.
+    const child = spawnFn(call.executable, call.args, {
+      ...call.options, windowsHide: true, detached: process.platform !== 'win32', stdio,
+    });
     return { child };
   } catch {
     return { failed: true };
@@ -191,9 +203,11 @@ function startChild(cmd, args, stdio, timeoutMs = TIMEOUT_MS) {
  * Runs a command and collects its output. Never rejects, and always settles by the deadline,
  * even if something it started keeps the output pipes open.
  */
-export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS } = {}) {
+export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS, env = process.env, config = readConfig(),
+  spawnFn = spawn, verify = resolveProbe } = {}) {
   return new Promise((resolve) => {
-    const { child, missing, failed } = startChild(cmd, args, ['ignore', 'pipe', 'pipe'], timeout);
+    const { child, missing, failed, blocked } = startChild(cmd, args, ['ignore', 'pipe', 'pipe'], { timeout, env, config, spawnFn, verify });
+    if (blocked) return resolve({ blocked, code: null, stdout: '', stderr: '' });
     if (missing) return resolve({ missing: true, code: null, stdout: '', stderr: '' });
     if (failed) return resolve({ code: null, stdout: '', stderr: '' });
     const out = [];
@@ -209,8 +223,14 @@ export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS } = {}) {
       resolve({ stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), ...r });
     };
     const timer = setTimeout(() => finish({ code: null, timedOut: true }), timeout);
-    child.stdout.on('data', (d) => out.push(d));
-    child.stderr.on('data', (d) => err.push(d));
+    let captured = 0;
+    const capture = (chunks) => (data) => {
+      captured += data.length;
+      if (captured > 4 * 1024 * 1024) return finish({ code: null });
+      chunks.push(data);
+    };
+    child.stdout.on('data', capture(out));
+    child.stderr.on('data', capture(err));
     child.on('error', () => finish({ code: null }));
     // Normally 'close' comes once the output is read to the end. If something the command left
     // running holds the pipes open, stop waiting shortly after the command itself has exited.
@@ -226,9 +246,11 @@ export function runCommandOut(cmd, args, { timeout = TIMEOUT_MS } = {}) {
  * Asks `codex app-server` (JSON-RPC over stdio) for account/rateLimits/read, then stops it.
  * Resolves { result } or { error } (a fixed message). Never rejects; settles by the deadline.
  */
-export function codexRateLimits({ timeout = TIMEOUT_MS } = {}) {
+export function codexRateLimits({ timeout = TIMEOUT_MS, env = process.env, config = readConfig(),
+  spawnFn = spawn, verify = resolveProbe } = {}) {
   return new Promise((resolve) => {
-    const { child, missing, failed } = startChild('codex', ['app-server'], ['pipe', 'pipe', 'ignore'], timeout);
+    const { child, missing, failed, blocked } = startChild('codex', ['app-server'], ['pipe', 'pipe', 'ignore'], { timeout, env, config, spawnFn, verify });
+    if (blocked) return resolve({ blocked });
     if (missing) return resolve({ missing: true });
     if (failed) return resolve({ error: "Codex couldn't be started" });
     let done = false;
@@ -255,6 +277,7 @@ export function codexRateLimits({ timeout = TIMEOUT_MS } = {}) {
     });
     child.stdout.on('data', (d) => {
       buf += d;
+      if (buf.length > 4 * 1024 * 1024) return finish({ error: 'Codex returned an oversized response' });
       let i;
       while (!done && (i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim();
@@ -297,6 +320,7 @@ export function cliReason(name, r) {
 
 /** Turns a command's output into a usage reading with a parser; "not available" with a fixed reason if it fails. */
 function fromCli(name, r, parse) {
+  if (r.blocked) return unavailable(r.blocked);
   if (r.missing) return unavailable(`${name} isn't installed on this computer`);
   if (r.timedOut) return unavailable(`${name} took too long to answer`);
   const data = json(r.stdout);
@@ -321,7 +345,7 @@ export function readClaudeSnapshot(home = hubDir()) {
 
 function readGrokResult(result, observedAt) {
   const output = result.stdout + result.stderr;
-  if (result.missing || result.timedOut) return fromCli('grok', result, parseGrok);
+  if (result.blocked || result.missing || result.timedOut) return fromCli('grok', result, parseGrok);
   if (/managed by your team/i.test(output)) return unavailable('usage limits are managed by your team');
   if (/can't show your plan's usage here|needs Grok's background service|background service.*(?:unavailable|not running)|unknown (?:sub)?command|unrecognized/i.test(output)) {
     return unavailable('Grok account usage unavailable on this CLI route');
@@ -339,19 +363,20 @@ export const READERS = {
       return parseClaude(null);
     }
   },
-  codex: async ({ clock }) => {
-    const r = await codexRateLimits();
+  codex: async ({ clock, ...options }) => {
+    const r = await codexRateLimits(options);
+    if (r.blocked) return unavailable(r.blocked);
     if (r.missing) return unavailable("codex isn't installed on this computer");
     if (r.error) return unavailable(`codex: ${r.error}`);
     return parseCodex(r.result, clock());
   },
-  grok: async ({ clock = () => new Date(), run = runCommandOut } = {}) => {
-    const r = await run('grok', ['usage', '--json']);
+  grok: async ({ clock = () => new Date(), run = runCommandOut, ...options } = {}) => {
+    const r = await run('grok', ['usage', '--json'], options);
     return readGrokResult(r, clock());
   },
-  antigravity: async ({ clock }) => fromCli('agy', await runCommandOut('agy', ['usage', '--json']), (d) => parseAgy(d, clock())),
-  muse: async ({ clock = () => new Date() } = {}) => {
-    const r = await runCommandOut('muse', ['usage', '--json']);
+  antigravity: async ({ clock, ...options }) => fromCli('agy', await runCommandOut('agy', ['usage', '--json'], options), (d) => parseAgy(d, clock())),
+  muse: async ({ clock = () => new Date(), ...options } = {}) => {
+    const r = await runCommandOut('muse', ['usage', '--json'], options);
     const observedAt = clock();
     // Muse prints a JSON answer even when it has no numbers.
     const data = json(r.stdout);
@@ -383,13 +408,13 @@ export function normalizeUsage(row, now, settings) {
 
 /** Reads every AI's usage at once (or only the names given). */
 export async function readAllUsage({ now, clock = now ? () => now : () => new Date(), only = [], readers = READERS,
-  config = readConfig() } = {}) {
+  config = readConfig(), env = process.env, verify, spawnFn } = {}) {
   const { settings } = usageWindowSettings(config);
   const list = only.length ? USAGE_AGENTS.filter((a) => only.includes(a.agent)) : USAGE_AGENTS;
   const rows = await Promise.all(list.map(async (a) => {
     let u;
     try {
-      u = await readers[a.agent]({ now: now ?? clock(), clock });
+      u = await readers[a.agent]({ now: now ?? clock(), clock, config, env, verify, spawnFn });
     } catch {
       u = unavailable("hub couldn't read it");
     }

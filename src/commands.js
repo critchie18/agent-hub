@@ -157,6 +157,7 @@ export function renderHelp() {
     ...groups,
     'Options: --project <name> (default: this folder\'s name), --json for supported output, --agent (or set HUB_AGENT).\n' +
       'Use --no-github to skip GitHub syncing for a command.\n' +
+      'For a custom vendor installation, set agents.<agent>.installRoots in ~/.agent-hub/config.json. See hub help signin.\n' +
       `Agent names: ${KNOWN_AGENTS.join(', ')} (any other lowercase name works too).`,
   ].join('\n\n');
 }

@@ -586,8 +586,18 @@ function Invoke-AgentHubInstall {
     $Builtins['agent-setup'] = {
         $hub = Get-Program 'hub'
         if (-not $hub) { Write-Warn 'Needs the hub command.'; return $false }
-        & $hub setup-agents | Out-Host
-        return ($LASTEXITCODE -eq 0)
+        # npm may use a custom global directory instead of %APPDATA%\npm.
+        # Scope this hint to setup. Hub still verifies the full Codex npm layout.
+        $previousPrefix = $env:NPM_CONFIG_PREFIX
+        try {
+            $npm = Get-Program 'npm'
+            if ($npm) {
+                $prefix = & $npm prefix -g
+                if ($LASTEXITCODE -eq 0 -and $prefix -is [string]) { $env:NPM_CONFIG_PREFIX = $prefix.Trim() }
+            }
+            & $hub setup-agents | Out-Host
+            return ($LASTEXITCODE -eq 0)
+        } finally { $env:NPM_CONFIG_PREFIX = $previousPrefix }
     }
 
     $Builtins['signin'] = {

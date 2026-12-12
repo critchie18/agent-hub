@@ -16,7 +16,11 @@ The hub is being built with the hub: the AIs write and review Agent Hub's own co
 
 Agent Hub aims to stay within the terms of every service it touches. It only automates how AIs call each other. Each computer you control runs the vendor's native CLI and signs in separately with your own subscription account.
 
-Hub leaves authentication to the native CLI. It avoids API keys and pay-as-you-go API billing for subscription tools, vendor SDKs, proxies and relays, copied or shared sign-ins or auth files, and subscription sign-ins in CI or the cloud. The online hub only serves hub data. AIs run on your own computers.
+Hub leaves authentication to the native CLI. It avoids API keys and pay-as-you-go API billing for subscription tools, vendor SDKs, proxies and relays, copied or shared sign-ins or auth files, and subscription sign-ins in CI or the cloud. The online hub only serves hub data. AIs run on your own computers. Agent Hub gives Antigravity
+whole tasks to carry out as a subagent through `agy`. It must never relay raw
+model calls from another agent loop through Antigravity, Claude Code, Codex,
+Grok Build, or Muse Code. Hub checks credential-file metadata and asks each
+vendor CLI for sign-in status. Credential contents stay with the vendor CLI.
 
 This is the design intent. You're responsible for following the terms that apply to your accounts. Terms can change, so check them again before enabling anything new.
 
@@ -557,6 +561,24 @@ Defaults:
   "maxChecksBytes": 200000, "retryMinutes": 30 } }
 ```
 
+### Native runner settings
+
+In `~/.agent-hub/config.json`, `agents.<agent>.installRoots` defaults to `[]`.
+For a custom installation, add the absolute path of its dedicated local directory
+to the array. This supplements the defaults for that runner. Put that
+installation's official command on PATH before any user wrapper. Hub validates
+the first PATH match and understands native standalone binaries, the documented
+Codex npm layout, Grok's managed binaries, and the reviewed Muse launchers.
+On POSIX, `~/.local/bin/grok` can link directly to the managed
+`$GROK_HOME/bin/grok` (by default `~/.grok/bin/grok`).
+Windows setup checks npm’s global prefix for Codex. If you use a custom prefix,
+keep `NPM_CONFIG_PREFIX` set or add the prefix to `agents.codex.installRoots`.
+Keep install roots out of cloud-synced folders and use a dedicated directory
+instead of a home directory or a shared bin. If Doctor reports a modified or
+unsupported launcher, reinstall with the vendor installer or update Hub for
+support for the newer launcher. See the [native runner spec](docs/specs/AH-0166-native-runner-credentials.md)
+for the platform-specific layouts.
+
 ### Settings (phases, cloud-build route, cross-vendor review, pilot metrics)
 
 All of these settings live in `~/.agent-hub/config.json` (manageable with `hub config list|get|set|unset`) and default to keeping existing behavior unchanged. See [settings](docs/settings.md) for the full schema.
@@ -651,7 +673,11 @@ reviewer from a different vendor when available.
 
 - Reports whether each CLI is signed in with a subscription login (not an API key), using each CLI's own status command.
 - Warns — and dispatch refuses to start that tool's jobs — when an API-key environment variable for that tool (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `META_API_KEY`) is set. Delegated jobs also run with a minimal allowlisted environment.
-- Warns when auth files look copied or shared from another computer (symlinked, in a cloud-synced folder, wrong permissions/owner, or referencing another computer/home path), or when running in CI or a cloud environment.
+- Warns about unsafe auth storage using filesystem metadata such as symlinks,
+  synced locations, POSIX ownership, and file permissions. Shows a separate
+  warning for CI or cloud environments.
+- Reports and skips the first PATH launcher if the location or launcher format
+  fails verification. Run `hub doctor` after installing or updating an official CLI.
 - Shows each runner's per-tool unattended switch (`hub may start unattended: yes/no`, defaulting to **on** for all five runners). Turn a runner off or back on with `hub agents unattended <ai> off|on` (saved under `unattended` in `~/.agent-hub/config.json`); dispatch skips any runner turned off.
 
 #### Grok sign-in and model

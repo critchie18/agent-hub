@@ -3,16 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { taskKindRefusal } from './agent-kinds.js';
-import { which, launch, runCmd } from './doctor.js';
+import { runCmd } from './doctor.js';
 import { hubDir, readConfig } from './config.js';
 import { PROCESS_RULE } from './protocol.js';
 import { nextStep, safeWorkflowSettings, stepLabel, stepText } from './task-workflows.js';
 import { jobMatchers, runAsBlock } from './jobs.js';
-import { asJobUser, jobFilesDir, jobUser, jobUserHome, startAsJobUser } from './runas.js';
+import { jobFilesDir, jobUser, jobUserHome, startAsJobUser, resolveLocalRunner, probeInvocation } from './runas.js';
+import { RUNNER_ENV, vendorEnv, vendorInvocation } from './native-runner.js';
 import { DEFAULT_LOCAL_PATHS, localPathPromptLine, localPathSettings } from './local-paths.js';
 import { READ_ONLY } from './mcp.js';
 import { skillFiles } from './agents.js';
-import { ALL_API_KEY_ENVS, createSignInCheck, detectCiOrCloud, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
+import { createSignInCheck, grokModelProblem, runnerConfigBlock, runnerGuardBlock } from './signin-guard.js';
 import { jobModel } from './models.js';
 import { reviewPromptLines } from './reports.js';
 import { findTop, gitDirs } from './gitread.js';
@@ -480,13 +481,14 @@ export function phasePrompt({ agent, task, dir, kind = 'work', config = null }) 
 
 /** Synchronous local prerequisites, checked before running any sign-in probe. */
 export function localRunnerBlock(agent, { env = process.env, config = readConfig(),
-  has = (cmd) => Boolean(which(cmd, env)),
+  verify = resolveLocalRunner, has,
 } = {}) {
   if (!Object.hasOwn(RUNNERS, agent)) return 'not installed';
-  // As jobs.runAs (AH-0241) the AI is installed for that user, not this one: its sign-in check finds out.
-  if (!jobUser(config) && !has(RUNNERS[agent].cmd)) return 'not installed';
-  if (detectCiOrCloud(env).length) return 'subscription runners are disabled in CI or cloud';
-  return runAsBlock(config, { env }) || runnerConfigBlock(agent, { env, config });
+  const policy = runnerConfigBlock(agent, { env, config, ...(jobUser(config) ? { checkInstallRoots: false } : {}) })
+    || runAsBlock(config, { env });
+  if (policy) return policy;
+  if (has) return has(RUNNERS[agent].cmd) ? null : 'not installed';
+  return verify(agent, { env, config }).reason || null;
 }
 
 export function canRun(agent, options) {
@@ -495,22 +497,28 @@ export function canRun(agent, options) {
 
 const localSignInChecks = new WeakMap();
 
-/** cmd and args, or (with jobs.runAs set) the same run as the AI user through the wrapper. */
-export function runnerCommand(cmd, args, config = readConfig()) {
-  const user = jobUser(config);
-  return user ? asJobUser(user, cmd, args) : [cmd, args];
-}
-
-export function localSignInCheck(env) {
-  if (!localSignInChecks.has(env)) {
-    localSignInChecks.set(env, createSignInCheck((cmd, args) => runCmd(...runnerCommand(cmd, args), { env }), { env }));
-  }
-  return localSignInChecks.get(env);
+export function localSignInCheck(env, config, verify = resolveLocalRunner) {
+  if (!localSignInChecks.has(env)) localSignInChecks.set(env, new Map());
+  const checks = localSignInChecks.get(env);
+  return (agent, descriptor = verify(agent, { env, config })) => {
+    if (!descriptor.ok) return { kind: 'unknown' };
+    const identity = JSON.stringify([descriptor.identity, descriptor.user, vendorEnv(agent, env)]);
+    let entry = checks.get(agent);
+    if (!entry || identity !== entry.identity || verify !== entry.verify) {
+      const check = createSignInCheck((_cmd, args) => {
+        const call = probeInvocation(agent, descriptor, args, { env, config });
+        return runCmd(call.executable, call.args, { ...call.options, verified: true });
+      }, { env });
+      entry = { identity, check, verify };
+      checks.set(agent, entry);
+    }
+    return entry.check(agent);
+  };
 }
 
 export async function localRunnerAvailability(agent, options = {}) {
-  const { env = process.env, config, check = localSignInCheck(env) } = options;
-  const reason = localRunnerBlock(agent, options) || await runnerGuardBlock(agent, { env, config, check });
+  const { env = process.env, config = readConfig(), verify = resolveLocalRunner, check = localSignInCheck(env, config, verify) } = options;
+  const reason = localRunnerBlock(agent, { ...options, config, verify }) || await runnerGuardBlock(agent, { env, config, check });
   return { available: !reason, ...(reason ? { reason } : {}) };
 }
 
@@ -546,23 +554,10 @@ export function promptFor({ agent, task, dir, kind = 'work', config, packet = nu
   return phasePrompt({ agent, task, dir, kind, config });
 }
 
-export const RUNNER_ENV = new Set([
-  'PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
-  'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TMP', 'TEMP', 'TMPDIR',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
-  'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_HOME',
-  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
-  'CLOUDSDK_CONFIG', 'GH_CONFIG_DIR', 'SSH_AUTH_SOCK',
-]);
+export { RUNNER_ENV };
 
-/** Minimal allowlisted environment for a delegated runner (never includes API keys or GH tokens). */
 export function runnerEnv(agent, env = process.env, runId = null) {
-  const filtered = Object.fromEntries(Object.entries(env).filter(([name]) => {
-    const key = name.toUpperCase();
-    if (ALL_API_KEY_ENVS.has(key)) return false;
-    return RUNNER_ENV.has(key) || (key.startsWith('HUB_') && key !== 'HUB_NO_DISPATCH' && key !== 'HUB_AGENT' && key !== 'HUB_RUN_ID');
-  }));
-  return { ...filtered, HUB_AGENT: agent, ...(runId && { HUB_RUN_ID: runId }) };
+  return vendorEnv(agent, env, { job: true, runId });
 }
 
 /** Paths are predictable from the reservation ID so a restart can identify a launch. */
@@ -576,29 +571,37 @@ export function jobFiles(task, agent, kind, stamp) {
  * The full instructions go in a file; the command line only says where it is, so it stays short
  * (Windows' command-line limit) whatever the task's details are.
  */
-export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null, runAsCheck = runAsBlock, jobHome = jobUserHome }) {
+export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now = new Date(), env = process.env, config = readConfig(), packet = null, runId = null, watch = null, runAsCheck = runAsBlock, jobHome = jobUserHome, verify = resolveLocalRunner, selected }) {
   if (spawnFn === spawn && !watch) throw new Error('Use dispatch to start a runner.');
   // AH-0191: the last check before an AI is started on a job its agents.<ai>.kinds leaves out.
   const refused = taskKindRefusal(agent, task, kind, config);
   if (refused) throw new Error(refused);
+  const policy = runnerConfigBlock(agent, { env, config, checkInstallRoots: !jobUser(config) });
+  const blocked = policy || runAsCheck(config, { env });
+  if (blocked) throw new Error(blocked);
+  const descriptor = verify(agent, { env, config });
+  if (selected && (!descriptor.ok || descriptor.identity !== selected.identity
+      || descriptor.executable !== selected.executable || descriptor.user !== selected.user
+      || JSON.stringify(descriptor.prefixArgs) !== JSON.stringify(selected.prefixArgs))) {
+    throw new Error('runner changed before launch');
+  }
+  if (!descriptor.ok) throw new Error(descriptor.reason);
   const r = RUNNERS[agent];
   const { file, log } = jobFiles(task, agent, kind, runId || now.toISOString().replace(/[:.]/g, '-'));
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind, config, packet })}\n`, { mode: 0o600 });
   const prompt = pointer(file, task);
-  // Never fall back to this user when jobs.runAs is set but not ready (AH-0241).
-  const blocked = runAsCheck(config, { env });
-  if (blocked) throw new Error(blocked);
-  const user = jobUser(config);
-  const exe = user ? r.cmd : (which(r.cmd, env) || r.cmd);
+  const user = descriptor.user;
+  const exe = descriptor.executable || r.cmd;
   // As jobs.runAs, home-based rules name the AI user's folders, and its environment is the wrapper's fixed one.
   const as = user ? { home: jobHome(user), env: {} } : {};
   const args = r.args({ prompt, file, dir, kind, config, packet, task, ...as });
   // AH-0241: as jobs.runAs, through the root-owned wrapper, with the instructions on standard input
   // (this user's files are closed to the AI user).
-  const [f, a, extra] = user
-    ? [...startAsJobUser(user, { cmd: r.cmd, runId: runId || path.basename(file, '.md'), promptFile: file, args, config, env }), {}]
-    : launch(exe, args);
+  const invocation = user ? null : vendorInvocation(agent, descriptor, args, env, { job: true, runId });
+  const [f, a] = user
+    ? startAsJobUser(user, { cmd: r.cmd, runId: runId || path.basename(file, '.md'), promptFile: file, args, config, env, identity: descriptor.identity })
+    : [invocation.executable, invocation.args];
   const out = fs.openSync(log, 'a', 0o600);
   // The exact command, with the prompt shown as its file.
   fs.writeSync(out, `# ${agent} ${kind} on ${task.id} in ${dir}, started ${now.toISOString()}${user ? ` as ${user}` : ''}\n# command: ${[exe, ...args.map((x) => (x === prompt ? `<instructions in ${file}>` : x))].join(' ')}\n`);
@@ -608,14 +611,16 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   let child;
   const input = user ? fs.openSync(file, 'r') : 'ignore';
   try {
-    child = spawnFn(f, a, { cwd, detached: true, stdio: [input, out, out], windowsHide: true, env: runnerEnv(agent, env, runId), ...extra });
+    child = spawnFn(f, a, { cwd, detached: true, stdio: [input, out, out], windowsHide: true, shell: false, env: invocation?.options.env || runnerEnv(agent, env, runId) });
+  } catch {
+    throw new Error('vendor runner could not be started');
   } finally {
     fs.closeSync(out);
     if (user) fs.closeSync(input);
   }
-  child.on?.('error', (e) => {
+  child.on?.('error', () => {
     try {
-      fs.appendFileSync(log, `\nCouldn't start ${r.cmd}: ${e.message}\n`);
+      fs.appendFileSync(log, `\nCouldn't start ${r.cmd}\n`);
     } catch {
       // nothing more to do
     }

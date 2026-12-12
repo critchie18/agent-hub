@@ -1255,7 +1255,7 @@ async function runCommand(argv, ctx, state = {}) {
         const runAs = runAsSetting(readConfig());
         const user = runAs || (ctx.serverAiUser || serverAiUser)();
         if (user && !(runAs && runAsBlock(readConfig()))) {
-          const rows = await (ctx.signInStatus || signInStatus)({ user });
+          const rows = await (ctx.signInStatus || signInStatus)({ user, unattendedVerdict: Boolean(runAs), env: ctx.runnerOptions?.env });
           checks.push(...serverSignInChecks(rows, user, { switched: Boolean(runAs) }));
         }
       } catch (e) {
@@ -1568,7 +1568,7 @@ async function runCommand(argv, ctx, state = {}) {
       const maxJobs = Number(config?.maxJobs) || DEFAULT_MAX_JOBS;
       const usageBlocks = {};
       if (process.env.HUB_CLOUD !== '1' && usesUsage(config?.routing)) {
-        const rows = await readAllUsage({ now, clock, config, readers: ctx.usageReaders });
+        const rows = await readAllUsage({ now, clock, config, env: ctx.runnerOptions?.env, readers: ctx.usageReaders });
         const usage = routingUsage(rows, clock(), config);
         for (const agent of usage.keys()) {
           const reason = usageBlock(agent, config.routing, usage);
@@ -2549,7 +2549,7 @@ async function runCommand(argv, ctx, state = {}) {
       const unknown = only.filter((a) => !known.includes(a));
       if (unknown.length) throw new HubError(`hub usage knows ${known.join(', ')}; not ${unknown.join(', ')}.`);
       const [rows, seen] = await Promise.all([
-        readAllUsage({ now, clock, only, readers: ctx.usageReaders }),
+        readAllUsage({ now, clock, only, env: ctx.runnerOptions?.env, readers: ctx.usageReaders }),
         withTimeout(Promise.resolve().then(() => hub().agents()), 12000).catch(() => null),
       ]);
       for (const r of rows) r.hub = seen ? (seen.find((a) => a.name === r.agent) || { name: r.agent, status: 'never' }) : null;
@@ -2563,7 +2563,7 @@ async function runCommand(argv, ctx, state = {}) {
       // AH-0266: each AI's sign-in, as you or (--user) as the AI account through the job wrapper.
       if (values.user !== undefined && !values.user) throw new HubError('--user needs a name, for example  hub signin --user hub-ai');
       const user = values.user || '';
-      const rows = await (ctx.signInStatus || signInStatus)({ user, agents: signInAgents(args) });
+      const rows = await (ctx.signInStatus || signInStatus)({ user, agents: signInAgents(args), ...(ctx.runnerOptions?.env ? { env: ctx.runnerOptions.env } : {}) });
       return emit(rows, formatSignInStatus(rows, user));
     }
 

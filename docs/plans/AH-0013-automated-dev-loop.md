@@ -7,6 +7,18 @@
 - Deploys go live on their own once the deploy work passes review and CI is green. The user hears about it afterwards.
 - At most **two** AI jobs run at the same time on this computer.
 
+## Native runners and local sign-in
+
+Hub delegates whole tasks to verified vendor CLIs, including Antigravity's
+`agy` subagent route. It must never relay another agent loop's raw model calls
+through Antigravity, Claude Code, Codex, Grok Build, or Muse Code. Every runner
+uses the user's local subscription sign-in. Doctor checks credential-file
+metadata, and vendor status commands report sign-in. Hub leaves the contents
+with the vendor CLI. The [AH-0166 spec](../specs/AH-0166-native-runner-credentials.md)
+defines launcher verification, the local `agents.<agent>.installRoots` setting,
+and the pre-lease and pre-launch checks.
+
+
 ## 1. What triggers a job
 
 One function, `dispatch(project)`, runs after every command that changes a task or who can work: `task new`/`add`, `task phase`, `done`, `task review`, `ask`, `claim`/`start`, `handoff`, `release`, `out`, `back`, `note answer`, the `stop-failure` hook, and the GitHub sync. It's also available as `hub run` for a manual nudge. `hub ask` no longer starts its AI directly; it goes through dispatch, so the same limits apply. Dispatch runs after the database write, never inside a transaction, and it never fails the command that called it; problems are printed as notes.

@@ -4,7 +4,10 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
 import { PROCESS_RULE, writeInstructionFile } from './protocol.js';
-import { runCmd, which } from './doctor.js';
+import { runCmd } from './doctor.js';
+import { readConfig } from './config.js';
+import { resolveRunner, vendorInvocation } from './native-runner.js';
+import { apiKeyVarsSet } from './signin-guard.js';
 import { SERVER_NAME } from './mcp.js';
 import { ROOT } from './version.js';
 import { setupClaudeDesktop, writeSkillZip } from './desktop.js';
@@ -359,7 +362,7 @@ async function replaceHubEntry(c, run, current, oldCmd, newCmd, have) {
   let r = await run(c.cmd, c.add(newCmd), { timeout: 60000 });
   if (r.code !== 0) r = await run(c.cmd, c.add(newCmd), { timeout: 60000 });
   if (r.code === 0) return 'updated';
-  const why = String(r.out || '').split('\n').find((l) => l.trim()) || `exit code ${r.code}`;
+  const why = 'the vendor rejected MCP registration';
   const back = await run(c.cmd, c.add(oldCmd), { timeout: 60000 });
   return back.code === 0 && isDeepStrictEqual(current(c.cmd), have)
     ? `failed: ${why}; the entry it had before was put back as it was`
@@ -367,16 +370,26 @@ async function replaceHubEntry(c, run, current, oldCmd, newCmd, have) {
 }
 
 export async function registerMcp({
-  run = runCmd, has = (c) => Boolean(which(c)), node, script, home, env,
+  run = runCmd, has, node, script, home, env = process.env, config = readConfig(),
   current = (cmd) => currentMcpEntry(cmd, { home, env }),
 } = {}) {
   const results = [];
   for (const c of MCP_CLIENTS) {
     const what = `${c.tool}: hub tools (MCP server "${SERVER_NAME}")`;
-    if (!has(c.cmd)) {
-      results.push({ what, file: '', result: 'not installed' });
+    // Installer CI configures local MCP entries without signing in or invoking a model.
+    const blocked = apiKeyVarsSet(c.agent, env).length ? 'API key environment variable set' : null;
+    const verified = run !== runCmd && has
+      ? (has(c.cmd) ? { ok: true, executable: c.cmd, prefixArgs: [] } : { ok: false, reason: 'not installed' })
+      : resolveRunner(c.agent, { env, config, home });
+    if (blocked || !verified.ok) {
+      const reason = blocked || verified.reason;
+      results.push({ what, file: '', result: reason === 'not installed' ? reason : 'skipped: ' + reason });
       continue;
     }
+    const invoke = (_cmd, args, options) => {
+      const call = vendorInvocation(c.agent, verified, args, env);
+      return run(call.executable, call.args, { ...options, ...call.options, verified: true });
+    };
     const file = `${c.cmd} mcp`;
     const [command, ...args] = mcpCommand(c.agent, { node, script });
     const defaults = { args: [], ...c.defaults };
@@ -407,19 +420,19 @@ export async function registerMcp({
     }
 
     if (replaceOld) {
-      results.push({ what, file, result: await replaceHubEntry(c, run, current, replaceOld, [command, ...args], have) });
+      results.push({ what, file, result: await replaceHubEntry(c, invoke, current, replaceOld, [command, ...args], have) });
       continue;
     }
 
     // Never remove an entry first. Retrying makes sense only while the full snapshot still matches.
     const add = c.add([command, ...args]);
-    let r = await run(c.cmd, add, { timeout: 60000 });
-    if (r.code !== 0 && isDeepStrictEqual(current(c.cmd), have)) r = await run(c.cmd, add, { timeout: 60000 });
+    let r = await invoke(c.cmd, add, { timeout: 60000 });
+    if (r.code !== 0 && isDeepStrictEqual(current(c.cmd), have)) r = await invoke(c.cmd, add, { timeout: 60000 });
     if (r.code === 0) {
       results.push({ what, file, result: 'added' });
       continue;
     }
-    const why = String(r.out || '').split('\n').find((l) => l.trim()) || `exit code ${r.code}`;
+    const why = 'the vendor rejected MCP registration';
     results.push({ what, file, result: `failed: ${why}` });
   }
   return results;
