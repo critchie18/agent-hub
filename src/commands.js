@@ -53,6 +53,7 @@ export const COMMAND_GROUPS = [
   ['Automated loop and settings', [
     ['project', '', "List this computer's project folders."],
     ['project move', '<project> <new folder>', "Move a project's working folder on this computer and update the hub's record of it.", { access: 'Person only' }],
+    ['project forget', '<project>', "Forget this computer's folder entry for a project, for example a leftover one whose folder is gone. Never touches the folder or the project's tasks; refused while a job for it runs here.", { access: 'Person only' }],
     ['loop status', '', 'Show whether the project loop is enabled and whether this computer is paused.', { aliases: ['loop'] }],
     ['loop on', '', 'Enable automatic jobs for this project.'],
     ['loop off', '', 'Disable new automatic jobs for this project.'],

@@ -1967,7 +1967,7 @@ test('rememberFolder: only a folder that says which project it is', async () => 
   fs.mkdirSync(repo);
   execFileSync('git', ['init', '-q'], { cwd: repo });
   let saved = { maxJobs: 2 };
-  const io = { read: () => saved, write: (c) => (saved = c), env: {} };
+  const io = { read: () => saved, write: (c) => (saved = c), env: {}, temp: [] }; // the test's folders are in the temp folder, which GH-392 never records
   assert.equal(rememberFolder({}, repo, io), 'my-shop');
   assert.equal(fs.realpathSync.native(saved.projectFolders['my-shop']).toLowerCase(), fs.realpathSync.native(repo).toLowerCase());
   assert.equal(saved.maxJobs, 2, 'other settings stay');
@@ -7059,4 +7059,81 @@ test('AH-0266 loop test findings: Claude reads its instructions in the AI user\'
   assert.deepEqual(codexGitDirs(wt), ['--add-dir', own, '--add-dir', path.join(repo, '.git')]);
   // Not a git folder: nothing extra.
   assert.deepEqual(codexGitDirs(tmp('hub-nogit-')), []);
+});
+
+test('GH-392 hub project forget: removes only this computer\'s entry, keeps the folder, refuses while a job runs', async () => {
+  const { forgetProjectFolder } = await import('../src/cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-forget-'));
+  const kept = path.join(root, 'shop');
+  fs.mkdirSync(kept);
+  let config = { maxJobs: 2, projectFolders: { ws: path.join(root, 'gone', 'ws'), repo: path.join(root, 'gone', 'repo'), shop: kept } };
+  const held = [];
+  const io = { read: () => config, write: (c) => { config = c; }, reservations: () => [], lock: async () => { held.push('lock'); return async () => held.push('unlock'); } };
+  await assert.rejects(forgetProjectFolder('nope', io), /no folder for project "nope".*hub project/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, reservations: () => [{ project: 'ws', runId: 'r1' }, { project: 'shop', runId: 'r2' }] }), /running or starting here \(r1\)/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, reservations: () => { throw new Error("Couldn't read job reservation"); } }), /Couldn't read job reservation/);
+  await assert.rejects(forgetProjectFolder('ws', { ...io, lock: async () => null }), /starting jobs on this computer/);
+  assert.ok(config.projectFolders.ws, 'nothing changed by a refusal');
+  // A job for another project doesn't stop it.
+  assert.deepEqual(await forgetProjectFolder('ws', { ...io, reservations: () => [{ project: 'shop', runId: 'r2' }] }), { project: 'ws', folder: path.join(root, 'gone', 'ws'), folderExists: false });
+  assert.deepEqual(await forgetProjectFolder('REPO', io), { project: 'repo', folder: path.join(root, 'gone', 'repo'), folderExists: false }, 'names are normalized like everywhere else');
+  assert.deepEqual(config, { maxJobs: 2, projectFolders: { shop: kept } }, 'other projects and settings stay');
+  // A folder that's still there is never touched; the result says it's still there.
+  assert.deepEqual(await forgetProjectFolder('shop', io), { project: 'shop', folder: kept, folderExists: true });
+  assert.ok(fs.existsSync(kept));
+  assert.deepEqual(config.projectFolders, {});
+  // The dispatch lock is held for every attempt that got it, and always released.
+  assert.equal(held.filter((h) => h === 'lock').length, held.filter((h) => h === 'unlock').length);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('GH-392 project folders: missing ones are found; temp folders are never recorded', async () => {
+  const { missingProjectFolders, rememberFolder, tempFolders, insideAny } = await import('../src/cli.js');
+  const { execFileSync } = await import('node:child_process');
+  const here = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-missing-'));
+  assert.deepEqual(missingProjectFolders({ b: path.join(here, 'gone'), a: here, c: '' }), [['b', path.join(here, 'gone')]]);
+  assert.deepEqual(missingProjectFolders(), []);
+  // Temp folders: the system's, plus /tmp and /var/tmp off Windows.
+  assert.deepEqual(tempFolders({ platform: 'linux', tmpdir: '/tmp' }), ['/tmp', '/var/tmp']);
+  assert.deepEqual(tempFolders({ platform: 'linux', tmpdir: '/run/user/1000/tmp' }), ['/run/user/1000/tmp', '/tmp', '/var/tmp']);
+  assert.deepEqual(tempFolders({ platform: 'win32', tmpdir: 'C:\\Temp' }), ['C:\\Temp']);
+  assert.equal(insideAny('/tmp', ['/tmp']), true);
+  assert.equal(insideAny('/tmp/ah-rev-339/repo', ['/var/tmp', '/tmp']), true);
+  assert.equal(insideAny('/tmpfoo/repo', ['/tmp']), false, 'a name that only starts the same');
+  assert.equal(insideAny('/srv/agent-hub/projects/shop', ['/tmp', '/var/tmp']), false);
+  {
+    // Through a link both ways (macOS: /tmp is a link to /private/tmp), and a folder that's gone.
+    const realRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-real-'));
+    const link = `${realRoot}-link`;
+    fs.symlinkSync(realRoot, link, 'junction');
+    fs.mkdirSync(path.join(realRoot, 'repo'));
+    assert.equal(insideAny(path.join(realRoot, 'repo'), [link]), true, 'the real folder, the root named through a link');
+    assert.equal(insideAny(path.join(link, 'repo'), [realRoot]), true, 'the folder named through a link');
+    assert.equal(insideAny(path.join(link, 'gone', 'repo'), [link]), true, 'a folder that is gone, named the same way');
+    try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); }
+    fs.rmSync(realRoot, { recursive: true, force: true });
+  }
+  // rememberFolder skips a git folder inside a temp folder, and records it otherwise.
+  const repo = path.join(here, 'ws');
+  fs.mkdirSync(repo);
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  let saved = {};
+  const io = { read: () => saved, write: (c) => (saved = c), env: {} };
+  assert.equal(rememberFolder({}, repo, { ...io, temp: [here] }), null);
+  assert.deepEqual(saved, {}, 'nothing recorded');
+  assert.equal(rememberFolder({}, repo, { ...io, temp: [] }), 'ws');
+  fs.rmSync(here, { recursive: true, force: true });
+});
+
+test('GH-392 real command: hub project marks a missing folder and names the forget command', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-home-'));
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projectFolders: { ws: path.join(home, 'gone', 'ws'), shop: home } }));
+  const r = hubCmd(['project'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' }, home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /ws {2}\S+ws {2}\(folder missing\)/);
+  assert.doesNotMatch(r.stdout, /shop.*folder missing/);
+  assert.match(r.stdout, /hub project forget <project>/);
+  const usage = hubCmd(['project', 'forget'], { HUB_HOME: home, HUB_CREDENTIALS: '', GOOGLE_APPLICATION_CREDENTIALS: '' }, home);
+  assert.equal(usage.status, 1);
+  assert.match(usage.stderr, /Use: hub project forget <project>/);
 });

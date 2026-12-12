@@ -585,11 +585,36 @@ export async function run(argv, ctx) {
   return result;
 }
 
+/** The temp folders whose projects are never recorded: what's in them is thrown away (GH-392). */
+export function tempFolders({ platform = process.platform, tmpdir = os.tmpdir() } = {}) {
+  return [...new Set([tmpdir, ...(platform === 'win32' ? [] : ['/tmp', '/var/tmp'])].filter(Boolean))];
+}
+
+/**
+ * True when `dir` is one of `roots` or inside one. Each is compared both as written and with its
+ * links resolved (on macOS /tmp is a link to /private/tmp, and a folder that's gone can't be resolved).
+ */
+export function insideAny(dir, roots) {
+  const forms = (p) => {
+    const out = [path.resolve(p)];
+    try { out.push(fs.realpathSync.native(p)); } catch { /* gone: as written only */ }
+    return out;
+  };
+  const inside = (d, r) => {
+    const rel = path.relative(r, d);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const ds = forms(dir);
+  return roots.some((root) => forms(root).some((r) => ds.some((d) => inside(d, r))));
+}
+
 /** Remembers where a project's folder is on this computer (only when the folder itself says which project). */
-export function rememberFolder(values, cwd, { env = process.env, read = readConfig, write = writeConfig } = {}) {
+export function rememberFolder(values, cwd, { env = process.env, read = readConfig, write = writeConfig, temp = tempFolders() } = {}) {
   if (values.project || env.HUB_PROJECT) return null;
   const top = gitTop(cwd);
   if (!top) return null;
+  // GH-392: a throwaway copy in a temp folder is never recorded, so it can't leave an entry behind.
+  if (insideAny(top, temp)) return null;
   const project = normalizeName(path.basename(top) || 'general', 'project');
   const config = read() || {};
   if (config.projectFolders?.[project] === top) return project;
@@ -745,6 +770,37 @@ export async function moveProjectFolder(name, dest, { read = readConfig, write =
   }
 }
 
+/**
+ * GH-392: forgets this computer's folder entry for a project (projectFolders), for example one whose
+ * folder was a throwaway copy that's gone. Never touches the folder itself or the project's tasks.
+ * Refuses while a job for the project is reserved or running here.
+ */
+export async function forgetProjectFolder(name, { read = readConfig, write = writeConfig, reservations = readReservations, lock = async () => () => {}, exists = fs.existsSync } = {}) {
+  const project = normalizeName(name, 'project');
+  // Hold the dispatch lock, so no job can be started for the project while its entry goes.
+  const unlock = await lock();
+  if (!unlock) throw new HubError('Another hub process is starting jobs on this computer right now. Try again in a moment.');
+  try {
+    const config = read() || {};
+    const folders = config.projectFolders || {};
+    if (!Object.hasOwn(folders, project)) throw new HubError(`This computer has no folder for project "${project}" (projectFolders in ~/.agent-hub/config.json). See them with:  hub project`);
+    const busy = reservations().filter((r) => r?.project === project);
+    if (busy.length) throw new HubError(`A job for "${project}" is running or starting here (${busy.map((r) => r.runId).join(', ')}). Wait for it to finish, or run hub pause first.`);
+    const folder = folders[project];
+    const rest = { ...folders };
+    delete rest[project];
+    write({ ...config, projectFolders: rest });
+    return { project, folder, folderExists: Boolean(folder) && exists(folder) };
+  } finally {
+    await unlock();
+  }
+}
+
+/** GH-392: this computer's project folders that no longer exist, as [[project, folder]]. */
+export function missingProjectFolders(folders = {}, exists = fs.existsSync) {
+  return Object.keys(folders).sort().filter((p) => folders[p] && !exists(folders[p])).map((p) => [p, folders[p]]);
+}
+
 function githubDispatchEnv(mode, env = process.env) {
   return mode ? { ...env, HUB_GITHUB: mode } : env;
 }
@@ -759,7 +815,8 @@ async function afterCommand(argv, ctx, state = {}) {
   }
   const [cmd, sub] = positionals;
   try {
-    rememberFolder(values, ctx.cwd || process.cwd());
+    // GH-392: forgetting a project from inside its folder must not record it again straight away.
+    if (!(cmd === 'project' && String(sub || '').toLowerCase() === 'forget')) rememberFolder(values, ctx.cwd || process.cwd());
   } catch {
     // never fails the command
   }
@@ -1079,6 +1136,11 @@ async function runCommand(argv, ctx, state = {}) {
         invalidAgentOrder: async () => (await withTimeout(hub().agentOrder(), 25000)).filter((agent) => !Object.hasOwn(RUNNERS, agent)),
         modelConfig: () => withTimeout(hub().configWithShared(), 25000),
       });
+      // GH-392: a recorded project folder that's gone.
+      for (const [p, dir] of missingProjectFolders((readConfig() || {}).projectFolders || {})) {
+        checks.push({ group: 'Project folders', status: 'fix', label: p, detail: `${dir} doesn't exist`,
+          fix: `if it moved:  hub project move ${p} <folder>   if it's gone for good:  hub project forget ${p}` });
+      }
       const heartbeat = readHeartbeat(clock());
       checks.push({ group: 'Background work', label: 'Hub heartbeat',
         status: !heartbeat ? 'info' : heartbeat.stale || !heartbeat.ok ? 'fix' : 'ok',
@@ -1481,11 +1543,26 @@ async function runCommand(argv, ctx, state = {}) {
       if (!sub) {
         const folders = (readConfig() || {}).projectFolders || {};
         const names = Object.keys(folders).sort();
-        return emit({ projectFolders: folders }, names.length
-          ? `Project folders on this computer:\n${names.map((n) => `  ${n}  ${folders[n]}`).join('\n')}\nMove one:  hub project move <project> <new folder>`
+        const missing = new Set(missingProjectFolders(folders).map(([n]) => n));
+        return emit({ projectFolders: folders, missing: [...missing] }, names.length
+          ? [
+            'Project folders on this computer:',
+            ...names.map((n) => `  ${n}  ${folders[n]}${missing.has(n) ? '  (folder missing)' : ''}`),
+            'Move one:  hub project move <project> <new folder>',
+            ...(missing.size ? ['Forget one whose folder is gone for good:  hub project forget <project>'] : []),
+          ].join('\n')
           : 'No project folders recorded on this computer yet. Run any hub command inside a project\'s folder to record it.');
       }
-      if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders) or hub project move <project> <new folder>');
+      if (sub === 'forget') {
+        if (args.length !== 2) throw new HubError('Use: hub project forget <project>');
+        refuseInsideJob('hub project forget', ctx);
+        const r = await forgetProjectFolder(args[1], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
+        return emit(r, [
+          `Forgot project "${r.project}" on this computer (it was at ${r.folder}). Its tasks and notes in the hub are unchanged.`,
+          r.folderExists ? `The folder ${r.folder} is still there; the hub just no longer uses it here. Running a hub command inside it records it again.` : null,
+        ].filter(Boolean).join('\n'));
+      }
+      if (sub !== 'move' || args.length !== 3) throw new HubError('Use: hub project (list folders), hub project move <project> <new folder>, or hub project forget <project>');
       refuseInsideJob('hub project move', ctx);
       const r = await moveProjectFolder(args[1], args[2], { lock: () => dispatchLock(hub(), os.hostname(), Date.now() + 5000) });
       return emit(r, `Moved project "${r.project}" from ${r.from} to ${r.to}. The hub now uses the new folder on this computer.`);
