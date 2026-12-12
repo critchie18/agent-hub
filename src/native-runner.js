@@ -373,6 +373,11 @@ function layout(agent, file, roots, c) {
     }
     case 'grok': {
       const grok = get('GROK_HOME') || p.join(home, '.grok');
+      // Some server installations expose the managed command in ~/.local/bin.
+      if (!windows && at(localBin) && c.io.lstatSync(file).isSymbolicLink()
+          && equal(p.resolve(localBin, c.io.readlinkSync(file)), p.join(grok, 'bin', 'grok'))) {
+        return { grok: installationRoot(grok, c).canonical };
+      }
       if (at(p.join(grok, 'bin'))) return { grok: installationRoot(grok, c).canonical };
       const configured = roots.find(({ original, canonical }) => at(p.join(original, 'bin')) || at(p.join(canonical, 'bin')));
       if (configured) return { grok: configured.canonical };

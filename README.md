@@ -569,6 +569,8 @@ to the array. This supplements the defaults for that runner. Put that
 installation's official command on PATH before any user wrapper. Hub validates
 the first PATH match and understands native standalone binaries, the documented
 Codex npm layout, Grok's managed binaries, and the reviewed Muse launchers.
+On POSIX, `~/.local/bin/grok` can link directly to the managed
+`$GROK_HOME/bin/grok` (by default `~/.grok/bin/grok`).
 Keep install roots out of cloud-synced folders and use a dedicated directory
 instead of a home directory or a shared bin. If Doctor reports a modified or
 unsupported launcher, reinstall with the vendor installer or update Hub for

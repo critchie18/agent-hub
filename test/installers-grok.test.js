@@ -312,3 +312,25 @@ test('Grok installer dispatch', {
   });
   await Promise.all(fixtures);
 });
+
+test('Grok server PATH accepts a direct link to the managed command only', { skip: windows }, async t => {
+  const { resolveRunner } = await import('../src/native-runner.js');
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hub-grok-path-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const local = path.join(home, '.local', 'bin');
+  const root = path.join(home, '.grok');
+  const bin = path.join(root, 'bin');
+  const downloads = path.join(root, 'downloads');
+  for (const dir of [local, bin, downloads]) fs.mkdirSync(dir, { recursive: true });
+  const host = path.join(downloads, 'agent-host-2.0.15');
+  fs.copyFileSync('/bin/echo', host);
+  fs.symlinkSync(host, path.join(bin, 'agent-host'));
+  fs.symlinkSync('agent-host', path.join(bin, 'grok'));
+  const alias = path.join(local, 'grok');
+  const resolve = () => resolveRunner('grok', { home, env: { PATH: [local, bin].join(path.delimiter) } });
+  fs.symlinkSync(path.join(bin, 'grok'), alias);
+  assert.equal(resolve().executable, host);
+  fs.unlinkSync(alias);
+  fs.symlinkSync(host, alias);
+  assert.equal(resolve().ok, false, 'a link bypassing the managed entry point shadows it');
+});
