@@ -803,12 +803,12 @@ test('reviews: gates are on for a new project and for an old "off" that no perso
   await h.col('projects').doc('oldapp').set({ name: 'oldapp', gates: false });
   const old = await h.addTask({ title: 'Old project work', project: 'oldapp', phase: 'dev' });
   assert.equal((await h.done({ taskId: old.id, agent: 'claude' })).waitingReview, true);
-  // Triage notes aren't code: no gate in planning; a triage task in dev is gated like any code.
+  // The kind alone is insufficient proof for closing without review.
   const triage = await h.addTask({ title: 'Sort issues', project: 'newapp', phase: 'planning', kind: 'triage' });
-  assert.equal((await h.done({ taskId: triage.id, agent: 'muse' })).phase, 'done');
+  assert.equal((await h.done({ taskId: triage.id, agent: 'muse' })).waitingReview, true);
   const triageDev = await h.addTask({ title: 'Sort issues in code', project: 'newapp', phase: 'dev', kind: 'triage' });
   assert.equal((await h.done({ taskId: triageDev.id, agent: 'claude' })).waitingReview, true);
-  // Only planning is exempt: research taken on to spec or design is reviewed like any phase's work.
+  // Later phases also require review: research taken on to spec or design is reviewed like any phase's work.
   for (const phase of ['spec', 'design']) {
     const later = await h.addTask({ title: `Research write-up in ${phase}`, project: 'newapp', phase, kind: 'research' });
     assert.equal((await h.done({ taskId: later.id, agent: 'claude' })).waitingReview, true, phase);
@@ -1861,7 +1861,7 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     const dir = path.join(home, 'site');
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
-      projectFolders: { site: dir },
+      projectFolders: { site: dir }, agents: { muse: { laneSlots: 0 } },
       unattended: { claude: false, codex: false, antigravity: false, grok: false },
       jobs: { countProcesses: false, countUnregistered: false },
     }));
@@ -1870,9 +1870,9 @@ test('hub ask: a job for another AI; started in the background when it is on thi
     const cli = async (...a) => { out.length = 0; await run(a, ctx); return out.join('\n'); };
 
     // AH-0191: Muse takes triage and research only; other work is refused, not queued for it.
-    await assert.rejects(cli('ask', 'muse', 'Create a web page', '--agent', 'claude'), /muse takes only triage and research jobs \(agents\.muse\.kinds\), not work\. Ask another AI/);
+    await assert.rejects(cli('ask', 'muse', 'Create a web page', '--agent', 'claude'), /muse takes only triage and research jobs \(agents\.muse\.kinds\), not work\. Hand it off/);
     await assert.rejects(cli('ask', 'muse', 'Research page layouts', '--phase', 'dev', '--agent', 'claude'), /not work/);
-    let text = await cli('ask', 'muse', 'Research web page frameworks', '--details', 'One page, Beer CSS', '--agent', 'claude');
+    let text = await cli('ask', 'muse', 'Research web page frameworks', '--kind', 'research', '--details', 'One page, Beer CSS', '--agent', 'claude');
     assert.match(text, /SIT-0001 is for muse: Research web page frameworks\nFollow it: hub task show SIT-0001\nStarted muse on SIT-0001 in the background \(log: /);
     const called = path.join(home, 'muse-called.txt');
     for (let i = 0; i < 50 && !fs.existsSync(called); i++) await new Promise((r) => setTimeout(r, 100));
@@ -2000,7 +2000,7 @@ test('signed-out assignments explain the wait and a configured reviewer falls ba
   const asked = JSON.parse(await cli('ask', 'grok', 'Assigned work', '--json'));
   assert.equal(asked.assignee, 'grok');
   assert.deepEqual(asked.localAvailability, { available: false, reason: 'not signed in' });
-  assert.match(await cli('run'), /Assigned work: grok: not signed in/);
+  assert.match(await cli('run'), /Assigned work: grok unavailable \(not signed in\)/);
   assert.match(await cli('status'), /grok: not signed in/);
 
   await h.setReviewers('shop', { dev: 'grok' });
@@ -2153,7 +2153,7 @@ test('an older priority push leaves a concurrent change pending', { skip }, asyn
   assert.equal((await h.getTask(task.id)).priorityLabelPending, false);
 });
 
-test('explicit triage is stored through CLI and MCP and can advance or close with review gates on', { skip }, async () => {
+test('explicit triage is stored through CLI and MCP and retains gates without isolation', { skip }, async () => {
   const { callTool } = await import('../src/mcp.js');
   const h = hub();
   const ctx = { getHub: () => h, cwd: os.tmpdir(), now, print: () => {} };
@@ -2174,14 +2174,9 @@ test('explicit triage is stored through CLI and MCP and can advance or close wit
   assert.equal(tasks.length, 4);
   for (const task of tasks) assert.equal(task.data().kind, 'triage');
   const moved = await h.setPhase({ taskId: tasks[0].id, phase: 'spec', agent: 'codex' });
-  assert.equal(moved.phase, 'spec');
-  assert.deepEqual(moved.warnings, []);
-  const closed = await h.done({ taskId: tasks[1].id, agent: 'codex' });
-  assert.equal(closed.phase, 'done');
-  assert.deepEqual(closed.warnings, []);
-  for (const task of tasks.slice(0, 2)) {
-    assert.ok(!(await h.taskEvents(task.id)).some(({ action }) => action === 'review-requested'));
-  }
+  assert.equal(moved.waitingReview, true);
+  const closed = await h.done({ taskId: tasks[1].id, agent: 'muse' });
+  assert.equal(closed.waitingReview, true);
   await h.linkTask({ taskId: tasks[2].id, kind: 'pr', url: 'https://example.org/pr/1' });
   assert.equal((await h.done({ taskId: tasks[2].id, agent: 'codex' })).waitingReview, true);
 });
@@ -2410,7 +2405,7 @@ test('local paths: the MCP tools and hub ask show the note; refuse comes from co
     assert.doesNotMatch(r.text, /Note: .*one computer/);
     r = await call('hub_task_link', { id: 'LPM-0001', kind: 'spec', url: '~/.agent-hub/runs/specs/terms-review-2026-12.md' });
     assert.match(r.text, /Linked to LPM-0001[\s\S]*\nNote: The spec link names ~\/\.agent-hub\/runs\/specs\/terms-review-2026-12\.md, a file on one computer/);
-    r = await call('hub_ask', { agent: 'muse', job: 'Research the brief', details: 'brief at /home/box/brief.md', run: false });
+    r = await call('hub_ask', { agent: 'muse', job: 'Research the brief', kind: 'research', details: 'brief at /home/box/brief.md', run: false });
     assert.match(r.text, /\nNote: The details names \/home\/box\/brief\.md/);
     r = await call('hub_task_note', { id: 'LPM-0001', note: 'old copy at /tmp/terms.md' });
     assert.match(r.text, /\nNote: The note names \/tmp\/terms\.md/);
@@ -2604,7 +2599,7 @@ test('AH-0164: a queued ask starts after the supervisor releases a moved-on job,
 
     await h.done({ taskId: first.id, agent: 'muse', summary: 'Moved the task on while the process still runs' });
     const second = JSON.parse(await cli('site', 'ask', 'muse', 'Second runner', '--json'));
-    assert.deepEqual(second.launch, { status: 'queued', reason: 'waiting on muse at maxParallel capacity (1/1)', agent: 'muse' });
+    assert.deepEqual(second.launch, { status: 'queued', reason: 'muse busy', agent: 'muse' });
     assert.deepEqual((await h.getTask(second.id)).askRun, { phase: 'dev', runId: null });
     assert.equal(fs.existsSync(path.join(site, 'started')), false);
     assert.equal(liveJobs({ settings, dir, prune: false }).jobs.some((job) => job.runId === firstRun.id), true);
@@ -2660,7 +2655,7 @@ test('AH-0164: two slots count across projects, a reduction waits, and MCP retur
     const third = await ask('three', 'Third');
     assert.equal(first.launch.status, 'started');
     assert.equal(second.launch.status, 'started');
-    assert.equal(third.launch.reason, 'waiting on codex at maxParallel capacity (2/2)');
+    assert.equal(third.launch.reason, 'codex busy');
     await h.done({ taskId: first.id, agent: 'codex', summary: 'First complete' });
     await h.done({ taskId: second.id, agent: 'codex', summary: 'Second complete' });
     config.agents.codex.maxParallel = 1;
@@ -2903,17 +2898,17 @@ test('AH-0191: Muse is offered and can claim only triage and research; it is nev
   const h = hub();
   const ctx = { getHub: () => h, print: () => {}, cwd: os.tmpdir(), now };
   const code = await h.addTask({ title: 'Build the page', project: 'muse', phase: 'dev', priority: 0 });
-  const research = await h.addTask({ title: 'Research hosting options', project: 'muse', phase: 'planning' });
+  const research = await h.addTask({ title: 'Research hosting options', kind: 'research', project: 'muse', phase: 'planning' });
   assert.equal((await h.claim({ agent: 'muse', project: 'muse' })).id, research.id, 'the dev task is never offered');
-  await assert.rejects(h.claim({ agent: 'muse', project: 'muse', taskId: code.id }), /muse takes only triage and research jobs \(agents\.muse\.kinds\), not work, so it can't take MUS-0001\. Hand it off: hub handoff --agent muse/);
+  await assert.rejects(h.claim({ agent: 'muse', project: 'muse', taskId: code.id }), /muse takes only triage and research jobs \(agents\.muse\.kinds\), not work\. Hand it off: hub handoff --agent muse/);
   assert.equal((await h.claim({ agent: 'codex', project: 'muse' })).id, code.id);
-  // Work assigned or sent back to Muse that it may not take isn't held for it: any AI picks it up.
+  // Only unpinned rework can move to another AI.
   for (const [field, taker] of [['assignee', 'grok'], ['returnedTo', 'antigravity']]) {
     const left = await h.addTask({ title: `Build part ${field}`, project: 'muse', phase: 'dev' });
     await h.col('tasks').doc(left.id).update({ [field]: 'muse' });
-    assert.equal((await h.claim({ agent: taker, project: 'muse' })).id, left.id, `${field} muse`);
+    assert.equal((await h.claim({ agent: taker, project: 'muse' }))?.id, field === 'assignee' ? undefined : left.id, `${field} muse`);
   }
-  await assert.rejects(run(['task', 'reviewers', 'dev=muse', '--project', 'muse'], ctx), /muse takes only triage and research jobs .*so it can't be the dev reviewer/);
+  await assert.rejects(run(['task', 'reviewers', 'dev=muse', '--project', 'muse'], ctx), /muse takes only triage and research jobs .*not review\. Hand it off/);
   // hub start tells an AI with limited kinds what it does, so the setting is the one place to change it.
   const out = [];
   await run(['start', '--agent', 'muse', '--project', 'muse'], { ...ctx, print: (x) => out.push(x) });
@@ -3306,12 +3301,13 @@ test('GH-353: the monthly workflow review: report, setting, filed once, and AIs 
   const research = await h.addTask({ title: 'Research plan limits', project: 'reports', kind: 'research', workflow: 'research', skip: ['triage'], skipWhy: 'test', phase: 'planning', agent: 'claude' });
   advance(2);
   await h.done({ taskId: research.id, agent: 'muse', summary: 'wrote it up' });
+  await h.review({ taskId: research.id, agent: 'codex', verdict: 'pass', note: 'Checked the report' });
 
   const report = await cli('report', 'workflows', '--month', month, '--project', 'reports');
   assert.match(report, /2 tasks closed/);
   assert.match(report, /quick-fix:\n  finished 0, cancelled 1\n  reviews 0, sent back 0 \(changes or fail\); moved back to an earlier step 1 times; moved up to a bigger workflow 1 times; changed to a lighter one 0 times/, 'the move up sent it back to triage, a step it had not had');
   assert.match(report, /research:\n  finished 1, cancelled 0, median 2 hours[\s\S]*steps skipped: triage 1/);
-  assert.match(report, /All workflows:[\s\S]*AI turns .*: claude 2, muse 1/);
+  assert.match(report, /All workflows:[\s\S]*AI turns .*: claude 2, codex 2/);
   const viaTool = await tool('hub_report_workflows', { month });
   assert.equal(viaTool.isError, undefined, viaTool.content[0].text);
   assert.match(viaTool.content[0].text, /quick-fix/);

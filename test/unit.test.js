@@ -249,12 +249,12 @@ test('pickNext: the author never gets its own review back by resuming or taking 
   assert.equal(hub.pickNext([mine], 'claude', 'p'), null);
 });
 
-test('pickNext: rework goes to the AI the review sent it back to, ahead of the original assignee', () => {
+test('pickNext: pinned rework stays with the requested AI', () => {
   const hub = new Hub(null, { now: () => NOW, staleHours: 6 });
   // Sent to codex, but taken over and written by claude; the review returned it to claude.
   const t = { id: 'w', project: 'p', status: 'todo', priority: 2, createdAt: NOW, phase: 'dev', assignee: 'codex', returnedTo: 'claude' };
-  assert.equal(hub.pickNext([t], 'codex', 'p'), null, 'not the original assignee');
-  assert.equal(hub.pickNext([t], 'claude', 'p').id, 'w');
+  assert.equal(hub.pickNext([t], 'codex', 'p').id, 'w');
+  assert.equal(hub.pickNext([t], 'claude', 'p'), null);
   assert.equal(hub.pickNext([t], 'codex', 'p', NOW, new Set(['claude'])).id, 'w', 'unless the author is out of usage');
 });
 
@@ -1520,7 +1520,7 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   const { nextJob } = await import('../src/dispatch.js');
   const { routingUsage } = await import('../src/routing.js');
   // Triage is planning work (AH-0191: Muse takes triage and research only, in planning).
-  const task = { id: 'P-0001', project: 'p', title: 'Scan open issues', phase: 'planning', status: 'todo' };
+  const task = { id: 'P-0001', project: 'p', title: 'Scan open issues', kind: 'triage', phase: 'planning', status: 'todo' };
   const context = {
     out: new Set(), order: ['claude', 'codex', 'grok'], reviewers: { p: { dev: 'claude' } },
     loops: new Set(['p']), canRun: () => true, running: [], maxJobs: 2, devRunner: 'codex',
@@ -1543,7 +1543,7 @@ test('routing preferences, usage windows, reserves and cross-vendor reviews', as
   assert.match(job.reason, /skipped claude.*skipped muse/);
   const withoutPreferences = { ...routed, routing: { ...routing, prefer: { triage: [] } } };
   assert.doesNotMatch(nextJob([task], withoutPreferences).reason, /skipped (claude|muse)/);
-  assert.equal(nextJob([{ ...task, assignee: 'claude' }], routed).agent, 'grok');
+  assert.equal(nextJob([{ ...task, assignee: 'claude' }], routed), null);
   assert.equal(nextJob([{ ...task, assignee: 'codex' }], routed).agent, 'codex');
   assert.equal(usage.get('codex').usedPercent, 45);
   assert.equal(nextJob([task], { ...routed, out: new Set(['grok']) }).agent, 'codex');
@@ -1692,12 +1692,12 @@ test('deploy approval: deploy phase waits for hub task approve <id> deploy; prom
 test('dispatch does nothing on the online hub, or when switched off', async () => {
   const { dispatch } = await import('../src/dispatch.js');
   const hub = { now: () => NOW, openTasks: () => { throw new Error('should not be called'); } };
-  assert.deepEqual(await dispatch(hub, { env: { HUB_CLOUD: '1' } }), { started: [], notes: [] });
-  assert.deepEqual(await dispatch(hub, { env: { HUB_NO_DISPATCH: '1' } }), { started: [], notes: [] });
-  assert.deepEqual(await dispatch(hub, { env: {}, config: { paused: true } }), { started: [], notes: [], paused: true }, 'paused by hub pause');
+  assert.deepEqual(await dispatch(hub, { env: { HUB_CLOUD: '1' } }), { started: [], skipped: [], notes: [] });
+  assert.deepEqual(await dispatch(hub, { env: { HUB_NO_DISPATCH: '1' } }), { started: [], skipped: [], notes: [] });
+  assert.deepEqual(await dispatch(hub, { env: {}, config: { paused: true } }), { started: [], skipped: [], notes: [], paused: true }, 'paused by hub pause');
 });
 
-test('dispatch reads usage for a busy assignment and hub run prints the fallback reason', async (t) => {
+test('dispatch reads usage for a busy assignment and hub run reports the pinned usage wait', async (t) => {
   const { dispatch } = await import('../src/dispatch.js');
   const home = tmp('hub-dispatch-usage-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -1746,7 +1746,7 @@ test('dispatch reads usage for a busy assignment and hub run prints the fallback
     else process.env.HUB_HOME = oldHubHome;
   }
   assert.equal(reads, 1);
-  assert.match(output.join('\n'), /Started codex on P-0002 \(work\).*usage headroom.*20% used.*skipped claude.*95% used/);
+  assert.match(output.join('\n'), /P-0002 waits — claude usage blocked .*95% used/);
 });
 
 test('dispatch reads open tasks once when idle, and fresh from the database after it starts a job', async (t) => {
@@ -1824,8 +1824,8 @@ test('dispatch only: starts just the named task, past the loop switch, with ever
   r = await dispatch(fakeHub(tasks, false), options({ only: 'P-0002', jobs: busy, canRun: (a) => a === 'codex' }));
   assert.deepEqual(r.started, []);
   // Paused and switched off still win.
-  assert.deepEqual(await dispatch(fakeHub(mk(), false), options({ only: 'P-0002', config: { paused: true, projectFolders: { p: os.tmpdir() } } })), { started: [], notes: [], paused: true });
-  assert.deepEqual(await dispatch(fakeHub(mk(), false), options({ only: 'P-0002', env: { HUB_NO_DISPATCH: '1' } })), { started: [], notes: [] });
+  assert.deepEqual(await dispatch(fakeHub(mk(), false), options({ only: 'P-0002', config: { paused: true, projectFolders: { p: os.tmpdir() } } })), { started: [], skipped: [], notes: [], paused: true });
+  assert.deepEqual(await dispatch(fakeHub(mk(), false), options({ only: 'P-0002', env: { HUB_NO_DISPATCH: '1' } })), { started: [], skipped: [], notes: [] });
 });
 
 test('hub run <id>: a person only by default, the run.agentsMayStartOne setting, closed and unknown ids (AH-0218)', async (t) => {
@@ -1896,12 +1896,12 @@ test('dispatch reports usage waits and falls back when usage cannot be read', as
     { observedAt: NOW, agent: 'codex', status: 'ok', windows: [{ name: 'weekly', usedPercent: 95 }] },
   ] });
   assert.deepEqual(waiting, {
-    started: [], notes: ['P-0001 is waiting on usage: codex: weekly is 95% used, above the 80% threshold'],
+    started: [], skipped: [{ task: 'P-0001', reason: 'codex usage blocked (weekly is 95% used, above the 80% threshold)' }], notes: ['P-0001 is waiting on usage: codex: weekly is 95% used, above the 80% threshold'],
   });
   assert.deepEqual(leased, []);
 
   const degraded = await dispatch(hub, { ...options, readUsage: async () => { throw new Error('usage unavailable'); } });
-  assert.deepEqual(degraded, { started: [], notes: ["Couldn't read usage for routing: usage unavailable"] });
+  assert.deepEqual(degraded, { started: [], skipped: [{ task: 'P-0001', reason: 'lease unavailable' }], notes: ["Couldn't read usage for routing: usage unavailable"] });
   assert.deepEqual(leased, [['P-0001', 'codex']]);
 });
 
@@ -3379,7 +3379,7 @@ test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewe
     ]));
     const available = kind === 'subscription';
     const check = createSignInCheck(probe, { env });
-    const runnerOptions = { jobs: (await import('../src/jobs.js')).NO_JOBS, env, config, check, has: () => true, canRun: () => true, runSignIn: probe };
+    const runnerOptions = { jobs: (await import('../src/jobs.js')).NO_JOBS, env, config, check, readUsage: async () => [], has: () => true, canRun: () => true, runSignIn: probe };
     const outputs = [];
     const ctx = { getHub: () => db, cwd: home, dispatch: false, runnerOptions, print: (line) => outputs.push(line) };
 
@@ -3405,8 +3405,12 @@ test('sign-in availability agrees in Doctor, agents, MCP, and worker and reviewe
         ...db, openTasks: async () => [worker, review, returned],
         getProject: async () => ({ loop: true, reviewers: { dev: agent } }),
       }, runnerOptions);
-      for (const entry of queue) assert.equal(entry.why?.includes(`${agent}: ${kind}`) ?? false, !available);
-      if (available) assert.ok(queue.every((entry) => entry.why === null));
+      if (available) {
+        assert.equal(queue.filter((entry) => !entry.why).length, 1);
+        assert.ok(queue.filter((entry) => entry.why).every((entry) => /busy|folder locked/.test(entry.why)));
+      } else {
+        for (const entry of queue) assert.ok(entry.why.includes(kind), entry.why);
+      }
     }
   }
 });
@@ -3479,11 +3483,11 @@ test('MCP: hub_task_priority preserves priority zero', async () => {
   assert.equal(result.isError, undefined, JSON.stringify(result));
 });
 
-test('gateFor exempts only explicit triage without implementation links', async () => {
+test('gateFor requires review without isolation evidence', async () => {
   const { gateFor } = await import('../src/store.js');
   const task = { phase: 'planning', kind: 'triage', links: { issue: 'https://example.org/1' } };
-  assert.equal(gateFor(task, 'done'), null);
-  assert.equal(gateFor(task, 'spec'), null);
+  assert.equal(gateFor(task, 'done'), 'planning');
+  assert.equal(gateFor(task, 'spec'), 'planning');
   for (const link of ['pr', 'spec', 'runbook', 'deploy']) {
     assert.equal(gateFor({ ...task, links: { [link]: 'https://example.org/1' } }, 'done'), 'planning');
   }
@@ -4488,7 +4492,7 @@ test('AH-0164: config caps are validated, elevation is interactive, and writes k
     return JSON.parse(output[0]);
   };
   try {
-    assert.equal((await cli()).settings.length, 34); // 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models, 1 GH-353 monthly review
+    assert.equal((await cli()).settings.length, 36); // 2 AH-0161 settings, 5 maxParallel caps, 5 AH-0191 job kinds, 2 AH-0115 guard settings, 7 AH-0252 workflow settings, 4 AH-0266 server settings, 6 GH-349/GH-350 shared workflow settings, 2 GH-351 roles, 2 GH-352 models, 1 GH-353 monthly review
     assert.equal((await cli('get', 'agents.grok.maxParallel')).source, 'default');
     assert.equal((await cli('get', 'agents.muse.maxParallel')).value, 2);
     await assert.rejects(cli('set', 'agents.grok.maxParallel', '3'), /integer 1 or 2/);
@@ -4530,20 +4534,20 @@ test('AH-0164: reservations survive lease clearance and share the AI, folder and
   const first = { id: 'P-1', project: 'p', run: { id: 'r-one', agent: 'muse', pid: null, startedAt: now } };
   assert.equal(jobSnapshot({ dir, settings, tasks: [first], liveLease: () => true }).jobs.length, 1, 'lease and pending reservation occupy one slot');
   // Triage in planning: a kind of job Muse takes (AH-0191).
-  const second = { id: 'Q-1', project: 'q', title: 'Triage open issues', assignee: 'muse', phase: 'planning', status: 'todo', askRun: { phase: 'planning', runId: null } };
+  const second = { id: 'Q-1', project: 'q', kind: 'triage', title: 'Triage open issues', assignee: 'muse', phase: 'planning', status: 'todo', askRun: { phase: 'planning', runId: null } };
   const reasons = new Map();
   const snapshot = jobSnapshot({ dir, settings });
   const context = {
     folders: { p, q }, loops: new Set(), out: new Set(), canRun: () => true, live: () => false,
-    running: snapshot.jobs, activeTasks: snapshot.activeTasks, reasons, maxJobs: 1,
+    laneSlots: 0, running: snapshot.jobs, activeTasks: snapshot.activeTasks, reasons, maxJobs: 1,
   };
   assert.equal(nextJob([second], context), null);
-  assert.equal(reasons.get(second.id), 'waiting on muse at maxParallel capacity (1/1)');
+  assert.equal(reasons.get(second.id), 'muse busy');
   assert.equal(nextJob([second], { ...context, caps: { muse: 2 } }), null);
-  assert.equal(reasons.get(second.id), 'waiting at maxJobs capacity (1/1)');
+  assert.equal(reasons.get(second.id), 'shared slots full');
   assert.equal(nextJob([second], { ...context, caps: { muse: 2 }, maxJobs: 3 }).agent, 'muse');
   assert.equal(nextJob([second], { ...context, caps: { muse: 2 }, maxJobs: 3, folders: { q: path.join(p, '.') } }), null);
-  assert.equal(reasons.get(second.id), 'waiting for the writer in this project folder');
+  assert.equal(reasons.get(second.id), 'folder locked by P-1');
   assert.equal(snapshot.jobs[0].folder, canonicalFolder(p));
 
   writeReservation({ runId: 'r-two', agent: 'muse', project: 'q', folder: q, reservedAt: now, state: 'running',
@@ -6174,7 +6178,7 @@ test('AH-0191: job kinds per AI: Muse takes triage and research only, and the se
 
   // Triage and research count only in planning; anything else is work.
   assert.equal(taskKind({ title: 'Research pricing' }), 'research');
-  assert.equal(jobKindOf({ title: 'Triage open issues', phase: 'planning' }), 'triage');
+  assert.equal(jobKindOf({ title: 'Triage open issues', phase: 'planning' }), 'work');
   assert.equal(jobKindOf({ title: 'x', kind: 'research', phase: 'planning' }), 'research');
   assert.equal(jobKindOf({ title: 'Triage open issues', phase: 'dev' }), 'work');
   assert.equal(jobKindOf({ title: 'Triage open issues' }), 'work', 'no phase is dev');
@@ -6195,7 +6199,7 @@ test('AH-0191: dispatch never gives Muse code, rework or reviews, even with ever
   };
   const others = new Set(['claude', 'codex', 'antigravity', 'grok']);
   const dev = { id: 'P-1', project: 'p', title: 'Build the page', phase: 'dev', status: 'todo' };
-  const triage = { id: 'P-2', project: 'p', title: 'Triage open issues', phase: 'planning', status: 'todo' };
+  const triage = { id: 'P-2', project: 'p', kind: 'triage', title: 'Triage open issues', phase: 'planning', status: 'todo' };
   const review = { id: 'P-3', project: 'p', title: 'Build it', phase: 'review', status: 'todo', builder: 'claude', review: { phase: 'dev', author: 'claude' } };
   const returned = { ...dev, id: 'P-4', returnedTo: 'muse' };
   const assigned = { ...dev, id: 'P-5', assignee: 'muse' };
@@ -6209,9 +6213,9 @@ test('AH-0191: dispatch never gives Muse code, rework or reviews, even with ever
   assert.match(guardSkipped.get(dev.id), /muse: muse takes only triage and research jobs \(agents\.muse\.kinds\), not work/);
   assert.equal(nextJob([triage], { ...base, out: others }).agent, 'muse');
   assert.equal(nextJob([triage], { ...base, roles: undefined }).agent, 'muse', 'triage is Muse\'s primary role by default');
-  // Work left for Muse (sent back to it, or assigned) goes to another AI instead of waiting for it.
+  // Returned work can move, explicit assignments wait.
   assert.equal(nextJob([returned], base).agent, 'codex');
-  assert.equal(nextJob([assigned], base).agent, 'codex');
+  assert.equal(nextJob([assigned], base), null);
   // A configured reviewer that may not review is skipped; another AI reviews, and hub run says why.
   const reviewSkipped = new Map();
   const job = nextJob([review], { ...base, reviewers: { p: { dev: 'muse' } }, reviewSkipped });
@@ -6635,7 +6639,7 @@ test('GH-351: primary roles pick the AI for a step; usage, kinds and the author 
   const busy = { ...base, running: [{ agent: 'claude', project: 'q', kind: 'work' }] };
   const reasons = new Map();
   assert.equal(nextJob([t('c')], { ...busy, reasons }), null);
-  assert.match(reasons.get('c'), /waiting on claude/);
+  assert.match(reasons.get('c'), /claude busy/);
   assert.equal(nextJob([t('c')], { ...busy, roles: { ...base.roles, whenBusy: 'next' } }).agent, 'codex');
   // Code review: never the author, never the author's company, even with review.crossVendor off.
   const ownReview = t('rv2', { phase: 'review', builder: 'codex', review: { phase: 'dev', author: 'codex' } });
@@ -6653,7 +6657,7 @@ test('GH-351: primary roles pick the AI for a step; usage, kinds and the author 
   const otherVendor = { ...base, routing: { otherVendorReviewer: true }, running: [{ agent: 'codex', project: 'q', kind: 'review' }] };
   const held = new Map();
   assert.equal(nextJob([codeReview], { ...otherVendor, reasons: held }), null);
-  assert.match(held.get('rv5'), /waiting on codex/);
+  assert.match(held.get('rv5'), /codex busy/);
   assert.notEqual(nextJob([codeReview], { ...otherVendor, roles: { ...base.roles, whenBusy: 'next' } }).agent, 'codex');
   // Usage is read when two AIs share a role, even with no routing limits set (Codex review on PR 367).
   const { rolesNeedUsage } = await import('../src/roles.js');
@@ -7054,4 +7058,68 @@ test('AH-0266 loop test findings: Claude reads its instructions in the AI user\'
   assert.deepEqual(codexGitDirs(wt), ['--add-dir', own, '--add-dir', path.join(repo, '.git')]);
   // Not a git folder: nothing extra.
   assert.deepEqual(codexGitDirs(tmp('hub-nogit-')), []);
+});
+
+test('AH-0161: lane capacity, pin precedence and owner thresholds', async () => {
+  const { nextJob } = await import('../src/dispatch.js');
+  const reasons = new Map();
+  const task = { id: 'T-2', project: 'p', phase: 'planning', status: 'todo', kind: 'research', assignee: 'muse' };
+  const c = {
+    reasons, folders: { p: '/project' }, loops: new Set(['p']), out: new Set(), live: () => false,
+    running: [{ agent: 'codex', project: 'p', task: 'T-1', kind: 'work' }], maxJobs: 1,
+    canRun: () => true, order: ['muse', 'codex'], devRunner: 'muse', roles: { primary: {} },
+    usage: new Map([['muse', { name: 'weekly', usedPercent: 69 }]]),
+  };
+  for (const kind of ['triage', 'research']) {
+    for (const phase of ['triage', 'planning']) assert.equal(nextJob([{ ...task, phase, kind }], c).lane, true);
+  }
+  const wait = (options, expected) => {
+    assert.equal(nextJob([task], { ...c, ...options }), null);
+    assert.match(reasons.get(task.id), expected);
+  };
+  wait({ laneSlots: 0 }, /^shared slots full$/);
+  wait({ laneSlots: 0, maxJobs: 2 }, /^folder locked by T-1$/);
+  wait({ out: new Set(['muse']) }, /^muse usage blocked/);
+  wait({ canRun: () => false }, /^muse unavailable/);
+  wait({ routing: { reservePercent: { muse: 40 } } }, /40% reserve/);
+  wait({ routing: { reviewOnlyAtPercent: 65 } }, /review only at 65%/);
+  const running = [{ lane: true, agent: 'muse', project: 'p' }];
+  wait({ running }, /^muse lane full$/);
+  wait({ running, laneSlots: 2 }, /^muse busy$/);
+  assert.equal(nextJob([{ ...task, assignee: 'codex' }], { ...c, running }).agent, 'codex');
+  c.usage.get('muse').usedPercent = 80;
+  wait({}, /review only at 80%/);
+  c.usage.get('muse').usedPercent = 90;
+  wait({}, /removal threshold 90%/);
+  for (const builderSelection of ['headroom', 'order', 'fixed']) {
+    const plain = { ...task, assignee: null, kind: undefined, title: 'Research docs' };
+    assert.equal(nextJob([plain], { ...c, usage: new Map(), running: [], builderSelection }).agent, 'codex');
+  }
+});
+
+test('AH-0161: local lane settings preserve siblings and protect widening and reset', async () => {
+  const { setConfigSetting, unsetConfigSetting, laneSlots, getConfigSetting } = await import('../src/settings.js');
+  const dir = tmp('lane-settings-');
+  const person = { dir, ctx: { stdin: { isTTY: true } }, env: {} };
+  const ai = { ...person, values: { agent: 'muse' } };
+  const key = 'agents.muse.laneSlots';
+  for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, 'bad']) {
+    assert.throws(() => setConfigSetting(key, bad, person), /non-negative safe integer/);
+    const warnings = [];
+    assert.equal(laneSlots({ agents: { muse: { laneSlots: bad } } }, (w) => warnings.push(w)), 1);
+    assert.deepEqual(warnings, [key + ' must be a non-negative safe integer.']);
+  }
+  assert.throws(() => setConfigSetting(key, 2, ai), /interactive terminal/);
+  setConfigSetting('agents.muse.maxParallel', 2, person);
+  setConfigSetting(key, 2, person);
+  const read = () => JSON.parse(fs.readFileSync(path.join(dir, 'config.json')));
+  assert.equal(getConfigSetting(key, read()).value, 2);
+  unsetConfigSetting(key, ai);
+  assert.equal(read().agents.muse.maxParallel, 2);
+  const close = 'review.closeReadOnlyFindings';
+  setConfigSetting(close, false, ai);
+  assert.throws(() => setConfigSetting(close, true, ai), /interactive terminal/);
+  assert.throws(() => unsetConfigSetting(close, ai), /interactive terminal/);
+  unsetConfigSetting(close, person);
+  assert.equal(getConfigSetting(close, read()).value, true);
 });

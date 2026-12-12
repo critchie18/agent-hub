@@ -4,8 +4,8 @@
 
 **Decisions already made by the user** (hub notes n-6ay7c, n-b7d45):
 - Every phase's work is reviewed by a different AI. Antigravity reviews planning and spec.
-- Deploys go live on their own once the deploy work passes review and CI is green. The user hears about it afterwards.
-- At most **two** AI jobs run at the same time on this computer.
+- The user must approve each deploy.
+- By default at most **two** shared AI jobs run at the same time on this computer.
 
 ## 1. What triggers a job
 
@@ -28,7 +28,7 @@ For each open, unclaimed task in the project, in priority order:
 
 "Available" means: not out of usage, installed here (`canRun`), and below its configured parallel-run cap. The limits:
 - Per AI, `agents.<ai>.maxParallel` jobs across all projects on this computer (default 1, maximum 2, [AH-0164](../specs/AH-0164-per-ai-parallel-cap.md)).
-- At most two jobs at once on this computer, across all projects (a setting, default 2).
+- At most two shared jobs at once on this computer, across all projects (a setting, default 2).
 - **At most one job that writes in a project folder at a time** (work and rework). The second slot can hold a review, which only reads and records a verdict, or a job in another project. Two writers in one folder would clash over uncommitted files and git's lock.
 
 Dispatch also picks up stale claims and claims stranded by an AI that's out of usage, the same way `pickNext` does.
@@ -88,3 +88,11 @@ Automation means AIs run with nobody watching, so it makes AH-0007 more urgent. 
 
 - Merging GitHub pull requests (agent-hub commits to main).
 - Running AIs on other computers or in the cloud.
+
+## AH-0161 scheduling and queue output
+
+`hub ask muse "Compare options" --kind research` pins a planning job. Explicit triage and research tasks use the research workflow by default. A title alone grants no special eligibility. All selectors respect `agents.<ai>.kinds`. Pins wait through usage, sign-in and capacity limits. Unpinned rework can move to another eligible AI. Reviews still require independence.
+
+`agents.muse.laneSlots` defaults to one per computer. Zero restores shared scheduling. Only explicit triage and research work in triage or planning may use an independent slot. The AI cap and owner reserve still apply. While AH-0165 and protected execution are unavailable, the lane waits before acquiring a lease. Review remains required without verified evidence even with `review.closeReadOnlyFindings` enabled.
+
+Dispatch returns `skipped` in queue order. Run, tick, daemon, post-command output and status show waits alongside starts, for example `AH-0160 waits — shared slots full`. Status simulates capacity without launching work. See the [precedence and verification rules](../specs/AH-0161-muse-dispatch.md).

@@ -24,7 +24,7 @@ export function routingUsage(rows, now, config) {
   return usage;
 }
 
-export function usageBlock(agent, routing, usage) {
+export function usageBlock(agent, routing, usage, type) {
   const reading = usage?.get(agent);
   if (!reading) return null;
   const max = routing?.maxUsedPercent;
@@ -34,6 +34,14 @@ export function usageBlock(agent, routing, usage) {
       return `${name} is ${usedPercent}% used, preserving a ${reserve}% reserve`;
     }
     if (percent(max) && usedPercent > max) return `${name} is ${usedPercent}% used, above the ${max}% threshold`;
+    if (type) {
+      const policy = routing?.agents?.[agent];
+      const review = policy?.reviewOnlyAtPercent ?? routing?.reviewOnlyAtPercent ?? 80;
+      const remove = policy?.removeAtPercent ?? routing?.removeAtPercent ?? 90;
+      if (!percent(review) || !percent(remove) || review >= remove) return 'invalid usage thresholds';
+      if (usedPercent >= remove) return `${name} is ${usedPercent}% used, removal threshold ${remove}%`;
+      if (type !== 'review' && usedPercent >= review) return `${name} is ${usedPercent}% used, review only at ${review}%`;
+    }
   }
   return null;
 }
