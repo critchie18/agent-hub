@@ -1,13 +1,13 @@
 # AH-0219 spec: one job per AI counts live processes
 
-Built from `docs/plans/AH-0219-live-job-cap.md` (planning review PASS, Grok, 2026-12-06, at 8fb0218).
+Based on the [reviewed plan](../plans/AH-0219-live-job-cap.md). On one computer, moving a task releases its lease. A live job still occupies one slot until its processes exit, regardless of elapsed time.
 
 [AH-0164](AH-0164-per-ai-parallel-cap.md) adds versioned reservations and makes the per-AI cap configurable. The legacy register and discovery described below remain available during upgrades.
 
 ## Settings (`~/.agent-hub/config.json`)
 - `jobs.countProcesses` (default `true`): count the legacy PID-keyed register. Versioned reservations always count.
 - `jobs.countUnregistered` (default `true`): count the process scan.
-- Anything but `true`/`false` stops dispatch (`jobSettings` throws, naming the setting). `false` gives a `fix` line in `hub doctor`.
+- Missing or null values use the defaults. Other non-booleans stop dispatch. Only a person should disable either check. Doing so can allow overlapping jobs.
 
 ## Data
 - The register: `<hubDir>/runs/jobs/<agent>-<pid>.json`, folder 0700, file 0600, created with `wx`. Fields: `agent, task, project, kind, pid, startedAt, log, procStart`.
@@ -40,6 +40,43 @@ Built from `docs/plans/AH-0219-live-job-cap.md` (planning review PASS, Grok, 202
 ## Not in this task
 - Stopping lingering jobs; cross-computer counts (AH-0177); person-only settings (AH-0225 with AH-0193/AH-0194).
 
-## Tests
-- `test/unit.test.js`: every runner's launch args match its `jobMatch`; non-matches (app-server, interactive, other programs naming an AI); settings; register (mode, exclusive), released-but-running, leftover in the group, pid reuse, all ended, escaped sandbox, job from before the update, one job counted once, fail-closed cases, `processState`; dispatch with a lingering job, `maxJobs` filled by lingering jobs, `allBusy`, and registration of a new job; status and doctor text; a Linux `/proc` text fixture (raw start tick kept, `CLK_TCK` falls back to 100, doctor shows the start time); macOS and Windows process lists.
-- `test/firestore.test.js`: dispatch on the emulator: a Codex job moves its task to review while its process runs; no second Codex job; after it ends, the next one starts and the dead entry is removed.
+## Acceptance checks
+
+These are required outcomes. Use isolated register directories, simulated process lists and fake runners in automated tests. The live checks below require a separate rollout.
+
+### Dispatch and launch
+
+1. In the Firestore emulator (`test/firestore.test.js`), start a fake Codex job with a second eligible Codex task queued. Move the first to review and confirm its run lease clears. Keep its process alive through another dispatch. Assert zero additional Codex starts and status containing `lingering: its task moved on to review`. End the process, dispatch again and assert the stale entry disappears and exactly one new job starts.
+2. Repeat in unit fixtures with a handoff, a closed task and a replacement run ID. Advance the clock by days. The old process still counts, a closed task reads `lingering: its task is closed`, and an eligible different AI can work if computer and writer limits permit.
+3. Combine a local lease, reservation, legacy record, leader and matching descendants for one job. Assert one occupied slot, including when only the reservation exists before launch. With the default cap of one, concurrent dispatch rounds cannot both admit a job for that AI. With a fixture cap of two, admit one more and block a third. Fill `maxJobs` with lingering jobs alone and assert no AI starts. Verify a known writer still blocks a conflicting writer.
+4. Capture spawn options for the supervisor and runner. Both launch detached. Verify the launching client disconnects and can exit while the supervised runner continues, with output going to its log. In the supervised stand-in test, verify exit triggers dispatch and releases capacity without another task transition.
+
+### Register and discovery (`test/unit.test.js`)
+
+| Fixture | Expected result |
+| --- | --- |
+| Record a legacy job twice for one PID | Read back all fields and platform start identifier above. Check POSIX permissions and that the second exclusive write fails without replacing the first. |
+| Matching leader, then only a POSIX group or session member, then neither | Count one, one, zero. Prune the dead entry. With scanning disabled simulate `ESRCH` for PID and group, PID only on Windows. |
+| Live PID with different start identifier | Prune the old record. Independently count a new matching headless command. |
+| Probe returns `EPERM`, unknown error, or start identifier missing at either observation | Keep the slot. Treat permission denial as alive. For unknown state or missing time check doctor for `can't tell whether process <pid> is running` or `the start time of process <pid> can't be read`. |
+| Corrupt record with recognizable AI, then unidentifiable record, then failed process listing | Block that AI in the first case and all AIs in the latter two. Assert doctor reports the cause and status reports `every AI counts as busy` for global failures. |
+| Each runner's generated argv and the aliases, wrappers and extensions above | Match its own AI only. Include a manual headless run, pre-upgrade Codex and an escaped, reparented sandbox as independent jobs. Collapse same-tree matches by ancestry, group or session. |
+| Interactive CLI, app-server, unrelated executable with marker in prompt or path, other user, zombie | No occupied slot from any of these fixtures. |
+| Linux, macOS and Windows process fixtures | Compare parsed IDs, argv and start values to the platform fields above. On Linux check boot time plus ticks divided by clock rate, fallback rate 100, unknown duration without boot time and unchanged raw ticks. |
+
+### Configuration and diagnostics
+
+- Test omitted, null and explicit true settings with both sources populated. Disable each separately in fixtures and verify only that source disappears, reservations still count and doctor gives a `fix` naming the setting. Check README guidance on person-only changes, overlap risk and running the loop on one computer.
+- Supply an array for `jobs`, then a string or number for each switch. Assert no launch and the corresponding exact message below, substituting the key and JSON-encoded value.
+
+```text
+The "jobs" setting in ~/.agent-hub/config.json must be an object, e.g. { "countProcesses": true }.
+jobs.<key> in ~/.agent-hub/config.json must be true or false (default true), not <value>.
+```
+
+- Compare status text and JSON against a mixed snapshot. Check local totals, per-AI limits, task, PID or pending reservation ID, elapsed time and unregistered labels. Add a live remote lease and verify a warning naming the computer and task without changing local counts. Expire it and verify the warning disappears.
+- Check doctor with a clean snapshot (`ok`), above-cap trees and an unregistered sandbox. Expect a separate finding for each exceeded cap and each unregistered process with PID, command identification, start time when available and manual stop guidance. Assert neither diagnostics nor dispatch sends a terminating signal.
+
+### Live acceptance on pvm-ai
+
+During an approved loop run at the default cap, correlate status and dispatch logs with repeated `ps -o pid,ppid,pgid,sid,etime,args -p <pid-list>` samples. Verify each detached session leader has PID = PGID = SID even when launched from Hub MCP. Confirm the launcher can exit independently. Observe a task move while its job lingers and verify the next same-AI session starts only after exit. With an escaped Codex sandbox present, verify doctor identifies it and Codex stays blocked. Record these observations separately from CI.
