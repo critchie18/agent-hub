@@ -131,3 +131,54 @@ test('T2.6 Retry-After takes precedence over quota reset, with a minute fallback
     assert.equal(f.calls.length, 2);
   }
 });
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { startJob } from '../src/delegate.js';
+
+function temporaryHome(t) {
+  const previous = process.env.HUB_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-app-'));
+  process.env.HUB_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_HOME;
+    else process.env.HUB_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  return home;
+}
+
+test('T2.12 mint requires a private operator directory and regular key file', { skip: !process.getuid }, async (t) => {
+  const folder = path.join(temporaryHome(t), 'github-apps');
+  fs.mkdirSync(folder, { mode: 0o700 });
+  const keyPath = path.join(folder, 'claude.pem');
+  fs.writeFileSync(keyPath, pem, { mode: 0o600 });
+  const f = fake([ok]);
+  const attempt = () => mint(f, { app: { ...app, keyPath }, readFile: undefined });
+  fs.chmodSync(folder, 0o755);
+  await assert.rejects(attempt(), { code: 'key-unreadable' });
+  fs.chmodSync(folder, 0o700);
+  fs.chmodSync(keyPath, 0o644);
+  await assert.rejects(attempt(), { code: 'key-unreadable' });
+  fs.chmodSync(keyPath, 0o600);
+  fs.renameSync(keyPath, keyPath + '.real');
+  fs.symlinkSync(keyPath + '.real', keyPath);
+  await assert.rejects(attempt(), { code: 'key-unreadable' });
+  assert.equal(f.calls.length, 0);
+  fs.unlinkSync(keyPath);
+  fs.renameSync(keyPath + '.real', keyPath);
+  assert.equal((await attempt()).token, ok.json.token);
+});
+
+test('T2.16 refuse credentials before writing instructions or starting a runner', (t) => {
+  const dir = temporaryHome(t);
+  for (const details of [pem, ok.json.token, signAppJwt({ appId: 123, privateKey: pem })]) {
+    const task = { id: 'AH-0284', title: 'Job', phase: 'dev', askedBy: 'claude', details };
+    assert.throws(() => startJob({
+      agent: 'codex', task, dir, config: { guard: { secrets: 'off' } },
+      spawnFn: () => assert.fail('started'),
+    }), { message: 'Job instructions contain a possible private key, GitHub installation token or signed JWT.' });
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'runs')), []);
+  }
+});

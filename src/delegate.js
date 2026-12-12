@@ -1,3 +1,4 @@
+import { checkJobInstructions } from './guard.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -584,7 +585,9 @@ export function startJob({ agent, task, dir, kind = 'work', spawnFn = spawn, now
   const r = RUNNERS[agent];
   const { file, log } = jobFiles(task, agent, kind, runId || now.toISOString().replace(/[:.]/g, '-'));
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, `${promptFor({ agent, task, dir, kind, config, packet })}\n`, { mode: 0o600 });
+  const instructions = promptFor({ agent, task, dir, kind, config, packet });
+  checkJobInstructions(instructions);
+  fs.writeFileSync(file, `${instructions}\n`, { mode: 0o600 });
   const prompt = pointer(file, task);
   // Never fall back to this user when jobs.runAs is set but not ready (AH-0241).
   const blocked = runAsCheck(config, { env });
