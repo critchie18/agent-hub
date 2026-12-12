@@ -1,0 +1,42 @@
+# AH-0159 — Choosing an unattended builder
+
+[Plan](../plans/AH-0159-builder-selection.md) · [PR 403](https://github.com/critchie18/agent-hub/pull/403)
+
+Use one decision function for dispatch and queue previews. Each row below specifies a behavior and its acceptance test. Inject clocks, account readers, history, locks and fake runners. Unless specified, candidates are available with fresh readings, valid permissions and an independent reviewer.
+
+## Local settings
+
+Resolve these fields from `~/.agent-hub/config.json` in one validator. Defaults apply only to omitted fields. Percentages are finite numbers in percentage points, including fractions.
+
+| Contract | Check |
+| --- | --- |
+| Top-level `builderSelection` defaults to `headroom`. Accept exactly `headroom`, `fixed`, `order`. Keep `devRunner` defaulting to Codex for fixed mode. Validate it against registered build runners even when inactive. | Load empty config and each mode. Reject null, uppercase and unknown modes with `builderSelection must be headroom, fixed or order`. Reject unknown runners and Muse with `devRunner must name a supported builder`. |
+| Top-level `reviewOnlyAtPercent` and `removeAtPercent` default to 80 and 90. Each corresponding `agents.<ai>` field overrides just that value. Validate global and every merged pair. | Accept 0/100 and 79.5/90. With global 70/85 and one AI overriding removal to 75, assert 70/75 for it and 70/85 elsewhere. Reject strings, null, negatives, above 100, equal and reversed pairs including inherited conflicts. Emit `<scope> requires 0 <= reviewOnlyAtPercent < removeAtPercent <= 100` with scope `global` or `agents.<ai>`. |
+| Use `jobCostPercent.work` (10, including rework) and `jobCostPercent.review` (5) as initial fallback budgets per window. Allow overrides at `agents.<ai>.jobCostPercent.<kind>`. Top-level `usageRefreshSeconds` defaults to 60 per vendor. | Test defaults, partial inheritance and overrides. Reject costs outside (0,100] or nonnumbers with `<path> must be a number above 0 and at most 100`. Reject zero, negative, fractional or nonnumeric intervals with `usageRefreshSeconds must be a positive integer`. |
+| Invalid settings stop unattended selection before any launch. | For every error above assert identical diagnostic in queue and dispatch, zero launches and successful retry after correction. |
+
+## Account readings and reserves
+
+| Contract | Check |
+| --- | --- |
+| Before ranking, refresh due vendors through existing permitted local readers. Share attempts across passes on the same computer and account, including failures and concurrent requests. Cache only normalized results. Never advance observation time on reuse. | Race two passes at second 0, repeat at 59 and 60. Expect one attempt through 59 and a second at 60 per vendor. Repeat with timeout, a second vendor and a custom interval. Confirm no model prompt, paid fallback or raw reader error in output. |
+| Require usable current account data. A failed refresh, missing or invalid reading, stale snapshot under the existing 15-minute TTL or no active windows holds that AI. Cache age cannot extend freshness. | Exercise each case alone and alongside a fresh alternative. Assert wait or fallback respectively. Check both sides of the existing TTL cutoff inside a longer refresh interval. |
+| Follow [AH-0095](AH-0095-follow-ups.md) reset handling. At reset drop that window's block. For Claude weekly usage prefer the explicit reset, otherwise use the first configured weekly reset after capture. Never infer zero usage. | Cross Friday 06:00 Chicago in winter and summer with a fresh Claude snapshot and a remaining low five-hour window. Assert release at reset. Repeat with later explicit reset, stale data, another blocked window, manual out and unknown reset without schedule. None permits early release. |
+| For each active window add the matching valid #106 estimate for AI, job kind and window to measured use. Fall back to configured cost for absent, negative or nonfinite estimates. Compare without rounding. Require projected use strictly below review-only for work and removal for review. | With cost 5, test 74.99/75 for work and 84.99/85 for review. Only the lower value passes each pair. At measured 80 only review can pass and at 90 neither can. Repeat with custom limits, a second limiting window and a history estimate of 2 replacing fallback 10 at 72. Invalid history restores the block. |
+| Also apply existing caps to projection. Allow at most `routing.maxUsedPercent` and require strictly less than 100 minus a positive `routing.reservePercent.<ai>`. All limits must pass. Leave running jobs alone. | Max 65 permits 65 and blocks 65.01. Reserve 35 blocks 65. Combine both with stricter new thresholds, then remove legacy caps. Verify a crossing prevents new starts without cancelling a running child. |
+
+## Dispatch and review
+
+| Contract | Check |
+| --- | --- |
+| Keep existing task, loop, project, folder, claim, concurrency and write-lock guards. Filter candidates by availability, local runner, unattended switches, kind permissions, usage and capacity before ranking. Muse never builds or reviews. Grok never reviews. | Disable each guard independently and assert no conflicting spawn. Make each disallowed candidate highest in every mode and verify fallback or wait. Include Grok as a permitted builder when enabled. |
+| Deduplicate the configured fallback order by first occurrence, using the existing default list when empty. Headroom maximizes the minimum measured percentage remaining across active windows. Break ties by list position. Fixed prepends devRunner. Order uses the list unchanged. Builder primary roles and routing preferences cannot reorder these choices. | Order A,B,C with usage A 10/60, B 30/40, C 40/20 and fixed C yields B, C, A respectively. Set conflicting primary and preferred agents. Repeat with duplicates, empty list and busy C (fixed picks A). Verify different costs affect eligibility only. |
+| Explicit `hub ask` stays pinned even on rework. Otherwise prefer the prior builder for returned work while eligible, then rerank immediately under the selected mode. | In each mode give the previous builder less headroom but sufficient budget. Verify it wins, then make it busy, over projected limit or disabled. Expect another eligible builder on the same pass. Repeat pinned and expect a wait for that target. |
+| For review-required work require an eligible independent reviewer before launch. Skip infeasible builder choices and try the next permitted choice. At review recheck against the actual builder, including after rerouting. Preserve existing reviewer preferences among eligible candidates. Exclude the author, same vendor, same effective model family and unverifiable independence. | Pair Claude with Antigravity running Claude, then unknown family, then confirmed Gemini. Only the last pairing qualifies. Verify same CLI cannot self-review. Test a preferred but excluded reviewer, a viable second builder, changed reviewer availability and no independent pair. With no pair launch nothing. |
+| Report identical choice or blocking reason for identical inputs without queue launches. Use existing guard messages, `<ai> usage unavailable: <reason>` (missing, invalid, stale, refresh failed or no active windows), `<ai> <window> projected <p>% must be <op> <limit>% (<rule>)` or `<ai> has no eligible independent reviewer`. Use the tightest applicable cap and show each blocking window. Append `retry at <UTC ISO timestamp>` for the next known cache refresh or earlier applicable reset, otherwise `retry time unknown`. | Snapshot both paths for each wait, including pinned busy, two limits, unknown data, cached failure and reset. Check comparator, rule name, timestamp and zero queue spawns. Advance the clock and verify reevaluation. |
+
+## Integration checks
+
+- Assert every new setting and override has a default or inheritance rule and rationale in `src/settings.js` and `docs/settings.md`. Compare registry values with empty-config resolution.
+- Check AH-0013 plan and spec section on builder choice and `hub help` for all modes, default, fallback, rework and reserve rules. Snapshot `hub usage` with custom thresholds, measured and projected use, limiting window and retry information matching queue output.
+- Run `npm test` and PR CI. Keep #158 UI and shared storage, new telemetry, #106 history storage and overshoot reporting outside this change.
