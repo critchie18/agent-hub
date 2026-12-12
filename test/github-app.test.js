@@ -263,3 +263,40 @@ test('T2.9 job guard removes aliases and Hub can still call the underlying CLI',
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.readFileSync(record, 'utf8'), 'pr view\napi repos/o/r\n');
 });
+
+test('T2.10/T2.17: app approvals on linked PRs raise doctor warnings without review credit', async () => {
+  const { syncTaskGithubPrReview } = await import('../src/sync.js');
+  const { appApprovalChecks, formatDoctor } = await import('../src/doctor.js');
+  const task = { id: 'AH-284', project: 'p', links: {
+    pr: 'https://github.com/o/r/pull/10', extra: 'https://github.com/o/r/pull/11',
+  } };
+  const cfg = { github: { apps: { codex: { ...app, slug: 'custom' } } } };
+  const notes = new Map();
+  let recorded;
+  const hub = {
+    upsertNote: async (n) => notes.set(n.key, { ...n, status: 'open' }),
+    recordGithubPrReview: async ({ reviews }) => { recorded = reviews; },
+  };
+  const human = { user: { login: 'person' }, state: 'APPROVED' };
+  const gh = {
+    pullRequest: async () => ({ head: { sha: 'a'.repeat(40) } }),
+    pullRequestReviews: async (_, id) => [
+      { id, user: { login: 'Custom[bot]' }, state: 'APPROVED' }, human,
+    ],
+  };
+  await syncTaskGithubPrReview(hub, gh, task, cfg);
+  assert.equal(notes.size, 2);
+  await syncTaskGithubPrReview(hub, gh, task, { ...cfg, review: { acceptGithubReview: true } });
+  assert.deepEqual(recorded, [human]);
+  assert.equal(notes.size, 2);
+  const [first, second] = notes.values();
+  assert.equal(first.severity, 'high');
+  assert.deepEqual(first.taskIds, [task.id]);
+  second.status = 'fixed';
+  hub.col = () => ({ where: () => ({ get: async () => ({
+    docs: [...notes.values()].map((n) => ({ data: () => n })),
+  }) }) });
+  const checks = await appApprovalChecks(hub);
+  assert.equal(checks.length, 1);
+  assert.match(formatDoctor(checks), /custom\[bot\] approved PR #10\. No AI approves on GitHub\./);
+});

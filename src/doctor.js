@@ -616,3 +616,10 @@ export function formatDoctor(checks) {
     : 'Everything is ready. Guides: hub help signin, hub help project');
   return out.join('\n');
 }
+
+export async function appApprovalChecks(hub) {
+  const snap = await hub.col('notes').where('tags', 'array-contains', 'app-approval').get();
+  return snap.docs.map((doc) => doc.data())
+    .filter((n) => n.type === 'finding' && n.status === 'open')
+    .map((n) => ({ group: 'GitHub', status: 'warn', label: `AI approval on ${n.taskIds.join(', ')}`, detail: n.title }));
+}
